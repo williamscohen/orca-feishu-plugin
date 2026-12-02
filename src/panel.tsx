@@ -164,8 +164,11 @@ async function saveSecret(): Promise<void> {
     const result = await plugin.request('secret.set', { value })
     if (result.ok) {
       set(secretInput, '')
+      // Only the secret flag changed; re-reading the whole config would wipe
+      // the App ID and allowlist edits the owner has not saved yet.
+      set(config, { ...read(config), hasSecret: true })
+      await refreshStatus()
       set(notice, { tone: 'success', text: 'App Secret 已保存到系统密钥库。' })
-      await refreshConfig()
     } else {
       set(notice, { tone: 'danger', text: result.error ?? '保存密钥失败。' })
     }
@@ -181,9 +184,9 @@ async function clearSecret(): Promise<void> {
   try {
     const result = await plugin.request('secret.clear')
     if (result.ok) {
-      set(notice, { tone: 'success', text: 'App Secret 已清除。' })
-      await refreshConfig()
+      set(config, { ...read(config), hasSecret: false })
       await refreshStatus()
+      set(notice, { tone: 'success', text: 'App Secret 已清除。' })
     } else {
       set(notice, { tone: 'danger', text: result.error ?? '清除密钥失败。' })
     }
@@ -326,6 +329,9 @@ export default function Panel() {
               {view.hasSecret ? '密钥：已保存（不显示）' : '密钥：未保存'}
             </Text>
           </Row>
+          <Text muted size="xs">
+            填好 App ID 并保存密钥后，直接点下方「连接」即可（会先保存当前面板）。
+          </Text>
         </Stack>
       </Card>
 
@@ -384,13 +390,19 @@ export default function Panel() {
         <Button onPress={saveConfig} disabled={read(busy)}>
           保存配置
         </Button>
-        <Button variant="outline" onPress={connect} disabled={read(busy) || !canConnect}>
+        <Button variant="outline" onPress={connect} disabled={read(busy)}>
           {connected ? '重新连接' : '连接'}
         </Button>
         <Button variant="outline" onPress={disconnect} disabled={read(busy) || !connected}>
           断开
         </Button>
       </Row>
+
+      {!canConnect ? (
+        <Text muted size="xs">
+          {read(appId).trim() ? '请先保存 App Secret。' : '请先填写 App ID。'}
+        </Text>
+      ) : null}
 
       <Separator />
 
