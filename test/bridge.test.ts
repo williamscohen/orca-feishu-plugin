@@ -1,17 +1,33 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Bridge, type ChannelPort, type IncomingMessage } from '../src/bridge'
 import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
+import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
 import type { LastRefused } from '../src/protocol'
 import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
+
+let DatabaseSync: any = null
+try {
+  DatabaseSync = createRequire(import.meta.url)('node:sqlite').DatabaseSync
+} catch {
+  DatabaseSync = null
+}
+
+const skipSqlite = DatabaseSync ? false : 'node:sqlite is unavailable'
 
 const FAST = {
   pollIntervalMs: 5,
   newChatTimeoutMs: 500,
   newChatPollMs: 5,
-  replyTimeoutMs: 300
+  // Each poll spawns the fake CLI twice; Windows process startup is slow, so
+  // leave enough wall clock for several polls of a scripted transcript.
+  replyTimeoutMs: 2000
 }
 
 interface SentRecord {
@@ -36,6 +52,7 @@ interface SetupOverrides {
   progress?: boolean
   options?: Partial<typeof FAST>
   mappings?: Record<string, { orcaChatId: string; updatedAt: number }>
+  journal?: JournalProgressReader
 }
 
 function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
@@ -85,6 +102,13 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     groupAllowlist: ['oc_group'],
     ...overrides.config
   }
+  // Progress tests must not read this machine's real Orca journal: point the
+  // reader at a path that cannot exist unless the test injects its own.
+  const journal =
+    overrides.journal ??
+    (overrides.progress
+      ? new JournalProgressReader({ dbPath: join(tmpdir(), `orca-feishu-missing-${process.pid}.db`) })
+      : undefined)
   const bridge = new Bridge({
     gateway: cli,
     channel,
@@ -96,7 +120,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     onRefused: (value) => {
       refused.push(value)
     },
-    options: { ...FAST, ...overrides.options }
+    options: { ...FAST, ...overrides.options },
+    journal
   })
   return { bridge, sent, refused, stateFile, storage, mappings, updates, recalls, logs }
 }
@@ -154,7 +179,7 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
   }
 })
 
-test('an existing chat uses lastSaid as the baseline before each send', async () => {
+test('an existing chat forwards only replies that appear after the send', async () => {
   const old = Date.now() - 60_000
   const ctx = setup(
     {
@@ -169,8 +194,46 @@ test('an existing chat uses lastSaid as the baseline before each send', async ()
           closed: false
         }
       ],
-      replies: { 'chat-1': 'new reply' },
-      autoReply: 'new reply'
+      readSequence: {
+        'chat-1': [
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' }
+            ]
+          },
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              { kind: 'message', role: 'assistant', text: 'new reply' }
+            ]
+          },
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              { kind: 'message', role: 'assistant', text: 'new reply' }
+            ]
+          },
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              { kind: 'message', role: 'assistant', text: 'new reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: again' },
+              { kind: 'message', role: 'assistant', text: 'third reply' }
+            ]
+          }
+        ]
+      }
     },
     { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
   )
@@ -182,11 +245,7 @@ test('an existing chat uses lastSaid as the baseline before each send', async ()
     const first = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(first.sent[0].chat, 'chat-1')
 
-    // Next turn: the previous reply is the new baseline.
-    const current = ctx.stateFile.read<Record<string, unknown>>()
-    current.autoReply = 'third reply'
-    ctx.stateFile.write(current)
-
+    // Next turn: the transcript at send time becomes the new baseline.
     await ctx.bridge.handleMessage(dm('m2'))
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 2)
@@ -196,8 +255,120 @@ test('an existing chat uses lastSaid as the baseline before each send', async ()
   }
 })
 
-test('does not forward an assistant message while the agent is still working', async () => {
+test('a chat whose lastSaid is null still forwards the transcript reply', async () => {
   const old = Date.now() - 60_000
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: null,
+          closed: false
+        }
+      ],
+      readSequence: {
+        'chat-1': [
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' }
+            ]
+          },
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              { kind: 'message', role: 'assistant', text: 'reply despite null lastSaid' }
+            ]
+          }
+        ]
+      }
+    },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0].input, { markdown: 'reply despite null lastSaid' })
+    const after = ctx.stateFile.read<{ chats: Array<{ lastSaid: string | null }> }>()
+    assert.equal(after.chats[0].lastSaid, null)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an unchanged transcript after the send never forwards the previous reply', async () => {
+  const old = Date.now() - 60_000
+  const unchanged = {
+    state: 'done',
+    entries: [
+      { kind: 'message', role: 'user', text: 'earlier' },
+      { kind: 'message', role: 'assistant', text: 'previous reply' }
+    ]
+  }
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: 'previous reply',
+          closed: false
+        }
+      ],
+      readSequence: {
+        'chat-1': [
+          unchanged,
+          unchanged,
+          unchanged,
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'previous reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              { kind: 'message', role: 'assistant', text: 'fresh reply' }
+            ]
+          }
+        ]
+      }
+    },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(markdowns, ['fresh reply'])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a partial assistant message while working is not forwarded', async () => {
+  const old = Date.now() - 60_000
+  const partial = {
+    state: 'working',
+    entries: [
+      { kind: 'message', role: 'user', text: 'earlier' },
+      { kind: 'message', role: 'assistant', text: 'old reply' },
+      { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+      { kind: 'message', role: 'assistant', text: 'partial reply' }
+    ]
+  }
   const ctx = setup(
     {
       bots: [],
@@ -211,25 +382,95 @@ test('does not forward an assistant message while the agent is still working', a
           closed: false
         }
       ],
-      replies: { 'chat-1': 'partial reply' },
-      autoReply: 'partial reply',
-      state: 'working'
+      readSequence: {
+        'chat-1': [
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' }
+            ]
+          },
+          partial,
+          partial,
+          partial,
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              { kind: 'message', role: 'assistant', text: 'final reply' }
+            ]
+          }
+        ]
+      }
     },
-    {
-      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
-      options: { replyTimeoutMs: 80 }
-    }
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
   )
   try {
     await ctx.bridge.handleMessage(dm('m1'))
     await settle(ctx.bridge)
-    assert.equal(ctx.sent.length, 1)
-    assert.ok('text' in ctx.sent[0].input)
-    assert.match((ctx.sent[0].input as { text: string }).text, /超时/)
-    assert.equal(
-      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'partial reply'),
-      false
-    )
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(markdowns, ['final reply'])
+    assert.equal(markdowns.includes('partial reply'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('two identical replies in a row are both forwarded', async () => {
+  const old = Date.now() - 60_000
+  const rounds = (extra: Array<Record<string, unknown>>) => [
+    { kind: 'message', role: 'user', text: 'earlier' },
+    { kind: 'message', role: 'assistant', text: 'same reply' },
+    ...extra
+  ]
+  const firstTurn = rounds([
+    { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+    { kind: 'message', role: 'assistant', text: 'same reply' }
+  ])
+  const secondTurn = rounds([
+    { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+    { kind: 'message', role: 'assistant', text: 'same reply' },
+    { kind: 'message', role: 'user', text: '[Feishu DM] user-1: again' },
+    { kind: 'message', role: 'assistant', text: 'same reply' }
+  ])
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: 'same reply',
+          closed: false
+        }
+      ],
+      readSequence: {
+        'chat-1': [
+          { state: 'done', entries: rounds([]) },
+          { state: 'done', entries: firstTurn },
+          { state: 'done', entries: firstTurn },
+          { state: 'done', entries: secondTurn }
+        ]
+      }
+    },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    await ctx.bridge.handleMessage(dm('m2'))
+    await settle(ctx.bridge)
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(markdowns, ['same reply', 'same reply'])
   } finally {
     ctx.stateFile.cleanup()
   }
@@ -430,10 +671,20 @@ test('the card shows only the current turn, plus pending approval and error text
       readSequence: {
         'chat-1': [
           {
+            // Consumed as the pre-send baseline; must not reach the card.
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier question' },
+              { kind: 'tool', name: 'OldTool', state: 'completed' },
+              { kind: 'message', role: 'assistant', text: 'old reply' }
+            ]
+          },
+          {
             state: 'working',
             entries: [
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
               { kind: 'message', role: 'user', text: 'hi' },
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'tool', name: 'Read', state: 'running' },
@@ -444,6 +695,9 @@ test('the card shows only the current turn, plus pending approval and error text
           {
             state: 'done',
             entries: [
+              { kind: 'message', role: 'user', text: 'earlier question' },
+              { kind: 'tool', name: 'OldTool', state: 'completed' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
               { kind: 'message', role: 'user', text: 'hi' },
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'final reply' }
@@ -505,6 +759,145 @@ test('a failed forward without a card sends the failure notice', async () => {
     const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
     assert.equal(notices.length, 1)
     assert.match(notices[0], /转发失败/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('the progress card shows thinking and tool detail from the journal', { skip: skipSqlite }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-feishu-journal-test-'))
+  const dbPath = join(dir, 'agent-session-domain.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`CREATE TABLE journal_items (
+    session_id TEXT, item_id TEXT, ordinal INTEGER, kind TEXT, message_role TEXT,
+    root INTEGER, hidden INTEGER, subagent_row INTEGER, payload_json TEXT
+  )`)
+  const insert = db.prepare(
+    `INSERT INTO journal_items
+     (session_id, item_id, ordinal, kind, message_role, root, hidden, subagent_row, payload_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+  const rows: Array<Record<string, unknown>> = [
+    { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'old' }] },
+    { kind: 'message', role: 'reasoning', blocks: [{ type: 'text', text: 'old thought' }] },
+    {
+      kind: 'tool-call',
+      name: 'Bash',
+      state: 'completed',
+      input: { command: 'old cmd' },
+      output: { head: 'old out' }
+    },
+    { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'hi' }] },
+    { kind: 'message', role: 'reasoning', blocks: [{ type: 'text', text: '检查项目结构' }] },
+    { kind: 'tool-call', name: 'Read', state: 'running', input: { file_path: 'src/a.ts' } },
+    {
+      kind: 'tool-call',
+      name: 'Bash',
+      state: 'completed',
+      input: { command: 'npm test' },
+      output: { head: 'PASS 12\nmore lines' }
+    }
+  ]
+  rows.forEach((body, index) => {
+    insert.run(
+      'chat-1',
+      `item-${index + 1}`,
+      index + 1,
+      String(body.kind ?? ''),
+      String(body.role ?? ''),
+      1,
+      0,
+      0,
+      JSON.stringify({ itemId: `item-${index + 1}`, body })
+    )
+  })
+  db.close()
+
+  const old = Date.now() - 60_000
+  const journal = new JournalProgressReader({ dbPath })
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: 'old reply',
+          closed: false
+        }
+      ],
+      readSequence: {
+        'chat-1': [
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' }
+            ]
+          },
+          {
+            state: 'working',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: 'hi' }
+            ]
+          },
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier' },
+              { kind: 'message', role: 'assistant', text: 'old reply' },
+              { kind: 'message', role: 'user', text: 'hi' },
+              { kind: 'message', role: 'assistant', text: 'final reply' }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      progress: true,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      journal
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const cards = ctx.updates.map((update) => JSON.stringify(update.card))
+    const rich = cards.find((card) => card.includes('💭'))
+    assert.ok(rich, 'a card update should carry the thinking summary')
+    assert.match(rich!, /💭 检查项目结构/)
+    assert.match(rich!, /Read：src\/a\.ts/)
+    assert.match(rich!, /Bash：npm test/)
+    assert.match(rich!, /↳ PASS 12/)
+    assert.doesNotMatch(rich!, /old thought/)
+    assert.doesNotMatch(rich!, /old cmd/)
+    assert.ok(ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'final reply'))
+  } finally {
+    ctx.bridge.stop()
+    ctx.stateFile.cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('without a progress card the local journal is never read', async () => {
+  class SpyJournal extends JournalProgressReader {
+    reads = 0
+    override read(_sessionId: string) {
+      this.reads += 1
+      return null
+    }
+  }
+  const spy = new SpyJournal({ dbPath: join(tmpdir(), `orca-feishu-unused-${process.pid}.db`) })
+  const ctx = setup({ bots: [], chats: [], autoReply: 'plain reply' }, { journal: spy })
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(spy.reads, 0)
+    assert.ok(ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'plain reply'))
   } finally {
     ctx.stateFile.cleanup()
   }

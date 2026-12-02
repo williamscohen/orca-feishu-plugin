@@ -26,30 +26,78 @@ export interface TranscriptEntry {
   tools?: TranscriptTool[]
 }
 
-/** What the progress card shows for the current turn; never tool arguments or output. */
+export interface ProgressStep {
+  name: string
+  state?: string
+  /** A one-line tool argument summary (command, path, pattern…). */
+  detail?: string
+  /** The newest step's output summary, first line only. */
+  output?: string
+}
+
+/** What the progress card shows for the current turn. */
 export interface ProgressView {
-  steps: Array<{ name: string; state?: string }>
+  steps: ProgressStep[]
+  /** The newest thinking summary, truncated. */
+  thinking?: string
   /** The newest pending approval/question text, truncated. */
   pending?: string
   /** The newest error text, truncated. */
   error?: string
 }
 
+/** A cheap fingerprint of the transcript, taken before a handoff is sent. */
+export interface TranscriptSnapshot {
+  count: number
+  newestAssistant: string | null
+  /** The last entry's stable signature (kind/role/name/text's first 120 chars). */
+  newestEntry: string
+}
+
+const EMPTY_SNAPSHOT: TranscriptSnapshot = {
+  count: 0,
+  newestAssistant: null,
+  newestEntry: ''
+}
+
+export function emptyTranscriptSnapshot(): TranscriptSnapshot {
+  return { ...EMPTY_SNAPSHOT }
+}
+
+function entrySignature(entry: TranscriptEntry): string {
+  const text = typeof entry.text === 'string' ? entry.text.slice(0, 120) : ''
+  return [entry.kind ?? '', entry.role ?? '', entry.name ?? '', text]
+    .map((part) => part.replace(/[\r\n]+/g, ' '))
+    .join('|')
+}
+
+export function transcriptSnapshot(
+  entries: readonly TranscriptEntry[] | null | undefined
+): TranscriptSnapshot {
+  if (!Array.isArray(entries)) return emptyTranscriptSnapshot()
+  const last = entries.length > 0 ? entries[entries.length - 1] : undefined
+  return {
+    count: entries.length,
+    newestAssistant: newestAssistantText(entries),
+    newestEntry: last ? entrySignature(last) : ''
+  }
+}
+
 /**
- * A reply is seen when the chat is open, `lastSaid` is no longer the baseline
- * (including the first non-null value for a new chat), and the chat was active
- * at or after the moment the handoff was sent.
+ * True when the transcript gained entries, gained a different newest assistant
+ * text, or changed its newest entry. Taken after the handoff was sent, so an
+ * unchanged transcript never counts even if an earlier reply is still in view.
  */
-export function replyDetected(
-  chat: BotChatView | null | undefined,
-  baseline: string | null,
-  sentAt: number
+export function transcriptChanged(
+  baseline: TranscriptSnapshot,
+  entries: readonly TranscriptEntry[] | null | undefined
 ): boolean {
-  if (!chat || chat.closed) return false
-  if (typeof chat.lastSaid !== 'string' || chat.lastSaid.length === 0) return false
-  if (chat.lastSaid === baseline) return false
-  const activity = typeof chat.lastActivityAt === 'number' ? chat.lastActivityAt : 0
-  return activity >= sentAt
+  const current = transcriptSnapshot(entries)
+  return (
+    current.count !== baseline.count ||
+    current.newestAssistant !== baseline.newestAssistant ||
+    current.newestEntry !== baseline.newestEntry
+  )
 }
 
 /** The newest assistant message in a transcript; the preview in `lastSaid` is never used. */
@@ -64,10 +112,35 @@ export function newestAssistantText(entries: readonly TranscriptEntry[] | null |
 }
 
 /**
+ * The reply for the turn that follows the last user message. Returns null when
+ * the window has no user message (so an old reply cannot be mistaken for one).
+ */
+export function turnReplyText(
+  entries: readonly TranscriptEntry[] | null | undefined
+): string | null {
+  if (!Array.isArray(entries)) return null
+  let start = -1
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry && entry.kind === 'message' && entry.role === 'user') {
+      start = index
+      break
+    }
+  }
+  if (start < 0) return null
+  for (let index = entries.length - 1; index > start; index -= 1) {
+    const entry = entries[index]
+    if (!entry || entry.kind !== 'message' || entry.role !== 'assistant') continue
+    if (typeof entry.text === 'string' && entry.text.trim()) return entry.text
+  }
+  return null
+}
+
+/**
  * Collapses the transcript of the current turn into the progress view: tool
  * names and states after the last user message, plus the newest pending
  * approval/question and the newest error. Thinking is not available in
- * `orca agent read`, and tool arguments/output are never included.
+ * `orca agent read`; `src/journal.ts` adds it when the local log is readable.
  */
 export function progressView(
   entries: readonly TranscriptEntry[] | null | undefined,
@@ -85,7 +158,7 @@ export function progressView(
     }
   }
 
-  const steps: Array<{ name: string; state?: string }> = []
+  const steps: ProgressStep[] = []
   let pending: string | undefined
   let error: string | undefined
 

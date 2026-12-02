@@ -209,3 +209,62 @@ feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
 - 真实 Feishu 的 `im.v1.message.patch`（`updateCard`）与卡片 JSON 校验未在真实应用上验证；所有相关测试使用假 channel。
 - 卡片更新有 1.5 秒节流、内容摘要不变时跳过，轮询间隔 2 秒，因此进度最多有约 2 秒延迟；极快的工具调用可能只体现在最终「已完成」卡片上。
 - worker 重启会留下未完成的「处理中」卡片（设计上不在 `dispose` 时撤回）；仅在连续更新失败时尝试撤回一次。
+
+## 本次改动（一）：回复检测改用 transcript 快照（修复阻塞 bug）
+
+真机 E2E 发现插件 handoff 生成的 Bot 聊天 `orca bot chats --json` 的 `lastSaid` 恒为 `null`（Orca 的 `lastSaid = lastTurn.reply`，这类 chat 的 lastTurn 没有 reply），旧的 `replyDetected()` 因此永远返回 false，只能等到 2 分钟超时。
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/replies.ts` | 删除 `replyDetected` 与 `lastSaid` 基线逻辑；新增 `TranscriptSnapshot`、`transcriptSnapshot`、`transcriptChanged`、`turnReplyText`；`ProgressView` 的步骤增加 `detail`/`output`，视图增加 `thinking` |
+| `src/bridge.ts` | 发送 handoff 前对已存在 chat 读一次 `agent read` 取快照（失败用空快照），新 chat 用空快照；`waitForReply` 每次轮询分别调用 `listChats`（只确认未关闭）与 `readReply`，以 `state !== 'working' && transcriptChanged(...) && 文本非空` 判定；回复取「最后一条 user 消息之后最新的 assistant 文本」，仅在 `state === 'done'` 时回退到最新 assistant；不再要求 `lastActivityAt >= sentAt` |
+| `test/replies.test.ts` | 用快照/变化/当前轮回复测试替换旧 `replyDetected` 测试 |
+| `test/bridge.test.ts` | 新增：`lastSaid:null` 的 chat 成功转发；连续两轮相同文本都转发；发送后 transcript 未变化（窗口里仍有上一轮回复）不转发，出现当前轮 assistant 后转发；`working` 时的 partial 不转发、`done` 才转发 |
+
+关键防误发：基线与发送前的 transcript 比较；发送后 transcript 未变化时即使窗口里留着上一轮回复也不会转发。`BotChatView.lastSaid` 字段保留（CLI 返回），但不再参与判断。
+
+## 本次改动（二）：进度卡片显示思考摘要、工具命令与输出摘要
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/journal.ts`（新） | `JournalProgressReader`：解析 `agent-session-domain.db` / `agent-session-journal.db`（兼容 `ORCA_USER_DATA_PATH`、Windows/macOS/Linux 兜底），懒加载 `node:sqlite`，只读连接，校验 `journal_items` 列；取当前轮（最后一条 user 消息之后）的 reasoning（截断 200）与 tool-call（`summarizeInput` 优先 command/file_path/pattern/query/url/description/prompt，`output.head` 取首行），只保留最后 8 步、仅最新一步保留 output；任何失败返回 null，永不抛异常、只记一次降级日志 |
+| `src/progress.ts` | 卡片渲染 `💭 思考`、`工具名：参数摘要`、`   ↳ 输出首行`；页脚改为「含思考摘要、工具命令与输出摘要」；摘要（去重键）纳入 detail/output/thinking |
+| `src/bridge.ts` | `BridgeDeps` 增加可选 `journal`；`Bridge` 懒创建 reader（`ORCA_USER_DATA_PATH`），`stop()` 关闭；仅在存在进度卡片时读取日志库，用 rich steps/thinking 覆盖 transcript 视图的 steps，pending/error 仍取 transcript |
+| `src/panel.tsx` | 「处理过程」说明改为显示思考摘要、工具命令与输出摘要，并说明读不到日志时的降级 |
+| `README.md` | 更新工作原理、处理过程同步、安全模型与已知限制 |
+| `test/journal.test.ts`（新） | 用临时 SQLite 建 `journal_items`，断言只取当前轮、thinking/detail/最新 output、缺库/缺表/坏 JSON → null、只读不写库；`node:sqlite` 不可用时 skip |
+| `test/bridge.test.ts` | 注入临时日志库，断言卡片包含思考、命令与输出首行 |
+| `test/progress.test.ts` | thinking/detail/output 渲染、页脚与摘要去重 |
+| `dist/main.mjs` | 重新构建 |
+
+### 验证结果（worktree `feishu-mvp`）
+
+```
+$ npm test
+ℹ tests 110
+ℹ pass 110
+ℹ fail 0
+ℹ skipped 0
+13 test file(s) passed (node).
+
+$ npx tsc -p . --noEmit
+（无输出，退出码 0）
+
+$ orca plugin validate .
+orca-plugin.json: ok
+local.feishu-bridge 0.1.0 (trusted-worker)
+
+$ orca plugin check .
+feishu (src/panel.tsx, scenario "empty"): rendered 24 element(s)
+feishu (src/panel.tsx, scenario "configured"): rendered 26 element(s)
+feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
+退出码 0
+```
+
+### 未验证 / 风险
+
+- **真实 Feishu 仍只在假 channel 上测试**：本轮修复的回复检测与卡片内容均未在真实 Feishu 会话中复测；需要 owner 用之前失败的 chat 重跑「你好」。
+- **日志库是 Orca 内部格式**：表名/列名/payload 形态逐版本核对过当前机器；`node:sqlite` 在 Electron 45 / Node 24 已实测可用，但更老的 Orca 上会永久降级为工具名+状态。读取全程只读、不联网。
+- **隐私**：思考摘要、工具命令与输出首行会随卡片发到对应 Feishu 会话；只应对信任的人/群开启，README 已写明。
+- **卡片细节延迟**：轮询 2 秒 + 卡片 1.5 秒节流，极快的工具可能只在最终卡片上短暂出现。
+- **超时未改**：仍为 2 分钟；`listChats` 失败不再阻断 `readReply`，但确认 chat 已关闭时不会转发。

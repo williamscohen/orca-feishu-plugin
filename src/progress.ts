@@ -1,7 +1,7 @@
 // The in-place "processing" card: builds the Feishu v1 card JSON and throttles
-// `im.v1.message.patch` updates. Only tool names and states are shown — never
-// arguments or output (the transcript has neither), and never thinking (Orca's
-// `agent read` does not expose it).
+// `im.v1.message.patch` updates. Shows a thinking summary, tool names/states and
+// one-line tool detail/output when the local Orca journal is readable; falls
+// back to tool names and states alone (see `src/journal.ts`).
 import { sanitizeCliText } from './cli'
 import type { ProgressView } from './replies'
 
@@ -36,7 +36,7 @@ const DEFAULTS = {
   maxFailures: 3
 } as const
 
-const FOOTER = '只同步处理状态，不含思考内容与工具输出'
+const FOOTER = '含思考摘要、工具命令与输出摘要'
 
 /** A single step's icon; an unknown or missing state gets a neutral bullet. */
 export function stepIcon(state: string | undefined): string {
@@ -91,10 +91,24 @@ export function buildProgressCard(input: ProgressCardInput): object {
     }
   ]
 
+  const thinking = sanitizeCliText(input.view.thinking ?? '', 200)
+  if (thinking) {
+    elements.push({
+      tag: 'div',
+      text: { tag: 'plain_text', content: `💭 ${thinking}` }
+    })
+  }
+
   const steps = input.view.steps
   if (steps.length > 0) {
     const shown = maxSteps > 0 ? steps.slice(0, maxSteps) : []
-    const lines = shown.map((step) => `${stepIcon(step.state)} ${step.name}`)
+    const lines: string[] = []
+    for (const step of shown) {
+      const detail = sanitizeCliText(step.detail ?? '', 90)
+      lines.push(`${stepIcon(step.state)} ${step.name}${detail ? `：${detail}` : ''}`)
+      const output = sanitizeCliText(step.output ?? '', 120)
+      if (output) lines.push(`   ↳ ${output}`)
+    }
     const hidden = steps.length - shown.length
     if (hidden > 0) lines.push(`…还有 ${hidden} 步`)
     elements.push({ tag: 'div', text: { tag: 'plain_text', content: lines.join('\n') } })
@@ -213,7 +227,13 @@ export class ProgressCard {
     const bucket = Math.floor(elapsed / this.heartbeatMs)
     return JSON.stringify([
       status,
-      view.steps.map((step) => `${step.name}:${step.state ?? ''}`),
+      view.steps.map((step) => [
+        step.name,
+        step.state ?? '',
+        step.detail ?? '',
+        step.output ?? ''
+      ]),
+      view.thinking ?? '',
       view.pending ?? '',
       view.error ?? '',
       bucket

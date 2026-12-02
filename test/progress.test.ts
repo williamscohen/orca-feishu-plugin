@@ -71,6 +71,70 @@ test('steps beyond maxSteps collapse into an overflow line', () => {
   assert.match(text, /…还有 1 步/)
 })
 
+test('thinking, tool detail and the newest output are rendered as plain text', () => {
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    view: {
+      thinking: '先看看目录结构',
+      steps: [
+        { name: 'Bash', state: 'completed', detail: 'npm test', output: 'PASS 12' },
+        { name: 'Read', state: 'running', detail: 'src/a.ts' }
+      ]
+    }
+  })
+  const text = JSON.stringify(card)
+  assert.match(text, /💭 先看看目录结构/)
+  assert.match(text, /✅ Bash：npm test/)
+  assert.match(text, /↳ PASS 12/)
+  assert.match(text, /🔄 Read：src\/a\.ts/)
+  assert.match(text, /含思考摘要、工具命令与输出摘要/)
+  assert.doesNotMatch(text, /lark_md/)
+})
+
+test('a step without detail or output renders just its name', () => {
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    view: { steps: [{ name: 'Bash', state: 'completed' }] }
+  })
+  const text = JSON.stringify(card)
+  assert.match(text, /✅ Bash/)
+  assert.doesNotMatch(text, /Bash：/)
+  assert.doesNotMatch(text, /↳/)
+})
+
+test('the update summary includes detail, output and thinking', async () => {
+  let now = 0
+  const cards: object[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async (_messageId, value) => {
+        cards.push(value)
+      }
+    },
+    'msg-1',
+    () => {},
+    { now: () => now, startedAt: 0, minIntervalMs: 0 }
+  )
+
+  const base = { name: 'Bash', state: 'completed' }
+  await card.update({ steps: [base] })
+  assert.equal(cards.length, 1)
+
+  await card.update({ steps: [base] })
+  assert.equal(cards.length, 1, 'identical summary is skipped')
+
+  await card.update({ steps: [{ ...base, detail: 'ls' }] })
+  assert.equal(cards.length, 2, 'a new detail forces a write')
+
+  await card.update({ steps: [{ ...base, detail: 'ls', output: 'a.txt' }] })
+  assert.equal(cards.length, 3, 'a new output forces a write')
+
+  await card.update({ steps: [base], thinking: 'weighing options' })
+  assert.equal(cards.length, 4, 'new thinking forces a write')
+})
+
 test('pending approval and error get their own sections', () => {
   const card = buildProgressCard({
     ...BASE,

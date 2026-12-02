@@ -1,39 +1,97 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  emptyTranscriptSnapshot,
   newestAssistantText,
   progressView,
-  replyDetected,
-  type BotChatView
+  transcriptChanged,
+  transcriptSnapshot,
+  turnReplyText
 } from '../src/replies'
 
-const chat = (overrides: Partial<BotChatView> = {}): BotChatView => ({
-  id: 'chat-1',
-  title: 'Feishu: Alice',
-  lastActivityAt: 2000,
-  lastSaid: 'new reply',
-  home: false,
-  closed: false,
-  ...overrides
+test('a snapshot counts entries and keeps the newest assistant text and entry', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: 'question' },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: 'the answer' }
+  ]
+  assert.deepEqual(transcriptSnapshot(entries), {
+    count: 3,
+    newestAssistant: 'the answer',
+    newestEntry: 'message|assistant||the answer'
+  })
+  assert.deepEqual(transcriptSnapshot(null), emptyTranscriptSnapshot())
+  assert.deepEqual(transcriptSnapshot([]), { count: 0, newestAssistant: null, newestEntry: '' })
 })
 
-test('a changed lastSaid at or after the send time is a reply', () => {
-  assert.equal(replyDetected(chat(), 'old reply', 1500), true)
-  assert.equal(replyDetected(chat(), null, 1500), true)
+test('a changed count, assistant text or newest entry all count as a change', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: 'hi' },
+    { kind: 'message', role: 'assistant', text: 'one' }
+  ]
+  const baseline = transcriptSnapshot(entries)
+
+  assert.equal(transcriptChanged(baseline, entries), false)
+  assert.equal(transcriptChanged(baseline, [...entries, { kind: 'tool', name: 'Read' }]), true)
+  assert.equal(
+    transcriptChanged(baseline, [
+      { kind: 'message', role: 'user', text: 'hi' },
+      { kind: 'message', role: 'assistant', text: 'two' }
+    ]),
+    true
+  )
+  assert.equal(
+    transcriptChanged(baseline, [
+      { kind: 'message', role: 'user', text: 'hi' },
+      { kind: 'message', role: 'assistant', text: 'one' },
+      { kind: 'message', role: 'user', text: 'more' }
+    ]),
+    true
+  )
 })
 
-test('an unchanged baseline is not a reply', () => {
-  assert.equal(replyDetected(chat(), 'new reply', 1500), false)
+test('the same reply text twice in a row is still a transcript change', () => {
+  const first = transcriptSnapshot([
+    { kind: 'message', role: 'user', text: 'q1' },
+    { kind: 'message', role: 'assistant', text: 'same' }
+  ])
+  const second = [
+    { kind: 'message', role: 'user', text: 'q1' },
+    { kind: 'message', role: 'assistant', text: 'same' },
+    { kind: 'message', role: 'user', text: 'q2' },
+    { kind: 'message', role: 'assistant', text: 'same' }
+  ]
+  assert.equal(transcriptChanged(first, second), true)
 })
 
-test('activity before the send is ignored', () => {
-  assert.equal(replyDetected(chat({ lastActivityAt: 1000 }), 'old reply', 1500), false)
+test('the turn reply is the newest assistant text after the last user message', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: 'old question' },
+    { kind: 'message', role: 'assistant', text: 'old answer' },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'message', role: 'user', text: 'new question' },
+    { kind: 'tool', name: 'Read', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: 'new answer' }
+  ]
+  assert.equal(turnReplyText(entries), 'new answer')
 })
 
-test('closed chats and null lastSaid are never replies', () => {
-  assert.equal(replyDetected(chat({ closed: true }), 'old', 1500), false)
-  assert.equal(replyDetected(chat({ lastSaid: null }), null, 1500), false)
-  assert.equal(replyDetected(null, null, 1500), false)
+test('without a user message in the window there is no turn reply', () => {
+  assert.equal(turnReplyText([{ kind: 'tool', name: 'Bash' }]), null)
+  assert.equal(turnReplyText([{ kind: 'message', role: 'assistant', text: 'old' }]), null)
+  assert.equal(turnReplyText(null), null)
+  assert.equal(turnReplyText([]), null)
+})
+
+test('an empty assistant after the last user message does not reuse an older reply', () => {
+  assert.equal(
+    turnReplyText([
+      { kind: 'message', role: 'assistant', text: 'old answer' },
+      { kind: 'message', role: 'user', text: 'new question' },
+      { kind: 'message', role: 'assistant', text: '   ' }
+    ]),
+    null
+  )
 })
 
 test('the newest assistant message wins over tools and later user turns', () => {

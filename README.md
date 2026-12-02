@@ -18,10 +18,10 @@ Feishu 长连接（@larksuite/channel）
        ├─ 按 message_id 去重
        ├─ 每个 Feishu 会话一个队列，最多一个 handoff 在途
        ├─ 查/建 Feishu 会话 → Orca Bot chat 的映射
-       ├─ 记录发送前该 chat 的 lastSaid 作为基线
+       ├─ 发送前读取 agent read，记录 transcript 快照作为基线
        ├─ orca orchestration send --to bot:<name> --chat <id|new> --type handoff
        │    --from plugin:feishu-bridge --body-file <临时文件>
-       ├─ 每 2 秒轮询 orca bot chats，等 lastSaid 变化
+       ├─ 每 2 秒轮询 bot chats（确认未关闭）+ agent read，等 transcript 变化
        ├─ orca agent read orca_session_id:<chatId> --limit 100 --json
        │    取最新一条 kind=message, role=assistant 的完整文本
        └─ 按 4000 字符分段（优先按行/代码围栏），发回 Feishu
@@ -31,7 +31,7 @@ Feishu 长连接（@larksuite/channel）
 
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
-- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；转发内容来自 `orca agent read` 的完整 assistant 消息。
+- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。转发内容来自最后一条 user 消息之后的完整 assistant 消息。
 - 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题（Orca 会加 `your owner's agent: ` 前缀），最后接受唯一的新会话；最多重试 10 秒。多个新会话无法区分时放弃并提示失败，不保存假映射。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 
@@ -47,8 +47,9 @@ Feishu 长连接（@larksuite/channel）
 | `src/dedup.ts` | 按 `message_id` 去重（TTL + 容量上限） |
 | `src/chunk.ts` | 去除 ANSI、按行/代码围栏分段 |
 | `src/mapping.ts` | Feishu 会话 → Orca chat 映射持久化 |
-| `src/replies.ts` | `lastSaid`/`lastActivityAt` 变化检测、最新 assistant 消息、当前轮进度视图 |
+| `src/replies.ts` | transcript 快照/变化检测、当前轮回复、降级进度视图 |
 | `src/progress.ts` | 进度卡片 JSON 构建与节流/失败降级 |
+| `src/journal.ts` | 只读读取本机 Orca 聊天日志库，补充思考摘要与工具命令/输出 |
 | `src/discovery.ts` | 新 Bot 会话发现 |
 | `src/panel.tsx` | 组件面板 `Feishu` |
 | `src/panel.check.ts` | `orca plugin check` 的场景 |
@@ -125,21 +126,23 @@ orca plugin dev reload . --approve <fingerprint>
 
 ## 处理过程同步（进度卡片）
 
-每条 Feishu 消息发出 handoff 后，插件会在同一个 Feishu 会话里发一张**进度卡片**（`replyTo` 原消息），然后每 2 秒轮询一次 `orca agent read`，把当前一轮的处理过程**原地更新**到卡片上：
+每条 Feishu 消息发出 handoff 后，插件会在同一个 Feishu 会话里发一张**进度卡片**（`replyTo` 原消息），然后每 2 秒轮询一次 `orca agent read`，把当前一轮的处理过程**原地更新**到卡片上。若本机 Orca 聊天日志库可读，卡片还会显示：
 
-- **工具调用**：显示工具名和状态（`✅` 完成 / `🔄 进行中` / `❌ 失败`），只保留当前这一轮（最后一条 user 消息之后）的最后 8 步。
-- **等待确认**：最新的 pending approval / question 文本。
-- **错误**：最新的 error 文本。
+- **思考摘要**：最新一条 reasoning 文本（`💭 …`，去 ANSI、压成一行、截断约 200 字符）。
+- **工具命令/参数**：每步显示 `工具名：参数摘要`，参数按 `command` → `file_path`/`path` → `pattern`/`glob` → `query` → `url` → `description` → `prompt` 的顺序取一个，截断约 90 字符。
+- **输出摘要**：仅**最新一步**附带 `↳ 输出首行`（截断约 120 字符），避免刷屏。
+- **工具状态**：`✅` 完成 / `🔄` 进行中 / `❌` 失败，只保留当前这一轮（最后一条 user 消息之后）的最后 8 步。
+- **等待确认 / 错误**：最新的 pending approval / question 与 error 文本。
 - **已用时间**：从发出 handoff 起算。
 
-**不显示**思考过程（`orca agent read` 没有 thinking/reasoning 条目），也**不显示**工具的参数或输出。卡片正文全部使用 `plain_text`，避免消息内容里的 Markdown 影响卡片排版。
+数据来自本机 Orca 的聊天日志库（`agent-session-domain.db`，内部格式）：插件以**只读**、尽力而为的方式打开它，不联网、不写库、不做统计。读不到日志库、缺少表/列、`node:sqlite` 不可用或某行 JSON 损坏时，思考与命令/输出部分自动省略，**退回只显示工具名与状态**；不影响回复转发。卡片正文全部使用 `plain_text`，避免消息内容里的 Markdown 影响卡片排版。
 
 最终回复仍然按原有逻辑作为**一条新消息**发回 Feishu（不是编辑卡片）。卡片随后变为「✅ 已完成」；超时改为「⏱ 等待超时」，转发失败改为「❌ 回复转发失败」。卡片存在时不再额外发超时/失败文本，避免两条提示。
 
-- **开关**：面板「处理过程」里的「同步处理过程（进度卡片）」，默认开启；关闭后不发送卡片。
+- **开关**：面板「处理过程」里的「同步处理过程（进度卡片）」，默认开启；关闭后不发送卡片，也不会读取聊天日志库。
 - **权限**：发送与更新卡片都使用已有的 `im:message:send_as_bot`，不需要新增权限。
 - **降级**：卡片发送失败、或连续 3 次更新失败时，插件只记日志；更新失败会尝试撤回一次残留的「处理中」卡片，之后回退到纯文本提示。
-- **已知限制**：worker 重启会留下未完成的「处理中」卡片（不会自动撤回）；卡片更新有 1.5 秒节流，且内容无变化时跳过。
+- **已知限制**：worker 重启会留下未完成的「处理中」卡片（不会自动撤回）；卡片更新有 1.5 秒节流，且内容无变化时跳过；日志库是 Orca 的内部格式，未来版本可能变化，届时只会退回工具名。
 
 ## 安全模型（请务必阅读）
 
@@ -147,6 +150,7 @@ orca plugin dev reload . --approve <fingerprint>
 - 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单且直接 @机器人。
 - App Secret 只存在系统密钥库；不会进入日志、面板或 storage。
 - 插件日志不含消息正文、App Secret、token。CLI 错误会去 ANSI、压缩空白并截断后展示。
+- **进度卡片会把你本机 Bot 的思考摘要、工具命令与输出首行发送到对应的 Feishu 会话**。只对信任的人/群开启「同步处理过程」；关闭后既不读日志库也不发卡片。日志库读取是只读的，不联网、不上报。
 - 卸载插件会删除插件数据（映射、lastRefused）和保存的密钥。
 
 ## 已知限制
@@ -160,7 +164,8 @@ orca plugin dev reload . --approve <fingerprint>
 - 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。
 - 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
 - 新会话发现兼容 Orca 的 `your owner's agent: ` 标题前缀，也接受唯一的新会话；但若同时出现多个新会话且无法按标题区分，会在 Feishu 提示失败，不会保存错误映射。
-- 回复检测依赖 `lastSaid` 与发送前基线不同。如果 Bot 连续两轮回复的文本完全相同，可能被判为“没有新回复”并触发超时提示。
+- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`。连续两轮回复相同文本也能转发；但若某轮 transcript 完全没有新增条目，仍会超时。
+- 超时仍为 **2 分钟**，不随回复内容或工具数量变化。
 
 ## 构建与测试
 

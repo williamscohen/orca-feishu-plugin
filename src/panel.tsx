@@ -369,7 +369,7 @@ export default function Panel() {
             onChange={(checked) => set(showProgress, checked)}
           />
           <Text muted size="xs">
-            只同步处理状态，不含思考内容与工具输出。
+            显示思考摘要、工具命令与输出摘要；读不到 Orca 聊天日志时退回工具名与状态。
           </Text>
         </Stack>
       </Card>

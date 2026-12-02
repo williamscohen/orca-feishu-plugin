@@ -11329,9 +11329,9 @@ var require_parse_proxy_response = __commonJS({
             read();
             return;
           }
-          const firstLine = buffered.toString("ascii", 0, buffered.indexOf("\r\n"));
-          const statusCode = +firstLine.split(" ")[1];
-          debug3("got proxy server response: %o", firstLine);
+          const firstLine2 = buffered.toString("ascii", 0, buffered.indexOf("\r\n"));
+          const statusCode = +firstLine2.split(" ")[1];
+          debug3("got proxy server response: %o", firstLine2);
           resolve({
             statusCode,
             buffered
@@ -127414,12 +127414,12 @@ function parseProxyResponse(socket) {
         return;
       }
       const headerParts = buffered.slice(0, endOfHeaders).toString("ascii").split("\r\n");
-      const firstLine = headerParts.shift();
-      if (!firstLine) {
+      const firstLine2 = headerParts.shift();
+      if (!firstLine2) {
         socket.destroy();
         return reject(new Error("No header received from proxy CONNECT response"));
       }
-      const firstLineParts = firstLine.split(" ");
+      const firstLineParts = firstLine2.split(" ");
       const statusCode = +firstLineParts[1];
       const statusText = firstLineParts.slice(2).join(" ");
       const headers = {};
@@ -127442,7 +127442,7 @@ function parseProxyResponse(socket) {
           headers[key] = value;
         }
       }
-      debug("got proxy server response: %o %o", firstLine, headers);
+      debug("got proxy server response: %o %o", firstLine2, headers);
       cleanup();
       resolve({
         connect: {
@@ -133770,16 +133770,52 @@ function createOrcaCli(options = {}) {
 }
 
 // src/replies.ts
-function replyDetected(chat, baseline, sentAt) {
-  if (!chat || chat.closed) return false;
-  if (typeof chat.lastSaid !== "string" || chat.lastSaid.length === 0) return false;
-  if (chat.lastSaid === baseline) return false;
-  const activity = typeof chat.lastActivityAt === "number" ? chat.lastActivityAt : 0;
-  return activity >= sentAt;
+var EMPTY_SNAPSHOT = {
+  count: 0,
+  newestAssistant: null,
+  newestEntry: ""
+};
+function emptyTranscriptSnapshot() {
+  return { ...EMPTY_SNAPSHOT };
+}
+function entrySignature(entry) {
+  const text = typeof entry.text === "string" ? entry.text.slice(0, 120) : "";
+  return [entry.kind ?? "", entry.role ?? "", entry.name ?? "", text].map((part) => part.replace(/[\r\n]+/g, " ")).join("|");
+}
+function transcriptSnapshot(entries) {
+  if (!Array.isArray(entries)) return emptyTranscriptSnapshot();
+  const last = entries.length > 0 ? entries[entries.length - 1] : void 0;
+  return {
+    count: entries.length,
+    newestAssistant: newestAssistantText(entries),
+    newestEntry: last ? entrySignature(last) : ""
+  };
+}
+function transcriptChanged(baseline, entries) {
+  const current = transcriptSnapshot(entries);
+  return current.count !== baseline.count || current.newestAssistant !== baseline.newestAssistant || current.newestEntry !== baseline.newestEntry;
 }
 function newestAssistantText(entries) {
   if (!Array.isArray(entries)) return null;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry || entry.kind !== "message" || entry.role !== "assistant") continue;
+    if (typeof entry.text === "string" && entry.text.trim()) return entry.text;
+  }
+  return null;
+}
+function turnReplyText(entries) {
+  if (!Array.isArray(entries)) return null;
+  let start = -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry && entry.kind === "message" && entry.role === "user") {
+      start = index;
+      break;
+    }
+  }
+  if (start < 0) return null;
+  for (let index = entries.length - 1; index > start; index -= 1) {
     const entry = entries[index];
     if (!entry || entry.kind !== "message" || entry.role !== "assistant") continue;
     if (typeof entry.text === "string" && entry.text.trim()) return entry.text;
@@ -133832,7 +133868,7 @@ var DEFAULTS2 = {
   heartbeatMs: 1e4,
   maxFailures: 3
 };
-var FOOTER = "\u53EA\u540C\u6B65\u5904\u7406\u72B6\u6001\uFF0C\u4E0D\u542B\u601D\u8003\u5185\u5BB9\u4E0E\u5DE5\u5177\u8F93\u51FA";
+var FOOTER = "\u542B\u601D\u8003\u6458\u8981\u3001\u5DE5\u5177\u547D\u4EE4\u4E0E\u8F93\u51FA\u6458\u8981";
 function stepIcon(state) {
   switch (state) {
     case "completed":
@@ -133876,10 +133912,23 @@ function buildProgressCard(input) {
       }
     }
   ];
+  const thinking = sanitizeCliText(input.view.thinking ?? "", 200);
+  if (thinking) {
+    elements.push({
+      tag: "div",
+      text: { tag: "plain_text", content: `\u{1F4AD} ${thinking}` }
+    });
+  }
   const steps = input.view.steps;
   if (steps.length > 0) {
     const shown = maxSteps > 0 ? steps.slice(0, maxSteps) : [];
-    const lines = shown.map((step) => `${stepIcon(step.state)} ${step.name}`);
+    const lines = [];
+    for (const step of shown) {
+      const detail = sanitizeCliText(step.detail ?? "", 90);
+      lines.push(`${stepIcon(step.state)} ${step.name}${detail ? `\uFF1A${detail}` : ""}`);
+      const output = sanitizeCliText(step.output ?? "", 120);
+      if (output) lines.push(`   \u21B3 ${output}`);
+    }
     const hidden = steps.length - shown.length;
     if (hidden > 0) lines.push(`\u2026\u8FD8\u6709 ${hidden} \u6B65`);
     elements.push({ tag: "div", text: { tag: "plain_text", content: lines.join("\n") } });
@@ -133956,7 +134005,13 @@ var ProgressCard = class {
     const bucket = Math.floor(elapsed / this.heartbeatMs);
     return JSON.stringify([
       status,
-      view.steps.map((step) => `${step.name}:${step.state ?? ""}`),
+      view.steps.map((step) => [
+        step.name,
+        step.state ?? "",
+        step.detail ?? "",
+        step.output ?? ""
+      ]),
+      view.thinking ?? "",
       view.pending ?? "",
       view.error ?? "",
       bucket
@@ -134018,8 +134073,303 @@ var ProgressCard = class {
   }
 };
 
-// src/bridge.ts
+// src/journal.ts
+import { existsSync as existsSync2 } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { join as join2 } from "node:path";
+var DB_NAMES = ["agent-session-domain.db", "agent-session-journal.db"];
+var REQUIRED_COLUMNS = [
+  "session_id",
+  "ordinal",
+  "kind",
+  "message_role",
+  "root",
+  "hidden",
+  "payload_json"
+];
 var DEFAULTS3 = {
+  maxRows: 300,
+  maxSteps: 8,
+  detailLength: 90,
+  outputLength: 120,
+  thinkingLength: 200
+};
+var DETAIL_KEYS = [
+  "command",
+  "file_path",
+  "path",
+  "pattern",
+  "glob",
+  "query",
+  "url",
+  "description",
+  "prompt"
+];
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function asString3(value) {
+  return typeof value === "string" ? value : "";
+}
+function firstLine(value, maxLength = DEFAULTS3.outputLength) {
+  const text = stripAnsi(typeof value === "string" ? value : value == null ? "" : String(value));
+  const line = text.split(/\r?\n/).map((part) => part.trim()).find(Boolean);
+  return sanitizeCliText(line ?? "", maxLength);
+}
+function summarizeInput(input, maxLength = DEFAULTS3.detailLength) {
+  if (typeof input === "string") {
+    const text = sanitizeCliText(input, maxLength);
+    return text || void 0;
+  }
+  const record = asRecord(input);
+  if (!record) return void 0;
+  for (const key of DETAIL_KEYS) {
+    const value = record[key];
+    if (typeof value !== "string" || !value.trim()) continue;
+    const text = key === "command" ? firstLine(value, maxLength) : sanitizeCliText(value, maxLength);
+    if (text) return text;
+  }
+  try {
+    const compact = JSON.stringify(record);
+    const text = compact ? sanitizeCliText(compact, maxLength) : "";
+    return text || void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseBody(payload) {
+  let parsed = payload;
+  if (typeof payload === "string") {
+    if (!payload.trim()) return null;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return null;
+    }
+  }
+  const record = asRecord(parsed);
+  if (!record) return null;
+  const body = asRecord(record.body);
+  return body ?? record;
+}
+function blockText(blocks) {
+  if (!Array.isArray(blocks)) return "";
+  const parts = [];
+  for (const block of blocks) {
+    const record = asRecord(block);
+    if (!record || record.type !== "text") continue;
+    const text = asString3(record.text);
+    if (text.trim()) parts.push(text);
+  }
+  return parts.join("\n");
+}
+function outputHead(output) {
+  if (typeof output === "string") return output;
+  const record = asRecord(output);
+  return record ? asString3(record.head) : "";
+}
+var JournalProgressReader = class {
+  log;
+  explicitDbPath;
+  userDataPath;
+  maxRows;
+  maxSteps;
+  sqlite = null;
+  sqliteFailed = false;
+  db = null;
+  disabled = false;
+  hasSubagentColumn = false;
+  loggedMissing = false;
+  loggedUnavailable = false;
+  constructor(options = {}) {
+    this.log = options.log;
+    this.explicitDbPath = options.dbPath?.trim() || void 0;
+    this.userDataPath = options.userDataPath?.trim() || void 0;
+    this.maxRows = positiveInt(options.maxRows, DEFAULTS3.maxRows);
+    this.maxSteps = positiveInt(options.maxSteps, DEFAULTS3.maxSteps);
+  }
+  /** The current turn's thinking and rich tool steps; null when unavailable. */
+  read(sessionId) {
+    if (this.disabled) return null;
+    const id = typeof sessionId === "string" ? sessionId.trim() : "";
+    if (!id) return null;
+    const db = this.open();
+    if (!db) return null;
+    let rows;
+    try {
+      rows = this.query(db, id);
+    } catch {
+      this.closeDatabase();
+      const reopened = this.open();
+      if (!reopened) {
+        this.disable("\u8BFB\u53D6\u804A\u5929\u65E5\u5FD7\u5931\u8D25\uFF0C\u8FDB\u5EA6\u5361\u7247\u9000\u56DE\u5DE5\u5177\u540D\u3002");
+        return null;
+      }
+      try {
+        rows = this.query(reopened, id);
+      } catch {
+        this.disable("\u8BFB\u53D6\u804A\u5929\u65E5\u5FD7\u5931\u8D25\uFF0C\u8FDB\u5EA6\u5361\u7247\u9000\u56DE\u5DE5\u5177\u540D\u3002");
+        return null;
+      }
+    }
+    return this.mapRows(rows);
+  }
+  close() {
+    this.closeDatabase();
+  }
+  open() {
+    if (this.db) return this.db;
+    if (this.disabled) return null;
+    const path2 = this.resolveDbPath();
+    if (!path2) {
+      if (!this.loggedMissing) {
+        this.loggedMissing = true;
+        this.log?.("\u672A\u627E\u5230 Orca \u804A\u5929\u65E5\u5FD7\u5E93\uFF0C\u8FDB\u5EA6\u5361\u7247\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002");
+      }
+      return null;
+    }
+    const sqlite = this.loadSqlite();
+    if (!sqlite) return null;
+    try {
+      const db = new sqlite.DatabaseSync(path2, { readOnly: true });
+      const columns = new Set(
+        db.prepare("PRAGMA table_info(journal_items)").all().map((row) => asString3(asRecord(row)?.name))
+      );
+      const missing = REQUIRED_COLUMNS.filter((column) => !columns.has(column));
+      if (missing.length > 0) {
+        db.close();
+        this.disable("Orca \u804A\u5929\u65E5\u5FD7\u5E93\u7ED3\u6784\u4E0D\u517C\u5BB9\uFF0C\u8FDB\u5EA6\u5361\u7247\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002");
+        return null;
+      }
+      this.hasSubagentColumn = columns.has("subagent_row");
+      this.db = db;
+      return db;
+    } catch {
+      this.disable("\u65E0\u6CD5\u6253\u5F00 Orca \u804A\u5929\u65E5\u5FD7\u5E93\uFF0C\u8FDB\u5EA6\u5361\u7247\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002");
+      return null;
+    }
+  }
+  query(db, sessionId) {
+    const subagent = this.hasSubagentColumn ? " AND subagent_row = 0" : "";
+    const sql = `SELECT ordinal, kind, message_role, payload_json
+      FROM journal_items
+      WHERE session_id = ? AND root = 1 AND hidden = 0${subagent}
+      ORDER BY ordinal DESC LIMIT ?`;
+    const rows = db.prepare(sql).all(sessionId, this.maxRows);
+    return Array.isArray(rows) ? rows.slice().reverse() : [];
+  }
+  mapRows(rows) {
+    const bodies = [];
+    for (const row of rows) {
+      const record = asRecord(row);
+      const body = record ? parseBody(record.payload_json) : null;
+      bodies.push(body ?? {});
+    }
+    let start = 0;
+    for (let index = bodies.length - 1; index >= 0; index -= 1) {
+      const body = bodies[index];
+      if (body.kind === "message" && body.role === "user") {
+        start = index + 1;
+        break;
+      }
+    }
+    const steps = [];
+    let thinking;
+    for (let index = start; index < bodies.length; index += 1) {
+      const body = bodies[index];
+      if (!body) continue;
+      if (body.kind === "tool-call") {
+        const name = sanitizeCliText(asString3(body.name), 60) || "\u5DE5\u5177";
+        const state = asString3(body.state) || void 0;
+        const detail = summarizeInput(body.input);
+        const output = firstLine(outputHead(body.output));
+        const step = { name };
+        if (state) step.state = state;
+        if (detail) step.detail = detail;
+        if (output) step.output = output;
+        steps.push(step);
+      } else if (body.kind === "message" && body.role === "reasoning") {
+        const text = sanitizeCliText(blockText(body.blocks), DEFAULTS3.thinkingLength);
+        if (text) thinking = text;
+      }
+    }
+    const trimmed = this.maxSteps > 0 ? steps.slice(-this.maxSteps) : [];
+    for (let index = 0; index < trimmed.length - 1; index += 1) {
+      delete trimmed[index].output;
+    }
+    if (trimmed.length === 0 && !thinking) return null;
+    return thinking ? { steps: trimmed, thinking } : { steps: trimmed };
+  }
+  resolveDbPath() {
+    if (this.explicitDbPath) {
+      return existsSync2(this.explicitDbPath) ? this.explicitDbPath : null;
+    }
+    for (const dir of this.candidateDirs()) {
+      for (const name of DB_NAMES) {
+        const candidate = join2(dir, name);
+        if (existsSync2(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
+  candidateDirs() {
+    const dirs = [];
+    const push = (dir) => {
+      const value = typeof dir === "string" ? dir.trim() : "";
+      if (value && !dirs.includes(value)) dirs.push(value);
+    };
+    push(this.userDataPath);
+    push(process.env.ORCA_USER_DATA_PATH);
+    if (process.platform === "win32") {
+      push(process.env.APPDATA ? join2(process.env.APPDATA, "orca") : void 0);
+    } else if (process.platform === "darwin") {
+      push(join2(homedir(), "Library", "Application Support", "orca"));
+    } else {
+      const configHome = process.env.XDG_CONFIG_HOME?.trim();
+      push(join2(configHome || join2(homedir(), ".config"), "orca"));
+    }
+    return dirs;
+  }
+  loadSqlite() {
+    if (this.sqlite) return this.sqlite;
+    if (this.sqliteFailed) return null;
+    try {
+      const require2 = createRequire(import.meta.url);
+      const loaded = require2("node:sqlite");
+      if (!loaded || typeof loaded.DatabaseSync !== "function") throw new Error("missing DatabaseSync");
+      this.sqlite = loaded;
+      return loaded;
+    } catch {
+      this.sqliteFailed = true;
+      this.disable("\u5F53\u524D Node \u4E0D\u652F\u6301 node:sqlite\uFF0C\u8FDB\u5EA6\u5361\u7247\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002");
+      return null;
+    }
+  }
+  closeDatabase() {
+    const db = this.db;
+    this.db = null;
+    if (!db) return;
+    try {
+      db.close();
+    } catch {
+    }
+  }
+  disable(message) {
+    this.disabled = true;
+    this.closeDatabase();
+    if (!this.loggedUnavailable) {
+      this.loggedUnavailable = true;
+      this.log?.(message);
+    }
+  }
+};
+function positiveInt(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback;
+}
+
+// src/bridge.ts
+var DEFAULTS4 = {
   pollIntervalMs: 2e3,
   replyTimeoutMs: 12e4,
   newChatTimeoutMs: 1e4,
@@ -134064,6 +134414,8 @@ var Bridge = class {
   staleMs;
   now;
   sleep;
+  journal;
+  journalResolved;
   queues = /* @__PURE__ */ new Map();
   idleWaiters = [];
   stopped = false;
@@ -134075,14 +134427,16 @@ var Bridge = class {
     this.log = deps.log;
     this.onRefused = deps.onRefused;
     this.dedup = deps.dedup ?? new Deduper();
-    this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS3.pollIntervalMs;
-    this.replyTimeoutMs = deps.options?.replyTimeoutMs ?? DEFAULTS3.replyTimeoutMs;
-    this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS3.newChatTimeoutMs;
-    this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS3.newChatPollMs;
-    this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS3.chunkLimit;
-    this.staleMs = deps.options?.staleMs ?? DEFAULTS3.staleMs;
+    this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS4.pollIntervalMs;
+    this.replyTimeoutMs = deps.options?.replyTimeoutMs ?? DEFAULTS4.replyTimeoutMs;
+    this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS4.newChatTimeoutMs;
+    this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS4.newChatPollMs;
+    this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS4.chunkLimit;
+    this.staleMs = deps.options?.staleMs ?? DEFAULTS4.staleMs;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
+    this.journal = deps.journal ?? null;
+    this.journalResolved = deps.journal !== void 0;
   }
   /**
    * Applies policy and dedup, then queues the message for its Feishu chat.
@@ -134118,6 +134472,12 @@ var Bridge = class {
     this.stopped = true;
     for (const queue of this.queues.values()) queue.items.length = 0;
     this.queues.clear();
+    if (this.journalResolved && this.journal) {
+      try {
+        this.journal.close();
+      } catch {
+      }
+    }
     this.settleIdle();
   }
   /** Resolves when every queue has drained. */
@@ -134177,7 +134537,7 @@ var Bridge = class {
     }
     const subject = buildSubject(item);
     const body = buildBody(item);
-    let baseline = null;
+    let baseline = emptyTranscriptSnapshot();
     let sentAt;
     if (!orcaChatId) {
       let beforeIds = new Set(chats.map((chat) => chat.id));
@@ -134203,24 +134563,23 @@ var Bridge = class {
       }
       orcaChatId = discovered.id;
       await this.mappings.set(item.chatId, orcaChatId, this.now());
-      baseline = null;
     } else {
-      let fresh = existing;
-      try {
-        const list = await this.gateway.listChats(bot);
-        fresh = list.find((chat) => chat.id === orcaChatId && !chat.closed) ?? existing;
-      } catch {
-      }
-      baseline = fresh?.lastSaid ?? null;
+      baseline = await this.readSnapshot(orcaChatId);
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
     const card = await this.startProgressCard(item, bot, sentAt);
     let lastView = { steps: [] };
-    const reply = await this.waitForReply(bot, orcaChatId, baseline, sentAt, (view) => {
-      lastView = view;
-      void card?.update(view, "working");
-    });
+    const reply = await this.waitForReply(
+      bot,
+      orcaChatId,
+      baseline,
+      sentAt,
+      card ? (view) => {
+        lastView = view;
+        void card.update(view, "working");
+      } : void 0
+    );
     if (reply) {
       const forwarded = await this.forward(item, reply.text);
       if (card) {
@@ -134279,24 +134638,79 @@ var Bridge = class {
     const deadline = this.now() + this.replyTimeoutMs;
     let warned = false;
     while (!this.stopped && this.now() < deadline) {
+      let chatClosed = false;
       try {
         const chats = await this.gateway.listChats(bot);
-        const chat = chats.find((candidate) => candidate.id === orcaChatId && !candidate.closed);
-        const reply = await this.gateway.readReply(orcaChatId);
-        const view = progressView(reply.entries);
-        onProgress?.(view, reply.state);
-        if (chat && replyDetected(chat, baseline, sentAt) && reply.state !== "working" && typeof reply.text === "string" && reply.text.trim()) {
-          return { text: reply.text, view };
-        }
+        chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed);
+      } catch {
+      }
+      let reply = null;
+      try {
+        reply = await this.gateway.readReply(orcaChatId);
       } catch (error) {
         if (!warned) {
           this.log(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError2(error)}`);
           warned = true;
         }
       }
+      if (reply) {
+        const view = onProgress ? this.progressFor(orcaChatId, reply.entries) : progressView(reply.entries, 8);
+        onProgress?.(view, reply.state);
+        if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
+          const turn = turnReplyText(reply.entries);
+          const text = turn ?? (reply.state === "done" ? reply.text : null);
+          if (typeof text === "string" && text.trim()) return { text, view };
+        }
+      }
       await this.sleep(this.pollIntervalMs);
     }
     return null;
+  }
+  /** The transcript fingerprint to diff against; empty when it cannot be read. */
+  async readSnapshot(orcaChatId) {
+    try {
+      const reply = await this.gateway.readReply(orcaChatId);
+      return transcriptSnapshot(reply.entries);
+    } catch (error) {
+      this.log(`\u53D1\u9001\u524D\u8BFB\u53D6\u804A\u5929\u8BB0\u5F55\u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u57FA\u7EBF\uFF1A${describeError2(error)}`);
+      return emptyTranscriptSnapshot();
+    }
+  }
+  /**
+   * Merges the local journal's thinking/tool detail into the transcript view.
+   * Only called while a progress card exists, so the log is read only then.
+   */
+  progressFor(orcaChatId, entries) {
+    const base = progressView(entries, 8);
+    const journal = this.getJournal();
+    if (!journal) return base;
+    let rich = null;
+    try {
+      rich = journal.read(orcaChatId);
+    } catch {
+      rich = null;
+    }
+    if (!rich || rich.steps.length === 0) return base;
+    const view = { steps: rich.steps };
+    if (base.pending) view.pending = base.pending;
+    if (base.error) view.error = base.error;
+    if (rich.thinking) view.thinking = rich.thinking;
+    return view;
+  }
+  /** Lazily creates the journal reader so plugins without a log incur nothing. */
+  getJournal() {
+    if (!this.journalResolved) {
+      this.journalResolved = true;
+      try {
+        this.journal = new JournalProgressReader({
+          log: (message) => this.log(message),
+          userDataPath: process.env.ORCA_USER_DATA_PATH
+        });
+      } catch {
+        this.journal = null;
+      }
+    }
+    return this.journal;
   }
   /** Forwards the reply in chunks; the caller posts the failure notice. */
   async forward(item, reply) {
@@ -134379,15 +134793,15 @@ function normalizeStringList(raw) {
   }
   return out;
 }
-function asString3(value) {
+function asString4(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 function normalizeConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
   const value = raw;
   return {
-    appId: asString3(value.appId),
-    botName: asString3(value.botName),
+    appId: asString4(value.appId),
+    botName: asString4(value.botName),
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),

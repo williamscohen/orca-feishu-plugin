@@ -1,7 +1,7 @@
 // The per-Feishu-chat bridge loop:
 //   policy + dedup -> one in-flight handoff per Feishu chat -> discover the new
-//   Orca chat when needed -> save the lastSaid baseline -> send the handoff ->
-//   poll `bot chats` -> read the full transcript reply -> forward it back.
+//   Orca chat when needed -> snapshot the transcript -> send the handoff ->
+//   poll `bot chats` + `agent read` -> forward the new assistant reply back.
 // At most one handoff per Feishu chat is in flight; replies time out after ~2 min.
 import { chunkText, stripAnsi } from './chunk'
 import { Deduper } from './dedup'
@@ -13,11 +13,22 @@ import {
   type Decision,
   type PolicyMessage
 } from './policy'
-import { replyDetected, progressView, type BotChatView, type ProgressView } from './replies'
+import {
+  emptyTranscriptSnapshot,
+  progressView,
+  transcriptChanged,
+  transcriptSnapshot,
+  turnReplyText,
+  type BotChatView,
+  type ProgressView,
+  type TranscriptEntry,
+  type TranscriptSnapshot
+} from './replies'
 import type { BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type ReadReplyResult } from './cli'
 import { ProgressCard, buildProgressCard } from './progress'
+import { JournalProgressReader, type JournalProgress } from './journal'
 
 export interface BridgeGateway {
   listChats(bot: string): Promise<BotChatView[]>
@@ -105,6 +116,8 @@ export interface BridgeDeps {
   options?: BridgeOptions
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** Rich progress from the local Orca chat log; tests inject this. */
+  journal?: JournalProgressReader
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -126,6 +139,8 @@ export class Bridge {
   private readonly staleMs: number
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
+  private journal: JournalProgressReader | null
+  private journalResolved: boolean
 
   private readonly queues = new Map<string, QueueState>()
   private readonly idleWaiters: Array<() => void> = []
@@ -147,6 +162,8 @@ export class Bridge {
     this.staleMs = deps.options?.staleMs ?? DEFAULTS.staleMs
     this.now = deps.now ?? Date.now
     this.sleep = deps.sleep ?? defaultSleep
+    this.journal = deps.journal ?? null
+    this.journalResolved = deps.journal !== undefined
   }
 
   /**
@@ -185,6 +202,13 @@ export class Bridge {
     this.stopped = true
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
+    if (this.journalResolved && this.journal) {
+      try {
+        this.journal.close()
+      } catch {
+        // Closing the read-only journal is best-effort.
+      }
+    }
     this.settleIdle()
   }
 
@@ -252,7 +276,10 @@ export class Bridge {
 
     const subject = buildSubject(item)
     const body = buildBody(item)
-    let baseline: string | null = null
+    // Snapshot the transcript before sending: a reply is only forwarded when
+    // the transcript changes after this point, so an older reply still in the
+    // window can never be mistaken for the current turn's answer.
+    let baseline: TranscriptSnapshot = emptyTranscriptSnapshot()
     let sentAt: number
 
     if (!orcaChatId) {
@@ -280,26 +307,26 @@ export class Bridge {
       }
       orcaChatId = discovered.id
       await this.mappings.set(item.chatId, orcaChatId, this.now())
-      baseline = null
     } else {
-      let fresh = existing
-      try {
-        const list = await this.gateway.listChats(bot)
-        fresh = list.find((chat) => chat.id === orcaChatId && !chat.closed) ?? existing
-      } catch {
-        // Keep the earlier snapshot.
-      }
-      baseline = fresh?.lastSaid ?? null
+      baseline = await this.readSnapshot(orcaChatId)
       sentAt = this.now()
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
     const card = await this.startProgressCard(item, bot, sentAt)
     let lastView: ProgressView = { steps: [] }
-    const reply = await this.waitForReply(bot, orcaChatId, baseline, sentAt, (view) => {
-      lastView = view
-      void card?.update(view, 'working')
-    })
+    const reply = await this.waitForReply(
+      bot,
+      orcaChatId,
+      baseline,
+      sentAt,
+      card
+        ? (view) => {
+            lastView = view
+            void card.update(view, 'working')
+          }
+        : undefined
+    )
 
     if (reply) {
       const forwarded = await this.forward(item, reply.text)
@@ -370,41 +397,104 @@ export class Bridge {
   private async waitForReply(
     bot: string,
     orcaChatId: string,
-    baseline: string | null,
+    baseline: TranscriptSnapshot,
     sentAt: number,
     onProgress?: (view: ProgressView, state: string | null) => void
   ): Promise<{ text: string; view: ProgressView } | null> {
     const deadline = this.now() + this.replyTimeoutMs
     let warned = false
     while (!this.stopped && this.now() < deadline) {
+      // `listChats` only confirms the chat is still open; a failure here must
+      // not stop us from reading the transcript.
+      let chatClosed = false
       try {
         const chats = await this.gateway.listChats(bot)
-        const chat = chats.find((candidate) => candidate.id === orcaChatId && !candidate.closed)
-        // Read every poll so the progress card tracks tools as they run, not
-        // only once `lastSaid` changes.
-        const reply = await this.gateway.readReply(orcaChatId)
-        const view = progressView(reply.entries)
-        onProgress?.(view, reply.state)
-        // The transcript can already contain a partial assistant message while
-        // the agent is still working; wait for a settled state before forwarding.
-        if (
-          chat &&
-          replyDetected(chat, baseline, sentAt) &&
-          reply.state !== 'working' &&
-          typeof reply.text === 'string' &&
-          reply.text.trim()
-        ) {
-          return { text: reply.text, view }
-        }
+        chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed)
+      } catch {
+        // Unknown is not closed: the agent transcript is the stronger signal.
+      }
+
+      let reply: ReadReplyResult | null = null
+      try {
+        // Read every poll so the card tracks tools as they run.
+        reply = await this.gateway.readReply(orcaChatId)
       } catch (error) {
         if (!warned) {
           this.log(`轮询 Bot 回复失败：${describeError(error)}`)
           warned = true
         }
       }
+
+      if (reply) {
+        const view = onProgress
+          ? this.progressFor(orcaChatId, reply.entries)
+          : progressView(reply.entries, 8)
+        onProgress?.(view, reply.state)
+        // A transcript that changed after the send, in a settled state, with
+        // the current turn's assistant text. The same text twice in a row still
+        // counts because the entry count/signature moved.
+        if (
+          !chatClosed &&
+          reply.state !== 'working' &&
+          transcriptChanged(baseline, reply.entries)
+        ) {
+          const turn = turnReplyText(reply.entries)
+          const text = turn ?? (reply.state === 'done' ? reply.text : null)
+          if (typeof text === 'string' && text.trim()) return { text, view }
+        }
+      }
       await this.sleep(this.pollIntervalMs)
     }
     return null
+  }
+
+  /** The transcript fingerprint to diff against; empty when it cannot be read. */
+  private async readSnapshot(orcaChatId: string): Promise<TranscriptSnapshot> {
+    try {
+      const reply = await this.gateway.readReply(orcaChatId)
+      return transcriptSnapshot(reply.entries)
+    } catch (error) {
+      this.log(`发送前读取聊天记录失败，使用空基线：${describeError(error)}`)
+      return emptyTranscriptSnapshot()
+    }
+  }
+
+  /**
+   * Merges the local journal's thinking/tool detail into the transcript view.
+   * Only called while a progress card exists, so the log is read only then.
+   */
+  private progressFor(orcaChatId: string, entries: readonly TranscriptEntry[]): ProgressView {
+    const base = progressView(entries, 8)
+    const journal = this.getJournal()
+    if (!journal) return base
+    let rich: JournalProgress | null = null
+    try {
+      rich = journal.read(orcaChatId)
+    } catch {
+      rich = null
+    }
+    if (!rich || rich.steps.length === 0) return base
+    const view: ProgressView = { steps: rich.steps }
+    if (base.pending) view.pending = base.pending
+    if (base.error) view.error = base.error
+    if (rich.thinking) view.thinking = rich.thinking
+    return view
+  }
+
+  /** Lazily creates the journal reader so plugins without a log incur nothing. */
+  private getJournal(): JournalProgressReader | null {
+    if (!this.journalResolved) {
+      this.journalResolved = true
+      try {
+        this.journal = new JournalProgressReader({
+          log: (message) => this.log(message),
+          userDataPath: process.env.ORCA_USER_DATA_PATH
+        })
+      } catch {
+        this.journal = null
+      }
+    }
+    return this.journal
   }
 
   /** Forwards the reply in chunks; the caller posts the failure notice. */
