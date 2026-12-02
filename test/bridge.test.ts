@@ -153,6 +153,45 @@ test('an existing chat uses lastSaid as the baseline before each send', async ()
   }
 })
 
+test('does not forward an assistant message while the agent is still working', async () => {
+  const old = Date.now() - 60_000
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: 'old reply',
+          closed: false
+        }
+      ],
+      replies: { 'chat-1': 'partial reply' },
+      autoReply: 'partial reply',
+      state: 'working'
+    },
+    {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      options: { replyTimeoutMs: 80 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 1)
+    assert.ok('text' in ctx.sent[0].input)
+    assert.match((ctx.sent[0].input as { text: string }).text, /超时/)
+    assert.equal(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'partial reply'),
+      false
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('no reply within the timeout produces a timeout notice', async () => {
   const ctx = setup(
     { bots: [], chats: [], autoReply: null },

@@ -30,7 +30,7 @@ Feishu 长连接（@larksuite/channel）
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
 - `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；转发内容来自 `orca agent read` 的完整 assistant 消息。
-- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`，按标题匹配新会话（最多重试 10 秒）。找不到就提示失败，不保存假映射。
+- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题（Orca 会加 `your owner's agent: ` 前缀），最后接受唯一的新会话；最多重试 10 秒。多个新会话无法区分时放弃并提示失败，不保存假映射。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 
 ## 目录
@@ -137,7 +137,7 @@ orca plugin dev reload . --approve <fingerprint>
 - **群聊默认只在直接 @机器人 时响应**。
 - 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。
 - 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
-- 新会话发现依赖 `orca bot chats` 的标题与 subject 匹配；若 Orca 改了标题规则，可能找不到新会话（此时会在 Feishu 提示失败，不会保存错误映射）。
+- 新会话发现兼容 Orca 的 `your owner's agent: ` 标题前缀，也接受唯一的新会话；但若同时出现多个新会话且无法按标题区分，会在 Feishu 提示失败，不会保存错误映射。
 - 回复检测依赖 `lastSaid` 与发送前基线不同。如果 Bot 连续两轮回复的文本完全相同，可能被判为“没有新回复”并触发超时提示。
 
 ## 构建与测试

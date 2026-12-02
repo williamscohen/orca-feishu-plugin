@@ -133419,9 +133419,13 @@ async function discoverNewChat(options) {
     } catch {
     }
     const fresh = chats.filter((chat) => !chat.closed && !beforeIds.has(chat.id));
-    const exact = fresh.find((chat) => normalizeTitle(chat.title) === wanted);
-    if (exact) return exact;
-    if (fresh.length === 1 && !normalizeTitle(fresh[0].title)) return fresh[0];
+    const exact = wanted ? fresh.filter((chat) => normalizeTitle(chat.title) === wanted) : [];
+    if (exact.length === 1) return exact[0];
+    if (exact.length === 0) {
+      const containing = wanted ? fresh.filter((chat) => normalizeTitle(chat.title).includes(wanted)) : [];
+      if (containing.length === 1) return containing[0];
+      if (fresh.length === 1) return fresh[0];
+    }
     if (now() >= deadline) return null;
     await sleep2(intervalMs);
   }
@@ -133969,7 +133973,7 @@ var Bridge = class {
         const chat = chats.find((candidate) => candidate.id === orcaChatId && !candidate.closed);
         if (chat && replyDetected(chat, baseline, sentAt)) {
           const reply = await this.gateway.readReply(orcaChatId);
-          if (reply.text && reply.text.trim()) return reply.text;
+          if (reply.state !== "working" && reply.text && reply.text.trim()) return reply.text;
         }
       } catch (error) {
         if (!warned) {

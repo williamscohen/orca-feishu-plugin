@@ -309,7 +309,9 @@ export class Bridge {
         const chat = chats.find((candidate) => candidate.id === orcaChatId && !candidate.closed)
         if (chat && replyDetected(chat, baseline, sentAt)) {
           const reply = await this.gateway.readReply(orcaChatId)
-          if (reply.text && reply.text.trim()) return reply.text
+          // The transcript can already contain a partial assistant message while
+          // the agent is still working; wait for a settled state before forwarding.
+          if (reply.state !== 'working' && reply.text && reply.text.trim()) return reply.text
         }
       } catch (error) {
         if (!warned) {

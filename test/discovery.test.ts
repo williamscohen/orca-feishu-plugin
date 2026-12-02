@@ -87,3 +87,51 @@ test('a single new chat with no title is accepted', async () => {
   })
   assert.equal(found?.id, 'a')
 })
+
+test('accepts the decorated title Orca actually creates ("your owner\'s agent: ...")', async () => {
+  const time = clock()
+  const found = await discoverNewChat({
+    listChats: async () => [
+      chat('old', 'Other'),
+      chat('new1', "your owner's agent: Feishu: user-1")
+    ],
+    beforeIds: new Set(['old']),
+    subject: SUBJECT,
+    timeoutMs: 25,
+    intervalMs: 10,
+    now: time.now,
+    sleep: time.sleep
+  })
+  assert.equal(found?.id, 'new1')
+})
+
+test('accepts exactly one fresh chat even when its title does not match', async () => {
+  const time = clock()
+  const found = await discoverNewChat({
+    listChats: async () => [chat('old', 'Other'), chat('new1', 'Renamed by the user')],
+    beforeIds: new Set(['old']),
+    subject: SUBJECT,
+    timeoutMs: 25,
+    intervalMs: 10,
+    now: time.now,
+    sleep: time.sleep
+  })
+  assert.equal(found?.id, 'new1')
+})
+
+test('never guesses between two fresh chats that both contain the subject', async () => {
+  const time = clock()
+  const found = await discoverNewChat({
+    listChats: async () => [
+      chat('a', `your owner's agent: ${SUBJECT}`),
+      chat('b', `another: ${SUBJECT}`)
+    ],
+    beforeIds: new Set(),
+    subject: SUBJECT,
+    timeoutMs: 25,
+    intervalMs: 10,
+    now: time.now,
+    sleep: time.sleep
+  })
+  assert.equal(found, null)
+})

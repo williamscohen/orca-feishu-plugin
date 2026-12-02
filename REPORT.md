@@ -20,7 +20,7 @@
 | `src/discovery.ts` | 新 Bot 聊天发现（标题匹配、重试） |
 | `src/panel.tsx` | 组件面板：状态、凭据、Bot、白名单、最近拒绝 |
 | `src/panel.check.ts` | 面板 check 场景（empty / configured / error） |
-| `test/*.test.ts` | 10 个测试文件，共 60 个测试 |
+| `test/*.test.ts` | 10 个测试文件，共 64 个测试 |
 | `test/fake-orca.mjs` | 假 `orca` 可执行文件 |
 | `build.mjs` | esbuild 打包到 `dist/main.mjs` |
 | `dist/main.mjs` | 已提交的 6.2 MB bundle |
@@ -33,15 +33,15 @@
 ### `npm test`（先 `npm run build`，再 `orca plugin test .`）
 
 ```
-✔ ...（60 个测试全部通过）
-ℹ tests 60
+✔ ...（64 个测试全部通过）
+ℹ tests 64
 ℹ suites 0
-ℹ pass 60
+ℹ pass 64
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 11556.7321
+ℹ duration_ms 11590.4706
 10 test file(s) passed (node).
 ```
 
@@ -142,8 +142,8 @@ orca plugin dev reload . --approve <fingerprint>
 ## 已知风险 / 未验证项
 
 - **真实 Feishu 连接完全未测试**：没有 owner 的 appId/appSecret，无法验证长连接、事件格式、权限、markdown 发送回退、`resolveSenderNames`/`getChatInfo` 的实际行为。所有 Feishu 相关测试都使用假 channel/fake CLI。
-- **真实 Orca CLI 的响应细节**：`bot list` / `bot chats` / `agent read` 的输出结构已在本机只读验证；`orchestration send --chat new` 的收据不含 chat id，因此新会话发现依赖 `bot chats` 标题与 subject 匹配（已实现 10 秒重试；失败时不会保存错误映射）。
-- **新会话标题规则**：若 Orca 未来修改 `--chat new` 的标题生成规则，标题匹配可能失败（会在 Feishu 提示，并记录日志）。
+- **真实 Orca CLI 的响应细节**：`bot list` / `bot chats` / `agent read` 的输出结构已在本机只读验证；`orchestration send --chat new` 的收据不含 chat id，因此新会话发现依赖 `bot chats` 标题与 subject 匹配（精确匹配 → 唯一包含 subject 的标题 → 唯一新会话，最多重试 10 秒；多义时绝不猜测，失败时不保存错误映射）。
+- **新会话标题规则**：Orca 实际标题是 `your owner's agent: <subject>`；已兼容此前缀及用户改名，但若未来同时出现多个新会话且标题都不匹配，仍会放弃并提示失败。
 - **时间戳比较**：baseline 检测使用本机 `Date.now()` 与 `lastActivityAt` 比较，假设同一台机器时钟；极端时钟回拨可能导致等待超时。
 - **相同文本的连续回复**：检测依据是 `lastSaid` 变化；若 Bot 连续两轮回复文本完全相同，可能被判为无回复并超时。
 - **一个 app 一个长连接**：同一 Feishu 应用不能同时被 OpenClaw/Hermes/本插件等多个客户端消费，否则事件会被拆分。
