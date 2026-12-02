@@ -19,9 +19,10 @@ function normalizeTitle(value: string | null | undefined): string {
 /**
  * Returns the single new, open chat created by the handoff. Orca prefixes the
  * title with "your owner's agent: " (botRequestChatTitle), so matching order is:
- * exact title, then exactly one title containing the subject, then exactly one
- * fresh chat at all. Never returns a closed chat, and never guesses between
- * multiple fresh chats.
+ * exact title, then exactly one title containing the subject. Never returns a
+ * closed chat, never resorts to "the only fresh chat", and never guesses between
+ * multiple fresh chats: binding an unrelated session would leak its replies into
+ * this Feishu conversation, so ambiguity must fail instead.
  */
 export async function discoverNewChat(options: DiscoverOptions): Promise<BotChatView | null> {
   const { listChats, beforeIds, subject, timeoutMs, intervalMs, now, sleep } = options
@@ -44,8 +45,6 @@ export async function discoverNewChat(options: DiscoverOptions): Promise<BotChat
         ? fresh.filter((chat) => normalizeTitle(chat.title).includes(wanted))
         : []
       if (containing.length === 1) return containing[0]
-      // Last resort: the send produced exactly one new chat, so it must be ours.
-      if (fresh.length === 1) return fresh[0]
     }
 
     if (now() >= deadline) return null

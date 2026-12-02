@@ -133309,7 +133309,6 @@ async function discoverNewChat(options) {
     if (exact.length === 0) {
       const containing = wanted ? fresh.filter((chat) => normalizeTitle(chat.title).includes(wanted)) : [];
       if (containing.length === 1) return containing[0];
-      if (fresh.length === 1) return fresh[0];
     }
     if (now() >= deadline) return null;
     await sleep2(intervalMs);

@@ -74,7 +74,7 @@ test('never guesses between two new chats with the wrong title', async () => {
   assert.equal(found, null)
 })
 
-test('a single new chat with no title is accepted', async () => {
+test('a single new chat with no title is not bound', async () => {
   const time = clock()
   const found = await discoverNewChat({
     listChats: async () => [chat('a', null)],
@@ -85,7 +85,7 @@ test('a single new chat with no title is accepted', async () => {
     now: time.now,
     sleep: time.sleep
   })
-  assert.equal(found?.id, 'a')
+  assert.equal(found, null)
 })
 
 test('accepts the decorated title Orca actually creates ("your owner\'s agent: ...")', async () => {
@@ -105,7 +105,7 @@ test('accepts the decorated title Orca actually creates ("your owner\'s agent: .
   assert.equal(found?.id, 'new1')
 })
 
-test('accepts exactly one fresh chat even when its title does not match', async () => {
+test('does not bind the only fresh chat when its title does not match', async () => {
   const time = clock()
   const found = await discoverNewChat({
     listChats: async () => [chat('old', 'Other'), chat('new1', 'Renamed by the user')],
@@ -116,7 +116,7 @@ test('accepts exactly one fresh chat even when its title does not match', async 
     now: time.now,
     sleep: time.sleep
   })
-  assert.equal(found?.id, 'new1')
+  assert.equal(found, null)
 })
 
 test('never guesses between two fresh chats that both contain the subject', async () => {
