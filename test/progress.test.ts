@@ -183,17 +183,17 @@ test('credential-like text is redacted before rendering', () => {
         {
           name: 'Bash',
           state: 'completed',
-          detail: 'curl -H "Authorization: Bearer abcdefghijklmnop" https://x?token=tok_abcdefghijklmnop',
-          output: 'AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP ghp_abcdefghijklmnop app_secret=hunter2'
+          detail: 'curl -H "Authorization: Bearer fakefakefake" https://x?token=tok_abcdefghijklmnop',
+          output: 'AWS_ACCESS_KEY_ID=AKIAFAKEFAKEFAKE ghp_abcdefghijklmnop app_secret=hunter2'
         }
       ]
     }
   })
   const text = JSON.stringify(card)
   assert.doesNotMatch(text, /sk-abcdefghijklmnop/)
-  assert.doesNotMatch(text, /Bearer abcdefghijklmnop/)
+  assert.doesNotMatch(text, /Bearer fakefakefake/)
   assert.doesNotMatch(text, /tok_abcdefghijklmnop/)
-  assert.doesNotMatch(text, /AKIAABCDEFGHIJKLMNOP/)
+  assert.doesNotMatch(text, /AKIAFAKEFAKEFAKE/)
   assert.doesNotMatch(text, /ghp_abcdefghijklmnop/)
   assert.doesNotMatch(text, /hunter2/)
   assert.match(text, /\[已隐藏\]/)
@@ -203,8 +203,8 @@ test('credential-like text is redacted before rendering', () => {
 test('redactSecrets covers common token shapes but leaves prose alone', () => {
   assert.equal(redactSecrets('key sk-abcdefghijklmnop'), 'key [已隐藏]')
   assert.equal(redactSecrets('ghp_1234567890abcdef'), '[已隐藏]')
-  assert.equal(redactSecrets('AKIAABCDEFGHIJKLMNOP'), '[已隐藏]')
-  assert.equal(redactSecrets('Bearer abcdefghijklmnop'), 'Bearer [已隐藏]')
+  assert.equal(redactSecrets('AKIAFAKEFAKEFAKE'), '[已隐藏]')
+  assert.equal(redactSecrets('Bearer fakefakefake'), 'Bearer [已隐藏]')
   assert.equal(redactSecrets('app_secret: abc123'), 'app_secret: [已隐藏]')
   assert.equal(redactSecrets('"access_token": "abc123"'), '"access_token": "[已隐藏]"')
   assert.equal(redactSecrets('GET https://x?token=abc123&a=1'), 'GET https://x?token=[已隐藏]&a=1')
