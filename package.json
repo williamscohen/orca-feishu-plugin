@@ -7,7 +7,9 @@
   "license": "MIT",
   "scripts": {
     "build": "node build.mjs",
+    "lint": "oxlint src test scripts",
     "test": "npm run build && orca plugin test .",
+    "test:ci": "node scripts/test-ci.mjs",
     "validate": "orca plugin validate .",
     "check": "orca plugin check ."
   },
@@ -17,6 +19,8 @@
   "devDependencies": {
     "@types/node": "^24.19.4",
     "esbuild": "0.28.2",
+    "oxlint": "^1.96.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   }
 }

@@ -199,6 +199,36 @@ orca plugin check .   # 用 mock host 渲染面板
 - 测试使用 `test/fake-orca.mjs` 假 CLI 和内存 channel，**不会**连接 Feishu 或真实 Bot。
 - 面板没有网络：只通过 `window.orca` 与 Orca 通信。
 
+## CI 与安全扫描
+
+GitHub Actions 在 `pull_request`（opened/synchronize/reopened/ready_for_review）和 push 到 `main` 时并行运行六个检查，job 名固定，便于设为必需状态检查：
+
+| Job | 内容 |
+| --- | --- |
+| `ci-build` | `npm ci` → `npm run build` → `git diff --exit-code dist/main.mjs`，保证提交的 bundle 与 `src/` 一致。 |
+| `ci-test` | `npm run test:ci`：`scripts/test-ci.mjs` 自动发现 `test/` 下所有不依赖 Orca 测试宿主的 `*.test.ts(x)`（排除 `panel.test.tsx`、`worker.test.ts`），用 `tsx` + `node --test` 运行；新增测试文件无需改列表。 |
+| `ci-lint` | `npm run lint`（oxlint）。控制字符正则用于 ANSI 清洗，`.oxlintrc.json` 中关闭了 `no-control-regex`。 |
+| `sec-dependency-audit` | `npm audit --omit=dev --audit-level=high`，只对运行时依赖的 high/critical 告警失败。 |
+| `sec-sast` | CodeQL（`javascript-typescript`），忽略 `dist/`，结果上传到 Security → Code scanning。 |
+| `sec-secret-scan` | gitleaks OSS（下载后校验 SHA256）扫描完整 git 历史；`.gitleaksignore` 只基线引入假 AWS/Header 样例的两个历史提交（`main` 的 #7 提交，以及仍存在的 `issue-7-progress-security` 分支），当前树里的样例已换成不命中任何规则的字面量。 |
+
+**分工**：GitHub 托管 runner 没有 Orca CLI，也没有 `orca/testing` 测试宿主，因此以下 gate 留在本地执行：
+
+```sh
+npx tsc --noEmit      # 依赖 Orca 生成的 .orca/types，CI 无此目录
+npm test              # 构建 + orca plugin test（含 test/panel.test.tsx、test/worker.test.ts）
+npm run validate      # orca plugin validate .
+npm run check         # orca plugin check .
+```
+
+新增的开发依赖只有 `tsx`（跑 TypeScript 单测）和 `oxlint`（lint）。
+
+**仓库设置建议（需 owner 在合并后手动配置，本仓库不提交 `dependabot.yml`）**：
+
+- 开启 Dependabot alerts 和 security updates；
+- `main` 分支保护：仅允许 PR 合并、禁止 force push、要求上述六个检查通过；
+- secret scanning 已开启；可再开启 non-provider patterns 与 validity checks。
+
 ## 手动端到端检查清单（需要你的 Feishu 凭据）
 
 1. `orca plugin validate .` 通过；`orca plugin dev load .` 后批准。

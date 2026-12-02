@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+# Least privilege for the build/test/lint jobs.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The manifest runs dist/main.mjs, which is committed. Rebuild it and fail if
+  # the committed bundle differs from what src/ produces.
+  ci-build:
+    name: ci-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Check dist/main.mjs matches src/
+        run: git diff --exit-code -- dist/main.mjs
+
+  # Unit tests that do not need the Orca CLI or its test host. test:ci
+  # discovers them (scripts/test-ci.mjs); panel.test.tsx and worker.test.ts
+  # import `orca/testing`, so they stay in the local gate.
+  ci-test:
+    name: ci-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:ci
+
+  ci-lint:
+    name: ci-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint

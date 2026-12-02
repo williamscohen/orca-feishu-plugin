@@ -1,0 +1,18 @@
+# Fake credentials in test/progress.test.ts. They only existed to prove that
+# progress-card rendering redacts AWS-like access keys and curl Authorization
+# headers. The current tree uses deliberately low-entropy fakes that match no
+# secret-scanning rule, so no fingerprint is needed for the current tree.
+#
+# These baseline the two commits that introduced the original placeholder.
+# `fetch-depth: 0` fetches every branch, so both are scanned even though only
+# 466d2f2 (main's #7 squash) is an ancestor of this branch: 014d0b9 is still
+# the tip history of origin/williamscohen/issue-7-progress-security. Drop the
+# 014d0b9 lines once that branch is deleted.
+466d2f2b11bc8c691b329f05221770417e68ea7b:test/progress.test.ts:curl-auth-header:186
+466d2f2b11bc8c691b329f05221770417e68ea7b:test/progress.test.ts:aws-access-token:187
+466d2f2b11bc8c691b329f05221770417e68ea7b:test/progress.test.ts:aws-access-token:196
+466d2f2b11bc8c691b329f05221770417e68ea7b:test/progress.test.ts:aws-access-token:206
+014d0b96668b730abb70824b96dcf692f8ebcbcf:test/progress.test.ts:curl-auth-header:186
+014d0b96668b730abb70824b96dcf692f8ebcbcf:test/progress.test.ts:aws-access-token:187
+014d0b96668b730abb70824b96dcf692f8ebcbcf:test/progress.test.ts:aws-access-token:196
+014d0b96668b730abb70824b96dcf692f8ebcbcf:test/progress.test.ts:aws-access-token:206
