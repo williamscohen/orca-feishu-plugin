@@ -8,6 +8,11 @@
 // app inherited ELECTRON_RUN_AS_NODE from Orca and would otherwise treat `bot`
 // as a script name. Commands run with an args array (no shell), a 20 s timeout
 // and a 16 MiB output cap. Long handoff bodies go through `--body-file`.
+//
+// A `.cmd`/`.bat` launcher has to run through `cmd.exe /d /s /c`, which parses
+// the whole line: `%VAR%` is expanded even inside double quotes. Only fixed
+// arguments and a strictly sanitized subject reach that path; message bodies
+// never do because they are always passed with `--body-file`.
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
@@ -154,6 +159,31 @@ export function sanitizeCliText(input: unknown, maxLength = 300): string {
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned
 }
 
+/** A subject that stays meaningful but cannot be interpreted by cmd.exe. */
+export const CMD_SAFE_SUBJECT = 'Feishu: message'
+
+/** Leaves room for the "Feishu: " prefix while keeping the chat title short. */
+const CMD_SUBJECT_MAX_LENGTH = 80
+
+/**
+ * `cmd.exe /c` expands `%VAR%` even inside double quotes, so any text derived
+ * from a Feishu display name or group name must be reduced before it reaches a
+ * `.cmd`/`.bat` launcher. Keep Unicode letters, digits, combining marks and a
+ * short set of inert punctuation; drop CR/LF, control characters and every cmd
+ * metacharacter (`% ! ^ & | < > ( ) "`).
+ */
+export function sanitizeCmdSubject(value: string): string {
+  const cleaned = value
+    .normalize('NFC')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, CMD_SUBJECT_MAX_LENGTH)
+    .trim()
+  return cleaned || CMD_SAFE_SUBJECT
+}
+
 interface Envelope {
   ok?: boolean
   result?: unknown
@@ -259,6 +289,19 @@ export class OrcaCli {
     return this.resolved
   }
 
+  /**
+   * The subject as the CLI will turn it into a chat title on this invocation
+   * path. Callers that discover the new chat by title must use this value so a
+   * sanitized title still matches. The `.exe`/Node path is left untouched.
+   */
+  chatSubject(subject: string): string {
+    return this.usesCmdShell() ? sanitizeCmdSubject(subject) : subject
+  }
+
+  private usesCmdShell(): boolean {
+    return this.resolved.kind === 'cmd' && this.platform === 'win32'
+  }
+
   async listBots(): Promise<BotInfo[]> {
     const result = await this.call(['bot', 'list', '--json'])
     const record = result && typeof result === 'object' ? (result as Record<string, unknown>) : {}
@@ -326,7 +369,7 @@ export class OrcaCli {
         '--type',
         'handoff',
         '--subject',
-        options.subject,
+        this.chatSubject(options.subject),
         '--from',
         'plugin:feishu-bridge',
         '--body-file',
@@ -363,7 +406,7 @@ export class OrcaCli {
     if (this.resolved.kind === 'js') {
       file = process.execPath
       finalArgs = [this.resolved.command, ...args]
-    } else if (this.resolved.kind === 'cmd' && this.platform === 'win32') {
+    } else if (this.usesCmdShell()) {
       file = this.env.ComSpec || process.env.ComSpec || 'cmd.exe'
       const line = [quoteForCmd(this.resolved.command), ...args.map(quoteForCmd)].join(' ')
       finalArgs = ['/d', '/s', '/c', `"${line}"`]
@@ -426,7 +469,7 @@ export class OrcaCli {
   }
 }
 
-function quoteForCmd(value: string): string {
+export function quoteForCmd(value: string): string {
   if (!/[\s"&|<>^]/.test(value)) return value
   return `"${value.replace(/"/g, '""')}"`
 }
