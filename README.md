@@ -1,0 +1,183 @@
+# Feishu Bridge（Orca 插件）
+
+把 **Feishu 文本消息**桥接到一个 **Orca Bot 聊天**：私聊或群里 @ 机器人 → 作为 handoff 发给选定的 Orca Bot → 读取该 Bot 聊天的完整回复 → 发回同一个 Feishu 会话。
+
+- 插件 id：`feishu-bridge`，显示名 `Feishu Bridge`。
+- 运行方式：`trusted-worker`，一个 Node worker 进程（`dist/main.mjs`）。
+- 只支持文本消息；不支持卡片、图片、文件、流式输出和终端 Agent。
+- 不发布、不联网（除了 Feishu 长连接和本机 `orca` CLI），没有遥测。
+
+## 工作原理
+
+```
+Feishu 长连接（@larksuite/channel）
+  └─ message 事件
+       ├─ 策略：默认拒绝（DM open_id 白名单 / 群 chat_id 白名单 + 直接 @机器人）
+       ├─ 按 message_id 去重
+       ├─ 每个 Feishu 会话一个队列，最多一个 handoff 在途
+       ├─ 查/建 Feishu 会话 → Orca Bot chat 的映射
+       ├─ 记录发送前该 chat 的 lastSaid 作为基线
+       ├─ orca orchestration send --to bot:<name> --chat <id|new> --type handoff
+       │    --from plugin:feishu-bridge --body-file <临时文件>
+       ├─ 每 2 秒轮询 orca bot chats，等 lastSaid 变化
+       ├─ orca agent read orca_session_id:<chatId> --limit 100 --json
+       │    取最新一条 kind=message, role=assistant 的完整文本
+       └─ 按 4000 字符分段（优先按行/代码围栏），发回 Feishu
+```
+
+关键点：
+
+- `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
+- 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
+- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；转发内容来自 `orca agent read` 的完整 assistant 消息。
+- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`，按标题匹配新会话（最多重试 10 秒）。找不到就提示失败，不保存假映射。
+- 关闭（`closed: true`）的 Bot 聊天会被忽略。
+
+## 目录
+
+| 路径 | 作用 |
+| --- | --- |
+| `orca-plugin.json` | 清单：`trusted-worker`、面板、状态栏项、`secrets:own` + `storage:own` |
+| `src/main.ts` | worker 入口：连接生命周期、面板请求、状态栏 |
+| `src/bridge.ts` | 每个 Feishu 会话的队列、handoff、轮询、回复转发 |
+| `src/cli.ts` | 本机 `orca` CLI 解析与调用（无 shell、20 秒超时、16 MiB 输出上限） |
+| `src/policy.ts` | 默认拒绝的允许列表策略 |
+| `src/dedup.ts` | 按 `message_id` 去重（TTL + 容量上限） |
+| `src/chunk.ts` | 去除 ANSI、按行/代码围栏分段 |
+| `src/mapping.ts` | Feishu 会话 → Orca chat 映射持久化 |
+| `src/replies.ts` | `lastSaid`/`lastActivityAt` 变化检测、取最新 assistant 消息 |
+| `src/discovery.ts` | 新 Bot 会话发现 |
+| `src/panel.tsx` | 组件面板 `Feishu` |
+| `src/panel.check.ts` | `orca plugin check` 的场景 |
+| `test/` | 单元/集成测试 + 假 `orca` CLI |
+| `dist/main.mjs` | esbuild 打包产物（已提交，可直接加载） |
+
+## 准备 Feishu 自定义应用
+
+1. 在 [Feishu 开放平台](https://open.feishu.cn/app) 创建**企业自建应用**（Custom App）。
+2. **添加应用能力** → 启用**机器人**。
+3. **权限管理** 添加以下权限：
+   - `im:message:send_as_bot` —— 以应用身份发消息（必需）
+   - `im:message.p2p_msg:readonly` —— 读取用户发给机器人的单聊消息（必需）
+   - `im:message.group_at_msg:readonly` —— 接收群聊中 @机器人 的消息（必需）
+   - `im:chat:readonly` —— 读取群信息（用于群名，推荐）
+   - `im:chat.members:read` —— 读取群成员（用于发送者显示名，推荐）
+
+   如果缺少后两个权限，消息仍会转发，但发送者/群名会退化为“用户”/“群聊”。
+4. **事件与回调** → **事件配置**：
+   - 订阅方式选择 **使用长连接接收事件**（不需要公网 URL）。
+   - 添加事件 `im.message.receive_v1`（接收消息）。
+5. **版本管理与发布**：创建版本并发布，确保应用对你自己可用。
+6. 把机器人加进一个群，或直接私聊它。
+
+> 同一个 Feishu 应用只能有一个长连接消费者。不要同时用 OpenClaw、Hermes 或其他客户端连同一个 app，否则 Feishu 会把事件分发到不同连接，消息会随机丢失。
+
+## 安装 / 加载插件
+
+前置条件：Orca `>= 1.4.248`，本机可运行 `orca` CLI。
+
+方式 A（开发文件夹，推荐本地测试）：
+
+```sh
+cd /path/to/orca-feishu-plugin
+orca plugin dev load .
+# 首次会打印需要批准的权限和指纹，按提示执行：
+orca plugin dev reload . --approve <fingerprint>
+```
+
+方式 B：Orca → Settings → Plugins → 打开插件 → **Development folders…** → 添加本目录，然后审阅并启用。
+
+首次启用需要批准：`trusted-worker` 会在独立 Node 进程中运行，权限为：
+- `secrets:own`（保存 App Secret 到系统密钥库）
+- `storage:own`（保存非敏感配置与映射）
+
+加载后：
+
+1. 打开右侧 **Feishu** 面板。
+2. 填写 **App ID**（`cli_...`）。
+3. 输入 **App Secret**，点 **保存密钥**。密钥只写入系统密钥库，面板永远不显示它。
+4. 点 **刷新 Bot 列表**，选择目标 Orca Bot。
+5. 填写 **DM 允许的 open_id**（每行一个）；需要群聊时打开开关并填写 **群 chat_id** 允许列表。
+6. 点 **保存配置**，再点 **连接**（连接会先保存当前面板内容）。
+7. 状态栏出现 **Feishu 已连接**，面板状态变为“已连接”。
+
+### 获取 open_id / chat_id
+
+- 默认拒绝时，面板的 **最近被拒绝的来源** 会显示最近一个被拒绝的 DM `open_id` 或群 `chat_id`（不含消息内容）。
+- 把它加入对应允许列表，保存后重试即可。
+- 群聊还需要机器人被拉进群，并且消息**直接 @ 机器人**；@所有人 不算。
+
+## 配置项
+
+| 项 | 说明 |
+| --- | --- |
+| App ID | Feishu 应用 app_id，明文保存在插件 storage |
+| App Secret | 只写入 `secrets`；面板只显示“已保存/未保存” |
+| Orca Bot | 通过 `orca bot list --json` 读取 |
+| DM 允许列表 | Feishu `open_id`，每行一个；默认拒绝 |
+| 群聊开关 + 群允许列表 | `chat_id`，每行一个；仅在开启、命中列表且直接 @机器人 时响应 |
+
+`secrets.protection` 返回 `unavailable` 时（系统没有可用密钥库），保存密钥会被拒绝，不会退回明文。
+
+## 安全模型（请务必阅读）
+
+- **任何被允许的 Feishu 用户（或允许群里的成员）都能驱动你选择的 Orca Bot**，使用的是你本机 Orca 的身份与权限。只把信任的人/群加入允许列表。
+- 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单且直接 @机器人。
+- App Secret 只存在系统密钥库；不会进入日志、面板或 storage。
+- 插件日志不含消息正文、App Secret、token。CLI 错误会去 ANSI、压缩空白并截断后展示。
+- 卸载插件会删除插件数据（映射、lastRefused）和保存的密钥。
+
+## 已知限制
+
+- **仅文本**：图片、文件、富文本卡片、表情等不会转发。
+- **一轮一条回复**：每轮只转发最新一条 assistant 消息；流式输出不会实时同步。
+- **2 分钟超时**：等不到回复会给 Feishu 会话发一条超时提示，然后处理下一条排队消息。
+- **每个 Feishu 会话串行**：同一会话最多一个 handoff 在途，后续消息排队。
+- **一个插件配置一个 Bot**。
+- **群聊默认只在直接 @机器人 时响应**。
+- 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。
+- 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
+- 新会话发现依赖 `orca bot chats` 的标题与 subject 匹配；若 Orca 改了标题规则，可能找不到新会话（此时会在 Feishu 提示失败，不会保存错误映射）。
+- 回复检测依赖 `lastSaid` 与发送前基线不同。如果 Bot 连续两轮回复的文本完全相同，可能被判为“没有新回复”并触发超时提示。
+
+## 构建与测试
+
+```sh
+npm install          # 只在修改源码/重新打包时需要
+npm run build        # esbuild -> dist/main.mjs
+npm test             # = npm run build && orca plugin test .
+orca plugin validate .
+orca plugin check .   # 用 mock host 渲染面板
+```
+
+- `dist/main.mjs` 已提交，克隆后可直接作为开发文件夹加载，不需要 `npm install` 也能运行。
+- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树约 37 个文件 / 6.67 MB。
+- 注意：如果在包含 `node_modules` 的工作目录里直接运行 `orca plugin inspect .`，它会把依赖计入 50 MiB 限制并报错；请对提交树（不含 `node_modules`）运行，或只在开发文件夹模式下加载（Orca 会跳过 `node_modules`）。
+- 打包不压缩/不混淆，源码在 `src/` 中。
+- 测试使用 `test/fake-orca.mjs` 假 CLI 和内存 channel，**不会**连接 Feishu 或真实 Bot。
+- 面板没有网络：只通过 `window.orca` 与 Orca 通信。
+
+## 手动端到端检查清单（需要你的 Feishu 凭据）
+
+1. `orca plugin validate .` 通过；`orca plugin dev load .` 后批准。
+2. 面板中保存 App ID / App Secret，刷新并选择 Bot，保存配置，点连接 → 状态“已连接”，状态栏显示“Feishu 已连接”。
+3. 用**允许列表内**的账号私聊机器人，发送 `你好` → 应收到 Bot 的完整回复（回复引用你的原消息）。
+4. 用**不在允许列表**的账号私聊 → 无回复；面板“最近被拒绝的来源”出现该 `open_id`。加入允许列表并保存后重试 → 收到回复。
+5. 群里：打开群聊开关、加入该群 `chat_id`、把机器人拉进群；直接 @机器人 提问 → 收到回复；不 @ 或只 @所有人 → 无响应。
+6. 发一个很长的问题，让 Bot 回复超过 4000 字符 → 应收到 `(1/2)`、`(2/2)` 分段。
+7. 点“断开”后发消息 → 不应有回复；点“重新连接”后恢复。
+8. 重启 Orca → 插件应自动用已保存的凭据重连（状态栏/面板状态恢复）。
+9. 在 Orca 中卸载插件 → 映射与密钥被删除（需重新配置）。
+
+## 排错
+
+- **“找不到 orca 命令行”**：把 `orca` 加入 PATH，或设置环境变量 `ORCA_CLI_COMMAND` 为 `orca.exe` 的完整路径。
+- **`no_active_sender_terminal`**：说明 `--from plugin:feishu-bridge` 被去掉了；这是插件身份，必须保留。
+- **连接错误**：面板显示去敏后的错误；检查 appId/appSecret、应用是否已发布、是否启用了机器人能力、是否订阅了 `im.message.receive_v1` 长连接。
+- **收不到群消息**：确认群开关、`chat_id` 白名单、机器人已入群、消息直接 @机器人。
+- **没有新会话 id**：确认所选 Bot 名称正确（`orca bot list --json`），并查看 `orca plugin logs local.feishu-bridge`。
+- **消息重复**：插件按 `message_id` 去重；如果两个客户端同时连同一个 Feishu app，事件会被拆分，必须只保留一个。
+
+## 卸载
+
+在 Orca 中禁用/卸载插件会删除插件自己的 storage 和 secrets（聊天映射、最近拒绝来源、App Secret）。Feishu 应用本身和 Orca Bot 不受影响。

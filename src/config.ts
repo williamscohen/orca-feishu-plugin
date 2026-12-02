@@ -1,0 +1,75 @@
+// Non-secret configuration lives in the plugin's storage. The app secret never
+// passes through here: it lives only in the plugin's encrypted secrets store.
+import type { LastRefused } from './protocol'
+
+export interface BridgeConfig {
+  appId: string
+  botName: string
+  dmAllowlist: string[]
+  groupsEnabled: boolean
+  groupAllowlist: string[]
+}
+
+export const STORAGE_KEYS = {
+  config: 'config',
+  mappings: 'mappings',
+  lastRefused: 'lastRefused',
+  lastStatus: 'lastStatus'
+} as const
+
+export const SECRET_KEY = 'appSecret'
+
+export const DEFAULT_CONFIG: BridgeConfig = {
+  appId: '',
+  botName: '',
+  dmAllowlist: [],
+  groupsEnabled: false,
+  groupAllowlist: []
+}
+
+/** Trims each line, drops blanks and `#` comments, and removes duplicates. */
+export function normalizeStringList(raw: unknown): string[] {
+  if (typeof raw === 'string') return normalizeStringList([raw])
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    for (const line of item.split(/\r?\n/)) {
+      const value = line.trim()
+      if (!value || value.startsWith('#')) continue
+      if (seen.has(value)) continue
+      seen.add(value)
+      out.push(value)
+    }
+  }
+  return out
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** Reads a stored config value defensively: unknown or damaged shapes fall back to defaults. */
+export function normalizeConfig(raw: unknown): BridgeConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_CONFIG }
+  const value = raw as Record<string, unknown>
+  return {
+    appId: asString(value.appId),
+    botName: asString(value.botName),
+    dmAllowlist: normalizeStringList(value.dmAllowlist),
+    groupsEnabled: value.groupsEnabled === true,
+    groupAllowlist: normalizeStringList(value.groupAllowlist)
+  }
+}
+
+/** Stores only an allowlist denial's source, never its message text. */
+export function normalizeRefused(raw: unknown): LastRefused | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const value = raw as Record<string, unknown>
+  const kind = value.kind
+  const id = typeof value.id === 'string' ? value.id.trim() : ''
+  const at = typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : 0
+  if ((kind !== 'dm' && kind !== 'group') || !id) return null
+  return { kind, id, at }
+}

@@ -1,0 +1,50 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DEFAULT_CONFIG, normalizeConfig, normalizeRefused, normalizeStringList } from '../src/config'
+
+test('allowlist text is trimmed, de-duplicated and comments are dropped', () => {
+  assert.deepEqual(normalizeStringList([' ou_a \n# comment\nou_b', 'ou_a', '', 42]), ['ou_a', 'ou_b'])
+  assert.deepEqual(normalizeStringList(' ou_a\nou_b\n'), ['ou_a', 'ou_b'])
+  assert.deepEqual(normalizeStringList(42), [])
+})
+
+test('a damaged config falls back to defaults', () => {
+  assert.deepEqual(normalizeConfig(null), DEFAULT_CONFIG)
+  assert.deepEqual(normalizeConfig('nope'), DEFAULT_CONFIG)
+  assert.deepEqual(normalizeConfig({ appId: 42, groupsEnabled: 'yes' }), DEFAULT_CONFIG)
+})
+
+test('a valid config is normalised, including string textareas', () => {
+  assert.deepEqual(
+    normalizeConfig({
+      appId: ' cli_1 ',
+      botName: ' Bot ',
+      dmAllowlist: 'ou_a\nou_b',
+      groupsEnabled: true,
+      groupAllowlist: ['oc_1', 'oc_1']
+    }),
+    {
+      appId: 'cli_1',
+      botName: 'Bot',
+      dmAllowlist: ['ou_a', 'ou_b'],
+      groupsEnabled: true,
+      groupAllowlist: ['oc_1']
+    }
+  )
+})
+
+test('the last-refused helper accepts only a source id', () => {
+  assert.deepEqual(normalizeRefused({ kind: 'dm', id: 'ou_a', at: 5 }), {
+    kind: 'dm',
+    id: 'ou_a',
+    at: 5
+  })
+  assert.deepEqual(normalizeRefused({ kind: 'group', id: 'oc_1' }), {
+    kind: 'group',
+    id: 'oc_1',
+    at: 0
+  })
+  assert.equal(normalizeRefused({ kind: 'other', id: 'x' }), null)
+  assert.equal(normalizeRefused({ kind: 'dm', id: '  ' }), null)
+  assert.equal(normalizeRefused(null), null)
+})

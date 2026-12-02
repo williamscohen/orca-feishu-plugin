@@ -1,0 +1,187 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { OrcaCli, OrcaCliError, resolveOrcaCommand, sanitizeCliText } from '../src/cli'
+import { createStateFile, fakeEnv, fakeOrcaCmd, fakeOrcaScript } from './helpers'
+
+const BOT = { id: 'bot-1', name: 'TestBot', agent: 'claude', paused: false }
+
+test('ORCA_CLI_COMMAND wins over PATH lookup', () => {
+  const resolved = resolveOrcaCommand({
+    env: { ORCA_CLI_COMMAND: 'C:/custom/orca.exe' },
+    platform: 'win32',
+    which: () => 'C:/ignored/orca.exe'
+  })
+  assert.deepEqual(resolved, { command: 'C:/custom/orca.exe', kind: 'exe' })
+})
+
+test('on Windows, orca.exe is preferred over orca.cmd and orca', () => {
+  const which = (name: string) =>
+    name === 'orca.exe' ? 'C:/bin/orca.exe' : name === 'orca.cmd' ? 'C:/bin/orca.cmd' : null
+  assert.deepEqual(resolveOrcaCommand({ env: {}, platform: 'win32', which }), {
+    command: 'C:/bin/orca.exe',
+    kind: 'exe'
+  })
+})
+
+test('a .cmd launcher is recognised on Windows', () => {
+  assert.deepEqual(
+    resolveOrcaCommand({ env: {}, platform: 'win32', which: () => 'C:/bin/orca.cmd' }),
+    { command: 'C:/bin/orca.cmd', kind: 'cmd' }
+  )
+})
+
+test('falls back to the Windows install path', () => {
+  const resolved = resolveOrcaCommand({
+    env: { LOCALAPPDATA: 'C:/Users/testuser/AppData/Local' },
+    platform: 'win32',
+    which: () => null,
+    exists: () => true
+  })
+  assert.equal(resolved.kind, 'exe')
+  assert.match(resolved.command.replace(/\\/g, '/'), /Programs\/orca\/resources\/bin\/orca\.exe$/)
+})
+
+test('a missing CLI is cli_not_found', () => {
+  assert.throws(
+    () => resolveOrcaCommand({ env: {}, platform: 'linux', which: () => null }),
+    (error: unknown) => error instanceof OrcaCliError && error.code === 'cli_not_found'
+  )
+})
+
+test('error text is stripped of ANSI and capped', () => {
+  assert.equal(sanitizeCliText('\u001b[31mboom\u001b[0m\nsecond', 20), 'boom second')
+  assert.equal(sanitizeCliText('x'.repeat(400)).length, 301)
+})
+
+test('listBots, listChats and readReply parse the CLI envelope', async () => {
+  const state = createStateFile({
+    bots: [BOT],
+    chats: [
+      {
+        id: 'chat-1',
+        title: 'Feishu: user-1',
+        lastActivityAt: 5,
+        lastAsked: 'question',
+        lastSaid: 'answer',
+        closed: false
+      }
+    ],
+    replies: { 'chat-1': 'the full answer' }
+  })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    assert.deepEqual(await cli.listBots(), [BOT])
+    const chats = await cli.listChats('TestBot')
+    assert.equal(chats.length, 1)
+    assert.equal(chats[0].lastSaid, 'answer')
+    assert.equal(chats[0].closed, false)
+    assert.deepEqual(await cli.readReply('chat-1'), {
+      text: 'the full answer',
+      state: 'done'
+    })
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('sendHandoff uses handoff, the plugin sender, and a body file', async () => {
+  const state = createStateFile({ bots: [BOT], chats: [], autoReply: 'hi' })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    await cli.sendHandoff({
+      bot: 'TestBot',
+      chat: 'new',
+      subject: 'Feishu: user-1',
+      body: '[Feishu DM] user-1: hello'
+    })
+    const after = state.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0].bot, 'TestBot')
+    assert.equal(after.sent[0].chat, 'new')
+    assert.equal(after.sent[0].subject, 'Feishu: user-1')
+    assert.equal(after.sent[0].body, '[Feishu DM] user-1: hello')
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('an error envelope becomes an OrcaCliError with its code', async () => {
+  const state = createStateFile({
+    error: { command: 'bot chats', code: 'invalid_argument', message: 'No bot named X' }
+  })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    await assert.rejects(
+      () => cli.listChats('X'),
+      (error: unknown) =>
+        error instanceof OrcaCliError &&
+        error.code === 'invalid_argument' &&
+        !error.message.includes('\u001b')
+    )
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('a nonzero exit without an envelope is cli_failed with sanitized stderr', async () => {
+  const state = createStateFile({
+    crash: { command: 'bot list', stderr: '\u001b[31mexploded\u001b[0m', exitCode: 7 }
+  })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    await assert.rejects(
+      () => cli.listBots(),
+      (error: unknown) =>
+        error instanceof OrcaCliError && error.code === 'cli_failed' && error.message === 'exploded'
+    )
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('malformed output is cli_bad_output', async () => {
+  const state = createStateFile({ malformed: 'bot list' })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    await assert.rejects(
+      () => cli.listBots(),
+      (error: unknown) => error instanceof OrcaCliError && error.code === 'cli_bad_output'
+    )
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('a slow CLI call times out', async () => {
+  const state = createStateFile({ bots: [BOT], sleepMs: 2000 })
+  try {
+    const cli = new OrcaCli({
+      command: fakeOrcaScript,
+      env: fakeEnv(state.path),
+      timeoutMs: 100
+    })
+    await assert.rejects(
+      () => cli.listBots(),
+      (error: unknown) => error instanceof OrcaCliError && error.code === 'cli_timeout'
+    )
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('a .cmd launcher runs through cmd.exe on Windows', { skip: process.platform !== 'win32' }, async () => {
+  const state = createStateFile({ bots: [BOT] })
+  try {
+    const cli = new OrcaCli({
+      command: fakeOrcaCmd,
+      env: {
+        ...fakeEnv(state.path),
+        FAKE_NODE: process.execPath,
+        FAKE_SCRIPT: fakeOrcaScript
+      }
+    })
+    assert.deepEqual(await cli.listBots(), [BOT])
+  } finally {
+    state.cleanup()
+  }
+})

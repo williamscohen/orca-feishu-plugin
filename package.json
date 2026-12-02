@@ -1,0 +1,22 @@
+{
+  "name": "orca-feishu-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca plugin: bridge Feishu text messages to an Orca Bot chat.",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "npm run build && orca plugin test .",
+    "validate": "orca plugin validate .",
+    "check": "orca plugin check ."
+  },
+  "dependencies": {
+    "@larksuite/channel": "0.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "esbuild": "0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "feishu-bridge",
+  "name": "Feishu Bridge",
+  "version": "0.1.0",
+  "description": "Bridge Feishu direct messages and group @-mentions to an Orca Bot chat, and post the bot's reply back to Feishu.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "feishu",
+        "title": "Feishu",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "feishu",
+        "text": "Feishu",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Feishu Bridge"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "secrets:own" },
+    { "kind": "storage:own" }
+  ]
+}

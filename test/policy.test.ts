@@ -1,0 +1,112 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { evaluatePolicy, isAllowlistRefusal } from '../src/policy'
+import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
+
+const NOW = 1_700_000_000_000
+const OPTIONS = { now: NOW, staleMs: 5 * 60 * 1000 }
+
+const config: BridgeConfig = {
+  ...DEFAULT_CONFIG,
+  dmAllowlist: ['ou_allowed'],
+  groupsEnabled: true,
+  groupAllowlist: ['oc_allowed']
+}
+
+function message(overrides: Record<string, unknown> = {}) {
+  return {
+    chatType: 'p2p' as const,
+    chatId: 'oc_dm',
+    senderId: 'ou_allowed',
+    mentionedBot: false,
+    mentionAll: false,
+    rawContentType: 'text',
+    content: 'hello',
+    createTime: NOW - 1000,
+    ...overrides
+  }
+}
+
+test('a DM from an allowlisted open_id is allowed', () => {
+  assert.deepEqual(evaluatePolicy(message(), config, OPTIONS), { allowed: true })
+})
+
+test('a DM from anyone else is denied and is an allowlist refusal', () => {
+  const decision = evaluatePolicy(message({ senderId: 'ou_stranger' }), config, OPTIONS)
+  assert.deepEqual(decision, { allowed: false, reason: 'dm_not_allowed' })
+  assert.equal(isAllowlistRefusal('dm_not_allowed'), true)
+})
+
+test('groups are denied while disabled', () => {
+  const decision = evaluatePolicy(
+    message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: true }),
+    { ...config, groupsEnabled: false },
+    OPTIONS
+  )
+  assert.deepEqual(decision, { allowed: false, reason: 'group_disabled' })
+  assert.equal(isAllowlistRefusal('group_disabled'), true)
+})
+
+test('a group not in the allowlist is denied', () => {
+  const decision = evaluatePolicy(
+    message({ chatType: 'group', chatId: 'oc_other', mentionedBot: true }),
+    config,
+    OPTIONS
+  )
+  assert.deepEqual(decision, { allowed: false, reason: 'group_not_allowed' })
+})
+
+test('a group without an @-mention is denied but is not an allowlist refusal', () => {
+  const decision = evaluatePolicy(
+    message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: false }),
+    config,
+    OPTIONS
+  )
+  assert.deepEqual(decision, { allowed: false, reason: 'no_mention' })
+  assert.equal(isAllowlistRefusal('no_mention'), false)
+})
+
+test('@all alone does not count; @all plus the bot does', () => {
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: false, mentionAll: true }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'no_mention' }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: true, mentionAll: true }),
+      config,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+})
+
+test('bot senders, non-text messages and empty text are dropped', () => {
+  assert.deepEqual(evaluatePolicy(message({ senderIsBot: true }), config, OPTIONS), {
+    allowed: false,
+    reason: 'bot_sender'
+  })
+  assert.deepEqual(evaluatePolicy(message({ rawContentType: 'image' }), config, OPTIONS), {
+    allowed: false,
+    reason: 'unsupported_type'
+  })
+  assert.deepEqual(evaluatePolicy(message({ content: '   ' }), config, OPTIONS), {
+    allowed: false,
+    reason: 'empty_text'
+  })
+})
+
+test('stale events are dropped; a seconds-based createTime is tolerated', () => {
+  assert.deepEqual(evaluatePolicy(message({ createTime: NOW - 6 * 60 * 1000 }), config, OPTIONS), {
+    allowed: false,
+    reason: 'stale'
+  })
+  assert.deepEqual(
+    evaluatePolicy(message({ createTime: Math.floor((NOW - 1000) / 1000) }), config, OPTIONS),
+    { allowed: true }
+  )
+})
