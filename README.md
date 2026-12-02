@@ -23,7 +23,8 @@ Feishu 长连接（@larksuite/channel）
        │    --from plugin:feishu-bridge --body-file <临时文件>
        ├─ 每 2 秒轮询 bot chats（确认未关闭）+ agent read，等 transcript 变化
        ├─ orca agent read orca_session_id:<chatId> --limit 100 --json
-       │    取最新一条 kind=message, role=assistant 的完整文本
+       │    找到以我们 handoff 正文开头的 user 条目，
+       │    取它之后最新的 assistant 完整文本
        └─ 按 4000 字符分段（优先按行/代码围栏），发回 Feishu
 ```
 
@@ -31,7 +32,8 @@ Feishu 长连接（@larksuite/channel）
 
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
-- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。转发内容来自最后一条 user 消息之后的完整 assistant 消息。
+- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。
+- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里以它开头的 user 条目（同文本重复时取最新一条），只转发该条目之后的 assistant 回复。这样上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。
 - 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题（Orca 会加 `your owner's agent: ` 前缀），最后接受唯一的新会话；最多重试 10 秒。多个新会话无法区分时放弃并提示失败，不保存假映射。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 
@@ -47,7 +49,7 @@ Feishu 长连接（@larksuite/channel）
 | `src/dedup.ts` | 按 `message_id` 去重（TTL + 容量上限） |
 | `src/chunk.ts` | 去除 ANSI、按行/代码围栏分段 |
 | `src/mapping.ts` | Feishu 会话 → Orca chat 映射持久化 |
-| `src/replies.ts` | transcript 快照/变化检测、当前轮回复、降级进度视图 |
+| `src/replies.ts` | transcript 快照/变化检测、按 handoff 正文归属回复、降级进度视图 |
 | `src/progress.ts` | 进度卡片 JSON 构建与节流/失败降级 |
 | `src/journal.ts` | 只读读取本机 Orca 聊天日志库，补充思考摘要与工具命令/输出 |
 | `src/discovery.ts` | 新 Bot 会话发现 |
@@ -164,7 +166,7 @@ orca plugin dev reload . --approve <fingerprint>
 - 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。
 - 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
 - 新会话发现兼容 Orca 的 `your owner's agent: ` 标题前缀，也接受唯一的新会话；但若同时出现多个新会话且无法按标题区分，会在 Feishu 提示失败，不会保存错误映射。
-- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`。连续两轮回复相同文本也能转发；但若某轮 transcript 完全没有新增条目，仍会超时。
+- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`；并用 handoff 正文前缀把回复归属到本次发送的 user 条目。连续两轮回复相同文本也能转发；上一条迟到的回复不会串到这一条；但若我们的 handoff 或它的 assistant 回复始终没有出现在窗口里，仍会超时（宁可不转也不转错）。
 - 超时仍为 **2 分钟**，不随回复内容或工具数量变化。
 
 ## 构建与测试

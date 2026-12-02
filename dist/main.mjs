@@ -133804,23 +133804,33 @@ function newestAssistantText(entries) {
   }
   return null;
 }
-function turnReplyText(entries) {
-  if (!Array.isArray(entries)) return null;
-  let start = -1;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (entry && entry.kind === "message" && entry.role === "user") {
-      start = index;
-      break;
-    }
-  }
-  if (start < 0) return null;
+function latestAssistantAfter(entries, start) {
   for (let index = entries.length - 1; index > start; index -= 1) {
     const entry = entries[index];
     if (!entry || entry.kind !== "message" || entry.role !== "assistant") continue;
     if (typeof entry.text === "string" && entry.text.trim()) return entry.text;
   }
   return null;
+}
+function handoffPrefix(body) {
+  return typeof body === "string" ? body.trim().slice(0, 120) : "";
+}
+function handoffEntryIndex(entries, body) {
+  if (!Array.isArray(entries)) return -1;
+  const prefix = handoffPrefix(body);
+  if (!prefix) return -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry || entry.kind !== "message" || entry.role !== "user") continue;
+    if (typeof entry.text === "string" && entry.text.startsWith(prefix)) return index;
+  }
+  return -1;
+}
+function handoffReplyText(entries, body) {
+  if (!Array.isArray(entries)) return null;
+  const start = handoffEntryIndex(entries, body);
+  if (start < 0) return null;
+  return latestAssistantAfter(entries, start);
 }
 function progressView(entries, maxSteps = 8) {
   if (!Array.isArray(entries)) return { steps: [] };
@@ -134575,6 +134585,7 @@ var Bridge = class {
       orcaChatId,
       baseline,
       sentAt,
+      body,
       card ? (view) => {
         lastView = view;
         void card.update(view, "working");
@@ -134634,7 +134645,7 @@ var Bridge = class {
       return null;
     }
   }
-  async waitForReply(bot, orcaChatId, baseline, sentAt, onProgress) {
+  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress) {
     const deadline = this.now() + this.replyTimeoutMs;
     let warned = false;
     while (!this.stopped && this.now() < deadline) {
@@ -134657,8 +134668,9 @@ var Bridge = class {
         const view = onProgress ? this.progressFor(orcaChatId, reply.entries) : progressView(reply.entries, 8);
         onProgress?.(view, reply.state);
         if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
-          const turn = turnReplyText(reply.entries);
-          const text = turn ?? (reply.state === "done" ? reply.text : null);
+          const turn = handoffReplyText(reply.entries, body);
+          const matched = handoffEntryIndex(reply.entries, body) >= 0;
+          const text = turn ?? (matched && reply.state === "done" ? reply.text : null);
           if (typeof text === "string" && text.trim()) return { text, view };
         }
       }

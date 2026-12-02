@@ -15,10 +15,11 @@ import {
 } from './policy'
 import {
   emptyTranscriptSnapshot,
+  handoffEntryIndex,
+  handoffReplyText,
   progressView,
   transcriptChanged,
   transcriptSnapshot,
-  turnReplyText,
   type BotChatView,
   type ProgressView,
   type TranscriptEntry,
@@ -320,6 +321,7 @@ export class Bridge {
       orcaChatId,
       baseline,
       sentAt,
+      body,
       card
         ? (view) => {
             lastView = view
@@ -399,6 +401,7 @@ export class Bridge {
     orcaChatId: string,
     baseline: TranscriptSnapshot,
     sentAt: number,
+    body: string,
     onProgress?: (view: ProgressView, state: string | null) => void
   ): Promise<{ text: string; view: ProgressView } | null> {
     const deadline = this.now() + this.replyTimeoutMs
@@ -432,14 +435,17 @@ export class Bridge {
         onProgress?.(view, reply.state)
         // A transcript that changed after the send, in a settled state, with
         // the current turn's assistant text. The same text twice in a row still
-        // counts because the entry count/signature moved.
+        // counts because the entry count/signature moved. Replies are anchored
+        // to the handoff body we sent: a previous turn that finishes late is
+        // never attributed to this Feishu message.
         if (
           !chatClosed &&
           reply.state !== 'working' &&
           transcriptChanged(baseline, reply.entries)
         ) {
-          const turn = turnReplyText(reply.entries)
-          const text = turn ?? (reply.state === 'done' ? reply.text : null)
+          const turn = handoffReplyText(reply.entries, body)
+          const matched = handoffEntryIndex(reply.entries, body) >= 0
+          const text = turn ?? (matched && reply.state === 'done' ? reply.text : null)
           if (typeof text === 'string' && text.trim()) return { text, view }
         }
       }

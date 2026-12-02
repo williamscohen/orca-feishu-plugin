@@ -228,7 +228,7 @@ test('an existing chat forwards only replies that appear after the send', async 
               { kind: 'message', role: 'assistant', text: 'old reply' },
               { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
               { kind: 'message', role: 'assistant', text: 'new reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: again' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
               { kind: 'message', role: 'assistant', text: 'third reply' }
             ]
           }
@@ -685,7 +685,7 @@ test('the card shows only the current turn, plus pending approval and error text
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: 'hi' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'tool', name: 'Read', state: 'running' },
               { kind: 'approval', text: 'Allow Edit?', pending: true },
@@ -698,7 +698,7 @@ test('the card shows only the current turn, plus pending approval and error text
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: 'hi' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
@@ -842,7 +842,7 @@ test('the progress card shows thinking and tool detail from the journal', { skip
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: 'hi' }
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' }
             ]
           },
           {
@@ -850,7 +850,7 @@ test('the progress card shows thinking and tool detail from the journal', { skip
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: 'hi' },
+              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
           }
@@ -898,6 +898,63 @@ test('without a progress card the local journal is never read', async () => {
     await settle(ctx.bridge)
     assert.equal(spy.reads, 0)
     assert.ok(ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'plain reply'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a previous turn finishing after our send is not forwarded as this reply', async () => {
+  const old = Date.now() - 60_000
+  const previousHandoff = { kind: 'message', role: 'user', text: '[Feishu DM] user-1: first' }
+  const previousReply = { kind: 'message', role: 'assistant', text: 'reply to first' }
+  const ourHandoff = { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' }
+  const previousWorking = { state: 'working', entries: [previousHandoff] }
+  const previousDone = { state: 'done', entries: [previousHandoff, previousReply] }
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: '[Feishu DM] user-1: first',
+          lastSaid: null,
+          closed: false
+        }
+      ],
+      readSequence: {
+        'chat-1': [
+          previousWorking,
+          previousWorking,
+          previousDone,
+          previousDone,
+          { state: 'working', entries: [previousHandoff, previousReply, ourHandoff] },
+          {
+            state: 'done',
+            entries: [
+              previousHandoff,
+              previousReply,
+              ourHandoff,
+              { kind: 'message', role: 'assistant', text: 'reply to hello' }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      options: { replyTimeoutMs: 4000 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(markdowns, ['reply to hello'])
+    assert.equal(markdowns.includes('reply to first'), false)
   } finally {
     ctx.stateFile.cleanup()
   }

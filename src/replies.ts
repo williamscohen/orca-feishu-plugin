@@ -111,6 +111,19 @@ export function newestAssistantText(entries: readonly TranscriptEntry[] | null |
   return null
 }
 
+/** The newest non-empty assistant text after `start` (exclusive). */
+function latestAssistantAfter(
+  entries: readonly TranscriptEntry[],
+  start: number
+): string | null {
+  for (let index = entries.length - 1; index > start; index -= 1) {
+    const entry = entries[index]
+    if (!entry || entry.kind !== 'message' || entry.role !== 'assistant') continue
+    if (typeof entry.text === 'string' && entry.text.trim()) return entry.text
+  }
+  return null
+}
+
 /**
  * The reply for the turn that follows the last user message. Returns null when
  * the window has no user message (so an old reply cannot be mistaken for one).
@@ -128,12 +141,47 @@ export function turnReplyText(
     }
   }
   if (start < 0) return null
-  for (let index = entries.length - 1; index > start; index -= 1) {
+  return latestAssistantAfter(entries, start)
+}
+
+/** The first 120 characters of the handoff body, used to recognise our entry. */
+export function handoffPrefix(body: string | null | undefined): string {
+  return typeof body === 'string' ? body.trim().slice(0, 120) : ''
+}
+
+/**
+ * The newest transcript user entry carrying our handoff body. A previous turn
+ * that finishes late must not be attributed to this Feishu message, so replies
+ * are anchored to the handoff text we actually sent. Returns -1 when absent.
+ */
+export function handoffEntryIndex(
+  entries: readonly TranscriptEntry[] | null | undefined,
+  body: string | null | undefined
+): number {
+  if (!Array.isArray(entries)) return -1
+  const prefix = handoffPrefix(body)
+  if (!prefix) return -1
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]
-    if (!entry || entry.kind !== 'message' || entry.role !== 'assistant') continue
-    if (typeof entry.text === 'string' && entry.text.trim()) return entry.text
+    if (!entry || entry.kind !== 'message' || entry.role !== 'user') continue
+    if (typeof entry.text === 'string' && entry.text.startsWith(prefix)) return index
   }
-  return null
+  return -1
+}
+
+/**
+ * The newest assistant reply after the user entry matching our handoff body.
+ * Returns null when our handoff is not in the window yet, so a still-running
+ * previous turn can never be forwarded as this message's answer.
+ */
+export function handoffReplyText(
+  entries: readonly TranscriptEntry[] | null | undefined,
+  body: string | null | undefined
+): string | null {
+  if (!Array.isArray(entries)) return null
+  const start = handoffEntryIndex(entries, body)
+  if (start < 0) return null
+  return latestAssistantAfter(entries, start)
 }
 
 /**

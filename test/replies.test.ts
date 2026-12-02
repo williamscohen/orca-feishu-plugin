@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   emptyTranscriptSnapshot,
+  handoffEntryIndex,
+  handoffReplyText,
   newestAssistantText,
   progressView,
   transcriptChanged,
@@ -92,6 +94,62 @@ test('an empty assistant after the last user message does not reuse an older rep
     ]),
     null
   )
+})
+
+test('a handoff reply is anchored to the user entry starting with our body', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: 'unrelated question' },
+    { kind: 'message', role: 'assistant', text: 'unrelated answer' },
+    {
+      kind: 'message',
+      role: 'user',
+      text: '[Feishu DM] 用户: 你好\n[Payload: {"botRequest":{}}]'
+    },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: '你好！有什么可以帮你？' }
+  ]
+  assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), '你好！有什么可以帮你？')
+  assert.equal(handoffEntryIndex(entries, '[Feishu DM] 用户: 你好'), 2)
+})
+
+test('the latest matching handoff wins when the same Feishu text repeats', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: 你好' },
+    { kind: 'message', role: 'assistant', text: 'first answer' },
+    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: 你好' },
+    { kind: 'message', role: 'assistant', text: 'second answer' }
+  ]
+  assert.equal(handoffEntryIndex(entries, '[Feishu DM] 用户: 你好'), 2)
+  assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), 'second answer')
+})
+
+test('a late reply from a different handoff is never returned', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: first' },
+    { kind: 'message', role: 'assistant', text: 'reply to first' }
+  ]
+  assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), null)
+  assert.equal(handoffEntryIndex(entries, '[Feishu DM] 用户: 你好'), -1)
+})
+
+test('a matching handoff with no assistant after it has no reply', () => {
+  const entries = [
+    { kind: 'message', role: 'assistant', text: 'old answer' },
+    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: 你好' },
+    { kind: 'tool', name: 'Bash', state: 'running' }
+  ]
+  assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), null)
+})
+
+test('handoff matching trims the body, caps the prefix and tolerates missing input', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: hi  tail' },
+    { kind: 'message', role: 'assistant', text: 'hi' }
+  ]
+  assert.equal(handoffReplyText(entries, '  [Feishu DM] 用户: hi  '), 'hi')
+  assert.equal(handoffReplyText(null, 'x'), null)
+  assert.equal(handoffReplyText(entries, ''), null)
+  assert.equal(handoffReplyText(entries, '   '), null)
 })
 
 test('the newest assistant message wins over tools and later user turns', () => {
