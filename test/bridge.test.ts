@@ -859,6 +859,72 @@ test('a failed private detail card degrades to the group basic card and still fo
   }
 })
 
+test('a failed group card with a working private card still posts the timeout notice', async () => {
+  const spy = new ProgressSpyJournal()
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: null },
+    {
+      progress: true,
+      journal: spy,
+      config: { dmAllowlist: ['ou_trusted'] },
+      failCardChat: 'oc_group',
+      options: { replyTimeoutMs: 60 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1', 'ou_trusted'))
+    await settle(ctx.bridge)
+
+    const cards = ctx.sent.filter((record) => 'card' in record.input)
+    assert.equal(cards.length, 1, 'the group card failed, only the private card exists')
+    assert.equal(cards[0].chatId, 'ou_trusted')
+
+    const notices = ctx.sent
+      .filter((record) => record.chatId === 'oc_group')
+      .map(textOf)
+      .filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1, 'the group still gets one plain-text notice')
+    assert.match(notices[0], /超时/)
+    assert.ok(ctx.logs.some((line) => line.includes('进度卡片发送失败')))
+
+    const last = cardHeader(ctx.updates.at(-1)!.card)
+    assert.equal(last.template, 'orange')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a failed group card with a working private card still forwards the reply', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'Reply **one**' },
+    {
+      progress: true,
+      config: { dmAllowlist: ['ou_trusted'] },
+      failCardChat: 'oc_group'
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1', 'ou_trusted'))
+    await settle(ctx.bridge)
+
+    const cards = ctx.sent.filter((record) => 'card' in record.input)
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].chatId, 'ou_trusted')
+
+    const replies = ctx.sent.filter(
+      (record) => record.chatId === 'oc_group' && 'markdown' in record.input
+    )
+    assert.equal(replies.length, 1)
+    assert.deepEqual(replies[0].input, { markdown: 'Reply **one**' })
+    assert.equal(
+      ctx.sent.some((record) => (textOf(record) ?? '').includes('转发失败')),
+      false
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('without updateCard no progress card is posted', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'reply' })
   try {

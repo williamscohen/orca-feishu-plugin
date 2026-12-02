@@ -409,7 +409,11 @@ export class ProgressCards {
     )
   }
 
-  /** Forced terminal update; resolves to whether the primary card was written. */
+  /**
+   * Forced terminal update; resolves to whether the primary (conversation) card
+   * was written. A detail-only set has no primary — the group card failed to
+   * post — so it reports false and the caller still sends the text notice.
+   */
   async finish(
     status: ProgressStatus,
     basic: ProgressView,
@@ -422,7 +426,7 @@ export class ProgressCards {
       }))
     )
     const primary = results.find((result) => result.primary)
-    return primary ? primary.written : true
+    return primary ? primary.written : false
   }
 
   dispose(): void {
