@@ -13,23 +13,27 @@ import {
   type Decision,
   type PolicyMessage
 } from './policy'
-import { replyDetected, type BotChatView } from './replies'
+import { replyDetected, progressView, type BotChatView, type ProgressView } from './replies'
 import type { BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
-import { sanitizeCliText } from './cli'
+import { sanitizeCliText, type ReadReplyResult } from './cli'
+import { ProgressCard, buildProgressCard } from './progress'
 
 export interface BridgeGateway {
   listChats(bot: string): Promise<BotChatView[]>
-  readReply(chatId: string): Promise<{ text: string | null; state: string | null }>
+  readReply(chatId: string): Promise<ReadReplyResult>
   sendHandoff(options: { bot: string; chat: string; subject: string; body: string }): Promise<void>
 }
 
 export interface ChannelPort {
   send(
     chatId: string,
-    input: { markdown: string } | { text: string },
+    input: { markdown: string } | { text: string } | { card: object },
     options?: { replyTo?: string }
-  ): Promise<unknown>
+  ): Promise<{ messageId?: string } | unknown>
+  /** In-place card update; must exist before the bridge posts a progress card. */
+  updateCard?(messageId: string, card: object): Promise<void>
+  recallMessage?(messageId: string): Promise<void>
 }
 
 export interface IncomingMessage extends PolicyMessage {
@@ -290,28 +294,107 @@ export class Bridge {
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
-    const reply = await this.waitForReply(bot, orcaChatId, baseline, sentAt)
-    if (reply) await this.forward(item, reply)
-    else await this.notify(item, NOTIFY.timedOut, true)
+    const card = await this.startProgressCard(item, bot, sentAt)
+    let lastView: ProgressView = { steps: [] }
+    const reply = await this.waitForReply(bot, orcaChatId, baseline, sentAt, (view) => {
+      lastView = view
+      void card?.update(view, 'working')
+    })
+
+    if (reply) {
+      const forwarded = await this.forward(item, reply.text)
+      if (card) {
+        const finished = await card.finish(forwarded ? 'done' : 'failed', reply.view)
+        // The card already says it failed; a second Feishu message would be noise.
+        if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
+      } else if (!forwarded) {
+        await this.notify(item, NOTIFY.forwardFailed, false)
+      }
+      return
+    }
+
+    if (card) {
+      const finished = await card.finish('timeout', lastView)
+      if (!finished) await this.notify(item, NOTIFY.timedOut, true)
+    } else {
+      await this.notify(item, NOTIFY.timedOut, true)
+    }
+  }
+
+  /**
+   * Posts the "processing" card once. Returns null when progress is disabled,
+   * the channel cannot update cards, or the send failed — callers then fall
+   * back to the existing text notices.
+   */
+  private async startProgressCard(
+    item: IncomingMessage,
+    bot: string,
+    startedAt: number
+  ): Promise<ProgressCard | null> {
+    if (!this.getConfig().showProgress) return null
+    // Without updateCard the card could never leave "processing"; don't post it.
+    if (typeof this.channel.updateCard !== 'function') return null
+    try {
+      const result = await this.channel.send(
+        item.chatId,
+        {
+          card: buildProgressCard({
+            status: 'working',
+            botName: bot,
+            startedAt,
+            now: this.now(),
+            view: { steps: [] }
+          })
+        },
+        { replyTo: item.messageId }
+      )
+      const messageId =
+        result && typeof result === 'object' && 'messageId' in result
+          ? (result as { messageId?: unknown }).messageId
+          : undefined
+      if (typeof messageId !== 'string' || !messageId) {
+        this.log('进度卡片已发送但没有返回 messageId，跳过进度同步。')
+        return null
+      }
+      return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
+        botName: bot,
+        startedAt,
+        now: this.now
+      })
+    } catch (error) {
+      this.log(`进度卡片发送失败：${describeError(error)}`)
+      return null
+    }
   }
 
   private async waitForReply(
     bot: string,
     orcaChatId: string,
     baseline: string | null,
-    sentAt: number
-  ): Promise<string | null> {
+    sentAt: number,
+    onProgress?: (view: ProgressView, state: string | null) => void
+  ): Promise<{ text: string; view: ProgressView } | null> {
     const deadline = this.now() + this.replyTimeoutMs
     let warned = false
     while (!this.stopped && this.now() < deadline) {
       try {
         const chats = await this.gateway.listChats(bot)
         const chat = chats.find((candidate) => candidate.id === orcaChatId && !candidate.closed)
-        if (chat && replyDetected(chat, baseline, sentAt)) {
-          const reply = await this.gateway.readReply(orcaChatId)
-          // The transcript can already contain a partial assistant message while
-          // the agent is still working; wait for a settled state before forwarding.
-          if (reply.state !== 'working' && reply.text && reply.text.trim()) return reply.text
+        // Read every poll so the progress card tracks tools as they run, not
+        // only once `lastSaid` changes.
+        const reply = await this.gateway.readReply(orcaChatId)
+        const view = progressView(reply.entries)
+        onProgress?.(view, reply.state)
+        // The transcript can already contain a partial assistant message while
+        // the agent is still working; wait for a settled state before forwarding.
+        if (
+          chat &&
+          replyDetected(chat, baseline, sentAt) &&
+          reply.state !== 'working' &&
+          typeof reply.text === 'string' &&
+          reply.text.trim()
+        ) {
+          return { text: reply.text, view }
         }
       } catch (error) {
         if (!warned) {
@@ -324,18 +407,14 @@ export class Bridge {
     return null
   }
 
-  private async forward(item: IncomingMessage, reply: string): Promise<void> {
+  /** Forwards the reply in chunks; the caller posts the failure notice. */
+  private async forward(item: IncomingMessage, reply: string): Promise<boolean> {
     const chunks = chunkText(stripAnsi(reply), this.chunkLimit)
-    if (chunks.length === 0) {
-      await this.notify(item, NOTIFY.forwardFailed, false)
-      return
-    }
+    if (chunks.length === 0) return false
     for (const chunk of chunks) {
-      if (!(await this.sendWithFallback(item.chatId, chunk, item.messageId))) {
-        await this.notify(item, NOTIFY.forwardFailed, false)
-        return
-      }
+      if (!(await this.sendWithFallback(item.chatId, chunk, item.messageId))) return false
     }
+    return true
   }
 
   private async sendWithFallback(

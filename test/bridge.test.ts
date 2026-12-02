@@ -16,32 +16,65 @@ const FAST = {
 
 interface SentRecord {
   chatId: string
-  input: { markdown: string } | { text: string }
+  input: { markdown: string } | { text: string } | { card: object }
   options?: { replyTo?: string }
 }
 
-function setup(
-  state: Record<string, unknown>,
-  overrides: {
-    config?: Partial<BridgeConfig>
-    failMarkdown?: boolean
-    options?: Partial<typeof FAST>
-    mappings?: Record<string, { orcaChatId: string; updatedAt: number }>
-  } = {}
-) {
+interface CardUpdate {
+  messageId: string
+  card: object
+}
+
+interface SetupOverrides {
+  config?: Partial<BridgeConfig>
+  failMarkdown?: boolean
+  /** Throws for a `{ text }` body containing this marker (to fail the fallback). */
+  failTextMatching?: string
+  failCardSend?: boolean
+  failCardUpdate?: boolean
+  /** Provides updateCard/recallMessage; without it no progress card can be posted. */
+  progress?: boolean
+  options?: Partial<typeof FAST>
+  mappings?: Record<string, { orcaChatId: string; updatedAt: number }>
+}
+
+function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   const stateFile = createStateFile(state)
   const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(stateFile.path) })
   const storage = memoryStorage(overrides.mappings ? { mappings: overrides.mappings } : {})
   const mappings = new MappingStore(storage)
   const sent: SentRecord[] = []
+  const updates: CardUpdate[] = []
+  const recalls: string[] = []
+  const logs: string[] = []
   const refused: LastRefused[] = []
+  let cardSeq = 0
   const channel: ChannelPort = {
     async send(chatId, input, options) {
       if (overrides.failMarkdown && 'markdown' in input) {
         throw new Error('markdown rejected')
       }
+      if (overrides.failCardSend && 'card' in input) {
+        throw new Error('card rejected')
+      }
+      if (
+        overrides.failTextMatching &&
+        'text' in input &&
+        input.text.includes(overrides.failTextMatching)
+      ) {
+        throw new Error('text rejected')
+      }
       sent.push({ chatId, input, options })
-      return { messageId: 'out-1' }
+      return { messageId: 'card' in input ? `card-${(cardSeq += 1)}` : 'out-1' }
+    }
+  }
+  if (overrides.progress) {
+    channel.updateCard = async (messageId, card) => {
+      if (overrides.failCardUpdate) throw new Error('update rejected')
+      updates.push({ messageId, card })
+    }
+    channel.recallMessage = async (messageId) => {
+      recalls.push(messageId)
     }
   }
   const config: BridgeConfig = {
@@ -57,13 +90,23 @@ function setup(
     channel,
     mappings,
     getConfig: () => config,
-    log: () => {},
+    log: (message) => {
+      logs.push(message)
+    },
     onRefused: (value) => {
       refused.push(value)
     },
     options: { ...FAST, ...overrides.options }
   })
-  return { bridge, sent, refused, stateFile, storage, mappings }
+  return { bridge, sent, refused, stateFile, storage, mappings, updates, recalls, logs }
+}
+
+function cardHeader(card: object): { template: string; title: { content: string } } {
+  return (card as { header: { template: string; title: { content: string } } }).header
+}
+
+function textOf(record: SentRecord): string | null {
+  return 'text' in record.input ? record.input.text : null
 }
 
 function dm(messageId: string, content = 'hello'): IncomingMessage {
@@ -274,6 +317,194 @@ test('the same Feishu message id is handled once', async () => {
     assert.deepEqual(second, { allowed: false, reason: 'duplicate' })
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a DM posts a progress card, updates it to done, and still forwards the reply', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'Reply **one**' }, { progress: true })
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+
+    const cardSends = ctx.sent.filter((record) => 'card' in record.input)
+    const replies = ctx.sent.filter((record) => 'markdown' in record.input)
+    assert.equal(cardSends.length, 1)
+    assert.equal(cardSends[0].options?.replyTo, 'm1')
+    // The final reply is still a normal new message, not a card edit.
+    assert.equal(replies.length, 1)
+    assert.deepEqual(replies[0].input, { markdown: 'Reply **one**' })
+    assert.equal(replies[0].options?.replyTo, 'm1')
+
+    assert.ok(ctx.updates.length >= 1)
+    assert.equal(ctx.updates[0].messageId, 'card-1')
+    const last = cardHeader(ctx.updates.at(-1)!.card)
+    assert.equal(last.template, 'green')
+    assert.match(last.title.content, /已完成/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('showProgress:false posts no progress card but still forwards the reply', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'reply' },
+    { progress: true, config: { showProgress: false } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.filter((record) => 'card' in record.input).length, 0)
+    assert.equal(ctx.sent.filter((record) => 'markdown' in record.input).length, 1)
+    assert.equal(ctx.updates.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('without updateCard no progress card is posted', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'reply' })
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.filter((record) => 'card' in record.input).length, 0)
+    assert.equal(ctx.sent.filter((record) => 'markdown' in record.input).length, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a timeout updates the card instead of sending a second notice', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: null },
+    { progress: true, options: { replyTimeoutMs: 60 } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(
+      ctx.sent.some((record) => (textOf(record) ?? '').includes('超时')),
+      false
+    )
+    const last = cardHeader(ctx.updates.at(-1)!.card)
+    assert.equal(last.template, 'orange')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a failed progress card send still forwards the reply', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'reply' },
+    { progress: true, failCardSend: true }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.filter((record) => 'markdown' in record.input).length, 1)
+    assert.equal(ctx.updates.length, 0)
+    assert.ok(ctx.logs.some((line) => line.includes('进度卡片发送失败')))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('the card shows only the current turn, plus pending approval and error text', async () => {
+  const old = Date.now() - 60_000
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: 'old reply',
+          closed: false
+        }
+      ],
+      replies: { 'chat-1': 'final reply' },
+      autoReply: 'final reply',
+      readSequence: {
+        'chat-1': [
+          {
+            state: 'working',
+            entries: [
+              { kind: 'message', role: 'user', text: 'earlier question' },
+              { kind: 'tool', name: 'OldTool', state: 'completed' },
+              { kind: 'message', role: 'user', text: 'hi' },
+              { kind: 'tool', name: 'Bash', state: 'completed' },
+              { kind: 'tool', name: 'Read', state: 'running' },
+              { kind: 'approval', text: 'Allow Edit?', pending: true },
+              { kind: 'error', text: 'boom' }
+            ]
+          },
+          {
+            state: 'done',
+            entries: [
+              { kind: 'message', role: 'user', text: 'hi' },
+              { kind: 'tool', name: 'Bash', state: 'completed' },
+              { kind: 'message', role: 'assistant', text: 'final reply' }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      progress: true,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+
+    const first = JSON.stringify(ctx.updates[0]?.card ?? {})
+    assert.match(first, /Bash/)
+    assert.match(first, /Read/)
+    assert.doesNotMatch(first, /OldTool/)
+    assert.match(first, /等待确认：Allow Edit\?/)
+    assert.match(first, /⚠️ boom/)
+
+    const last = JSON.stringify(ctx.updates.at(-1)?.card ?? {})
+    assert.match(last, /已完成/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a failed forward updates the card to failed without a second notice', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'reply' },
+    { progress: true, failMarkdown: true, failTextMatching: 'reply' }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(
+      ctx.sent.some((record) => (textOf(record) ?? '').includes('转发失败')),
+      false
+    )
+    const last = cardHeader(ctx.updates.at(-1)!.card)
+    assert.equal(last.template, 'red')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a failed forward without a card sends the failure notice', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'reply' },
+    { failMarkdown: true, failTextMatching: 'reply' }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /转发失败/)
   } finally {
     ctx.stateFile.cleanup()
   }

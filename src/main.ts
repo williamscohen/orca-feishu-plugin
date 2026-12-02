@@ -149,7 +149,8 @@ class FeishuBridgeRuntime {
       botName: input?.botName,
       dmAllowlist: normalizeStringList(input?.dmAllowlist),
       groupsEnabled: input?.groupsEnabled === true,
-      groupAllowlist: normalizeStringList(input?.groupAllowlist)
+      groupAllowlist: normalizeStringList(input?.groupAllowlist),
+      showProgress: input?.showProgress
     })
     try {
       await this.orca.storage.set(STORAGE_KEYS.config, this.config as unknown as JsonValue)
@@ -280,7 +281,9 @@ class FeishuBridgeRuntime {
       this.channel = channel
       this.connectedAppId = appId
       const port: ChannelPort = {
-        send: (chatId, input, options) => channel!.send(chatId, input, options)
+        send: (chatId, input, options) => channel!.send(chatId, input, options),
+        updateCard: (messageId, card) => channel!.updateCard(messageId, card),
+        recallMessage: (messageId) => channel!.recallMessage(messageId)
       }
       this.bridge = new Bridge({
         gateway: cli,

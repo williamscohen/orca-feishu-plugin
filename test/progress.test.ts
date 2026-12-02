@@ -1,0 +1,196 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { ProgressCard, buildProgressCard, stepIcon } from '../src/progress'
+
+const BASE = { botName: 'TestBot', startedAt: 0, now: 0, view: { steps: [] } }
+
+function header(card: object): { template: string; title: { content: string } } {
+  return (card as { header: { template: string; title: { content: string } } }).header
+}
+
+test('each status has its own title and template', () => {
+  assert.equal(header(buildProgressCard({ ...BASE, status: 'working' })).template, 'blue')
+  assert.match(header(buildProgressCard({ ...BASE, status: 'working' })).title.content, /处理中/)
+
+  assert.equal(header(buildProgressCard({ ...BASE, status: 'done' })).template, 'green')
+  assert.match(header(buildProgressCard({ ...BASE, status: 'done' })).title.content, /已完成/)
+
+  assert.equal(header(buildProgressCard({ ...BASE, status: 'timeout' })).template, 'orange')
+  assert.match(header(buildProgressCard({ ...BASE, status: 'timeout' })).title.content, /等待超时/)
+
+  assert.equal(header(buildProgressCard({ ...BASE, status: 'failed' })).template, 'red')
+  assert.match(header(buildProgressCard({ ...BASE, status: 'failed' })).title.content, /转发失败/)
+})
+
+test('the elapsed time and bot name are rendered as plain text', () => {
+  const card = buildProgressCard({ ...BASE, status: 'working', now: 5000 })
+  const text = JSON.stringify(card)
+  assert.match(text, /Bot：TestBot/)
+  assert.match(text, /已用：5s/)
+  assert.doesNotMatch(text, /lark_md/)
+  assert.match(text, /plain_text/)
+})
+
+test('steps get an icon per state and a bullet without one', () => {
+  assert.equal(stepIcon('completed'), '✅')
+  assert.equal(stepIcon('failed'), '❌')
+  assert.equal(stepIcon('running'), '🔄')
+  assert.equal(stepIcon(undefined), '•')
+  assert.equal(stepIcon('weird'), '•')
+
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    view: {
+      steps: [
+        { name: 'Bash', state: 'completed' },
+        { name: 'Read', state: 'running' },
+        { name: 'Edit', state: 'failed' },
+        { name: 'Mystery' }
+      ]
+    }
+  })
+  const text = JSON.stringify(card)
+  assert.match(text, /✅ Bash/)
+  assert.match(text, /🔄 Read/)
+  assert.match(text, /❌ Edit/)
+  assert.match(text, /• Mystery/)
+})
+
+test('steps beyond maxSteps collapse into an overflow line', () => {
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    maxSteps: 2,
+    view: { steps: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] }
+  })
+  const text = JSON.stringify(card)
+  assert.match(text, /• A/)
+  assert.match(text, /• B/)
+  assert.doesNotMatch(text, /• C/)
+  assert.match(text, /…还有 1 步/)
+})
+
+test('pending approval and error get their own sections', () => {
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    view: { steps: [], pending: 'Allow Edit?', error: 'boom' }
+  })
+  const text = JSON.stringify(card)
+  assert.match(text, /⏳ 等待确认：Allow Edit\?/)
+  assert.match(text, /⚠️ boom/)
+  // A pending/error view is not the "waiting to start" state.
+  assert.doesNotMatch(text, /等待 Bot 开始/)
+})
+
+test('a working card with nothing yet says it is waiting for the bot', () => {
+  assert.match(JSON.stringify(buildProgressCard({ ...BASE, status: 'working' })), /等待 Bot 开始…/)
+  assert.doesNotMatch(
+    JSON.stringify(buildProgressCard({ ...BASE, status: 'done' })),
+    /等待 Bot 开始/
+  )
+})
+
+test('update is throttled and skips an unchanged summary', async () => {
+  let now = 0
+  const cards: object[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async (_messageId, value) => {
+        cards.push(value)
+      }
+    },
+    'msg-1',
+    () => {},
+    { now: () => now, startedAt: 0, minIntervalMs: 1500 }
+  )
+
+  const first = { steps: [{ name: 'Bash', state: 'completed' }] }
+  await card.update(first)
+  assert.equal(cards.length, 1)
+
+  now = 500
+  await card.update({ steps: [{ name: 'Read', state: 'running' }] })
+  assert.equal(cards.length, 1, 'throttled inside the window')
+
+  now = 2000
+  await card.update({ steps: [{ name: 'Read', state: 'running' }] })
+  assert.equal(cards.length, 2)
+
+  now = 2001
+  await card.update({ steps: [{ name: 'Read', state: 'running' }] })
+  assert.equal(cards.length, 2, 'unchanged summary is skipped')
+})
+
+test('finish forces a terminal update and then goes quiet', async () => {
+  let now = 0
+  const cards: object[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async (_messageId, value) => {
+        cards.push(value)
+      }
+    },
+    'msg-1',
+    () => {},
+    { now: () => now, startedAt: 0, minIntervalMs: 10_000 }
+  )
+
+  await card.update({ steps: [{ name: 'Bash', state: 'completed' }] })
+  assert.equal(cards.length, 1)
+
+  now = 5
+  assert.equal(await card.finish('done', { steps: [{ name: 'Bash', state: 'completed' }] }), true)
+  assert.equal(cards.length, 2, 'finish is not throttled')
+  assert.equal(header(cards[1]).template, 'green')
+
+  now = 20_000
+  await card.update({ steps: [{ name: 'Read', state: 'running' }] })
+  assert.equal(cards.length, 2, 'no updates after finish')
+})
+
+test('repeated update failures log once, recall once, then stop', async () => {
+  let now = 0
+  let attempts = 0
+  const logs: string[] = []
+  const recalls: string[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async () => {
+        attempts += 1
+        throw new Error('patch rejected')
+      },
+      recallMessage: async (messageId) => {
+        recalls.push(messageId)
+      }
+    },
+    'msg-1',
+    (message) => logs.push(message),
+    { now: () => now, startedAt: 0, minIntervalMs: 0, maxFailures: 3 }
+  )
+
+  await card.update({ steps: [{ name: 'A' }] })
+  now = 10
+  await card.update({ steps: [{ name: 'B' }] })
+  now = 20
+  await card.update({ steps: [{ name: 'C' }] })
+
+  assert.equal(attempts, 3)
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /进度卡片更新失败/)
+  assert.deepEqual(recalls, ['msg-1'])
+
+  now = 30
+  await card.update({ steps: [{ name: 'D' }] })
+  assert.equal(attempts, 3, 'stops after the failure cap')
+  assert.equal(await card.finish('timeout', { steps: [] }), false)
+  assert.deepEqual(recalls, ['msg-1'], 'recalls at most once')
+})
+
+test('a channel without updateCard never writes and reports failure', async () => {
+  const card = new ProgressCard({}, 'msg-1', () => {})
+  await card.update({ steps: [{ name: 'Bash' }] })
+  assert.equal(await card.finish('done', { steps: [] }), false)
+  card.dispose()
+})

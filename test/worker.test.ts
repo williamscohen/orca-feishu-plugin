@@ -16,6 +16,7 @@ const EMPTY_CONFIG = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
+  showProgress: true,
   hasSecret: false
 }
 
@@ -41,13 +42,15 @@ test('config is saved to storage and the app secret never comes back', async () 
       botName: 'TestBot',
       dmAllowlist: ['ou_a'],
       groupsEnabled: true,
-      groupAllowlist: ['oc_b']
+      groupAllowlist: ['oc_b'],
+      showProgress: false
     })) as { ok: boolean }
     assert.equal(saved.ok, true)
 
     const afterConfig = (await worker.request('config.get')) as unknown as Record<string, unknown>
     assert.equal(afterConfig.appId, 'cli_example')
     assert.deepEqual(afterConfig.dmAllowlist, ['ou_a'])
+    assert.equal(afterConfig.showProgress, false)
     assert.equal(afterConfig.hasSecret, false)
 
     const savedSecret = (await worker.request('secret.set', { value: 'super-secret' })) as {

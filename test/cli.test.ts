@@ -104,10 +104,11 @@ test('listBots, listChats and readReply parse the CLI envelope', async () => {
     assert.equal(chats.length, 1)
     assert.equal(chats[0].lastSaid, 'answer')
     assert.equal(chats[0].closed, false)
-    assert.deepEqual(await cli.readReply('chat-1'), {
-      text: 'the full answer',
-      state: 'done'
-    })
+    const reply = await cli.readReply('chat-1')
+    assert.equal(reply.text, 'the full answer')
+    assert.equal(reply.state, 'done')
+    assert.equal(reply.limited, false)
+    assert.ok(reply.entries.some((entry) => entry.kind === 'tool' && entry.name === 'Bash'))
   } finally {
     state.cleanup()
   }

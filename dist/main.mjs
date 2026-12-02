@@ -122811,7 +122811,7 @@ var require_lib2 = __commonJS({
         throw new ConnectionConfigError("invalid websocket connection endpoint");
       }
     }
-    var describeError2 = (err) => {
+    var describeError3 = (err) => {
       const message = err === null || err === void 0 ? void 0 : err.message;
       return message ? message : String(err);
     };
@@ -123231,7 +123231,7 @@ var require_lib2 = __commonJS({
               yield this.handleEventData(data);
             }
           } catch (err) {
-            this.logger.error("[ws]", `failed to handle inbound frame: ${describeError2(err)}`);
+            this.logger.error("[ws]", `failed to handle inbound frame: ${describeError3(err)}`);
           }
         }));
         wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on("error", (e) => {
@@ -123258,7 +123258,7 @@ var require_lib2 = __commonJS({
               const dataString = new TextDecoder("utf-8").decode(payload);
               pong = JSON.parse(dataString);
             } catch (err) {
-              this.logger.error("[ws]", `invalid pong payload: ${describeError2(err)}`);
+              this.logger.error("[ws]", `invalid pong payload: ${describeError3(err)}`);
               return;
             }
             const { PingInterval, ReconnectCount, ReconnectInterval, ReconnectNonce } = pong;
@@ -123294,7 +123294,7 @@ var require_lib2 = __commonJS({
               data: payload
             });
           } catch (err) {
-            this.logger.error("[ws]", `failed to merge event fragments, message_id: ${message_id}; trace_id: ${trace_id}; error: ${describeError2(err)}`);
+            this.logger.error("[ws]", `failed to merge event fragments, message_id: ${message_id}; trace_id: ${trace_id}; error: ${describeError3(err)}`);
             return;
           }
           if (!mergedData) {
@@ -133466,24 +133466,6 @@ function isStale2(createTime, now, staleMs) {
   return now - at > staleMs;
 }
 
-// src/replies.ts
-function replyDetected(chat, baseline, sentAt) {
-  if (!chat || chat.closed) return false;
-  if (typeof chat.lastSaid !== "string" || chat.lastSaid.length === 0) return false;
-  if (chat.lastSaid === baseline) return false;
-  const activity = typeof chat.lastActivityAt === "number" ? chat.lastActivityAt : 0;
-  return activity >= sentAt;
-}
-function newestAssistantText(entries) {
-  if (!Array.isArray(entries)) return null;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (!entry || entry.kind !== "message" || entry.role !== "assistant") continue;
-    if (typeof entry.text === "string" && entry.text.trim()) return entry.text;
-  }
-  return null;
-}
-
 // src/cli.ts
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -133665,7 +133647,9 @@ var OrcaCli = class {
     const entries = asArray2(record.entries);
     return {
       text: newestAssistantText(entries),
-      state: typeof record.state === "string" ? record.state : null
+      state: typeof record.state === "string" ? record.state : null,
+      entries,
+      limited: record.limited === true
     };
   }
   async sendHandoff(options) {
@@ -133785,8 +133769,257 @@ function createOrcaCli(options = {}) {
   return new OrcaCli(options);
 }
 
-// src/bridge.ts
+// src/replies.ts
+function replyDetected(chat, baseline, sentAt) {
+  if (!chat || chat.closed) return false;
+  if (typeof chat.lastSaid !== "string" || chat.lastSaid.length === 0) return false;
+  if (chat.lastSaid === baseline) return false;
+  const activity = typeof chat.lastActivityAt === "number" ? chat.lastActivityAt : 0;
+  return activity >= sentAt;
+}
+function newestAssistantText(entries) {
+  if (!Array.isArray(entries)) return null;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry || entry.kind !== "message" || entry.role !== "assistant") continue;
+    if (typeof entry.text === "string" && entry.text.trim()) return entry.text;
+  }
+  return null;
+}
+function progressView(entries, maxSteps = 8) {
+  if (!Array.isArray(entries)) return { steps: [] };
+  let start = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry && entry.kind === "message" && entry.role === "user") {
+      start = index + 1;
+      break;
+    }
+  }
+  const steps = [];
+  let pending;
+  let error;
+  for (let index = start; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (!entry) continue;
+    if (entry.kind === "tool") {
+      const name = sanitizeCliText(entry.name ?? "", 60) || "\u5DE5\u5177";
+      const state = typeof entry.state === "string" && entry.state ? entry.state : void 0;
+      steps.push(state ? { name, state } : { name });
+    } else if ((entry.kind === "approval" || entry.kind === "question") && entry.pending === true) {
+      pending = sanitizeCliText(entry.text ?? "", 200);
+    } else if (entry.kind === "error") {
+      error = sanitizeCliText(entry.text ?? "", 200);
+    }
+  }
+  const limit = Number.isFinite(maxSteps) ? Math.max(0, Math.trunc(maxSteps)) : 8;
+  const view = { steps: limit === 0 ? [] : steps.slice(-limit) };
+  if (pending) view.pending = pending;
+  if (error) view.error = error;
+  return view;
+}
+
+// src/progress.ts
+var STATUS = {
+  working: { title: "Orca Bot \u5904\u7406\u4E2D\u2026", template: "blue", label: "\u5904\u7406\u4E2D" },
+  done: { title: "\u2705 \u5DF2\u5B8C\u6210", template: "green", label: "\u5B8C\u6210" },
+  timeout: { title: "\u23F1 \u7B49\u5F85\u8D85\u65F6", template: "orange", label: "\u8D85\u65F6" },
+  failed: { title: "\u274C \u56DE\u590D\u8F6C\u53D1\u5931\u8D25", template: "red", label: "\u5931\u8D25" }
+};
 var DEFAULTS2 = {
+  maxSteps: 8,
+  minIntervalMs: 1500,
+  heartbeatMs: 1e4,
+  maxFailures: 3
+};
+var FOOTER = "\u53EA\u663E\u793A\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\uFF0C\u4E0D\u542B\u53C2\u6570\u6216\u8F93\u51FA";
+function stepIcon(state) {
+  switch (state) {
+    case "completed":
+    case "complete":
+    case "done":
+    case "success":
+    case "succeeded":
+      return "\u2705";
+    case "failed":
+    case "error":
+      return "\u274C";
+    case "running":
+    case "working":
+    case "in_progress":
+    case "pending":
+      return "\u{1F504}";
+    default:
+      return "\u2022";
+  }
+}
+function elapsedSeconds(startedAt, now) {
+  if (!Number.isFinite(startedAt) || !Number.isFinite(now)) return 0;
+  return Math.max(0, Math.round((now - startedAt) / 1e3));
+}
+function describeError(error) {
+  if (error instanceof Error) return sanitizeCliText(error.message);
+  return sanitizeCliText(String(error));
+}
+function buildProgressCard(input) {
+  const meta = STATUS[input.status] ?? STATUS.working;
+  const maxSteps = Number.isFinite(input.maxSteps) ? Math.max(0, Math.trunc(input.maxSteps)) : DEFAULTS2.maxSteps;
+  const elapsed = elapsedSeconds(input.startedAt, input.now);
+  const elements = [
+    {
+      tag: "div",
+      text: {
+        tag: "plain_text",
+        content: `Bot\uFF1A${input.botName || "\uFF08\u672A\u547D\u540D\uFF09"}
+\u72B6\u6001\uFF1A${meta.label}
+\u5DF2\u7528\uFF1A${elapsed}s`
+      }
+    }
+  ];
+  const steps = input.view.steps;
+  if (steps.length > 0) {
+    const shown = maxSteps > 0 ? steps.slice(0, maxSteps) : [];
+    const lines = shown.map((step) => `${stepIcon(step.state)} ${step.name}`);
+    const hidden = steps.length - shown.length;
+    if (hidden > 0) lines.push(`\u2026\u8FD8\u6709 ${hidden} \u6B65`);
+    elements.push({ tag: "div", text: { tag: "plain_text", content: lines.join("\n") } });
+  } else if (input.status === "working" && !input.view.pending && !input.view.error) {
+    elements.push({ tag: "div", text: { tag: "plain_text", content: "\u7B49\u5F85 Bot \u5F00\u59CB\u2026" } });
+  }
+  if (input.view.pending) {
+    elements.push({
+      tag: "div",
+      text: { tag: "plain_text", content: `\u23F3 \u7B49\u5F85\u786E\u8BA4\uFF1A${input.view.pending}` }
+    });
+  }
+  if (input.view.error) {
+    elements.push({ tag: "div", text: { tag: "plain_text", content: `\u26A0\uFE0F ${input.view.error}` } });
+  }
+  elements.push({ tag: "note", elements: [{ tag: "plain_text", content: FOOTER }] });
+  return {
+    config: { wide_screen_mode: true },
+    header: { template: meta.template, title: { tag: "plain_text", content: meta.title } },
+    elements
+  };
+}
+var ProgressCard = class {
+  channel;
+  messageId;
+  log;
+  minIntervalMs;
+  heartbeatMs;
+  maxFailures;
+  botName;
+  startedAt;
+  now;
+  maxSteps;
+  lastSummary = null;
+  lastAttemptAt = Number.NEGATIVE_INFINITY;
+  failures = 0;
+  stopped = false;
+  recalled = false;
+  chain = Promise.resolve();
+  constructor(channel, messageId, log, options = {}) {
+    this.channel = channel;
+    this.messageId = messageId;
+    this.log = log;
+    this.now = options.now ?? Date.now;
+    this.minIntervalMs = options.minIntervalMs ?? DEFAULTS2.minIntervalMs;
+    this.heartbeatMs = typeof options.heartbeatMs === "number" && options.heartbeatMs > 0 ? options.heartbeatMs : DEFAULTS2.heartbeatMs;
+    this.maxFailures = typeof options.maxFailures === "number" && options.maxFailures > 0 ? options.maxFailures : DEFAULTS2.maxFailures;
+    this.botName = options.botName ?? "";
+    this.startedAt = typeof options.startedAt === "number" ? options.startedAt : this.now();
+    this.maxSteps = options.maxSteps ?? DEFAULTS2.maxSteps;
+  }
+  /** A throttled update; a no-op when disabled, throttled or unchanged. */
+  update(view, status = "working") {
+    if (this.stopped) return Promise.resolve();
+    const summary = this.summary(status, view);
+    if (summary === this.lastSummary) return Promise.resolve();
+    const now = this.now();
+    if (now - this.lastAttemptAt < this.minIntervalMs) return Promise.resolve();
+    this.lastAttemptAt = now;
+    return this.enqueue(status, view, summary).then(() => void 0);
+  }
+  /** A forced terminal update; resolves to whether the card was written. */
+  async finish(status, view) {
+    if (this.stopped) return false;
+    const written = await this.enqueue(status, view, this.summary(status, view));
+    this.stopped = true;
+    return written;
+  }
+  dispose() {
+    this.stopped = true;
+  }
+  summary(status, view) {
+    const elapsed = Math.max(0, this.now() - this.startedAt);
+    const bucket = Math.floor(elapsed / this.heartbeatMs);
+    return JSON.stringify([
+      status,
+      view.steps.map((step) => `${step.name}:${step.state ?? ""}`),
+      view.pending ?? "",
+      view.error ?? "",
+      bucket
+    ]);
+  }
+  enqueue(status, view, summary) {
+    const run = this.chain.then(
+      () => this.apply(status, view, summary),
+      () => this.apply(status, view, summary)
+    );
+    this.chain = run.then(
+      () => void 0,
+      () => void 0
+    );
+    return run;
+  }
+  async apply(status, view, summary) {
+    if (this.stopped) return false;
+    const updateCard = this.channel.updateCard;
+    if (typeof updateCard !== "function") {
+      this.stopped = true;
+      return false;
+    }
+    try {
+      await updateCard.call(
+        this.channel,
+        this.messageId,
+        buildProgressCard({
+          status,
+          botName: this.botName,
+          startedAt: this.startedAt,
+          now: this.now(),
+          view,
+          maxSteps: this.maxSteps
+        })
+      );
+      this.lastSummary = summary;
+      this.lastAttemptAt = this.now();
+      this.failures = 0;
+      return true;
+    } catch (error) {
+      this.failures += 1;
+      if (this.failures === 1) this.log(`\u8FDB\u5EA6\u5361\u7247\u66F4\u65B0\u5931\u8D25\uFF1A${describeError(error)}`);
+      if (this.failures >= this.maxFailures) await this.recall();
+      return false;
+    }
+  }
+  async recall() {
+    this.stopped = true;
+    if (this.recalled) return;
+    this.recalled = true;
+    const recallMessage = this.channel.recallMessage;
+    if (typeof recallMessage !== "function") return;
+    try {
+      await recallMessage.call(this.channel, this.messageId);
+    } catch (error) {
+      this.log(`\u64A4\u56DE\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError(error)}`);
+    }
+  }
+};
+
+// src/bridge.ts
+var DEFAULTS3 = {
   pollIntervalMs: 2e3,
   replyTimeoutMs: 12e4,
   newChatTimeoutMs: 1e4,
@@ -133842,12 +134075,12 @@ var Bridge = class {
     this.log = deps.log;
     this.onRefused = deps.onRefused;
     this.dedup = deps.dedup ?? new Deduper();
-    this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS2.pollIntervalMs;
-    this.replyTimeoutMs = deps.options?.replyTimeoutMs ?? DEFAULTS2.replyTimeoutMs;
-    this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS2.newChatTimeoutMs;
-    this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS2.newChatPollMs;
-    this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS2.chunkLimit;
-    this.staleMs = deps.options?.staleMs ?? DEFAULTS2.staleMs;
+    this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS3.pollIntervalMs;
+    this.replyTimeoutMs = deps.options?.replyTimeoutMs ?? DEFAULTS3.replyTimeoutMs;
+    this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS3.newChatTimeoutMs;
+    this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS3.newChatPollMs;
+    this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS3.chunkLimit;
+    this.staleMs = deps.options?.staleMs ?? DEFAULTS3.staleMs;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
   }
@@ -133914,7 +134147,7 @@ var Bridge = class {
         try {
           await this.process(item);
         } catch (error) {
-          this.log(`\u5904\u7406\u6D88\u606F\u5931\u8D25\uFF1A${describeError(error)}`);
+          this.log(`\u5904\u7406\u6D88\u606F\u5931\u8D25\uFF1A${describeError2(error)}`);
         }
       }
     } finally {
@@ -133934,7 +134167,7 @@ var Bridge = class {
     try {
       chats = await this.gateway.listChats(bot);
     } catch (error) {
-      this.log(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
     let orcaChatId = mapping?.orcaChatId ?? null;
     let existing = orcaChatId ? chats.find((chat) => chat.id === orcaChatId && !chat.closed) : void 0;
@@ -133982,24 +134215,82 @@ var Bridge = class {
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
-    const reply = await this.waitForReply(bot, orcaChatId, baseline, sentAt);
-    if (reply) await this.forward(item, reply);
-    else await this.notify(item, NOTIFY.timedOut, true);
+    const card = await this.startProgressCard(item, bot, sentAt);
+    let lastView = { steps: [] };
+    const reply = await this.waitForReply(bot, orcaChatId, baseline, sentAt, (view) => {
+      lastView = view;
+      void card?.update(view, "working");
+    });
+    if (reply) {
+      const forwarded = await this.forward(item, reply.text);
+      if (card) {
+        const finished = await card.finish(forwarded ? "done" : "failed", reply.view);
+        if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
+      } else if (!forwarded) {
+        await this.notify(item, NOTIFY.forwardFailed, false);
+      }
+      return;
+    }
+    if (card) {
+      const finished = await card.finish("timeout", lastView);
+      if (!finished) await this.notify(item, NOTIFY.timedOut, true);
+    } else {
+      await this.notify(item, NOTIFY.timedOut, true);
+    }
   }
-  async waitForReply(bot, orcaChatId, baseline, sentAt) {
+  /**
+   * Posts the "processing" card once. Returns null when progress is disabled,
+   * the channel cannot update cards, or the send failed — callers then fall
+   * back to the existing text notices.
+   */
+  async startProgressCard(item, bot, startedAt) {
+    if (!this.getConfig().showProgress) return null;
+    if (typeof this.channel.updateCard !== "function") return null;
+    try {
+      const result = await this.channel.send(
+        item.chatId,
+        {
+          card: buildProgressCard({
+            status: "working",
+            botName: bot,
+            startedAt,
+            now: this.now(),
+            view: { steps: [] }
+          })
+        },
+        { replyTo: item.messageId }
+      );
+      const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
+      if (typeof messageId !== "string" || !messageId) {
+        this.log("\u8FDB\u5EA6\u5361\u7247\u5DF2\u53D1\u9001\u4F46\u6CA1\u6709\u8FD4\u56DE messageId\uFF0C\u8DF3\u8FC7\u8FDB\u5EA6\u540C\u6B65\u3002");
+        return null;
+      }
+      return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
+        botName: bot,
+        startedAt,
+        now: this.now
+      });
+    } catch (error) {
+      this.log(`\u8FDB\u5EA6\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
+      return null;
+    }
+  }
+  async waitForReply(bot, orcaChatId, baseline, sentAt, onProgress) {
     const deadline = this.now() + this.replyTimeoutMs;
     let warned = false;
     while (!this.stopped && this.now() < deadline) {
       try {
         const chats = await this.gateway.listChats(bot);
         const chat = chats.find((candidate) => candidate.id === orcaChatId && !candidate.closed);
-        if (chat && replyDetected(chat, baseline, sentAt)) {
-          const reply = await this.gateway.readReply(orcaChatId);
-          if (reply.state !== "working" && reply.text && reply.text.trim()) return reply.text;
+        const reply = await this.gateway.readReply(orcaChatId);
+        const view = progressView(reply.entries);
+        onProgress?.(view, reply.state);
+        if (chat && replyDetected(chat, baseline, sentAt) && reply.state !== "working" && typeof reply.text === "string" && reply.text.trim()) {
+          return { text: reply.text, view };
         }
       } catch (error) {
         if (!warned) {
-          this.log(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError(error)}`);
+          this.log(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError2(error)}`);
           warned = true;
         }
       }
@@ -134007,31 +134298,27 @@ var Bridge = class {
     }
     return null;
   }
+  /** Forwards the reply in chunks; the caller posts the failure notice. */
   async forward(item, reply) {
     const chunks = chunkText(stripAnsi(reply), this.chunkLimit);
-    if (chunks.length === 0) {
-      await this.notify(item, NOTIFY.forwardFailed, false);
-      return;
-    }
+    if (chunks.length === 0) return false;
     for (const chunk of chunks) {
-      if (!await this.sendWithFallback(item.chatId, chunk, item.messageId)) {
-        await this.notify(item, NOTIFY.forwardFailed, false);
-        return;
-      }
+      if (!await this.sendWithFallback(item.chatId, chunk, item.messageId)) return false;
     }
+    return true;
   }
   async sendWithFallback(chatId, text, replyTo) {
     try {
       await this.channel.send(chatId, { markdown: text }, { replyTo });
       return true;
     } catch (error) {
-      this.log(`markdown \u53D1\u9001\u5931\u8D25\uFF0C\u6539\u7528\u7EAF\u6587\u672C\uFF1A${describeError(error)}`);
+      this.log(`markdown \u53D1\u9001\u5931\u8D25\uFF0C\u6539\u7528\u7EAF\u6587\u672C\uFF1A${describeError2(error)}`);
     }
     try {
       await this.channel.send(chatId, { text }, { replyTo });
       return true;
     } catch (error) {
-      this.log(`\u7EAF\u6587\u672C\u53D1\u9001\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u7EAF\u6587\u672C\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
       return false;
     }
   }
@@ -134043,7 +134330,7 @@ var Bridge = class {
         replyTo ? { replyTo: item.messageId } : void 0
       );
     } catch (error) {
-      this.log(`\u63D0\u793A\u53D1\u9001\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u63D0\u793A\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
   }
   settleIdle() {
@@ -134054,7 +134341,7 @@ var Bridge = class {
     for (const resolve of waiters) resolve();
   }
 };
-function describeError(error) {
+function describeError2(error) {
   if (error instanceof Error) return sanitizeCliText(error.message);
   return sanitizeCliText(String(error));
 }
@@ -134072,7 +134359,8 @@ var DEFAULT_CONFIG = {
   botName: "",
   dmAllowlist: [],
   groupsEnabled: false,
-  groupAllowlist: []
+  groupAllowlist: [],
+  showProgress: true
 };
 function normalizeStringList(raw) {
   if (typeof raw === "string") return normalizeStringList([raw]);
@@ -134102,7 +134390,8 @@ function normalizeConfig(raw) {
     botName: asString3(value.botName),
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
-    groupAllowlist: normalizeStringList(value.groupAllowlist)
+    groupAllowlist: normalizeStringList(value.groupAllowlist),
+    showProgress: value.showProgress !== false
   };
 }
 function normalizeRefused(raw) {
@@ -134229,14 +134518,14 @@ var FeishuBridgeRuntime = class {
       this.config = normalizeConfig(await this.orca.storage.get(STORAGE_KEYS.config));
     } catch (error) {
       this.config = { ...DEFAULT_CONFIG };
-      this.log(`\u8BFB\u53D6\u914D\u7F6E\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u8BFB\u53D6\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
     try {
       const secret = await this.orca.secrets.get(SECRET_KEY);
       this.hasSecret = typeof secret === "string" && secret.length > 0;
     } catch (error) {
       this.hasSecret = false;
-      this.log(`\u8BFB\u53D6\u5BC6\u94A5\u72B6\u6001\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u8BFB\u53D6\u5BC6\u94A5\u72B6\u6001\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
     try {
       this.lastRefused = normalizeRefused(await this.orca.storage.get(STORAGE_KEYS.lastRefused));
@@ -134264,12 +134553,13 @@ var FeishuBridgeRuntime = class {
       botName: input?.botName,
       dmAllowlist: normalizeStringList(input?.dmAllowlist),
       groupsEnabled: input?.groupsEnabled === true,
-      groupAllowlist: normalizeStringList(input?.groupAllowlist)
+      groupAllowlist: normalizeStringList(input?.groupAllowlist),
+      showProgress: input?.showProgress
     });
     try {
       await this.orca.storage.set(STORAGE_KEYS.config, this.config);
     } catch (error) {
-      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
       return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
     }
     try {
@@ -134299,8 +134589,8 @@ var FeishuBridgeRuntime = class {
       this.postStatus();
       return { ok: true, hasSecret: true };
     } catch (error) {
-      this.log(`\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError(error)}`);
-      return { ok: false, error: sanitizeCliText(describeError(error)) || "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002" };
+      this.log(`\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
+      return { ok: false, error: sanitizeCliText(describeError2(error)) || "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002" };
     }
   }
   async clearSecret() {
@@ -134310,7 +134600,7 @@ var FeishuBridgeRuntime = class {
       this.postStatus();
       return { ok: true, hasSecret: false };
     } catch (error) {
-      this.log(`\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
       return { ok: false, error: "\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\u3002" };
     }
   }
@@ -134326,7 +134616,7 @@ var FeishuBridgeRuntime = class {
         }))
       };
     } catch (error) {
-      return { bots: [], error: sanitizeCliText(describeError(error)) };
+      return { bots: [], error: sanitizeCliText(describeError2(error)) };
     }
   }
   connect() {
@@ -134342,7 +134632,7 @@ var FeishuBridgeRuntime = class {
       try {
         secret = await this.orca.secrets.get(SECRET_KEY) ?? "";
       } catch (error) {
-        this.log(`\u8BFB\u53D6\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError(error)}`);
+        this.log(`\u8BFB\u53D6\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
         return this.connectFailed("\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 App Secret\u3002");
       }
       if (!appId) return this.connectFailed("\u8BF7\u586B\u5199 App ID\u3002");
@@ -134351,7 +134641,7 @@ var FeishuBridgeRuntime = class {
       try {
         cli = this.cli;
       } catch (error) {
-        return this.connectFailed(describeError(error));
+        return this.connectFailed(describeError2(error));
       }
       let channel = null;
       try {
@@ -134380,12 +134670,14 @@ var FeishuBridgeRuntime = class {
           await channel?.disconnect();
         } catch {
         }
-        return this.connectFailed(describeError(error));
+        return this.connectFailed(describeError2(error));
       }
       this.channel = channel;
       this.connectedAppId = appId;
       const port = {
-        send: (chatId, input, options) => channel.send(chatId, input, options)
+        send: (chatId, input, options) => channel.send(chatId, input, options),
+        updateCard: (messageId, card) => channel.updateCard(messageId, card),
+        recallMessage: (messageId) => channel.recallMessage(messageId)
       };
       this.bridge = new Bridge({
         gateway: cli,
@@ -134422,7 +134714,7 @@ var FeishuBridgeRuntime = class {
     try {
       await channel.disconnect();
     } catch (error) {
-      this.log(`\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError(error)}`);
+      this.log(`\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
   }
   connectFailed(error) {
@@ -134476,7 +134768,7 @@ var FeishuBridgeRuntime = class {
       if (decision && !decision.allowed && decision.reason !== "duplicate") {
         this.logDrop(decision.reason);
       }
-    })().catch((error) => this.log(`\u6D88\u606F\u5904\u7406\u5F02\u5E38\uFF1A${describeError(error)}`));
+    })().catch((error) => this.log(`\u6D88\u606F\u5904\u7406\u5F02\u5E38\uFF1A${describeError2(error)}`));
   }
   async resolveChatName(channel, chatId) {
     if (this.chatNames.has(chatId)) return this.chatNames.get(chatId);

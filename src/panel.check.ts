@@ -8,6 +8,7 @@ const emptyConfig = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
+  showProgress: false,
   hasSecret: false
 }
 
@@ -26,6 +27,7 @@ const configuredConfig = {
   dmAllowlist: ['ou_allowed'],
   groupsEnabled: true,
   groupAllowlist: ['oc_allowed'],
+  showProgress: true,
   hasSecret: true
 }
 

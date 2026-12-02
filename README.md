@@ -6,7 +6,7 @@
 
 - 插件 id：`feishu-bridge`，显示名 `Feishu Bridge`。
 - 运行方式：`trusted-worker`，一个 Node worker 进程（`dist/main.mjs`）。
-- 只支持文本消息；不支持卡片、图片、文件、流式输出和终端 Agent。
+- 入站只支持文本消息；不支持图片、文件、流式输出和终端 Agent。出站会发一张处理进度卡片（见「处理过程同步」）。
 - 不发布、不联网（除了 Feishu 长连接和本机 `orca` CLI），没有遥测。
 
 ## 工作原理
@@ -47,7 +47,8 @@ Feishu 长连接（@larksuite/channel）
 | `src/dedup.ts` | 按 `message_id` 去重（TTL + 容量上限） |
 | `src/chunk.ts` | 去除 ANSI、按行/代码围栏分段 |
 | `src/mapping.ts` | Feishu 会话 → Orca chat 映射持久化 |
-| `src/replies.ts` | `lastSaid`/`lastActivityAt` 变化检测、取最新 assistant 消息 |
+| `src/replies.ts` | `lastSaid`/`lastActivityAt` 变化检测、最新 assistant 消息、当前轮进度视图 |
+| `src/progress.ts` | 进度卡片 JSON 构建与节流/失败降级 |
 | `src/discovery.ts` | 新 Bot 会话发现 |
 | `src/panel.tsx` | 组件面板 `Feishu` |
 | `src/panel.check.ts` | `orca plugin check` 的场景 |
@@ -118,8 +119,27 @@ orca plugin dev reload . --approve <fingerprint>
 | Orca Bot | 通过 `orca bot list --json` 读取 |
 | DM 允许列表 | Feishu `open_id`，每行一个；默认拒绝 |
 | 群聊开关 + 群允许列表 | `chat_id`，每行一个；仅在开启、命中列表且直接 @机器人 时响应 |
+| 同步处理过程 | 默认开启；处理期间发一张进度卡片并原地更新 |
 
 `secrets.protection` 返回 `unavailable` 时（系统没有可用密钥库），保存密钥会被拒绝，不会退回明文。
+
+## 处理过程同步（进度卡片）
+
+每条 Feishu 消息发出 handoff 后，插件会在同一个 Feishu 会话里发一张**进度卡片**（`replyTo` 原消息），然后每 2 秒轮询一次 `orca agent read`，把当前一轮的处理过程**原地更新**到卡片上：
+
+- **工具调用**：显示工具名和状态（`✅` 完成 / `🔄 进行中` / `❌ 失败`），只保留当前这一轮（最后一条 user 消息之后）的最后 8 步，更多时显示「…还有 N 步」。
+- **等待确认**：最新的 pending approval / question 文本。
+- **错误**：最新的 error 文本。
+- **已用时间**：从发出 handoff 起算。
+
+**不显示**思考过程（`orca agent read` 没有 thinking/reasoning 条目），也**不显示**工具的参数或输出。卡片正文全部使用 `plain_text`，避免消息内容里的 Markdown 影响卡片排版。
+
+最终回复仍然按原有逻辑作为**一条新消息**发回 Feishu（不是编辑卡片）。卡片随后变为「✅ 已完成」；超时改为「⏱ 等待超时」，转发失败改为「❌ 回复转发失败」。卡片存在时不再额外发超时/失败文本，避免两条提示。
+
+- **开关**：面板「处理过程」里的「同步处理过程（进度卡片）」，默认开启；关闭后不发送卡片。
+- **权限**：发送与更新卡片都使用已有的 `im:message:send_as_bot`，不需要新增权限。
+- **降级**：卡片发送失败、或连续 3 次更新失败时，插件只记日志；更新失败会尝试撤回一次残留的「处理中」卡片，之后回退到纯文本提示。
+- **已知限制**：worker 重启会留下未完成的「处理中」卡片（不会自动撤回）；卡片更新有 1.5 秒节流，且内容无变化时跳过。
 
 ## 安全模型（请务必阅读）
 

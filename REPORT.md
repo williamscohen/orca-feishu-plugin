@@ -20,7 +20,7 @@
 | `src/discovery.ts` | 新 Bot 聊天发现（标题匹配、重试） |
 | `src/panel.tsx` | 组件面板：状态、凭据、Bot、白名单、最近拒绝 |
 | `src/panel.check.ts` | 面板 check 场景（empty / configured / error） |
-| `test/*.test.ts` | 10 个测试文件，共 64 个测试 |
+| `test/*.test.ts` | 12 个测试文件，共 92 个测试（含本次进度卡片） |
 | `test/fake-orca.mjs` | 假 `orca` 可执行文件 |
 | `build.mjs` | esbuild 打包到 `dist/main.mjs` |
 | `dist/main.mjs` | 已提交的 6.2 MB bundle |
@@ -160,3 +160,52 @@ orca plugin dev reload . --approve <fingerprint>
 - 长正文通过临时 `--body-file`（0600，finally 删除）传递，避开命令行长度限制。
 - 插件启动时若已有 appId + secret 会在后台自动连接，不阻塞面板请求。
 - 手动 `connect` 会先关闭旧 channel 再创建新 channel；`reconnecting` 事件只更新状态，绝不再建第二个 channel。
+
+## 本次改动：处理过程同步（进度卡片）
+
+在原有「消息 → handoff → 轮询 → 转发回复」之上，增加一张**原地更新的进度卡片**：
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/replies.ts` | 新增 `progressView(entries, maxSteps)`：取最后一条 user 消息之后的工具名/状态、最新 pending approval/question、最新 error，文本用 `sanitizeCliText` 截断；`newestAssistantText` 不变 |
+| `src/progress.ts`（新） | `buildProgressCard`（Feishu v1 卡片，`plain_text`，标题/颜色按 working/done/timeout/failed）和 `ProgressCard`（1500ms 节流、摘要去重、连续 3 次失败后撤回并停止） |
+| `src/bridge.ts` | `ChannelPort` 增加可选 `updateCard`/`recallMessage`；handoff 后发卡片；`waitForReply` 每次轮询都 `readReply` 并回调 `onProgress`；`forward` 改为返回是否成功；超时/转发失败时优先更新卡片，卡片不可用时回退文本通知 |
+| `src/cli.ts` | `readReply` 额外返回 `entries` 与 `limited` |
+| `src/config.ts` / `src/protocol.ts` / `src/panel.tsx` / `src/panel.check.ts` | 新增 `showProgress`（默认 `true`）与面板开关「同步处理过程（进度卡片）」 |
+| `src/main.ts` | 从真实 channel 实现 `updateCard` / `recallMessage` |
+| `test/fake-orca.mjs` | 每个 chat 支持 `readSequence`（逐次 `agent read` 返回，最后一项重复），保持原有 `replies` 行为 |
+| `test/*.test.ts` | 新增 `progress.test.ts`，扩展 `bridge` / `replies` / `config` / `cli` / `worker` / `panel` 测试 |
+| `dist/main.mjs` | 重新构建 |
+
+不显示思考过程（`orca agent read` 无 thinking/reasoning 条目），也不读取工具参数或输出。最终回复仍是新消息；卡片只做状态同步。未新增 capabilities（发送/更新卡片都用 `im:message:send_as_bot`），版本保持 `0.1.0`。
+
+### 验证结果（worktree `feishu-mvp`）
+
+```
+$ npm test
+ℹ tests 92
+ℹ pass 92
+ℹ fail 0
+12 test file(s) passed (node).
+
+$ npx tsc -p . --noEmit
+（无输出，退出码 0）
+
+$ orca plugin validate .
+orca-plugin.json: ok
+local.feishu-bridge 0.1.0 (trusted-worker)
+
+$ orca plugin check .
+feishu (src/panel.tsx, scenario "empty"): rendered 24 element(s)
+feishu (src/panel.tsx, scenario "configured"): rendered 26 element(s)
+feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
+退出码 0
+```
+
+新增测试覆盖：进度视图切片/上限/pending/error/截断；卡片标题/颜色/图标/「…还有 N 步」/`plain_text`；节流与摘要去重、`finish` 强制、连续失败撤回；默认发卡片且最终回复仍为新消息；`showProgress:false` 与缺少 `updateCard` 时不发卡片；超时/转发失败优先更新卡片且不重复发文本；卡片发送失败仍转发回复；`showProgress` 默认/显式/损坏值。
+
+### 未覆盖的风险
+
+- 真实 Feishu 的 `im.v1.message.patch`（`updateCard`）与卡片 JSON 校验未在真实应用上验证；所有相关测试使用假 channel。
+- 卡片更新有 1.5 秒节流、内容摘要不变时跳过，轮询间隔 2 秒，因此进度最多有约 2 秒延迟；极快的工具调用可能只体现在最终「已完成」卡片上。
+- worker 重启会留下未完成的「处理中」卡片（设计上不在 `dispose` 时撤回）；仅在连续更新失败时尝试撤回一次。

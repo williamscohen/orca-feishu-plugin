@@ -21,6 +21,7 @@ export interface ConfigView {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
+  showProgress: boolean
   hasSecret: boolean
 }
 
@@ -30,6 +31,7 @@ export interface ConfigInput {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
+  showProgress: boolean
 }
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'

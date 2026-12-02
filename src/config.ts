@@ -8,6 +8,8 @@ export interface BridgeConfig {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
+  /** Post and update a progress card while the bot works. */
+  showProgress: boolean
 }
 
 export const STORAGE_KEYS = {
@@ -24,7 +26,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   botName: '',
   dmAllowlist: [],
   groupsEnabled: false,
-  groupAllowlist: []
+  groupAllowlist: [],
+  showProgress: true
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -59,7 +62,8 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     botName: asString(value.botName),
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
-    groupAllowlist: normalizeStringList(value.groupAllowlist)
+    groupAllowlist: normalizeStringList(value.groupAllowlist),
+    showProgress: value.showProgress !== false
   }
 }
 

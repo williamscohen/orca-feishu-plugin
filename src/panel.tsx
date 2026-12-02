@@ -35,6 +35,7 @@ const EMPTY_CONFIG: ConfigView = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
+  showProgress: true,
   hasSecret: false
 }
 
@@ -50,6 +51,7 @@ const botName = atom('')
 const dmAllowlist = atom('')
 const groupsEnabled = atom(false)
 const groupAllowlist = atom('')
+const showProgress = atom(true)
 const secretInput = atom('')
 
 const notice = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
@@ -82,6 +84,7 @@ function applyConfig(view: ConfigView): void {
   set(dmAllowlist, view.dmAllowlist.join('\n'))
   set(groupsEnabled, view.groupsEnabled)
   set(groupAllowlist, view.groupAllowlist.join('\n'))
+  set(showProgress, view.showProgress)
 }
 
 async function refreshConfig(): Promise<void> {
@@ -131,7 +134,8 @@ function configInput(): ConfigInput {
     botName: read(botName),
     dmAllowlist: linesToArray(read(dmAllowlist)),
     groupsEnabled: read(groupsEnabled),
-    groupAllowlist: linesToArray(read(groupAllowlist))
+    groupAllowlist: linesToArray(read(groupAllowlist)),
+    showProgress: read(showProgress)
   }
 }
 
@@ -354,6 +358,19 @@ export default function Panel() {
               </Text>
             ) : null}
           </Row>
+        </Stack>
+      </Card>
+
+      <Card title="处理过程" description="Bot 处理时，在飞书里发一张卡片并原地更新。">
+        <Stack gap="sm">
+          <Switch
+            label="同步处理过程（进度卡片）"
+            checked={read(showProgress)}
+            onChange={(checked) => set(showProgress, checked)}
+          />
+          <Text muted size="xs">
+            只显示工具名与状态，不含参数或输出。
+          </Text>
         </Stack>
       </Card>
 

@@ -10,6 +10,7 @@ const emptyConfig = {
   dmAllowlist: [] as string[],
   groupsEnabled: false,
   groupAllowlist: [] as string[],
+  showProgress: true,
   hasSecret: false
 }
 
@@ -44,6 +45,34 @@ test('saving the secret keeps an unsaved App ID and enables Connect', async () =
     assert.equal(connect.disabled, false)
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the progress switch defaults on and saving persists showProgress', async () => {
+  const host = mockHost({
+    requests: {
+      'config.get': emptyConfig,
+      'status.get': emptyStatus,
+      'bots.list': { bots: [] },
+      'config.save': { ok: true }
+    },
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const view = await mount(panel, { host })
+  const sw = { role: 'switch', label: '同步处理过程（进度卡片）' }
+  try {
+    assert.equal(view.valueOf(sw), true)
+    await view.toggle(sw)
+    assert.equal(view.valueOf(sw), false)
+    await view.press({ role: 'button', text: '保存配置' })
+
+    const saves = host.calls
+      .map((call) => call.params as { name?: string; input?: { showProgress?: boolean } })
+      .filter((params) => params.name === 'config.save')
+    assert.equal(saves.at(-1)?.input?.showProgress, false)
+    assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
   }

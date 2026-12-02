@@ -28,9 +28,18 @@ test('a valid config is normalised, including string textareas', () => {
       botName: 'Bot',
       dmAllowlist: ['ou_a', 'ou_b'],
       groupsEnabled: true,
-      groupAllowlist: ['oc_1']
+      groupAllowlist: ['oc_1'],
+      showProgress: true
     }
   )
+})
+
+test('showProgress defaults to true and only an explicit false disables it', () => {
+  assert.equal(normalizeConfig({}).showProgress, true)
+  assert.equal(normalizeConfig({ showProgress: true }).showProgress, true)
+  assert.equal(normalizeConfig({ showProgress: false }).showProgress, false)
+  assert.equal(normalizeConfig({ showProgress: 'no' }).showProgress, true)
+  assert.equal(normalizeConfig(null).showProgress, true)
 })
 
 test('the last-refused helper accepts only a source id', () => {

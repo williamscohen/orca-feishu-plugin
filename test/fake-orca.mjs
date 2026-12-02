@@ -44,6 +44,25 @@ if (command === 'bot list') {
 } else if (command === 'agent read') {
   const raw = args[2] ?? ''
   const chatId = raw.replace(/^orca_session_id:/, '')
+  const sequence = state.readSequence?.[chatId]
+  if (Array.isArray(sequence) && sequence.length > 0) {
+    // Per-chat polling script: each `agent read` advances one item; the last
+    // item keeps repeating so a slow poller still sees a settled reply.
+    state.readSeqIndex ??= {}
+    const index = Math.min(state.readSeqIndex[chatId] ?? 0, sequence.length - 1)
+    state.readSeqIndex[chatId] = index + 1
+    const item = sequence[index] ?? {}
+    save()
+    finish({
+      ok: true,
+      result: {
+        orcaSessionId: chatId,
+        entries: item.entries ?? [],
+        limited: item.limited ?? false,
+        state: item.state ?? 'done'
+      }
+    })
+  }
   const chat = (state.chats ?? []).find((candidate) => candidate.id === chatId)
   const reply = state.replies?.[chatId] ?? chat?.lastSaid ?? null
   const entries = []

@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { newestAssistantText, replyDetected, type BotChatView } from '../src/replies'
+import {
+  newestAssistantText,
+  progressView,
+  replyDetected,
+  type BotChatView
+} from '../src/replies'
 
 const chat = (overrides: Partial<BotChatView> = {}): BotChatView => ({
   id: 'chat-1',
@@ -46,4 +51,67 @@ test('no assistant message means null', () => {
   assert.equal(newestAssistantText([{ kind: 'tool', text: 'x' }]), null)
   assert.equal(newestAssistantText([{ kind: 'message', role: 'assistant', text: '   ' }]), null)
   assert.equal(newestAssistantText(null), null)
+})
+
+test('the progress view keeps only tools after the last user message', () => {
+  const view = progressView([
+    { kind: 'message', role: 'user', text: 'earlier' },
+    { kind: 'tool', name: 'Old', state: 'completed' },
+    { kind: 'message', role: 'user', text: 'now' },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'tool', name: 'Read', state: 'running' }
+  ])
+  assert.deepEqual(view.steps, [
+    { name: 'Bash', state: 'completed' },
+    { name: 'Read', state: 'running' }
+  ])
+})
+
+test('the progress view caps at the newest maxSteps tools', () => {
+  const view = progressView(
+    [
+      { kind: 'message', role: 'user', text: 'go' },
+      { kind: 'tool', name: 'A', state: 'completed' },
+      { kind: 'tool', name: 'B', state: 'completed' },
+      { kind: 'tool', name: 'C', state: 'completed' }
+    ],
+    2
+  )
+  assert.deepEqual(view.steps, [
+    { name: 'B', state: 'completed' },
+    { name: 'C', state: 'completed' }
+  ])
+})
+
+test('the progress view picks the newest pending approval/question and error', () => {
+  const view = progressView([
+    { kind: 'message', role: 'user', text: 'go' },
+    { kind: 'approval', text: 'old approval', pending: true },
+    { kind: 'approval', text: 'new approval', pending: true },
+    { kind: 'question', text: 'resolved', pending: false },
+    { kind: 'error', text: 'first error' },
+    { kind: 'error', text: 'second error' }
+  ])
+  assert.equal(view.pending, 'new approval')
+  assert.equal(view.error, 'second error')
+})
+
+test('the progress view tolerates missing states and empty input', () => {
+  assert.deepEqual(progressView(null), { steps: [] })
+  assert.deepEqual(progressView(undefined), { steps: [] })
+  assert.deepEqual(progressView([]), { steps: [] })
+  assert.deepEqual(progressView([{ kind: 'tool', name: 'Bash' }]), {
+    steps: [{ name: 'Bash' }]
+  })
+})
+
+test('the progress view sanitizes and truncates pending and error text', () => {
+  const view = progressView([
+    { kind: 'message', role: 'user', text: 'go' },
+    { kind: 'approval', text: '\u001b[31mred\u001b[0m', pending: true },
+    { kind: 'error', text: 'x'.repeat(500) }
+  ])
+  assert.equal(view.pending, 'red')
+  assert.equal(view.error?.length, 201)
+  assert.match(view.error ?? '', /…$/)
 })

@@ -208,6 +208,9 @@ function toBotChat(raw: unknown): BotChatView | null {
 export interface ReadReplyResult {
   text: string | null
   state: string | null
+  entries: TranscriptEntry[]
+  /** `orca agent read` omitted some transcript content. */
+  limited: boolean
 }
 
 export interface SendHandoffOptions {
@@ -299,7 +302,9 @@ export class OrcaCli {
     const entries = asArray(record.entries) as TranscriptEntry[]
     return {
       text: newestAssistantText(entries),
-      state: typeof record.state === 'string' ? record.state : null
+      state: typeof record.state === 'string' ? record.state : null,
+      entries,
+      limited: record.limited === true
     }
   }
 
