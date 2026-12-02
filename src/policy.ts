@@ -17,6 +17,10 @@ export type RefusalReason =
   | 'group_sender_not_allowed'
   | 'dm_not_allowed'
   | 'no_mention'
+  // Not policy: the bridge admits a message only when its chat queue and the
+  // sender's token bucket have room. Both are reported like other drops.
+  | 'queue_full'
+  | 'rate_limited'
 
 /** Only these refusals are worth showing in the panel's allowlist helper. */
 const ALLOWLIST_REASONS = new Set<RefusalReason>(['group_disabled', 'group_not_allowed', 'dm_not_allowed'])

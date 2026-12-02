@@ -4,12 +4,19 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Bridge, type ChannelPort, type IncomingMessage } from '../src/bridge'
+import {
+  Bridge,
+  type BridgeGateway,
+  type BridgeOptions,
+  type ChannelPort,
+  type IncomingMessage
+} from '../src/bridge'
 import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
 import type { LastRefused } from '../src/protocol'
+import type { BotChatView, TranscriptEntry } from '../src/replies'
 import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
 
 let DatabaseSync: any = null
@@ -52,9 +59,11 @@ interface SetupOverrides {
   failCardUpdate?: boolean
   /** Provides updateCard/recallMessage; without it no progress card can be posted. */
   progress?: boolean
-  options?: Partial<typeof FAST>
+  options?: Partial<BridgeOptions>
   mappings?: Record<string, { orcaChatId: string; updatedAt: number }>
   journal?: JournalProgressReader
+  /** Replaces the fake CLI; used to hold a turn in flight deterministically. */
+  gateway?: BridgeGateway
 }
 
 function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
@@ -118,7 +127,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
       ? new JournalProgressReader({ dbPath: join(tmpdir(), `orca-feishu-missing-${process.pid}.db`) })
       : undefined)
   const bridge = new Bridge({
-    gateway: cli,
+    gateway: overrides.gateway ?? cli,
     channel,
     mappings,
     getConfig: () => config,
@@ -191,6 +200,65 @@ async function settle(bridge: Bridge): Promise<void> {
     bridge.whenIdle(),
     new Promise((_, reject) => setTimeout(() => reject(new Error('bridge did not settle')), 5000))
   ])
+}
+
+/**
+ * An in-memory gateway that completes each turn as soon as its handoff is
+ * sent. With `gateFirst`, the very first handoff stays pending until
+ * `release()`, which keeps exactly one turn in flight for queue tests without
+ * relying on timers or process startup.
+ */
+function scriptedGateway(options: { gateFirst?: boolean } = {}): {
+  gateway: BridgeGateway
+  release: () => void
+  handoffs: string[]
+} {
+  const chats: BotChatView[] = []
+  const transcripts = new Map<string, TranscriptEntry[]>()
+  const handoffs: string[] = []
+  const gates: Array<() => void> = []
+  let chatSeq = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async readReply(chatId: string) {
+      return {
+        text: null,
+        state: 'done',
+        entries: (transcripts.get(chatId) ?? []).map((entry) => ({ ...entry })),
+        limited: false
+      }
+    },
+    async sendHandoff({ chat, body }) {
+      if (options.gateFirst && handoffs.length === 0) {
+        await new Promise<void>((resolve) => gates.push(resolve))
+      }
+      let chatId = chat
+      if (chat === 'new') {
+        chatId = `chat-new-${(chatSeq += 1)}`
+        chats.push({
+          id: chatId,
+          title: 'Feishu: user-1',
+          lastActivityAt: 0,
+          lastSaid: null,
+          closed: false
+        })
+        transcripts.set(chatId, [])
+      }
+      const entries = transcripts.get(chatId) ?? []
+      // Real transcripts start the handoff user entry with its body.
+      entries.push({ kind: 'message', role: 'user', text: body })
+      entries.push({
+        kind: 'message',
+        role: 'assistant',
+        text: `reply ${handoffs.length + 1}`
+      })
+      transcripts.set(chatId, entries)
+      handoffs.push(body)
+    }
+  }
+  return { gateway, handoffs, release: () => gates.shift()?.() }
 }
 
 test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', async () => {
@@ -1276,6 +1344,97 @@ test('a previous turn finishing after our send is not forwarded as this reply', 
       .map((record) => (record.input as { markdown: string }).markdown)
     assert.deepEqual(markdowns, ['reply to hello'])
     assert.equal(markdowns.includes('reply to first'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a full conversation queue drops messages and sends one notice', async () => {
+  const scripted = scriptedGateway({ gateFirst: true })
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      options: { queueLimit: 2, queueNoticeIntervalMs: 60_000 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    // m1 is in flight; m2 and m3 fill the two pending slots.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4')), {
+      allowed: false,
+      reason: 'queue_full'
+    })
+    // The second overflow is dropped too, but the notice is throttled per chat.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m5')), {
+      allowed: false,
+      reason: 'queue_full'
+    })
+
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /消息较多，请稍后再试/)
+
+    scripted.release()
+    await settle(ctx.bridge)
+    assert.equal(scripted.handoffs.length, 3)
+
+    // Once the queue has drained, the same chat accepts messages again.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m6')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(scripted.handoffs.length, 4)
+    assert.equal(ctx.sent.filter((record) => textOf(record) !== null).length, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a queue below its limit accepts every message', async () => {
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway: scripted.gateway, options: { queueLimit: 5 } }
+  )
+  try {
+    for (const id of ['m1', 'm2', 'm3']) {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(id)), { allowed: true })
+    }
+    await settle(ctx.bridge)
+    assert.equal(scripted.handoffs.length, 3)
+    assert.equal(ctx.sent.filter((record) => textOf(record) !== null).length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a sender over the token bucket is dropped and notices once', async () => {
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      options: { senderRateLimit: 2, senderRateWindowMs: 60_000 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3')), {
+      allowed: false,
+      reason: 'rate_limited'
+    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4')), {
+      allowed: false,
+      reason: 'rate_limited'
+    })
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /频繁，请稍后再试/)
+
+    await settle(ctx.bridge)
+    assert.equal(scripted.handoffs.length, 2)
   } finally {
     ctx.stateFile.cleanup()
   }
