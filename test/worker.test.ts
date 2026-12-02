@@ -16,7 +16,7 @@ const EMPTY_CONFIG = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true,
+  showProgress: false,
   hasSecret: false
 }
 

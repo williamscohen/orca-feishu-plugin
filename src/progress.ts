@@ -14,6 +14,10 @@ export interface ProgressCardInput {
   now: number
   view: ProgressView
   maxSteps?: number
+  /** Show thinking, tool arguments, output, pending and error. Default true. */
+  detail?: boolean
+  /** Extra plain-text context, shown on the detail card only. */
+  context?: string
 }
 
 interface StatusMeta {
@@ -36,7 +40,43 @@ const DEFAULTS = {
   maxFailures: 3
 } as const
 
-const FOOTER = '含思考摘要、工具命令与输出摘要'
+const FOOTER_DETAIL = '含思考摘要、工具命令与输出摘要（已脱敏）'
+const FOOTER_BASIC = '仅显示状态与工具进度'
+
+/**
+ * Secret-looking values in tool arguments, thinking and output. Redaction is a
+ * last-resort safety net: everything still goes only to a trusted DM, but a
+ * token pasted into a command must never render on a card.
+ */
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  // Provider API keys such as `sk-…` / `sk-proj-…`.
+  [/\bsk-[A-Za-z0-9_-]{8,}/gi, '[已隐藏]'],
+  // GitHub tokens (`ghp_…`, `gho_…`, `ghs_…`, `ghu_…`, `ghr_…`).
+  [/\bgh[pousr]_[A-Za-z0-9]{8,}/gi, '[已隐藏]'],
+  // AWS access key ids.
+  [/\bAKIA[0-9A-Z]{12,}\b/gi, '[已隐藏]'],
+  // HTTP authorization headers; token-shaped values only, so prose stays intact.
+  [/\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*/gi, 'Bearer [已隐藏]'],
+  // `app_secret=…`, `"access_token": "…"`, `?token=…` and friends.
+  [
+    /\b(app_secret|client_secret|secret_key|access_token|refresh_token|api_?key|token|password|passwd)\b(\s*["']?\s*[:=]\s*)(["']?)[^\s"',;&]+/gi,
+    '$1$2$3[已隐藏]'
+  ]
+]
+
+/** Replaces common credential patterns with `[已隐藏]`. */
+export function redactSecrets(text: string): string {
+  if (!text) return ''
+  let out = text
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement)
+  return out
+}
+
+/** Strips CLI noise, redacts credentials, then truncates for the card. */
+function cardText(value: string | undefined, maxLength: number): string {
+  if (!value) return ''
+  return sanitizeCliText(redactSecrets(value), maxLength)
+}
 
 /** A single step's icon; an unknown or missing state gets a neutral bullet. */
 export function stepIcon(state: string | undefined): string {
@@ -73,8 +113,13 @@ function describeError(error: unknown): string {
 /**
  * Builds a Feishu v1 card. Everything is `plain_text` on purpose: message text
  * can contain markdown, and a `lark_md` body would let it style the card.
+ *
+ * `detail: false` renders the group-safe basic card: status, tool names/states
+ * and elapsed time only. Thinking, tool arguments, output, pending approvals and
+ * errors are omitted, because any group member can read that card.
  */
 export function buildProgressCard(input: ProgressCardInput): object {
+  const detail = input.detail !== false
   const meta = STATUS[input.status] ?? STATUS.working
   const maxSteps = Number.isFinite(input.maxSteps)
     ? Math.max(0, Math.trunc(input.maxSteps as number))
@@ -86,12 +131,17 @@ export function buildProgressCard(input: ProgressCardInput): object {
       tag: 'div',
       text: {
         tag: 'plain_text',
-        content: `Bot：${input.botName || '（未命名）'}\n状态：${meta.label}\n已用：${elapsed}s`
+        content: `Bot：${cardText(input.botName, 60) || '（未命名）'}\n状态：${meta.label}\n已用：${elapsed}s`
       }
     }
   ]
 
-  const thinking = sanitizeCliText(input.view.thinking ?? '', 200)
+  const context = detail ? cardText(input.context, 300) : ''
+  if (context) {
+    elements.push({ tag: 'div', text: { tag: 'plain_text', content: context } })
+  }
+
+  const thinking = detail ? cardText(input.view.thinking, 200) : ''
   if (thinking) {
     elements.push({
       tag: 'div',
@@ -104,9 +154,14 @@ export function buildProgressCard(input: ProgressCardInput): object {
     const shown = maxSteps > 0 ? steps.slice(0, maxSteps) : []
     const lines: string[] = []
     for (const step of shown) {
-      const detail = sanitizeCliText(step.detail ?? '', 90)
-      lines.push(`${stepIcon(step.state)} ${step.name}${detail ? `：${detail}` : ''}`)
-      const output = sanitizeCliText(step.output ?? '', 120)
+      const name = cardText(step.name, 60) || '工具'
+      if (!detail) {
+        lines.push(`${stepIcon(step.state)} ${name}`)
+        continue
+      }
+      const stepDetail = cardText(step.detail, 90)
+      lines.push(`${stepIcon(step.state)} ${name}${stepDetail ? `：${stepDetail}` : ''}`)
+      const output = cardText(step.output, 120)
       if (output) lines.push(`   ↳ ${output}`)
     }
     const hidden = steps.length - shown.length
@@ -116,18 +171,24 @@ export function buildProgressCard(input: ProgressCardInput): object {
     elements.push({ tag: 'div', text: { tag: 'plain_text', content: '等待 Bot 开始…' } })
   }
 
-  if (input.view.pending) {
+  if (detail && input.view.pending) {
     elements.push({
       tag: 'div',
-      text: { tag: 'plain_text', content: `⏳ 等待确认：${input.view.pending}` }
+      text: { tag: 'plain_text', content: `⏳ 等待确认：${cardText(input.view.pending, 200)}` }
     })
   }
 
-  if (input.view.error) {
-    elements.push({ tag: 'div', text: { tag: 'plain_text', content: `⚠️ ${input.view.error}` } })
+  if (detail && input.view.error) {
+    elements.push({
+      tag: 'div',
+      text: { tag: 'plain_text', content: `⚠️ ${cardText(input.view.error, 200)}` }
+    })
   }
 
-  elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: FOOTER }] })
+  elements.push({
+    tag: 'note',
+    elements: [{ tag: 'plain_text', content: detail ? FOOTER_DETAIL : FOOTER_BASIC }]
+  })
 
   return {
     config: { wide_screen_mode: true },
@@ -149,6 +210,10 @@ export interface ProgressCardOptions {
   startedAt?: number
   now?: () => number
   maxSteps?: number
+  /** Render the full detail card; false renders the group-safe basic card. */
+  detail?: boolean
+  /** Extra context line for a detail card (group name, original message). */
+  context?: string
 }
 
 /**
@@ -167,6 +232,8 @@ export class ProgressCard {
   private readonly startedAt: number
   private readonly now: () => number
   private readonly maxSteps: number
+  private readonly detail: boolean
+  private readonly context: string | undefined
 
   private lastSummary: string | null = null
   private lastAttemptAt = Number.NEGATIVE_INFINITY
@@ -197,6 +264,8 @@ export class ProgressCard {
     this.botName = options.botName ?? ''
     this.startedAt = typeof options.startedAt === 'number' ? options.startedAt : this.now()
     this.maxSteps = options.maxSteps ?? DEFAULTS.maxSteps
+    this.detail = options.detail !== false
+    this.context = options.context
   }
 
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
@@ -273,7 +342,9 @@ export class ProgressCard {
           startedAt: this.startedAt,
           now: this.now(),
           view,
-          maxSteps: this.maxSteps
+          maxSteps: this.maxSteps,
+          detail: this.detail,
+          context: this.context
         })
       )
       this.lastSummary = summary
@@ -299,5 +370,74 @@ export class ProgressCard {
     } catch (error) {
       this.log(`撤回进度卡片失败：${describeError(error)}`)
     }
+  }
+}
+
+export type ProgressCardLevel = 'basic' | 'detail'
+
+export interface ProgressCardBinding {
+  card: ProgressCard
+  level: ProgressCardLevel
+  /** The card in the Feishu conversation; its write result drives notices. */
+  primary?: boolean
+}
+
+/**
+ * One or two independent cards for a single Feishu message: the basic group card
+ * and an optional private detail card. Each card keeps its own throttle, failure
+ * count and recall, so a broken DM card never stops the group card (or replies).
+ */
+export class ProgressCards {
+  private readonly bindings: ProgressCardBinding[]
+
+  constructor(bindings: ProgressCardBinding[]) {
+    this.bindings = bindings
+  }
+
+  /** True when any card shows full detail, so the journal is worth reading. */
+  get needsDetail(): boolean {
+    return this.bindings.some((binding) => binding.level === 'detail')
+  }
+
+  async update(
+    basic: ProgressView,
+    detail: ProgressView | null,
+    status: ProgressStatus = 'working'
+  ): Promise<void> {
+    await Promise.all(
+      this.bindings.map((binding) => binding.card.update(this.viewFor(binding, basic, detail), status))
+    )
+  }
+
+  /**
+   * Forced terminal update; resolves to whether the primary (conversation) card
+   * was written. A detail-only set has no primary — the group card failed to
+   * post — so it reports false and the caller still sends the text notice.
+   */
+  async finish(
+    status: ProgressStatus,
+    basic: ProgressView,
+    detail: ProgressView | null
+  ): Promise<boolean> {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.finish(status, this.viewFor(binding, basic, detail))
+      }))
+    )
+    const primary = results.find((result) => result.primary)
+    return primary ? primary.written : false
+  }
+
+  dispose(): void {
+    for (const binding of this.bindings) binding.card.dispose()
+  }
+
+  private viewFor(
+    binding: ProgressCardBinding,
+    basic: ProgressView,
+    detail: ProgressView | null
+  ): ProgressView {
+    return binding.level === 'detail' ? (detail ?? basic) : basic
   }
 }

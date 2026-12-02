@@ -35,7 +35,7 @@ const EMPTY_CONFIG: ConfigView = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true,
+  showProgress: false,
   hasSecret: false
 }
 
@@ -51,7 +51,7 @@ const botName = atom('')
 const dmAllowlist = atom('')
 const groupsEnabled = atom(false)
 const groupAllowlist = atom('')
-const showProgress = atom(true)
+const showProgress = atom(false)
 const secretInput = atom('')
 
 const notice = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
@@ -361,7 +361,7 @@ export default function Panel() {
         </Stack>
       </Card>
 
-      <Card title="处理过程" description="Bot 处理时，在飞书里发一张卡片并原地更新。">
+      <Card title="处理过程" description="默认关闭。开启后，Bot 处理时在飞书里发一张会原地更新的卡片。">
         <Stack gap="sm">
           <Switch
             label="同步处理过程（进度卡片）"
@@ -369,7 +369,7 @@ export default function Panel() {
             onChange={(checked) => set(showProgress, checked)}
           />
           <Text muted size="xs">
-            显示思考摘要、工具命令与输出摘要；读不到 Orca 聊天日志时退回工具名与状态。
+            群聊只发基础卡（状态、工具名与耗时）；思考摘要、命令参数与输出只私聊发给 DM 白名单里的发送者，并在渲染前脱敏。读不到 Orca 聊天日志时退回工具名与状态。
           </Text>
         </Stack>
       </Card>

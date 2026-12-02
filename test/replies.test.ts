@@ -212,6 +212,22 @@ test('the progress view picks the newest pending approval/question and error', (
   assert.equal(view.error, 'second error')
 })
 
+test('the basic progress view omits pending approvals and errors', () => {
+  const view = progressView(
+    [
+      { kind: 'message', role: 'user', text: 'go' },
+      { kind: 'tool', name: 'Bash', state: 'completed' },
+      { kind: 'approval', text: 'Allow Edit /secret?', pending: true },
+      { kind: 'error', text: 'ENOENT /secret' }
+    ],
+    8,
+    false
+  )
+  assert.equal(view.pending, undefined)
+  assert.equal(view.error, undefined)
+  assert.deepEqual(view, { steps: [{ name: 'Bash', state: 'completed' }] })
+})
+
 test('the progress view tolerates missing states and empty input', () => {
   assert.deepEqual(progressView(null), { steps: [] })
   assert.deepEqual(progressView(undefined), { steps: [] })

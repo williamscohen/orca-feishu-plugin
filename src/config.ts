@@ -8,7 +8,10 @@ export interface BridgeConfig {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
-  /** Post and update a progress card while the bot works. */
+  /**
+   * Post and update a progress card while the bot works. Off by default: the
+   * card can expose thinking, tool arguments and output, so owners opt in.
+   */
   showProgress: boolean
 }
 
@@ -27,7 +30,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true
+  showProgress: false
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -63,7 +66,9 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),
-    showProgress: value.showProgress !== false
+    // Opt-in only: an older config without the field, or a damaged value,
+    // stays off rather than silently enabling rich progress cards.
+    showProgress: value.showProgress === true
   }
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ProgressCard, buildProgressCard, stepIcon } from '../src/progress'
+import { ProgressCard, buildProgressCard, redactSecrets, stepIcon } from '../src/progress'
 
 const BASE = { botName: 'TestBot', startedAt: 0, now: 0, view: { steps: [] } }
 
@@ -133,6 +133,85 @@ test('the update summary includes detail, output and thinking', async () => {
 
   await card.update({ steps: [base], thinking: 'weighing options' })
   assert.equal(cards.length, 4, 'new thinking forces a write')
+})
+
+test('the basic card shows only status, tool names/states and elapsed time', () => {
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    detail: false,
+    context: '群：secret-group',
+    now: 3000,
+    view: {
+      thinking: 'secret thought',
+      steps: [
+        { name: 'Bash', state: 'completed', detail: 'cat .env', output: 'TOKEN=abc' },
+        { name: 'Read', state: 'running', detail: '.env' }
+      ],
+      pending: 'Allow Edit /etc/passwd?',
+      error: 'ENOENT /home/user/secret'
+    }
+  })
+  const text = JSON.stringify(card)
+  assert.match(text, /状态：处理中/)
+  assert.match(text, /已用：3s/)
+  assert.match(text, /✅ Bash/)
+  assert.match(text, /🔄 Read/)
+  assert.match(text, /仅显示状态与工具进度/)
+  for (const hidden of [
+    'secret thought',
+    'cat .env',
+    'TOKEN=abc',
+    '.env',
+    'Allow Edit',
+    '/etc/passwd',
+    'ENOENT',
+    '/home/user/secret',
+    'secret-group'
+  ]) {
+    assert.equal(text.includes(hidden), false, `${hidden} must not render on the basic card`)
+  }
+})
+
+test('credential-like text is redacted before rendering', () => {
+  const card = buildProgressCard({
+    ...BASE,
+    status: 'working',
+    view: {
+      thinking: 'use sk-abcdefghijklmnop for the call',
+      steps: [
+        {
+          name: 'Bash',
+          state: 'completed',
+          detail: 'curl -H "Authorization: Bearer abcdefghijklmnop" https://x?token=tok_abcdefghijklmnop',
+          output: 'AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP ghp_abcdefghijklmnop app_secret=hunter2'
+        }
+      ]
+    }
+  })
+  const text = JSON.stringify(card)
+  assert.doesNotMatch(text, /sk-abcdefghijklmnop/)
+  assert.doesNotMatch(text, /Bearer abcdefghijklmnop/)
+  assert.doesNotMatch(text, /tok_abcdefghijklmnop/)
+  assert.doesNotMatch(text, /AKIAABCDEFGHIJKLMNOP/)
+  assert.doesNotMatch(text, /ghp_abcdefghijklmnop/)
+  assert.doesNotMatch(text, /hunter2/)
+  assert.match(text, /\[已隐藏\]/)
+  assert.match(text, /Bearer \[已隐藏\]/)
+})
+
+test('redactSecrets covers common token shapes but leaves prose alone', () => {
+  assert.equal(redactSecrets('key sk-abcdefghijklmnop'), 'key [已隐藏]')
+  assert.equal(redactSecrets('ghp_1234567890abcdef'), '[已隐藏]')
+  assert.equal(redactSecrets('AKIAABCDEFGHIJKLMNOP'), '[已隐藏]')
+  assert.equal(redactSecrets('Bearer abcdefghijklmnop'), 'Bearer [已隐藏]')
+  assert.equal(redactSecrets('app_secret: abc123'), 'app_secret: [已隐藏]')
+  assert.equal(redactSecrets('"access_token": "abc123"'), '"access_token": "[已隐藏]"')
+  assert.equal(redactSecrets('GET https://x?token=abc123&a=1'), 'GET https://x?token=[已隐藏]&a=1')
+  // Ordinary text stays readable.
+  assert.equal(redactSecrets('the bearer of good news'), 'the bearer of good news')
+  assert.equal(redactSecrets('risk-assessment notes'), 'risk-assessment notes')
+  assert.equal(redactSecrets('token bucket'), 'token bucket')
 })
 
 test('pending approval and error get their own sections', () => {
