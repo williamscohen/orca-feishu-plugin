@@ -1,5 +1,7 @@
 # Feishu Bridge（Orca 插件）
 
+> **非官方插件 / Unofficial**：与 Feishu / Lark 没有隶属关系，也未获其背书。Not affiliated with or endorsed by Feishu or Lark.
+
 把 **Feishu 文本消息**桥接到一个 **Orca Bot 聊天**：私聊或群里 @ 机器人 → 作为 handoff 发给选定的 Orca Bot → 读取该 Bot 聊天的完整回复 → 发回同一个 Feishu 会话。
 
 - 插件 id：`feishu-bridge`，显示名 `Feishu Bridge`。
