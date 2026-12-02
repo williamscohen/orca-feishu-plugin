@@ -133832,7 +133832,7 @@ var DEFAULTS2 = {
   heartbeatMs: 1e4,
   maxFailures: 3
 };
-var FOOTER = "\u53EA\u663E\u793A\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\uFF0C\u4E0D\u542B\u53C2\u6570\u6216\u8F93\u51FA";
+var FOOTER = "\u53EA\u540C\u6B65\u5904\u7406\u72B6\u6001\uFF0C\u4E0D\u542B\u601D\u8003\u5185\u5BB9\u4E0E\u5DE5\u5177\u8F93\u51FA";
 function stepIcon(state) {
   switch (state) {
     case "completed":

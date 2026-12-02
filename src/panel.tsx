@@ -369,7 +369,7 @@ export default function Panel() {
             onChange={(checked) => set(showProgress, checked)}
           />
           <Text muted size="xs">
-            只显示工具名与状态，不含参数或输出。
+            只同步处理状态，不含思考内容与工具输出。
           </Text>
         </Stack>
       </Card>

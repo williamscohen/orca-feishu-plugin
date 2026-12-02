@@ -36,7 +36,7 @@ const DEFAULTS = {
   maxFailures: 3
 } as const
 
-const FOOTER = '只显示工具名与状态，不含参数或输出'
+const FOOTER = '只同步处理状态，不含思考内容与工具输出'
 
 /** A single step's icon; an unknown or missing state gets a neutral bullet. */
 export function stepIcon(state: string | undefined): string {
