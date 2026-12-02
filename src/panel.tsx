@@ -35,6 +35,7 @@ const EMPTY_CONFIG: ConfigView = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
+  groupSenderAllowlist: [],
   showProgress: false,
   hasSecret: false
 }
@@ -51,6 +52,7 @@ const botName = atom('')
 const dmAllowlist = atom('')
 const groupsEnabled = atom(false)
 const groupAllowlist = atom('')
+const groupSenderAllowlist = atom('')
 const showProgress = atom(false)
 const secretInput = atom('')
 
@@ -84,6 +86,7 @@ function applyConfig(view: ConfigView): void {
   set(dmAllowlist, view.dmAllowlist.join('\n'))
   set(groupsEnabled, view.groupsEnabled)
   set(groupAllowlist, view.groupAllowlist.join('\n'))
+  set(groupSenderAllowlist, view.groupSenderAllowlist.join('\n'))
   set(showProgress, view.showProgress)
 }
 
@@ -135,6 +138,7 @@ function configInput(): ConfigInput {
     dmAllowlist: linesToArray(read(dmAllowlist)),
     groupsEnabled: read(groupsEnabled),
     groupAllowlist: linesToArray(read(groupAllowlist)),
+    groupSenderAllowlist: linesToArray(read(groupSenderAllowlist)),
     showProgress: read(showProgress)
   }
 }
@@ -374,7 +378,10 @@ export default function Panel() {
         </Stack>
       </Card>
 
-      <Card title="访问控制" description="默认拒绝。任何被允许的人都能驱动这个 Orca Bot。">
+      <Card
+        title="访问控制"
+        description="默认拒绝。DM 仅限白名单 open_id；群白名单授权整群，配置发送者白名单后仅名单内成员可驱动。"
+      >
         <Stack gap="sm">
           <Textarea
             label="DM 允许的 open_id（每行一个）"
@@ -397,8 +404,18 @@ export default function Panel() {
             disabled={!read(groupsEnabled)}
             onChange={(value) => set(groupAllowlist, value)}
           />
+          <Textarea
+            label="群内发送者 open_id 白名单（可选，每行一个）"
+            rows={4}
+            value={read(groupSenderAllowlist)}
+            placeholder="ou_xxxxxxxxxxxxxxxx"
+            disabled={!read(groupsEnabled)}
+            onChange={(value) => set(groupSenderAllowlist, value)}
+          />
           <Text muted size="xs">
-            群聊只在开启、chat_id 在列表内，并且消息直接 @ 机器人时响应。@所有人 不算。
+            群白名单 = 群内所有成员都可驱动，除非填写了发送者白名单。填写后只有名单内的 open_id
+            能在这些群里驱动 Bot，建议只加小范围可信群。群聊仍需开启、chat_id 在列表内，并且消息直接 @
+            机器人；@所有人 不算。
           </Text>
         </Stack>
       </Card>

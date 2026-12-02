@@ -133339,6 +133339,9 @@ function evaluatePolicy(message, config, options) {
   if (!config.groupAllowlist.includes(message.chatId)) {
     return { allowed: false, reason: "group_not_allowed" };
   }
+  if (config.groupSenderAllowlist.length > 0 && !config.groupSenderAllowlist.includes(message.senderId)) {
+    return { allowed: false, reason: "group_sender_not_allowed" };
+  }
   if (!message.mentionedBot) return { allowed: false, reason: "no_mention" };
   return { allowed: true };
 }
@@ -134819,6 +134822,7 @@ var DEFAULT_CONFIG = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
+  groupSenderAllowlist: [],
   showProgress: false
 };
 function normalizeStringList(raw) {
@@ -134850,6 +134854,9 @@ function normalizeConfig(raw) {
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),
+    // Absent or damaged means "no second-level gate", preserving the old
+    // whole-group behaviour for existing configs.
+    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
     // Opt-in only: an older config without the field, or a damaged value,
     // stays off rather than silently enabling rich progress cards.
     showProgress: value.showProgress === true
@@ -135135,6 +135142,7 @@ var FeishuBridgeRuntime = class {
       dmAllowlist: normalizeStringList(input?.dmAllowlist),
       groupsEnabled: input?.groupsEnabled === true,
       groupAllowlist: normalizeStringList(input?.groupAllowlist),
+      groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
       showProgress: input?.showProgress
     });
     try {

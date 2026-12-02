@@ -151,6 +151,7 @@ class FeishuBridgeRuntime {
       dmAllowlist: normalizeStringList(input?.dmAllowlist),
       groupsEnabled: input?.groupsEnabled === true,
       groupAllowlist: normalizeStringList(input?.groupAllowlist),
+      groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
       showProgress: input?.showProgress
     })
     try {
