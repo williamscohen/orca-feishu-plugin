@@ -24,6 +24,7 @@ import {
   type BridgeConfig
 } from './config'
 import { Deduper } from './dedup'
+import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
 import type {
   ActionResult,
@@ -259,8 +260,12 @@ class FeishuBridgeRuntime {
           // messages that do not mention the bot.
           policy: { dmMode: 'open', requireMention: true, respondToMentionAll: true },
           outbound: { textChunkLimit: 5000 },
-          // Never log message bodies. 1 is LoggerLevel.error in the Lark SDK.
-          loggerLevel: 1 as never
+          // The SDK logs the raw AxiosError on a failed tenant_access_token
+          // request, including the request body with app_secret. Redact it
+          // structurally, and ask for LoggerLevel.fatal (0) as well; the SDK's
+          // inner Client falls back to info for 0, so the logger still matters.
+          logger: createRedactingLogger({ secrets: [secret] }),
+          loggerLevel: 0 as never
         })
         this.attachChannelHandlers(channel)
         await channel.connect()

@@ -12085,10 +12085,10 @@ var require_axios = __commonJS({
     var isString = typeOfTest("string");
     var isFunction$1 = typeOfTest("function");
     var isNumber = typeOfTest("number");
-    var isObject = (thing) => thing !== null && typeof thing === "object";
+    var isObject2 = (thing) => thing !== null && typeof thing === "object";
     var isBoolean = (thing) => thing === true || thing === false;
     var isPlainObject = (val) => {
-      if (!isObject(val)) {
+      if (!isObject2(val)) {
         return false;
       }
       const prototype2 = getPrototypeOf(val);
@@ -12104,7 +12104,7 @@ var require_axios = __commonJS({
       (isPrototypeBoundary(val, prototype2, true) || !hasOwnProperty(val, toStringTag) && !hasOwnProperty(val, iterator));
     };
     var isEmptyObject = (val) => {
-      if (!isObject(val) || isBuffer(val)) {
+      if (!isObject2(val) || isBuffer(val)) {
         return false;
       }
       try {
@@ -12122,7 +12122,7 @@ var require_axios = __commonJS({
     var isBlob = kindOfTest("Blob");
     var isFileList = kindOfTest("FileList");
     var isSet = kindOfTest("Set");
-    var isStream = (val) => isObject(val) && isFunction$1(val.pipe);
+    var isStream = (val) => isObject2(val) && isFunction$1(val.pipe);
     function getGlobal() {
       if (typeof globalThis !== "undefined") return globalThis;
       if (typeof self !== "undefined") return self;
@@ -12437,7 +12437,7 @@ var require_axios = __commonJS({
     var toJSONObject = (obj) => {
       const visited = /* @__PURE__ */ new WeakSet();
       const visit2 = (source) => {
-        if (isObject(source)) {
+        if (isObject2(source)) {
           if (visited.has(source)) {
             return;
           }
@@ -12469,7 +12469,7 @@ var require_axios = __commonJS({
       return visit2(obj);
     };
     var isAsyncFn = kindOfTest("AsyncFunction");
-    var isThenable = (thing) => thing && (isObject(thing) || isFunction$1(thing)) && isFunction$1(thing.then) && isFunction$1(thing.catch);
+    var isThenable = (thing) => thing && (isObject2(thing) || isFunction$1(thing)) && isFunction$1(thing.then) && isFunction$1(thing.catch);
     var _setImmediate = ((setImmediateSupported, postMessageSupported) => {
       if (setImmediateSupported) {
         return setImmediate;
@@ -12501,7 +12501,7 @@ var require_axios = __commonJS({
       isString,
       isNumber,
       isBoolean,
-      isObject,
+      isObject: isObject2,
       isPlainObject,
       isEmptyObject,
       isReadableStream,
@@ -12947,7 +12947,7 @@ var require_axios = __commonJS({
       };
     });
     utils$1.freezeMethods(AxiosHeaders);
-    var REDACTED = "[REDACTED ****]";
+    var REDACTED2 = "[REDACTED ****]";
     function hasOwnOrPrototypeToJSON(source) {
       if (utils$1.hasOwnProp(source, "toJSON")) {
         return true;
@@ -12988,7 +12988,7 @@ var require_axios = __commonJS({
           }
           result = /* @__PURE__ */ Object.create(null);
           for (const [key, value] of Object.entries(source)) {
-            const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED : visit2(value);
+            const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED2 : visit2(value);
             if (!utils$1.isUndefined(reducedValue)) {
               result[key] = reducedValue;
             }
@@ -13547,10 +13547,10 @@ var require_axios = __commonJS({
         ...options
       });
     }
-    var MAX_DEPTH = DEFAULT_FORM_DATA_MAX_DEPTH;
+    var MAX_DEPTH2 = DEFAULT_FORM_DATA_MAX_DEPTH;
     function throwIfDepthExceeded(index) {
-      if (index > MAX_DEPTH) {
-        throw new AxiosError("FormData field is too deeply nested (" + index + " levels). Max depth: " + MAX_DEPTH, AxiosError.ERR_FORM_DATA_DEPTH_EXCEEDED);
+      if (index > MAX_DEPTH2) {
+        throw new AxiosError("FormData field is too deeply nested (" + index + " levels). Max depth: " + MAX_DEPTH2, AxiosError.ERR_FORM_DATA_DEPTH_EXCEEDED);
       }
     }
     function parsePropPath(name) {
@@ -13808,14 +13808,14 @@ var require_axios = __commonJS({
         return fragment;
       }
       return fragment.replace(/(^|&)([^=&]*=)?[^&]+/g, (match, separator, parameterName = "") => {
-        return `${separator}${parameterName}${REDACTED}`;
+        return `${separator}${parameterName}${REDACTED2}`;
       });
     }
     function redactSensitiveURLParts(url2) {
-      const redactedURL = url2.replace(/^(https?:\/{0,2})[^/?#]*@/i, `$1${REDACTED}@`);
+      const redactedURL = url2.replace(/^(https?:\/{0,2})[^/?#]*@/i, `$1${REDACTED2}@`);
       const fragmentIndex = redactedURL.indexOf("#");
       const urlWithoutFragment = fragmentIndex === -1 ? redactedURL : redactedURL.slice(0, fragmentIndex);
-      const redactedURLWithoutFragment = urlWithoutFragment.replace(/([?&][^=&#]*=)[^&#]*/g, `$1${REDACTED}`);
+      const redactedURLWithoutFragment = urlWithoutFragment.replace(/([?&][^=&#]*=)[^&#]*/g, `$1${REDACTED2}`);
       if (fragmentIndex === -1) {
         return redactedURLWithoutFragment;
       }
@@ -20404,7 +20404,7 @@ var require_lodash2 = __commonJS({
       if (value === other) {
         return true;
       }
-      if (value == null || other == null || !isObject(value) && !isObjectLike(other)) {
+      if (value == null || other == null || !isObject2(value) && !isObjectLike(other)) {
         return value !== value && other !== other;
       }
       return baseIsEqualDeep(value, other, baseIsEqual, customizer, bitmask, stack);
@@ -20470,7 +20470,7 @@ var require_lodash2 = __commonJS({
       return true;
     }
     function baseIsNative(value) {
-      if (!isObject(value) || isMasked(value)) {
+      if (!isObject2(value) || isMasked(value)) {
         return false;
       }
       var pattern = isFunction(value) || isHostObject(value) ? reIsNative : reIsHostCtor;
@@ -20504,7 +20504,7 @@ var require_lodash2 = __commonJS({
       return result;
     }
     function baseKeysIn(object) {
-      if (!isObject(object)) {
+      if (!isObject2(object)) {
         return nativeKeysIn(object);
       }
       var isProto = isPrototype(object), result = [];
@@ -20782,7 +20782,7 @@ var require_lodash2 = __commonJS({
       return value === proto;
     }
     function isStrictComparable(value) {
-      return value === value && !isObject(value);
+      return value === value && !isObject2(value);
     }
     function matchesStrictComparable(key, srcValue) {
       return function(object) {
@@ -20863,13 +20863,13 @@ var require_lodash2 = __commonJS({
       return isObjectLike(value) && isArrayLike(value);
     }
     function isFunction(value) {
-      var tag = isObject(value) ? objectToString.call(value) : "";
+      var tag = isObject2(value) ? objectToString.call(value) : "";
       return tag == funcTag || tag == genTag;
     }
     function isLength(value) {
       return typeof value == "number" && value > -1 && value % 1 == 0 && value <= MAX_SAFE_INTEGER;
     }
-    function isObject(value) {
+    function isObject2(value) {
       var type = typeof value;
       return !!value && (type == "object" || type == "function");
     }
@@ -21047,7 +21047,7 @@ var require_lodash3 = __commonJS({
       function object() {
       }
       return function(proto) {
-        if (!isObject(proto)) {
+        if (!isObject2(proto)) {
           return {};
         }
         if (objectCreate) {
@@ -21280,7 +21280,7 @@ var require_lodash3 = __commonJS({
       return isObjectLike(value) && baseGetTag(value) == argsTag;
     }
     function baseIsNative(value) {
-      if (!isObject(value) || isMasked(value)) {
+      if (!isObject2(value) || isMasked(value)) {
         return false;
       }
       var pattern = isFunction(value) ? reIsNative : reIsHostCtor;
@@ -21290,7 +21290,7 @@ var require_lodash3 = __commonJS({
       return isObjectLike(value) && isLength(value.length) && !!typedArrayTags[baseGetTag(value)];
     }
     function baseKeysIn(object) {
-      if (!isObject(object)) {
+      if (!isObject2(object)) {
         return nativeKeysIn(object);
       }
       var isProto = isPrototype(object), result = [];
@@ -21307,7 +21307,7 @@ var require_lodash3 = __commonJS({
       }
       baseFor(source, function(srcValue, key) {
         stack || (stack = new Stack());
-        if (isObject(srcValue)) {
+        if (isObject2(srcValue)) {
           baseMergeDeep(object, source, key, srcIndex, baseMerge, customizer, stack);
         } else {
           var newValue = customizer ? customizer(safeGet(object, key), srcValue, key + "", object, source, stack) : void 0;
@@ -21347,7 +21347,7 @@ var require_lodash3 = __commonJS({
           newValue = objValue;
           if (isArguments(objValue)) {
             newValue = toPlainObject(objValue);
-          } else if (!isObject(objValue) || isFunction(objValue)) {
+          } else if (!isObject2(objValue) || isFunction(objValue)) {
             newValue = initCloneObject(srcValue);
           }
         } else {
@@ -21479,7 +21479,7 @@ var require_lodash3 = __commonJS({
       return !!length && (type == "number" || type != "symbol" && reIsUint.test(value)) && (value > -1 && value % 1 == 0 && value < length);
     }
     function isIterateeCall(value, index, object) {
-      if (!isObject(object)) {
+      if (!isObject2(object)) {
         return false;
       }
       var type = typeof index;
@@ -21582,7 +21582,7 @@ var require_lodash3 = __commonJS({
     }
     var isBuffer = nativeIsBuffer || stubFalse;
     function isFunction(value) {
-      if (!isObject(value)) {
+      if (!isObject2(value)) {
         return false;
       }
       var tag = baseGetTag(value);
@@ -21591,7 +21591,7 @@ var require_lodash3 = __commonJS({
     function isLength(value) {
       return typeof value == "number" && value > -1 && value % 1 == 0 && value <= MAX_SAFE_INTEGER;
     }
-    function isObject(value) {
+    function isObject2(value) {
       var type = typeof value;
       return value != null && (type == "object" || type == "function");
     }
@@ -27006,7 +27006,7 @@ var require_minimal = __commonJS({
     util.isString = function isString(value) {
       return typeof value === "string" || value instanceof String;
     };
-    util.isObject = function isObject(value) {
+    util.isObject = function isObject2(value) {
       return value && typeof value === "object";
     };
     util.isset = /**
@@ -134866,6 +134866,126 @@ function normalizeRefused(raw) {
   return { kind, id, at };
 }
 
+// src/logger.ts
+var REDACTED = "[redacted]";
+var DEFAULT_MAX_LENGTH = 500;
+var MAX_DEPTH = 4;
+function isObject(value) {
+  return typeof value === "object" && value !== null;
+}
+function readField(value, key) {
+  try {
+    return value[key];
+  } catch {
+    return void 0;
+  }
+}
+function scrubSecrets(text, secrets) {
+  let result = text;
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    result = result.split(secret).join(REDACTED);
+  }
+  return result.replace(
+    /("?(?:app_secret|appSecret|tenant_access_token)"?\s*[:=]\s*)("[^"]*"|[^\s,;}]+)/gi,
+    `$1${REDACTED}`
+  ).replace(
+    /("?authorization"?\s*[:=]\s*)("[^"]*"|(?:Bearer\s+)?[^\s,;}]+)/gi,
+    `$1${REDACTED}`
+  );
+}
+function sanitizeString(value, secrets, maxLength) {
+  const scrubbed = scrubSecrets(value, secrets);
+  return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}\u2026` : scrubbed;
+}
+function sanitizePrimitive(value, secrets, maxLength) {
+  if (typeof value === "string") return sanitizeString(value, secrets, maxLength);
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (typeof value === "boolean") return value;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "symbol") return value.toString();
+  if (value === null || value === void 0) return value;
+  return void 0;
+}
+function safeFieldsOf(value, secrets, maxLength) {
+  const safe = {};
+  const name = readField(value, "name");
+  if (typeof name === "string") safe.name = sanitizeString(name, secrets, maxLength);
+  const message = readField(value, "message");
+  if (typeof message === "string") safe.message = sanitizeString(message, secrets, maxLength);
+  const code = readField(value, "code");
+  if (typeof code === "string") safe.code = sanitizeString(code, secrets, maxLength);
+  else if (typeof code === "number" && Number.isFinite(code)) safe.code = code;
+  const ownStatus = readField(value, "status");
+  if (typeof ownStatus === "number" && Number.isFinite(ownStatus)) safe.status = ownStatus;
+  const ownStatusText = readField(value, "statusText");
+  if (typeof ownStatusText === "string") safe.statusText = sanitizeString(ownStatusText, secrets, maxLength);
+  const response = readField(value, "response");
+  if (isObject(response)) {
+    const status = readField(response, "status");
+    if (typeof status === "number" && Number.isFinite(status)) safe.status = status;
+    const statusText = readField(response, "statusText");
+    if (typeof statusText === "string") safe.statusText = sanitizeString(statusText, secrets, maxLength);
+  }
+  return safe;
+}
+function redactLogValue(value, options = {}, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
+  const secrets = [...options.secrets ?? []].filter((secret) => typeof secret === "string" && secret.length > 0);
+  const maxLength = options.maxLength && options.maxLength > 0 ? options.maxLength : DEFAULT_MAX_LENGTH;
+  return redact(value, secrets, maxLength, depth, seen);
+}
+function redact(value, secrets, maxLength, depth, seen) {
+  const primitive = sanitizePrimitive(value, secrets, maxLength);
+  if (primitive !== void 0 || value === void 0 || value === null) return primitive;
+  if (typeof value === "function") return "[function]";
+  if (!isObject(value)) return String(value);
+  if (seen.has(value)) return "[circular]";
+  if (depth >= MAX_DEPTH) return Array.isArray(value) ? "[array]" : "[object]";
+  seen.add(value);
+  try {
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      return `[binary ${value.byteLength} bytes]`;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => redact(item, secrets, maxLength, depth + 1, seen));
+    }
+    const fields = safeFieldsOf(value, secrets, maxLength);
+    return Object.keys(fields).length > 0 ? fields : "[object]";
+  } finally {
+    seen.delete(value);
+  }
+}
+function stringifySafe(value) {
+  if (typeof value === "string") return value;
+  try {
+    const json = JSON.stringify(value);
+    return json === void 0 ? String(value) : json;
+  } catch {
+    return "[unserializable]";
+  }
+}
+function redactLogArgs(args, options = {}) {
+  return args.map((arg) => stringifySafe(redactLogValue(arg, options))).join(" ").trim();
+}
+function createRedactingLogger(options = {}) {
+  const sink = options.sink ?? console;
+  const redaction = { secrets: options.secrets, maxLength: options.maxLength };
+  const emit = (level, args) => {
+    try {
+      const write = sink[level];
+      if (typeof write === "function") write.call(sink, `[${level}] ${redactLogArgs(args, redaction)}`);
+    } catch {
+    }
+  };
+  return {
+    error: (...msg) => emit("error", msg),
+    warn: (...msg) => emit("warn", msg),
+    info: (...msg) => emit("info", msg),
+    debug: (...msg) => emit("debug", msg),
+    trace: (...msg) => emit("trace", msg)
+  };
+}
+
 // src/mapping.ts
 var MAX_MAPPINGS = 200;
 function normalizeMappings(raw) {
@@ -135117,8 +135237,12 @@ var FeishuBridgeRuntime = class {
           // messages that do not mention the bot.
           policy: { dmMode: "open", requireMention: true, respondToMentionAll: true },
           outbound: { textChunkLimit: 5e3 },
-          // Never log message bodies. 1 is LoggerLevel.error in the Lark SDK.
-          loggerLevel: 1
+          // The SDK logs the raw AxiosError on a failed tenant_access_token
+          // request, including the request body with app_secret. Redact it
+          // structurally, and ask for LoggerLevel.fatal (0) as well; the SDK's
+          // inner Client falls back to info for 0, so the logger still matters.
+          logger: createRedactingLogger({ secrets: [secret] }),
+          loggerLevel: 0
         });
         this.attachChannelHandlers(channel);
         await channel.connect();
