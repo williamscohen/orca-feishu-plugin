@@ -153,6 +153,10 @@ export function handoffPrefix(body: string | null | undefined): string {
  * The newest transcript user entry carrying our handoff body. A previous turn
  * that finishes late must not be attributed to this Feishu message, so replies
  * are anchored to the handoff text we actually sent. Returns -1 when absent.
+ *
+ * The real entry is a mail envelope, not the bare body: `orca agent read`
+ * returns it as `──── From: PLUGIN:FEISHU-BRIDGE … ────\nSubject: …\n<body>
+ * \n[Payload: …]`, so the body sits in the middle and we must search for it.
  */
 export function handoffEntryIndex(
   entries: readonly TranscriptEntry[] | null | undefined,
@@ -164,7 +168,7 @@ export function handoffEntryIndex(
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]
     if (!entry || entry.kind !== 'message' || entry.role !== 'user') continue
-    if (typeof entry.text === 'string' && entry.text.startsWith(prefix)) return index
+    if (typeof entry.text === 'string' && entry.text.includes(prefix)) return index
   }
   return -1
 }

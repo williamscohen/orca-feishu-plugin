@@ -133822,7 +133822,7 @@ function handoffEntryIndex(entries, body) {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (!entry || entry.kind !== "message" || entry.role !== "user") continue;
-    if (typeof entry.text === "string" && entry.text.startsWith(prefix)) return index;
+    if (typeof entry.text === "string" && entry.text.includes(prefix)) return index;
   }
   return -1;
 }
