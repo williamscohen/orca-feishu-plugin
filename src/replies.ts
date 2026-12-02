@@ -186,13 +186,18 @@ export function handoffReplyText(
 
 /**
  * Collapses the transcript of the current turn into the progress view: tool
- * names and states after the last user message, plus the newest pending
- * approval/question and the newest error. Thinking is not available in
- * `orca agent read`; `src/journal.ts` adds it when the local log is readable.
+ * names and states after the last user message, plus — only when `detail` is
+ * true — the newest pending approval/question and the newest error. Thinking is
+ * not available in `orca agent read`; `src/journal.ts` adds it when the local
+ * log is readable.
+ *
+ * `detail: false` is the group-safe basic view: pending approvals and errors can
+ * carry commands, paths and stack traces, so they never reach a group card.
  */
 export function progressView(
   entries: readonly TranscriptEntry[] | null | undefined,
-  maxSteps = 8
+  maxSteps = 8,
+  detail = true
 ): ProgressView {
   if (!Array.isArray(entries)) return { steps: [] }
 
@@ -217,6 +222,9 @@ export function progressView(
       const name = sanitizeCliText(entry.name ?? '', 60) || '工具'
       const state = typeof entry.state === 'string' && entry.state ? entry.state : undefined
       steps.push(state ? { name, state } : { name })
+    } else if (!detail) {
+      // The basic view ignores approval/question and error entries entirely.
+      continue
     } else if ((entry.kind === 'approval' || entry.kind === 'question') && entry.pending === true) {
       pending = sanitizeCliText(entry.text ?? '', 200)
     } else if (entry.kind === 'error') {

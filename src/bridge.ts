@@ -28,7 +28,12 @@ import {
 import type { BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type ReadReplyResult } from './cli'
-import { ProgressCard, buildProgressCard } from './progress'
+import {
+  ProgressCard,
+  ProgressCards,
+  buildProgressCard,
+  type ProgressCardBinding
+} from './progress'
 import { JournalProgressReader, type JournalProgress } from './journal'
 
 export interface BridgeGateway {
@@ -93,12 +98,32 @@ export function buildSubject(message: IncomingMessage): string {
   return `Feishu: ${sanitizeLabel(message.senderName || message.chatName, 'message')}`
 }
 
+/**
+ * A group message may only receive the private detail card when its sender's
+ * `open_id` is in the DM allowlist. `senderId` falls back to `user_id` or
+ * `union_id` when the event omits `open_id`; those cannot receive a bot DM we
+ * can address, so the check fails closed. Group allowlists authorize the whole
+ * chat, never an individual member.
+ */
+export function isTrustedDetailSender(message: IncomingMessage, config: BridgeConfig): boolean {
+  const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : ''
+  if (!senderId.startsWith('ou_')) return false
+  return config.dmAllowlist.includes(senderId)
+}
+
 export function buildBody(message: IncomingMessage): string {
   const sender = sanitizeLabel(message.senderName, '用户')
   const text = (message.content ?? '').trim()
   if (message.chatType === 'p2p') return `[Feishu DM] ${sender}: ${text}`
   const group = sanitizeLabel(message.chatName, '群聊')
   return `[Feishu group] ${group} / ${sender}: ${text}`
+}
+
+/** The DM detail card's header context: which group and message it belongs to. */
+export function detailContext(message: IncomingMessage): string {
+  const group = sanitizeLabel(message.chatName, '群聊')
+  const summary = sanitizeLabel(message.content, '（无文本）')
+  return `群：${group}\n原消息：${summary}`
 }
 
 interface QueueState {
@@ -314,26 +339,33 @@ export class Bridge {
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
-    const card = await this.startProgressCard(item, bot, sentAt)
-    let lastView: ProgressView = { steps: [] }
+    const progress = await this.startProgressCard(item, bot, sentAt)
+    let lastBasic: ProgressView = { steps: [] }
+    let lastDetail: ProgressView | null = null
     const reply = await this.waitForReply(
       bot,
       orcaChatId,
       baseline,
       sentAt,
       body,
-      card
-        ? (view) => {
-            lastView = view
-            void card.update(view, 'working')
+      progress
+        ? (basic, detail) => {
+            lastBasic = basic
+            lastDetail = detail
+            void progress.update(basic, detail, 'working')
           }
-        : undefined
+        : undefined,
+      progress ? progress.needsDetail : false
     )
 
     if (reply) {
       const forwarded = await this.forward(item, reply.text)
-      if (card) {
-        const finished = await card.finish(forwarded ? 'done' : 'failed', reply.view)
+      if (progress) {
+        const finished = await progress.finish(
+          forwarded ? 'done' : 'failed',
+          reply.basic,
+          reply.detail
+        )
         // The card already says it failed; a second Feishu message would be noise.
         if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
       } else if (!forwarded) {
@@ -342,8 +374,8 @@ export class Bridge {
       return
     }
 
-    if (card) {
-      const finished = await card.finish('timeout', lastView)
+    if (progress) {
+      const finished = await progress.finish('timeout', lastBasic, lastDetail)
       if (!finished) await this.notify(item, NOTIFY.timedOut, true)
     } else {
       await this.notify(item, NOTIFY.timedOut, true)
@@ -351,31 +383,77 @@ export class Bridge {
   }
 
   /**
-   * Posts the "processing" card once. Returns null when progress is disabled,
-   * the channel cannot update cards, or the send failed — callers then fall
+   * Posts the "processing" card(s) once. Returns null when progress is disabled,
+   * the channel cannot update cards, or every send failed — callers then fall
    * back to the existing text notices.
+   *
+   * A DM gets a single detail card in the already-private chat. A group always
+   * gets the basic card; a trusted sender (`open_id` in the DM allowlist) also
+   * gets a detail card by DM. The two cards update, finish and recall
+   * independently, and a failed DM send silently degrades to the basic card.
    */
   private async startProgressCard(
     item: IncomingMessage,
     bot: string,
     startedAt: number
-  ): Promise<ProgressCard | null> {
+  ): Promise<ProgressCards | null> {
     if (!this.getConfig().showProgress) return null
     // Without updateCard the card could never leave "processing"; don't post it.
     if (typeof this.channel.updateCard !== 'function') return null
+
+    const bindings: ProgressCardBinding[] = []
+    if (item.chatType === 'p2p') {
+      const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
+        detail: true,
+        replyTo: item.messageId
+      })
+      if (card) bindings.push({ card, level: 'detail', primary: true })
+      return bindings.length > 0 ? new ProgressCards(bindings) : null
+    }
+
+    // Group chat: the whole chat sees this card, so it is basic only.
+    const base = await this.sendProgressCard(item.chatId, bot, startedAt, {
+      detail: false,
+      replyTo: item.messageId
+    })
+    if (base) bindings.push({ card: base, level: 'basic', primary: true })
+
+    if (isTrustedDetailSender(item, this.getConfig())) {
+      // Private detail card addressed by open_id; `channel.send` maps `ou_…` to
+      // Feishu's open_id receive type with the existing send scope.
+      const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
+        detail: true,
+        context: detailContext(item),
+        label: '私聊细节卡'
+      })
+      if (detail) bindings.push({ card: detail, level: 'detail' })
+    }
+
+    return bindings.length > 0 ? new ProgressCards(bindings) : null
+  }
+
+  /** Posts one card and returns its updater; logs and returns null on failure. */
+  private async sendProgressCard(
+    chatId: string,
+    bot: string,
+    startedAt: number,
+    options: { detail: boolean; context?: string; replyTo?: string; label?: string }
+  ): Promise<ProgressCard | null> {
     try {
       const result = await this.channel.send(
-        item.chatId,
+        chatId,
         {
           card: buildProgressCard({
             status: 'working',
             botName: bot,
             startedAt,
             now: this.now(),
-            view: { steps: [] }
+            view: { steps: [] },
+            detail: options.detail,
+            context: options.context
           })
         },
-        { replyTo: item.messageId }
+        options.replyTo ? { replyTo: options.replyTo } : undefined
       )
       const messageId =
         result && typeof result === 'object' && 'messageId' in result
@@ -388,10 +466,18 @@ export class Bridge {
       return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
         botName: bot,
         startedAt,
-        now: this.now
+        now: this.now,
+        detail: options.detail,
+        context: options.context
       })
     } catch (error) {
-      this.log(`进度卡片发送失败：${describeError(error)}`)
+      const label = options.label ?? '进度卡片'
+      this.log(`${label}发送失败：${describeError(error)}`)
+      if (label === '私聊细节卡') {
+        // The sender may never have opened a DM with the bot, or the app's DM
+        // range excludes them. Keep the group card and the reply path working.
+        this.log('私聊细节卡不可用，仅保留群基础卡。')
+      }
       return null
     }
   }
@@ -402,8 +488,13 @@ export class Bridge {
     baseline: TranscriptSnapshot,
     sentAt: number,
     body: string,
-    onProgress?: (view: ProgressView, state: string | null) => void
-  ): Promise<{ text: string; view: ProgressView } | null> {
+    onProgress?: (
+      basic: ProgressView,
+      detail: ProgressView | null,
+      state: string | null
+    ) => void,
+    wantDetail = false
+  ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
     const deadline = this.now() + this.replyTimeoutMs
     let warned = false
     while (!this.stopped && this.now() < deadline) {
@@ -429,10 +520,15 @@ export class Bridge {
       }
 
       if (reply) {
-        const view = onProgress
-          ? this.progressFor(orcaChatId, reply.entries)
-          : progressView(reply.entries, 8)
-        onProgress?.(view, reply.state)
+        // The basic view never reads the journal: it is safe for a group card.
+        // Only a detail card pays for `journal.read()`.
+        let basic: ProgressView = { steps: [] }
+        let detail: ProgressView | null = null
+        if (onProgress) {
+          basic = progressView(reply.entries, 8, false)
+          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries)
+          onProgress(basic, detail, reply.state)
+        }
         // A transcript that changed after the send, in a settled state, with
         // the current turn's assistant text. The same text twice in a row still
         // counts because the entry count/signature moved. Replies are anchored
@@ -446,7 +542,7 @@ export class Bridge {
           const turn = handoffReplyText(reply.entries, body)
           const matched = handoffEntryIndex(reply.entries, body) >= 0
           const text = turn ?? (matched && reply.state === 'done' ? reply.text : null)
-          if (typeof text === 'string' && text.trim()) return { text, view }
+          if (typeof text === 'string' && text.trim()) return { text, basic, detail }
         }
       }
       await this.sleep(this.pollIntervalMs)
@@ -466,11 +562,12 @@ export class Bridge {
   }
 
   /**
-   * Merges the local journal's thinking/tool detail into the transcript view.
-   * Only called while a progress card exists, so the log is read only then.
+   * The full detail view: the transcript's current turn, pending/error text and
+   * the local journal's thinking/tool arguments merged in. Only called when a
+   * detail card exists, so a group's basic card never reads the journal.
    */
   private progressFor(orcaChatId: string, entries: readonly TranscriptEntry[]): ProgressView {
-    const base = progressView(entries, 8)
+    const base = progressView(entries, 8, true)
     const journal = this.getJournal()
     if (!journal) return base
     let rich: JournalProgress | null = null
@@ -479,7 +576,7 @@ export class Bridge {
     } catch {
       rich = null
     }
-    if (!rich || rich.steps.length === 0) return base
+    if (!rich || (rich.steps.length === 0 && !rich.thinking)) return base
     const view: ProgressView = { steps: rich.steps }
     if (base.pending) view.pending = base.pending
     if (base.error) view.error = base.error

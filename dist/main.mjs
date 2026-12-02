@@ -133832,7 +133832,7 @@ function handoffReplyText(entries, body) {
   if (start < 0) return null;
   return latestAssistantAfter(entries, start);
 }
-function progressView(entries, maxSteps = 8) {
+function progressView(entries, maxSteps = 8, detail = true) {
   if (!Array.isArray(entries)) return { steps: [] };
   let start = 0;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -133852,6 +133852,8 @@ function progressView(entries, maxSteps = 8) {
       const name = sanitizeCliText(entry.name ?? "", 60) || "\u5DE5\u5177";
       const state = typeof entry.state === "string" && entry.state ? entry.state : void 0;
       steps.push(state ? { name, state } : { name });
+    } else if (!detail) {
+      continue;
     } else if ((entry.kind === "approval" || entry.kind === "question") && entry.pending === true) {
       pending = sanitizeCliText(entry.text ?? "", 200);
     } else if (entry.kind === "error") {
@@ -133878,7 +133880,33 @@ var DEFAULTS2 = {
   heartbeatMs: 1e4,
   maxFailures: 3
 };
-var FOOTER = "\u542B\u601D\u8003\u6458\u8981\u3001\u5DE5\u5177\u547D\u4EE4\u4E0E\u8F93\u51FA\u6458\u8981";
+var FOOTER_DETAIL = "\u542B\u601D\u8003\u6458\u8981\u3001\u5DE5\u5177\u547D\u4EE4\u4E0E\u8F93\u51FA\u6458\u8981\uFF08\u5DF2\u8131\u654F\uFF09";
+var FOOTER_BASIC = "\u4EC5\u663E\u793A\u72B6\u6001\u4E0E\u5DE5\u5177\u8FDB\u5EA6";
+var SECRET_PATTERNS = [
+  // Provider API keys such as `sk-…` / `sk-proj-…`.
+  [/\bsk-[A-Za-z0-9_-]{8,}/gi, "[\u5DF2\u9690\u85CF]"],
+  // GitHub tokens (`ghp_…`, `gho_…`, `ghs_…`, `ghu_…`, `ghr_…`).
+  [/\bgh[pousr]_[A-Za-z0-9]{8,}/gi, "[\u5DF2\u9690\u85CF]"],
+  // AWS access key ids.
+  [/\bAKIA[0-9A-Z]{12,}\b/gi, "[\u5DF2\u9690\u85CF]"],
+  // HTTP authorization headers; token-shaped values only, so prose stays intact.
+  [/\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*/gi, "Bearer [\u5DF2\u9690\u85CF]"],
+  // `app_secret=…`, `"access_token": "…"`, `?token=…` and friends.
+  [
+    /\b(app_secret|client_secret|secret_key|access_token|refresh_token|api_?key|token|password|passwd)\b(\s*["']?\s*[:=]\s*)(["']?)[^\s"',;&]+/gi,
+    "$1$2$3[\u5DF2\u9690\u85CF]"
+  ]
+];
+function redactSecrets(text) {
+  if (!text) return "";
+  let out = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
+}
+function cardText(value, maxLength) {
+  if (!value) return "";
+  return sanitizeCliText(redactSecrets(value), maxLength);
+}
 function stepIcon(state) {
   switch (state) {
     case "completed":
@@ -133908,6 +133936,7 @@ function describeError(error) {
   return sanitizeCliText(String(error));
 }
 function buildProgressCard(input) {
+  const detail = input.detail !== false;
   const meta = STATUS[input.status] ?? STATUS.working;
   const maxSteps = Number.isFinite(input.maxSteps) ? Math.max(0, Math.trunc(input.maxSteps)) : DEFAULTS2.maxSteps;
   const elapsed = elapsedSeconds(input.startedAt, input.now);
@@ -133916,13 +133945,17 @@ function buildProgressCard(input) {
       tag: "div",
       text: {
         tag: "plain_text",
-        content: `Bot\uFF1A${input.botName || "\uFF08\u672A\u547D\u540D\uFF09"}
+        content: `Bot\uFF1A${cardText(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
 \u72B6\u6001\uFF1A${meta.label}
 \u5DF2\u7528\uFF1A${elapsed}s`
       }
     }
   ];
-  const thinking = sanitizeCliText(input.view.thinking ?? "", 200);
+  const context = detail ? cardText(input.context, 300) : "";
+  if (context) {
+    elements.push({ tag: "div", text: { tag: "plain_text", content: context } });
+  }
+  const thinking = detail ? cardText(input.view.thinking, 200) : "";
   if (thinking) {
     elements.push({
       tag: "div",
@@ -133934,9 +133967,14 @@ function buildProgressCard(input) {
     const shown = maxSteps > 0 ? steps.slice(0, maxSteps) : [];
     const lines = [];
     for (const step of shown) {
-      const detail = sanitizeCliText(step.detail ?? "", 90);
-      lines.push(`${stepIcon(step.state)} ${step.name}${detail ? `\uFF1A${detail}` : ""}`);
-      const output = sanitizeCliText(step.output ?? "", 120);
+      const name = cardText(step.name, 60) || "\u5DE5\u5177";
+      if (!detail) {
+        lines.push(`${stepIcon(step.state)} ${name}`);
+        continue;
+      }
+      const stepDetail = cardText(step.detail, 90);
+      lines.push(`${stepIcon(step.state)} ${name}${stepDetail ? `\uFF1A${stepDetail}` : ""}`);
+      const output = cardText(step.output, 120);
       if (output) lines.push(`   \u21B3 ${output}`);
     }
     const hidden = steps.length - shown.length;
@@ -133945,16 +133983,22 @@ function buildProgressCard(input) {
   } else if (input.status === "working" && !input.view.pending && !input.view.error) {
     elements.push({ tag: "div", text: { tag: "plain_text", content: "\u7B49\u5F85 Bot \u5F00\u59CB\u2026" } });
   }
-  if (input.view.pending) {
+  if (detail && input.view.pending) {
     elements.push({
       tag: "div",
-      text: { tag: "plain_text", content: `\u23F3 \u7B49\u5F85\u786E\u8BA4\uFF1A${input.view.pending}` }
+      text: { tag: "plain_text", content: `\u23F3 \u7B49\u5F85\u786E\u8BA4\uFF1A${cardText(input.view.pending, 200)}` }
     });
   }
-  if (input.view.error) {
-    elements.push({ tag: "div", text: { tag: "plain_text", content: `\u26A0\uFE0F ${input.view.error}` } });
+  if (detail && input.view.error) {
+    elements.push({
+      tag: "div",
+      text: { tag: "plain_text", content: `\u26A0\uFE0F ${cardText(input.view.error, 200)}` }
+    });
   }
-  elements.push({ tag: "note", elements: [{ tag: "plain_text", content: FOOTER }] });
+  elements.push({
+    tag: "note",
+    elements: [{ tag: "plain_text", content: detail ? FOOTER_DETAIL : FOOTER_BASIC }]
+  });
   return {
     config: { wide_screen_mode: true },
     header: { template: meta.template, title: { tag: "plain_text", content: meta.title } },
@@ -133972,6 +134016,8 @@ var ProgressCard = class {
   startedAt;
   now;
   maxSteps;
+  detail;
+  context;
   lastSummary = null;
   lastAttemptAt = Number.NEGATIVE_INFINITY;
   failures = 0;
@@ -133989,6 +134035,8 @@ var ProgressCard = class {
     this.botName = options.botName ?? "";
     this.startedAt = typeof options.startedAt === "number" ? options.startedAt : this.now();
     this.maxSteps = options.maxSteps ?? DEFAULTS2.maxSteps;
+    this.detail = options.detail !== false;
+    this.context = options.context;
   }
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
   update(view, status = "working") {
@@ -134055,7 +134103,9 @@ var ProgressCard = class {
           startedAt: this.startedAt,
           now: this.now(),
           view,
-          maxSteps: this.maxSteps
+          maxSteps: this.maxSteps,
+          detail: this.detail,
+          context: this.context
         })
       );
       this.lastSummary = summary;
@@ -134080,6 +134130,38 @@ var ProgressCard = class {
     } catch (error) {
       this.log(`\u64A4\u56DE\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError(error)}`);
     }
+  }
+};
+var ProgressCards = class {
+  bindings;
+  constructor(bindings) {
+    this.bindings = bindings;
+  }
+  /** True when any card shows full detail, so the journal is worth reading. */
+  get needsDetail() {
+    return this.bindings.some((binding) => binding.level === "detail");
+  }
+  async update(basic, detail, status = "working") {
+    await Promise.all(
+      this.bindings.map((binding) => binding.card.update(this.viewFor(binding, basic, detail), status))
+    );
+  }
+  /** Forced terminal update; resolves to whether the primary card was written. */
+  async finish(status, basic, detail) {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.finish(status, this.viewFor(binding, basic, detail))
+      }))
+    );
+    const primary = results.find((result) => result.primary);
+    return primary ? primary.written : true;
+  }
+  dispose() {
+    for (const binding of this.bindings) binding.card.dispose();
+  }
+  viewFor(binding, basic, detail) {
+    return binding.level === "detail" ? detail ?? basic : basic;
   }
 };
 
@@ -134400,12 +134482,23 @@ function sanitizeLabel(raw, fallback) {
 function buildSubject(message) {
   return `Feishu: ${sanitizeLabel(message.senderName || message.chatName, "message")}`;
 }
+function isTrustedDetailSender(message, config) {
+  const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
+  if (!senderId.startsWith("ou_")) return false;
+  return config.dmAllowlist.includes(senderId);
+}
 function buildBody(message) {
   const sender = sanitizeLabel(message.senderName, "\u7528\u6237");
   const text = (message.content ?? "").trim();
   if (message.chatType === "p2p") return `[Feishu DM] ${sender}: ${text}`;
   const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
   return `[Feishu group] ${group} / ${sender}: ${text}`;
+}
+function detailContext(message) {
+  const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
+  const summary = sanitizeLabel(message.content, "\uFF08\u65E0\u6587\u672C\uFF09");
+  return `\u7FA4\uFF1A${group}
+\u539F\u6D88\u606F\uFF1A${summary}`;
 }
 var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var Bridge = class {
@@ -134578,57 +134671,97 @@ var Bridge = class {
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
-    const card = await this.startProgressCard(item, bot, sentAt);
-    let lastView = { steps: [] };
+    const progress = await this.startProgressCard(item, bot, sentAt);
+    let lastBasic = { steps: [] };
+    let lastDetail = null;
     const reply = await this.waitForReply(
       bot,
       orcaChatId,
       baseline,
       sentAt,
       body,
-      card ? (view) => {
-        lastView = view;
-        void card.update(view, "working");
-      } : void 0
+      progress ? (basic, detail) => {
+        lastBasic = basic;
+        lastDetail = detail;
+        void progress.update(basic, detail, "working");
+      } : void 0,
+      progress ? progress.needsDetail : false
     );
     if (reply) {
       const forwarded = await this.forward(item, reply.text);
-      if (card) {
-        const finished = await card.finish(forwarded ? "done" : "failed", reply.view);
+      if (progress) {
+        const finished = await progress.finish(
+          forwarded ? "done" : "failed",
+          reply.basic,
+          reply.detail
+        );
         if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
       } else if (!forwarded) {
         await this.notify(item, NOTIFY.forwardFailed, false);
       }
       return;
     }
-    if (card) {
-      const finished = await card.finish("timeout", lastView);
+    if (progress) {
+      const finished = await progress.finish("timeout", lastBasic, lastDetail);
       if (!finished) await this.notify(item, NOTIFY.timedOut, true);
     } else {
       await this.notify(item, NOTIFY.timedOut, true);
     }
   }
   /**
-   * Posts the "processing" card once. Returns null when progress is disabled,
-   * the channel cannot update cards, or the send failed — callers then fall
+   * Posts the "processing" card(s) once. Returns null when progress is disabled,
+   * the channel cannot update cards, or every send failed — callers then fall
    * back to the existing text notices.
+   *
+   * A DM gets a single detail card in the already-private chat. A group always
+   * gets the basic card; a trusted sender (`open_id` in the DM allowlist) also
+   * gets a detail card by DM. The two cards update, finish and recall
+   * independently, and a failed DM send silently degrades to the basic card.
    */
   async startProgressCard(item, bot, startedAt) {
     if (!this.getConfig().showProgress) return null;
     if (typeof this.channel.updateCard !== "function") return null;
+    const bindings = [];
+    if (item.chatType === "p2p") {
+      const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
+        detail: true,
+        replyTo: item.messageId
+      });
+      if (card) bindings.push({ card, level: "detail", primary: true });
+      return bindings.length > 0 ? new ProgressCards(bindings) : null;
+    }
+    const base = await this.sendProgressCard(item.chatId, bot, startedAt, {
+      detail: false,
+      replyTo: item.messageId
+    });
+    if (base) bindings.push({ card: base, level: "basic", primary: true });
+    if (isTrustedDetailSender(item, this.getConfig())) {
+      const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
+        detail: true,
+        context: detailContext(item),
+        label: "\u79C1\u804A\u7EC6\u8282\u5361"
+      });
+      if (detail) bindings.push({ card: detail, level: "detail" });
+    }
+    return bindings.length > 0 ? new ProgressCards(bindings) : null;
+  }
+  /** Posts one card and returns its updater; logs and returns null on failure. */
+  async sendProgressCard(chatId, bot, startedAt, options) {
     try {
       const result = await this.channel.send(
-        item.chatId,
+        chatId,
         {
           card: buildProgressCard({
             status: "working",
             botName: bot,
             startedAt,
             now: this.now(),
-            view: { steps: [] }
+            view: { steps: [] },
+            detail: options.detail,
+            context: options.context
           })
         },
-        { replyTo: item.messageId }
+        options.replyTo ? { replyTo: options.replyTo } : void 0
       );
       const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
       if (typeof messageId !== "string" || !messageId) {
@@ -134638,14 +134771,20 @@ var Bridge = class {
       return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
         botName: bot,
         startedAt,
-        now: this.now
+        now: this.now,
+        detail: options.detail,
+        context: options.context
       });
     } catch (error) {
-      this.log(`\u8FDB\u5EA6\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
+      const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
+      this.log(`${label}\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
+      if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
+        this.log("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002");
+      }
       return null;
     }
   }
-  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress) {
+  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false) {
     const deadline = this.now() + this.replyTimeoutMs;
     let warned = false;
     while (!this.stopped && this.now() < deadline) {
@@ -134665,13 +134804,18 @@ var Bridge = class {
         }
       }
       if (reply) {
-        const view = onProgress ? this.progressFor(orcaChatId, reply.entries) : progressView(reply.entries, 8);
-        onProgress?.(view, reply.state);
+        let basic = { steps: [] };
+        let detail = null;
+        if (onProgress) {
+          basic = progressView(reply.entries, 8, false);
+          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries);
+          onProgress(basic, detail, reply.state);
+        }
         if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
           const turn = handoffReplyText(reply.entries, body);
           const matched = handoffEntryIndex(reply.entries, body) >= 0;
           const text = turn ?? (matched && reply.state === "done" ? reply.text : null);
-          if (typeof text === "string" && text.trim()) return { text, view };
+          if (typeof text === "string" && text.trim()) return { text, basic, detail };
         }
       }
       await this.sleep(this.pollIntervalMs);
@@ -134689,11 +134833,12 @@ var Bridge = class {
     }
   }
   /**
-   * Merges the local journal's thinking/tool detail into the transcript view.
-   * Only called while a progress card exists, so the log is read only then.
+   * The full detail view: the transcript's current turn, pending/error text and
+   * the local journal's thinking/tool arguments merged in. Only called when a
+   * detail card exists, so a group's basic card never reads the journal.
    */
   progressFor(orcaChatId, entries) {
-    const base = progressView(entries, 8);
+    const base = progressView(entries, 8, true);
     const journal = this.getJournal();
     if (!journal) return base;
     let rich = null;
@@ -134702,7 +134847,7 @@ var Bridge = class {
     } catch {
       rich = null;
     }
-    if (!rich || rich.steps.length === 0) return base;
+    if (!rich || rich.steps.length === 0 && !rich.thinking) return base;
     const view = { steps: rich.steps };
     if (base.pending) view.pending = base.pending;
     if (base.error) view.error = base.error;
@@ -134786,7 +134931,7 @@ var DEFAULT_CONFIG = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true
+  showProgress: false
 };
 function normalizeStringList(raw) {
   if (typeof raw === "string") return normalizeStringList([raw]);
@@ -134817,7 +134962,9 @@ function normalizeConfig(raw) {
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),
-    showProgress: value.showProgress !== false
+    // Opt-in only: an older config without the field, or a damaged value,
+    // stays off rather than silently enabling rich progress cards.
+    showProgress: value.showProgress === true
   };
 }
 function normalizeRefused(raw) {
