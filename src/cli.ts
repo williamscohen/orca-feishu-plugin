@@ -2,14 +2,17 @@
 // no direct access to Orca's internals, so the bridge drives bots through the CLI
 // and reads their transcripts back.
 //
-// Resolution order: ORCA_CLI_COMMAND, then `where orca.exe` / `which orca`, then
-// the Windows install path. Commands run with an args array (no shell), a 20 s
-// timeout and a 16 MiB output cap. Long handoff bodies go through `--body-file`.
+// Resolution order: ORCA_CLI_COMMAND, the CLI bundled beside the running app,
+// `where orca.exe` / `which orca`, then the Windows install path. An `orca.exe`
+// found at an app root is mapped to its `resources\bin\orca.exe`: the desktop
+// app inherited ELECTRON_RUN_AS_NODE from Orca and would otherwise treat `bot`
+// as a script name. Commands run with an args array (no shell), a 20 s timeout
+// and a 16 MiB output cap. Long handoff bodies go through `--body-file`.
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { extname, join } from 'node:path'
+import { basename, dirname, extname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { BotChatView, TranscriptEntry } from './replies'
 import { newestAssistantText } from './replies'
@@ -43,6 +46,35 @@ export interface ResolveOptions {
   platform?: NodeJS.Platform
   which?: (name: string) => string | null
   exists?: (path: string) => boolean
+  /** The executable running this process; defaults to process.execPath. */
+  execPath?: string
+}
+
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, '/').toLowerCase()
+}
+
+/** The CLI shipped beside a packaged Windows app: `<app>\resources\bin\orca.exe`. */
+function bundledCliBesideApp(
+  execPath: string,
+  exists: (path: string) => boolean
+): string | null {
+  // Packaged Windows builds run as Orca.exe; a dev build runs as electron.exe/node.exe.
+  if (basename(execPath).toLowerCase() !== 'orca.exe') return null
+  const candidate = join(dirname(execPath), 'resources', 'bin', 'orca.exe')
+  return exists(candidate) ? candidate : null
+}
+
+/**
+ * Maps the desktop app executable to the real CLI when they share an app root.
+ * A worker inherits ELECTRON_RUN_AS_NODE=1, so `Orca.exe bot list` would make
+ * Electron treat `bot` as a script path instead of running the CLI.
+ */
+function cliFromWindowsCandidate(candidate: string, exists: (path: string) => boolean): string {
+  if (basename(candidate).toLowerCase() !== 'orca.exe') return candidate
+  if (normalizePath(candidate).endsWith('/resources/bin/orca.exe')) return candidate
+  const bundled = join(dirname(candidate), 'resources', 'bin', 'orca.exe')
+  return exists(bundled) ? bundled : candidate
 }
 
 function defaultWhich(name: string): string | null {
@@ -76,14 +108,24 @@ export function resolveOrcaCommand(options: ResolveOptions = {}): ResolvedComman
   const platform = options.platform ?? process.platform
   const which = options.which ?? defaultWhich
   const exists = options.exists ?? existsSync
+  const execPath = options.execPath ?? process.execPath
 
   const fromEnv = (env.ORCA_CLI_COMMAND ?? '').trim()
   if (fromEnv) return describeCommand(fromEnv, platform)
 
+  if (platform === 'win32') {
+    // Prefer the CLI that belongs to the app this worker runs inside.
+    const bundled = bundledCliBesideApp(execPath, exists)
+    if (bundled) return { command: bundled, kind: 'exe' }
+  }
+
   const names = platform === 'win32' ? ['orca.exe', 'orca.cmd', 'orca'] : ['orca']
   for (const name of names) {
     const found = which(name)
-    if (found) return describeCommand(found, platform)
+    if (found) {
+      const command = platform === 'win32' ? cliFromWindowsCandidate(found, exists) : found
+      return describeCommand(command, platform)
+    }
   }
 
   if (platform === 'win32') {

@@ -14,6 +14,35 @@ test('ORCA_CLI_COMMAND wins over PATH lookup', () => {
   assert.deepEqual(resolved, { command: 'C:/custom/orca.exe', kind: 'exe' })
 })
 
+test('the CLI bundled beside the packaged app wins over PATH', () => {
+  const cli = 'C:/Apps/Orca/resources/bin/orca.exe'
+  const normalize = (path: string) => path.replace(/\\/g, '/').toLowerCase()
+  const resolved = resolveOrcaCommand({
+    env: {},
+    platform: 'win32',
+    execPath: 'C:/Apps/Orca/Orca.exe',
+    which: () => 'C:/ignored/orca.exe',
+    exists: (path) => normalize(path) === normalize(cli)
+  })
+  assert.equal(normalize(resolved.command), normalize(cli))
+  assert.equal(resolved.kind, 'exe')
+})
+
+test('a desktop app orca.exe found on PATH maps to its bundled CLI', () => {
+  const app = 'C:/Apps/Orca/Orca.exe'
+  const cli = 'C:/Apps/Orca/resources/bin/orca.exe'
+  const normalize = (path: string) => path.replace(/\\/g, '/').toLowerCase()
+  const resolved = resolveOrcaCommand({
+    env: {},
+    platform: 'win32',
+    execPath: 'C:/node/node.exe',
+    which: (name) => (name === 'orca.exe' ? app : null),
+    exists: (path) => normalize(path) === normalize(cli)
+  })
+  assert.equal(normalize(resolved.command), normalize(cli))
+  assert.equal(resolved.kind, 'exe')
+})
+
 test('on Windows, orca.exe is preferred over orca.cmd and orca', () => {
   const which = (name: string) =>
     name === 'orca.exe' ? 'C:/bin/orca.exe' : name === 'orca.cmd' ? 'C:/bin/orca.cmd' : null

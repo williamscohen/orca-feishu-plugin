@@ -133489,7 +133489,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { unlink, writeFile as writeFile2 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { randomUUID as randomUUID2 } from "node:crypto";
 var OrcaCliError = class extends Error {
   constructor(code, message) {
@@ -133499,6 +133499,20 @@ var OrcaCliError = class extends Error {
   }
   code;
 };
+function normalizePath(path2) {
+  return path2.replace(/\\/g, "/").toLowerCase();
+}
+function bundledCliBesideApp(execPath, exists) {
+  if (basename(execPath).toLowerCase() !== "orca.exe") return null;
+  const candidate = join(dirname(execPath), "resources", "bin", "orca.exe");
+  return exists(candidate) ? candidate : null;
+}
+function cliFromWindowsCandidate(candidate, exists) {
+  if (basename(candidate).toLowerCase() !== "orca.exe") return candidate;
+  if (normalizePath(candidate).endsWith("/resources/bin/orca.exe")) return candidate;
+  const bundled = join(dirname(candidate), "resources", "bin", "orca.exe");
+  return exists(bundled) ? bundled : candidate;
+}
 function defaultWhich(name) {
   const finder = process.platform === "win32" ? "where" : "which";
   const result = spawnSync(finder, [name], {
@@ -133525,12 +133539,20 @@ function resolveOrcaCommand(options = {}) {
   const platform = options.platform ?? process.platform;
   const which = options.which ?? defaultWhich;
   const exists = options.exists ?? existsSync;
+  const execPath = options.execPath ?? process.execPath;
   const fromEnv = (env.ORCA_CLI_COMMAND ?? "").trim();
   if (fromEnv) return describeCommand(fromEnv, platform);
+  if (platform === "win32") {
+    const bundled = bundledCliBesideApp(execPath, exists);
+    if (bundled) return { command: bundled, kind: "exe" };
+  }
   const names = platform === "win32" ? ["orca.exe", "orca.cmd", "orca"] : ["orca"];
   for (const name of names) {
     const found = which(name);
-    if (found) return describeCommand(found, platform);
+    if (found) {
+      const command = platform === "win32" ? cliFromWindowsCandidate(found, exists) : found;
+      return describeCommand(command, platform);
+    }
   }
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA ?? "";
