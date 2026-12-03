@@ -134358,13 +134358,19 @@ var DEFAULTS4 = {
   newChatTimeoutMs: 1e4,
   newChatPollMs: 400,
   chunkLimit: 4e3,
-  staleMs: 5 * 60 * 1e3
+  staleMs: 5 * 60 * 1e3,
+  queueLimit: 20,
+  queueNoticeIntervalMs: 3e4,
+  senderRateLimit: 10,
+  senderRateWindowMs: 6e4
 };
 var NOTIFY = {
   noBot: "\u5C1A\u672A\u9009\u62E9 Orca Bot\u3002\u8BF7\u5728 Orca \u7684 Feishu \u9762\u677F\u4E2D\u9009\u62E9\u4E00\u4E2A Bot\u3002",
   createFailed: "\u672A\u80FD\u5728 Orca \u4E2D\u521B\u5EFA Bot \u4F1A\u8BDD\u3002\u8BF7\u68C0\u67E5\u6240\u9009 Bot \u662F\u5426\u53EF\u7528\uFF0C\u7136\u540E\u91CD\u8BD5\u3002",
   timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\uFF08\u7EA6 2 \u5206\u949F\uFF09\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
-  forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002"
+  forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
+  queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
+  senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
 };
 function sanitizeLabel(raw, fallback) {
   const cleaned = stripAnsi(raw ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
@@ -134406,11 +134412,19 @@ var Bridge = class {
   newChatPollMs;
   chunkLimit;
   staleMs;
+  queueLimit;
+  queueNoticeIntervalMs;
+  senderRateLimit;
+  senderRateWindowMs;
   now;
   sleep;
   journal;
   journalResolved;
   queues = /* @__PURE__ */ new Map();
+  /** Per-sender token buckets; keyed by sender id. */
+  senderBuckets = /* @__PURE__ */ new Map();
+  /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
+  lastDropNoticeAt = /* @__PURE__ */ new Map();
   idleWaiters = [];
   stopped = false;
   constructor(deps) {
@@ -134427,14 +134441,19 @@ var Bridge = class {
     this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS4.newChatPollMs;
     this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS4.chunkLimit;
     this.staleMs = deps.options?.staleMs ?? DEFAULTS4.staleMs;
+    this.queueLimit = deps.options?.queueLimit ?? DEFAULTS4.queueLimit;
+    this.queueNoticeIntervalMs = deps.options?.queueNoticeIntervalMs ?? DEFAULTS4.queueNoticeIntervalMs;
+    this.senderRateLimit = deps.options?.senderRateLimit ?? DEFAULTS4.senderRateLimit;
+    this.senderRateWindowMs = deps.options?.senderRateWindowMs ?? DEFAULTS4.senderRateWindowMs;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
     this.journal = deps.journal ?? null;
     this.journalResolved = deps.journal !== void 0;
   }
   /**
-   * Applies policy and dedup, then queues the message for its Feishu chat.
-   * Returns the policy decision so callers and tests can see why a message was dropped.
+   * Applies policy and dedup, then admits the message to its Feishu chat's
+   * queue. Returns the decision so callers and tests can see why a message was
+   * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message) {
     if (this.stopped) return { allowed: false, reason: "stale" };
@@ -134459,13 +134478,21 @@ var Bridge = class {
     if (!this.dedup.first(message.messageId, this.now())) {
       return { allowed: false, reason: "duplicate" };
     }
-    this.enqueue(message);
-    return decision;
+    const admission = this.enqueue(message);
+    if (admission === "queued") return decision;
+    if (admission === "queue_full") {
+      await this.noticeDrop(message, NOTIFY.queueFull);
+      return { allowed: false, reason: "queue_full" };
+    }
+    await this.noticeDrop(message, NOTIFY.senderRateLimited);
+    return { allowed: false, reason: "rate_limited" };
   }
   stop() {
     this.stopped = true;
     for (const queue of this.queues.values()) queue.items.length = 0;
     this.queues.clear();
+    this.senderBuckets.clear();
+    this.lastDropNoticeAt.clear();
     if (this.journalResolved && this.journal) {
       try {
         this.journal.close();
@@ -134481,14 +134508,76 @@ var Bridge = class {
     }
     return new Promise((resolve) => this.idleWaiters.push(resolve));
   }
+  /**
+   * Bounds a chat's backlog and each sender's burst rate before queueing:
+   * the cap protects memory and agent spend, the bucket stops one member from
+   * filling the queue instantly. A rejected message never reaches the queue.
+   */
   enqueue(message) {
-    let queue = this.queues.get(message.chatId);
-    if (!queue) {
-      queue = { items: [], running: false };
-      this.queues.set(message.chatId, queue);
+    const queue = this.queues.get(message.chatId);
+    if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
+      return "queue_full";
     }
-    queue.items.push(message);
-    if (!queue.running) void this.drain(message.chatId);
+    if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+      return "rate_limited";
+    }
+    let target = queue;
+    if (!target) {
+      target = { items: [], running: false };
+      this.queues.set(message.chatId, target);
+    }
+    target.items.push(message);
+    if (!target.running) void this.drain(message.chatId);
+    return "queued";
+  }
+  /**
+   * A token bucket per sender: `senderRateLimit` messages may burst, then the
+   * bucket refills evenly over `senderRateWindowMs`. A non-positive limit
+   * disables the check.
+   */
+  takeSenderToken(senderId, now) {
+    const capacity = this.senderRateLimit;
+    if (capacity <= 0) return true;
+    const windowMs = this.senderRateWindowMs > 0 ? this.senderRateWindowMs : 1;
+    let bucket = this.senderBuckets.get(senderId);
+    if (!bucket) {
+      bucket = { tokens: capacity, updatedAt: now };
+      if (this.senderBuckets.size >= 1e3) this.evictSenderBuckets(capacity);
+      this.senderBuckets.set(senderId, bucket);
+    } else {
+      const elapsed = Math.max(0, now - bucket.updatedAt);
+      bucket.tokens = Math.min(capacity, bucket.tokens + elapsed * capacity / windowMs);
+      bucket.updatedAt = now;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+  /** Keeps the bucket map bounded without resetting recently active senders. */
+  evictSenderBuckets(capacity) {
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.tokens >= capacity) this.senderBuckets.delete(key);
+    }
+    if (this.senderBuckets.size < 1e3) return;
+    let oldestKey = null;
+    let oldestAt = Number.POSITIVE_INFINITY;
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.updatedAt < oldestAt) {
+        oldestAt = bucket.updatedAt;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey) this.senderBuckets.delete(oldestKey);
+  }
+  /** At most one drop notice per chat every `queueNoticeIntervalMs`. */
+  async noticeDrop(message, text) {
+    const now = this.now();
+    const last = this.lastDropNoticeAt.get(message.chatId);
+    if (this.queueNoticeIntervalMs > 0 && last !== void 0 && now - last < this.queueNoticeIntervalMs) {
+      return;
+    }
+    this.lastDropNoticeAt.set(message.chatId, now);
+    await this.notify(message, text, true);
   }
   async drain(chatId) {
     const queue = this.queues.get(chatId);

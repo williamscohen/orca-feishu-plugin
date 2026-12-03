@@ -66,6 +66,14 @@ export interface BridgeOptions {
   newChatPollMs?: number
   chunkLimit?: number
   staleMs?: number
+  /** Pending messages one Feishu chat may hold; 0 disables the cap. */
+  queueLimit?: number
+  /** Minimum gap between two "queue full / too fast" notices in one chat. */
+  queueNoticeIntervalMs?: number
+  /** Burst size of the per-sender token bucket; 0 disables rate limiting. */
+  senderRateLimit?: number
+  /** Window over which the per-sender bucket refills. */
+  senderRateWindowMs?: number
 }
 
 const DEFAULTS = {
@@ -74,14 +82,20 @@ const DEFAULTS = {
   newChatTimeoutMs: 10_000,
   newChatPollMs: 400,
   chunkLimit: 4000,
-  staleMs: 5 * 60 * 1000
+  staleMs: 5 * 60 * 1000,
+  queueLimit: 20,
+  queueNoticeIntervalMs: 30_000,
+  senderRateLimit: 10,
+  senderRateWindowMs: 60_000
 }
 
 export const NOTIFY = {
   noBot: '尚未选择 Orca Bot。请在 Orca 的 Feishu 面板中选择一个 Bot。',
   createFailed: '未能在 Orca 中创建 Bot 会话。请检查所选 Bot 是否可用，然后重试。',
   timedOut: '⏱ 等待机器人回复超时（约 2 分钟）。请稍后在 Orca 中查看结果。',
-  forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。'
+  forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
+  queueFull: '当前消息较多，请稍后再试。',
+  senderRateLimited: '发送过于频繁，请稍后再试。'
 } as const
 
 /** A short, single-line title built only from names, never from message text. */
@@ -163,12 +177,20 @@ export class Bridge {
   private readonly newChatPollMs: number
   private readonly chunkLimit: number
   private readonly staleMs: number
+  private readonly queueLimit: number
+  private readonly queueNoticeIntervalMs: number
+  private readonly senderRateLimit: number
+  private readonly senderRateWindowMs: number
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private journal: JournalProgressReader | null
   private journalResolved: boolean
 
   private readonly queues = new Map<string, QueueState>()
+  /** Per-sender token buckets; keyed by sender id. */
+  private readonly senderBuckets = new Map<string, { tokens: number; updatedAt: number }>()
+  /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
+  private readonly lastDropNoticeAt = new Map<string, number>()
   private readonly idleWaiters: Array<() => void> = []
   private stopped = false
 
@@ -186,6 +208,12 @@ export class Bridge {
     this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS.newChatPollMs
     this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS.chunkLimit
     this.staleMs = deps.options?.staleMs ?? DEFAULTS.staleMs
+    this.queueLimit = deps.options?.queueLimit ?? DEFAULTS.queueLimit
+    this.queueNoticeIntervalMs =
+      deps.options?.queueNoticeIntervalMs ?? DEFAULTS.queueNoticeIntervalMs
+    this.senderRateLimit = deps.options?.senderRateLimit ?? DEFAULTS.senderRateLimit
+    this.senderRateWindowMs =
+      deps.options?.senderRateWindowMs ?? DEFAULTS.senderRateWindowMs
     this.now = deps.now ?? Date.now
     this.sleep = deps.sleep ?? defaultSleep
     this.journal = deps.journal ?? null
@@ -193,8 +221,9 @@ export class Bridge {
   }
 
   /**
-   * Applies policy and dedup, then queues the message for its Feishu chat.
-   * Returns the policy decision so callers and tests can see why a message was dropped.
+   * Applies policy and dedup, then admits the message to its Feishu chat's
+   * queue. Returns the decision so callers and tests can see why a message was
+   * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message: IncomingMessage): Promise<Decision> {
     if (this.stopped) return { allowed: false, reason: 'stale' }
@@ -220,14 +249,22 @@ export class Bridge {
     if (!this.dedup.first(message.messageId, this.now())) {
       return { allowed: false, reason: 'duplicate' }
     }
-    this.enqueue(message)
-    return decision
+    const admission = this.enqueue(message)
+    if (admission === 'queued') return decision
+    if (admission === 'queue_full') {
+      await this.noticeDrop(message, NOTIFY.queueFull)
+      return { allowed: false, reason: 'queue_full' }
+    }
+    await this.noticeDrop(message, NOTIFY.senderRateLimited)
+    return { allowed: false, reason: 'rate_limited' }
   }
 
   stop(): void {
     this.stopped = true
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
+    this.senderBuckets.clear()
+    this.lastDropNoticeAt.clear()
     if (this.journalResolved && this.journal) {
       try {
         this.journal.close()
@@ -246,14 +283,84 @@ export class Bridge {
     return new Promise((resolve) => this.idleWaiters.push(resolve))
   }
 
-  private enqueue(message: IncomingMessage): void {
-    let queue = this.queues.get(message.chatId)
-    if (!queue) {
-      queue = { items: [], running: false }
-      this.queues.set(message.chatId, queue)
+  /**
+   * Bounds a chat's backlog and each sender's burst rate before queueing:
+   * the cap protects memory and agent spend, the bucket stops one member from
+   * filling the queue instantly. A rejected message never reaches the queue.
+   */
+  private enqueue(message: IncomingMessage): 'queued' | 'queue_full' | 'rate_limited' {
+    const queue = this.queues.get(message.chatId)
+    if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
+      return 'queue_full'
     }
-    queue.items.push(message)
-    if (!queue.running) void this.drain(message.chatId)
+    // Check the bucket last so a full queue does not also spend a token.
+    if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+      return 'rate_limited'
+    }
+    let target = queue
+    if (!target) {
+      target = { items: [], running: false }
+      this.queues.set(message.chatId, target)
+    }
+    target.items.push(message)
+    if (!target.running) void this.drain(message.chatId)
+    return 'queued'
+  }
+
+  /**
+   * A token bucket per sender: `senderRateLimit` messages may burst, then the
+   * bucket refills evenly over `senderRateWindowMs`. A non-positive limit
+   * disables the check.
+   */
+  private takeSenderToken(senderId: string, now: number): boolean {
+    const capacity = this.senderRateLimit
+    if (capacity <= 0) return true
+    const windowMs = this.senderRateWindowMs > 0 ? this.senderRateWindowMs : 1
+    let bucket = this.senderBuckets.get(senderId)
+    if (!bucket) {
+      bucket = { tokens: capacity, updatedAt: now }
+      if (this.senderBuckets.size >= 1000) this.evictSenderBuckets(capacity)
+      this.senderBuckets.set(senderId, bucket)
+    } else {
+      const elapsed = Math.max(0, now - bucket.updatedAt)
+      bucket.tokens = Math.min(capacity, bucket.tokens + (elapsed * capacity) / windowMs)
+      bucket.updatedAt = now
+    }
+    if (bucket.tokens < 1) return false
+    bucket.tokens -= 1
+    return true
+  }
+
+  /** Keeps the bucket map bounded without resetting recently active senders. */
+  private evictSenderBuckets(capacity: number): void {
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.tokens >= capacity) this.senderBuckets.delete(key)
+    }
+    if (this.senderBuckets.size < 1000) return
+    let oldestKey: string | null = null
+    let oldestAt = Number.POSITIVE_INFINITY
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.updatedAt < oldestAt) {
+        oldestAt = bucket.updatedAt
+        oldestKey = key
+      }
+    }
+    if (oldestKey) this.senderBuckets.delete(oldestKey)
+  }
+
+  /** At most one drop notice per chat every `queueNoticeIntervalMs`. */
+  private async noticeDrop(message: IncomingMessage, text: string): Promise<void> {
+    const now = this.now()
+    const last = this.lastDropNoticeAt.get(message.chatId)
+    if (
+      this.queueNoticeIntervalMs > 0 &&
+      last !== undefined &&
+      now - last < this.queueNoticeIntervalMs
+    ) {
+      return
+    }
+    this.lastDropNoticeAt.set(message.chatId, now)
+    await this.notify(message, text, true)
   }
 
   private async drain(chatId: string): Promise<void> {
