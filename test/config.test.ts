@@ -21,7 +21,8 @@ test('a valid config is normalised, including string textareas', () => {
       botName: ' Bot ',
       dmAllowlist: 'ou_a\nou_b',
       groupsEnabled: true,
-      groupAllowlist: ['oc_1', 'oc_1']
+      groupAllowlist: ['oc_1', 'oc_1'],
+      groupSenderAllowlist: ' ou_trusted \n# note\nou_trusted'
     }),
     {
       appId: 'cli_1',
@@ -29,8 +30,19 @@ test('a valid config is normalised, including string textareas', () => {
       dmAllowlist: ['ou_a', 'ou_b'],
       groupsEnabled: true,
       groupAllowlist: ['oc_1'],
+      groupSenderAllowlist: ['ou_trusted'],
       showProgress: false
     }
+  )
+})
+
+test('the group sender allowlist defaults empty and only accepts strings', () => {
+  assert.deepEqual(DEFAULT_CONFIG.groupSenderAllowlist, [])
+  assert.deepEqual(normalizeConfig({}).groupSenderAllowlist, [])
+  assert.deepEqual(normalizeConfig({ groupSenderAllowlist: 42 }).groupSenderAllowlist, [])
+  assert.deepEqual(
+    normalizeConfig({ groupSenderAllowlist: ['ou_a', 42, 'ou_a'] }).groupSenderAllowlist,
+    ['ou_a']
   )
 })
 

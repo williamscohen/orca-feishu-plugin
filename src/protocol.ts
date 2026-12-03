@@ -21,6 +21,7 @@ export interface ConfigView {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
+  groupSenderAllowlist: string[]
   showProgress: boolean
   hasSecret: boolean
 }
@@ -31,6 +32,7 @@ export interface ConfigInput {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
+  groupSenderAllowlist: string[]
   showProgress: boolean
 }
 
