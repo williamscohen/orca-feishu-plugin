@@ -145,7 +145,7 @@ orca plugin dev reload . --approve <fingerprint>
 - **真实 Orca CLI 的响应细节**：`bot list` / `bot chats` / `agent read` 的输出结构已在本机只读验证；`orchestration send --chat new` 的收据不含 chat id，因此新会话发现依赖 `bot chats` 标题与 subject 匹配（精确匹配 → 唯一包含 subject 的标题，最多重试 10 秒；**不接受“唯一新会话”兜底**；多义或标题对不上时绝不猜测，失败时不保存错误映射）。
 - **新会话标题规则**：Orca 标题上限 80 个 UTF-16 单元；插件发送者的前缀是 `plugin:feishu-bridge: `（22 单元），subject 预算 58。`buildSubject` 把名称截到 48（subject ≤56），`--subject` 在 `.cmd` 路径也截到 ≤58，两者都按 UTF-16 安全截断，因此 Orca 不会再次截断标题，discovery 的 includes 才能匹配。用户手动改名后仍可能对不上，此时放弃并提示失败。
 - **时间戳比较**：baseline 检测使用本机 `Date.now()` 与 `lastActivityAt` 比较，假设同一台机器时钟；极端时钟回拨可能导致等待超时。
-- **相同文本的连续回复**：检测依据是 `lastSaid` 变化；若 Bot 连续两轮回复文本完全相同，可能被判为无回复并超时。
+- **相同文本的连续回复**：回复归属改用 handoff 正文前缀 + 唯一 `[ref: …]`，不再依赖 `lastSaid`，连续两轮回复相同文本也能区分；若 transcript 窗口里完全看不到该 handoff 条目，仍会按超时处理（宁可不转也不转错）。
 - **一个 app 一个长连接**：同一 Feishu 应用不能同时被 OpenClaw/Hermes/本插件等多个客户端消费，否则事件会被拆分。
 - **权限范围**：被允许的 Feishu 用户/群成员可以以 owner 的 Orca 身份驱动所选 Bot；这是产品语义，不是漏洞，但必须谨慎配置白名单。
 - **系统密钥库**：`secrets.protection` 为 `unavailable` 时拒绝保存密钥，不会退回明文；此类机器上无法使用本插件。
