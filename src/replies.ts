@@ -202,11 +202,20 @@ export function handoffEntryIndex(
 }
 
 /**
- * The newest assistant reply after the user entry matching our handoff body,
- * stopping at the next user entry: a later turn's assistant reply belongs to
- * that turn, never to this ref. Returns null when our handoff is not in the
- * window yet, so a still-running previous turn can never be forwarded as this
- * message's answer.
+ * The newest assistant reply after the user entry matching our handoff body.
+ * Returns null when our handoff is not in the window yet, so a still-running
+ * previous turn can never be forwarded as this message's answer.
+ *
+ * Do not stop at the next user entry: Orca writes steer messages, mail merged
+ * into the turn and usage-limit/restart continuations as plain user-role
+ * entries inside the same turn, so a cut there would return a pre-steer answer
+ * or time out despite the final answer being present.
+ *
+ * Remaining limitation: if the owner sends a message in the same Orca chat
+ * while we wait, and that new turn finishes before the bridge's next poll
+ * (~2s), its answer can be forwarded as this handoff's reply. This is the
+ * pre-existing behaviour; fully separating the turns needs a turn id from
+ * Orca.
  */
 export function handoffReplyText(
   entries: readonly TranscriptEntry[] | null | undefined,
@@ -215,15 +224,7 @@ export function handoffReplyText(
   if (!Array.isArray(entries)) return null
   const start = handoffEntryIndex(entries, body)
   if (start < 0) return null
-  let end = entries.length
-  for (let index = start + 1; index < entries.length; index += 1) {
-    const entry = entries[index]
-    if (entry && entry.kind === 'message' && entry.role === 'user') {
-      end = index
-      break
-    }
-  }
-  return latestAssistantAfter(entries, start, end)
+  return latestAssistantAfter(entries, start)
 }
 
 /**

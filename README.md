@@ -34,9 +34,9 @@ Feishu 长连接（@larksuite/channel）
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
 - `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。
-- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间），并在正文末尾附加一条唯一 `[ref: <Feishu message_id>]`；条目必须同时包含正文前缀和该 ref，只转发该条目之后、下一条 user 消息之前的 assistant 回复。这样同文本重复、上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。
+- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间），并在正文末尾附加一条唯一 `[ref: <Feishu message_id>]`；条目必须同时包含正文前缀和该 ref，然后转发该条目之后最新的 assistant 文本（**不**以下一条 user 条目为界：steer、合流的 mail、usage-limit/restart 续跑都会写成同一回合里的 user 条目，按 user 条目截断会丢掉最终答案）。这样同文本重复、上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。剩余限制：等待期间 owner 在同一条 Orca 会话里发消息、且新回合在桥的下一次轮询（约 2 秒）前就跑完时，可能把新回合的答案当成本条转发；彻底区分需要 Orca 提供 turn id。
 - 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题，最多重试 10 秒。多个新会话无法区分、或标题对不上时放弃并提示失败，不保存假映射（**不会**退回到“唯一新会话”）。
-- 标题预算：Orca 标题上限 80 个 UTF-16 单元，插件发送者前缀 `plugin:feishu-bridge: ` 占 22，subject 预算 58；`buildSubject` 把名称截到 48（subject ≤56，留 2 单元余量），并按 UTF-16 安全截断、去掉孤立代理项与不可见的 Cf 字符（保留 ZWNJ/ZWJ），与 Orca 写标题的口径一致。`--subject` 在 Windows `.cmd` 路径上同样截到 ≤58，避免 Orca 再次截断导致 discovery 匹配失败。
+- 标题预算：Orca 标题上限 80 个 UTF-16 单元，插件发送者前缀 `plugin:feishu-bridge: ` 占 22，subject 预算 58；`buildSubject` 把名称截到 48（subject ≤56，留 2 单元余量），按 UTF-16 安全截断，并按 Orca 的 `UNRENDERABLE_RUN` 把空白、Cc（含 C0/DEL/C1）、Zl/Zp 和非连接符 Cf 折叠成一个空格（保留 ZWNJ/ZWJ），与 Orca 写标题的口径一致。`--subject` 在 Windows `.cmd` 路径上同样截到 ≤58，避免 Orca 再次截断导致 discovery 匹配失败。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 
 ## 目录

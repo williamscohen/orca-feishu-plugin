@@ -144,6 +144,29 @@ test('the latest matching handoff wins when the same Feishu text repeats', () =>
   assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), 'second answer')
 })
 
+test('a steer inside the same turn does not cut off the final answer', () => {
+  const body = '[Feishu DM] 用户: 你好'
+  const entries = [
+    { kind: 'message', role: 'user', text: handoffEnvelope(body) },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: 'on it' },
+    { kind: 'message', role: 'user', text: 'owner steer: also check the tests' },
+    { kind: 'message', role: 'assistant', text: 'final' }
+  ]
+  assert.equal(handoffReplyText(entries, body), 'final')
+})
+
+test('a usage-limit continuation inside the same turn keeps the final answer', () => {
+  const body = '[Feishu DM] 用户: 你好'
+  const entries = [
+    { kind: 'message', role: 'user', text: handoffEnvelope(body) },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'message', role: 'user', text: 'Continue where you left off.' },
+    { kind: 'message', role: 'assistant', text: 'final' }
+  ]
+  assert.equal(handoffReplyText(entries, body), 'final')
+})
+
 test('repeated text with different refs returns each turn\'s own reply', () => {
   const firstBody = '[Feishu DM] 用户: 你好\n[ref: m1]'
   const secondBody = '[Feishu DM] 用户: 你好\n[ref: m2]'
@@ -153,8 +176,11 @@ test('repeated text with different refs returns each turn\'s own reply', () => {
     { kind: 'message', role: 'user', text: handoffEnvelope(secondBody) },
     { kind: 'message', role: 'assistant', text: 'second answer' }
   ]
+  // While the first handoff waits, the serialized queue means the second
+  // handoff cannot exist yet: the window ends at this turn's own answer.
+  assert.equal(handoffReplyText(entries.slice(0, 2), firstBody), 'first answer')
+  // The ref still binds each handoff to its own entry.
   assert.equal(handoffEntryIndex(entries, firstBody), 0)
-  assert.equal(handoffReplyText(entries, firstBody), 'first answer')
   assert.equal(handoffEntryIndex(entries, secondBody), 2)
   assert.equal(handoffReplyText(entries, secondBody), 'second answer')
 })
