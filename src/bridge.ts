@@ -110,6 +110,13 @@ export const NOTIFY = {
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 /** Format (Cf) characters Orca drops from a chat name; ZWNJ/ZWJ stay. */
 const INVISIBLE_FORMAT = /(?![‌‍])\p{Cf}/gu
+/**
+ * C1 controls are `\p{Cc}` but not `\s`, so whitespace folding alone misses
+ * them. Orca's UNRENDERABLE_RUN collapses them together with whitespace into a
+ * single space; do the same so the subject is a fixed point of Orca's naming
+ * and discovery's `includes(subject)` still matches.
+ */
+const C1_CONTROLS = /[\u0080-\u009F]+/g
 
 /**
  * A short, single-line title built only from names, never from message text.
@@ -128,6 +135,7 @@ export function sanitizeLabel(
   const cleaned = stripAnsi(raw ?? '')
     .replace(LONE_SURROGATE, '')
     .replace(INVISIBLE_FORMAT, '')
+    .replace(C1_CONTROLS, ' ')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()

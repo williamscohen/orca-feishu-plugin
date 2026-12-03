@@ -405,6 +405,24 @@ test('sanitizeLabel drops lone surrogates and invisible format characters', () =
   )
 })
 
+test('sanitizeLabel folds C1 controls the way Orca folds them', () => {
+  assert.equal(sanitizeLabel('a\u0085b', 'x'), 'a b')
+  assert.equal(sanitizeLabel('a\u0080b', 'x'), 'a b')
+  assert.equal(sanitizeLabel('a \u0085 b', 'x'), 'a b')
+  assert.equal(sanitizeLabel('\u0085', 'x'), 'x')
+
+  // Orca's UNRENDERABLE_RUN turns Cc and whitespace runs into one space before
+  // writing the title. The subject must survive that unchanged, or discovery's
+  // includes(subject) can never match the new chat.
+  const orcaName = (raw: string): string =>
+    raw.replace(/(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?![‌‍])\p{Cf})+/gu, ' ').trim()
+  const rawSender = '张\u0085三'
+  const subject = buildSubject({ ...dm('m1'), senderName: rawSender })
+  const title = `plugin:feishu-bridge: Feishu: ${orcaName(rawSender)}`
+  assert.equal(subject, 'Feishu: 张 三')
+  assert.ok(title.includes(subject), `${JSON.stringify(title)} includes ${JSON.stringify(subject)}`)
+})
+
 test('a very long DM sender name still creates, discovers and binds a new chat', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'long-name reply' })
   try {

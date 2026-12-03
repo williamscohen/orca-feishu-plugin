@@ -134511,8 +134511,9 @@ var NOTIFY = {
 };
 var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 var INVISIBLE_FORMAT = new RegExp("(?![\u200C\u200D])\\p{Cf}", "gu");
+var C1_CONTROLS = /[\u0080-\u009F]+/g;
 function sanitizeLabel(raw, fallback, maxLength = 60) {
-  const cleaned = stripAnsi(raw ?? "").replace(LONE_SURROGATE, "").replace(INVISIBLE_FORMAT, "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const cleaned = stripAnsi(raw ?? "").replace(LONE_SURROGATE, "").replace(INVISIBLE_FORMAT, "").replace(C1_CONTROLS, " ").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
   return truncateUtf16(cleaned, maxLength).trimEnd() || fallback;
 }
 var SUBJECT_LABEL_MAX = 48;
