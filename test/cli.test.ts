@@ -134,12 +134,19 @@ test('sanitizeCmdSubject falls back when nothing safe remains and caps length', 
 })
 
 test('sanitizeCmdSubject is idempotent after removing a separator before a combining mark', () => {
-  for (const sample of ['Feishu: a%\u0301', 'Feishu: a\u200C\u0301']) {
+  const cases: Array<[string, string]> = [
+    ['Feishu: a%\u0301', 'Feishu: á'],
+    ['Feishu: a\u200C\u0301', 'Feishu: á'],
+    // '=' + U+0338 composes to '≠' (Sm), which the next pass must delete.
+    ['Feishu: =%\u0338', 'Feishu:'],
+    ['Feishu: =%\u200C\u0338', 'Feishu:']
+  ]
+  for (const [sample, expected] of cases) {
     const once = sanitizeCmdSubject(sample)
     // '%' and ZWNJ are removed before truncation, so the base letter and the
     // combining mark must be composed again; otherwise a second pass through
     // sendHandoff would produce a different subject than discovery searched for.
-    assert.equal(once, 'Feishu: á')
+    assert.equal(once, expected)
     assert.equal(sanitizeCmdSubject(once), once)
   }
 })

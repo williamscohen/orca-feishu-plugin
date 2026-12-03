@@ -133458,8 +133458,13 @@ function sanitizeCliText(input, maxLength = 300) {
 var CMD_SAFE_SUBJECT = "Feishu: message";
 var CMD_SUBJECT_MAX_LENGTH = 58;
 function sanitizeCmdSubject(value) {
-  const cleaned = value.normalize("NFC").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim();
-  const normalized = cleaned.normalize("NFC");
+  let cleaned = value.normalize("NFC");
+  for (let round = 0; round < 8; round += 1) {
+    const next = cleaned.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim().normalize("NFC");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  const normalized = cleaned;
   return truncateUtf16(normalized, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT;
 }
 function parseEnvelope(stdout) {

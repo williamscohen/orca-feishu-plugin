@@ -179,17 +179,24 @@ const CMD_SUBJECT_MAX_LENGTH = 58
  * metacharacter (`% ! ^ & | < > ( ) "`).
  */
 export function sanitizeCmdSubject(value: string): string {
-  const cleaned = value
-    .normalize('NFC')
-    .replace(/[\u0000-\u001F\u007F]/g, ' ')
-    .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  // Filtering can drop a character between a base letter and its combining
-  // mark (e.g. `%` + U+0301), so compose again: sendHandoff sanitizes the
-  // already-sanitized subject a second time, and discovery must match the
-  // string the title is actually built from.
-  const normalized = cleaned.normalize('NFC')
+  let cleaned = value.normalize('NFC')
+  // Filtering can drop a separator between a base letter and its combining
+  // mark, and composing them can produce a character outside the allowed class
+  // (e.g. '=' + U+0338 becomes '≠', which the next pass would delete). Repeat
+  // filter -> NFC until stable: sendHandoff sanitizes the already-sanitized
+  // subject again, and discovery must use the string the title is built from.
+  // Each round only removes characters or composes them, so 8 rounds is ample.
+  for (let round = 0; round < 8; round += 1) {
+    const next = cleaned
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .normalize('NFC')
+    if (next === cleaned) break
+    cleaned = next
+  }
+  const normalized = cleaned
   return truncateUtf16(normalized, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT
 }
 
