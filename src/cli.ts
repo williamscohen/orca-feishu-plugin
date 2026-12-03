@@ -185,7 +185,12 @@ export function sanitizeCmdSubject(value: string): string {
     .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
-  return truncateUtf16(cleaned, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT
+  // Filtering can drop a character between a base letter and its combining
+  // mark (e.g. `%` + U+0301), so compose again: sendHandoff sanitizes the
+  // already-sanitized subject a second time, and discovery must match the
+  // string the title is actually built from.
+  const normalized = cleaned.normalize('NFC')
+  return truncateUtf16(normalized, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT
 }
 
 interface Envelope {

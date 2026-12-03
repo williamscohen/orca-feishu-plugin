@@ -463,8 +463,9 @@ export class Bridge {
       orcaChatId = null
     }
 
-    // The `.cmd` path sanitizes the subject before it becomes the chat title;
-    // discovery below must search for that same sanitized value.
+    // The `.cmd` path sanitizes the subject before it becomes the chat title.
+    // sendHandoff sanitizes it again, which is safe because sanitizeCmdSubject
+    // is idempotent; discovery must search for this same value.
     const rawSubject = buildSubject(item)
     const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject
     // Anchor replies to this exact message: a repeated Feishu text produces the

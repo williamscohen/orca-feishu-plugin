@@ -133167,8 +133167,11 @@ import { randomUUID as randomUUID3 } from "node:crypto";
 var ANSI_CSI = /\u001B\[[0-?]*[ -/]*[@-~]/g;
 var ANSI_OSC = /\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g;
 var C0_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+function stripAnsiSequences(text) {
+  return text.replace(ANSI_OSC, "").replace(ANSI_CSI, "");
+}
 function stripAnsi(text) {
-  return text.replace(ANSI_OSC, "").replace(ANSI_CSI, "").replace(C0_CONTROLS, "");
+  return stripAnsiSequences(text).replace(C0_CONTROLS, "");
 }
 function truncateUtf16(text, maxLength) {
   if (maxLength <= 0) return "";
@@ -133456,7 +133459,8 @@ var CMD_SAFE_SUBJECT = "Feishu: message";
 var CMD_SUBJECT_MAX_LENGTH = 58;
 function sanitizeCmdSubject(value) {
   const cleaned = value.normalize("NFC").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim();
-  return truncateUtf16(cleaned, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT;
+  const normalized = cleaned.normalize("NFC");
+  return truncateUtf16(normalized, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT;
 }
 function parseEnvelope(stdout) {
   const text = stdout.replace(/^﻿/, "").trim();
@@ -133763,15 +133767,7 @@ function handoffReplyText(entries, body) {
   if (!Array.isArray(entries)) return null;
   const start = handoffEntryIndex(entries, body);
   if (start < 0) return null;
-  let end = entries.length;
-  for (let index = start + 1; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry && entry.kind === "message" && entry.role === "user") {
-      end = index;
-      break;
-    }
-  }
-  return latestAssistantAfter(entries, start, end);
+  return latestAssistantAfter(entries, start);
 }
 function progressView(entries, maxSteps = 8, detail = true) {
   if (!Array.isArray(entries)) return { steps: [] };
@@ -134510,10 +134506,9 @@ var NOTIFY = {
   senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
 };
 var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
-var INVISIBLE_FORMAT = new RegExp("(?![\u200C\u200D])\\p{Cf}", "gu");
-var C1_CONTROLS = /[\u0080-\u009F]+/g;
+var UNRENDERABLE_RUN = new RegExp("(?:[\\s\\p{Cc}\\p{Zl}\\p{Zp}]|(?![\u200C\u200D])\\p{Cf})+", "gu");
 function sanitizeLabel(raw, fallback, maxLength = 60) {
-  const cleaned = stripAnsi(raw ?? "").replace(LONE_SURROGATE, "").replace(INVISIBLE_FORMAT, "").replace(C1_CONTROLS, " ").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const cleaned = stripAnsiSequences(raw ?? "").replace(LONE_SURROGATE, "").replace(UNRENDERABLE_RUN, " ").trim();
   return truncateUtf16(cleaned, maxLength).trimEnd() || fallback;
 }
 var SUBJECT_LABEL_MAX = 48;

@@ -133,6 +133,17 @@ test('sanitizeCmdSubject falls back when nothing safe remains and caps length', 
   assert.equal(astralAtCut.length, 57, 'never leaves a lone high surrogate')
 })
 
+test('sanitizeCmdSubject is idempotent after removing a separator before a combining mark', () => {
+  for (const sample of ['Feishu: a%\u0301', 'Feishu: a\u200C\u0301']) {
+    const once = sanitizeCmdSubject(sample)
+    // '%' and ZWNJ are removed before truncation, so the base letter and the
+    // combining mark must be composed again; otherwise a second pass through
+    // sendHandoff would produce a different subject than discovery searched for.
+    assert.equal(once, 'Feishu: á')
+    assert.equal(sanitizeCmdSubject(once), once)
+  }
+})
+
 test('chatSubject sanitizes only on the Windows .cmd path', () => {
   const cmd = new OrcaCli({
     command: { command: 'C:/bin/orca.cmd', kind: 'cmd' },
