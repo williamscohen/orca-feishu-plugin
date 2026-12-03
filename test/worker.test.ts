@@ -73,6 +73,36 @@ test('config is saved to storage and the app secret never comes back', async () 
   }
 })
 
+test('skipReconnect is accepted on save but never reaches config or storage', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = (await worker.request('config.save', {
+      appId: 'cli_example',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_a'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      skipReconnect: true
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+
+    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    assert.equal(view.appId, 'cli_example')
+    assert.deepEqual(view.dmAllowlist, ['ou_a'])
+    assert.equal(Object.hasOwn(view, 'skipReconnect'), false)
+
+    const stored = host.data().storage.config as Record<string, unknown>
+    assert.equal(stored.appId, 'cli_example')
+    assert.equal(Object.hasOwn(stored, 'skipReconnect'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('a secret is refused when no OS keyring is available', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'unavailable' } } })
   const worker = await mountWorker(main, { host })

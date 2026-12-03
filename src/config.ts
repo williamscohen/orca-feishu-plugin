@@ -30,6 +30,31 @@ export const STORAGE_KEYS = {
 
 export const SECRET_KEY = 'appSecret'
 
+export interface ReconnectOnSaveInput {
+  /** A Feishu channel is already open. */
+  hasChannel: boolean
+  previousAppId: string
+  nextAppId: string
+  /**
+   * Request-only flag set by the panel's Connect button, which saves the form
+   * and then calls `bridge.connect` itself. It is never persisted.
+   */
+  skipReconnect?: boolean
+}
+
+/**
+ * A saved App ID change needs a fresh Feishu connection (one app, one long
+ * connection). When the panel drives the connection itself it sets
+ * `skipReconnect`, so the save must not start a second one.
+ */
+export function shouldReconnectOnSave(input: ReconnectOnSaveInput): boolean {
+  return (
+    input.hasChannel &&
+    input.previousAppId !== input.nextAppId &&
+    input.skipReconnect !== true
+  )
+}
+
 export const DEFAULT_CONFIG: BridgeConfig = {
   appId: '',
   botName: '',

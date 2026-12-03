@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_CONFIG, normalizeConfig, normalizeRefused, normalizeStringList } from '../src/config'
+import { DEFAULT_CONFIG, normalizeConfig, normalizeRefused, normalizeStringList, shouldReconnectOnSave } from '../src/config'
 
 test('allowlist text is trimmed, de-duplicated and comments are dropped', () => {
   assert.deepEqual(normalizeStringList([' ou_a \n# comment\nou_b', 'ou_a', '', 42]), ['ou_a', 'ou_b'])
@@ -54,6 +54,28 @@ test('showProgress defaults to false and only an explicit true enables it', () =
   assert.equal(normalizeConfig({ showProgress: 1 }).showProgress, false)
   assert.equal(normalizeConfig(null).showProgress, false)
   assert.equal(DEFAULT_CONFIG.showProgress, false)
+})
+
+test('shouldReconnectOnSave only fires for an open channel, a changed App ID and no skip', () => {
+  const changed = {
+    hasChannel: true,
+    previousAppId: 'cli_old',
+    nextAppId: 'cli_new',
+    skipReconnect: false
+  }
+  assert.equal(shouldReconnectOnSave(changed), true)
+  assert.equal(shouldReconnectOnSave({ ...changed, hasChannel: false }), false)
+  assert.equal(shouldReconnectOnSave({ ...changed, nextAppId: 'cli_old' }), false)
+  assert.equal(shouldReconnectOnSave({ ...changed, skipReconnect: true }), false)
+  // An absent flag behaves like an explicit false.
+  assert.equal(
+    shouldReconnectOnSave({
+      hasChannel: true,
+      previousAppId: 'cli_old',
+      nextAppId: 'cli_new'
+    }),
+    true
+  )
 })
 
 test('the last-refused helper accepts only a source id', () => {

@@ -20,6 +20,7 @@ import {
   normalizeRefused,
   normalizeStringList,
   SECRET_KEY,
+  shouldReconnectOnSave,
   STORAGE_KEYS,
   type BridgeConfig
 } from './config'
@@ -166,8 +167,17 @@ class FeishuBridgeRuntime {
       // No open panel.
     }
     this.postStatus()
-    if (this.channel && previousAppId !== this.config.appId) {
+    if (
+      shouldReconnectOnSave({
+        hasChannel: this.channel !== null,
+        previousAppId,
+        nextAppId: this.config.appId,
+        skipReconnect: input?.skipReconnect
+      })
+    ) {
       // A Feishu app has one connection; replacing the appId means reconnecting.
+      // The panel's Connect button saves with skipReconnect and connects itself,
+      // so this path only runs for a plain "save" with a new App ID.
       void this.connect().catch(() => {})
     }
     return { ok: true }

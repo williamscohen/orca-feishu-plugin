@@ -217,8 +217,12 @@ async function connect(): Promise<void> {
   set(busy, true)
   set(notice, null)
   try {
-    // Save first so the connection uses what is on screen.
-    const saved = await plugin.request('config.save', configInput())
+    // Save first so the connection uses what is on screen. skipReconnect tells
+    // the worker not to start a connection of its own: this button connects next.
+    const saved = await plugin.request('config.save', {
+      ...configInput(),
+      skipReconnect: true
+    })
     if (!saved.ok) {
       set(notice, { tone: 'danger', text: saved.error ?? '保存配置失败。' })
       return
