@@ -144,6 +144,34 @@ test('the latest matching handoff wins when the same Feishu text repeats', () =>
   assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), 'second answer')
 })
 
+test('repeated text with different refs returns each turn\'s own reply', () => {
+  const firstBody = '[Feishu DM] 用户: 你好\n[ref: m1]'
+  const secondBody = '[Feishu DM] 用户: 你好\n[ref: m2]'
+  const entries = [
+    { kind: 'message', role: 'user', text: handoffEnvelope(firstBody) },
+    { kind: 'message', role: 'assistant', text: 'first answer' },
+    { kind: 'message', role: 'user', text: handoffEnvelope(secondBody) },
+    { kind: 'message', role: 'assistant', text: 'second answer' }
+  ]
+  assert.equal(handoffEntryIndex(entries, firstBody), 0)
+  assert.equal(handoffReplyText(entries, firstBody), 'first answer')
+  assert.equal(handoffEntryIndex(entries, secondBody), 2)
+  assert.equal(handoffReplyText(entries, secondBody), 'second answer')
+})
+
+test('a second handoff that has not appeared yet does not match the first', () => {
+  const firstBody = '[Feishu DM] 用户: 你好\n[ref: m1]'
+  const secondBody = '[Feishu DM] 用户: 你好\n[ref: m2]'
+  const entries = [
+    { kind: 'message', role: 'user', text: handoffEnvelope(firstBody) },
+    { kind: 'message', role: 'assistant', text: 'first answer' }
+  ]
+  assert.equal(handoffEntryIndex(entries, secondBody), -1)
+  assert.equal(handoffReplyText(entries, secondBody), null)
+  // The first body still matches its own entry.
+  assert.equal(handoffReplyText(entries, firstBody), 'first answer')
+})
+
 test('a late reply from a different handoff is never returned', () => {
   const entries = [
     { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: first') },

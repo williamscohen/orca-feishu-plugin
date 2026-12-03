@@ -153,7 +153,8 @@ class FeishuBridgeRuntime {
       groupsEnabled: input?.groupsEnabled === true,
       groupAllowlist: normalizeStringList(input?.groupAllowlist),
       groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
-      showProgress: input?.showProgress
+      showProgress: input?.showProgress,
+      replyTimeoutMinutes: input?.replyTimeoutMinutes
     })
     try {
       await this.orca.storage.set(STORAGE_KEYS.config, this.config as unknown as JsonValue)

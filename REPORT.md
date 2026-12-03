@@ -142,8 +142,8 @@ orca plugin dev reload . --approve <fingerprint>
 ## 已知风险 / 未验证项
 
 - **真实 Feishu 连接完全未测试**：没有 owner 的 appId/appSecret，无法验证长连接、事件格式、权限、markdown 发送回退、`resolveSenderNames`/`getChatInfo` 的实际行为。所有 Feishu 相关测试都使用假 channel/fake CLI。
-- **真实 Orca CLI 的响应细节**：`bot list` / `bot chats` / `agent read` 的输出结构已在本机只读验证；`orchestration send --chat new` 的收据不含 chat id，因此新会话发现依赖 `bot chats` 标题与 subject 匹配（精确匹配 → 唯一包含 subject 的标题 → 唯一新会话，最多重试 10 秒；多义时绝不猜测，失败时不保存错误映射）。
-- **新会话标题规则**：Orca 实际标题是 `your owner's agent: <subject>`；已兼容此前缀及用户改名，但若未来同时出现多个新会话且标题都不匹配，仍会放弃并提示失败。
+- **真实 Orca CLI 的响应细节**：`bot list` / `bot chats` / `agent read` 的输出结构已在本机只读验证；`orchestration send --chat new` 的收据不含 chat id，因此新会话发现依赖 `bot chats` 标题与 subject 匹配（精确匹配 → 唯一包含 subject 的标题，最多重试 10 秒；**不接受“唯一新会话”兜底**；多义或标题对不上时绝不猜测，失败时不保存错误映射）。
+- **新会话标题规则**：Orca 标题上限 80 个 UTF-16 单元；插件发送者的前缀是 `plugin:feishu-bridge: `（22 单元），subject 预算 58。`buildSubject` 把名称截到 48（subject ≤56），`--subject` 在 `.cmd` 路径也截到 ≤58，两者都按 UTF-16 安全截断，因此 Orca 不会再次截断标题，discovery 的 includes 才能匹配。用户手动改名后仍可能对不上，此时放弃并提示失败。
 - **时间戳比较**：baseline 检测使用本机 `Date.now()` 与 `lastActivityAt` 比较，假设同一台机器时钟；极端时钟回拨可能导致等待超时。
 - **相同文本的连续回复**：检测依据是 `lastSaid` 变化；若 Bot 连续两轮回复文本完全相同，可能被判为无回复并超时。
 - **一个 app 一个长连接**：同一 Feishu 应用不能同时被 OpenClaw/Hermes/本插件等多个客户端消费，否则事件会被拆分。
@@ -267,4 +267,4 @@ feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
 - **日志库是 Orca 内部格式**：表名/列名/payload 形态逐版本核对过当前机器；`node:sqlite` 在 Electron 45 / Node 24 已实测可用，但更老的 Orca 上会永久降级为工具名+状态。读取全程只读、不联网。
 - **隐私**：思考摘要、工具命令与输出首行会随卡片发到对应 Feishu 会话；只应对信任的人/群开启，README 已写明。
 - **卡片细节延迟**：轮询 2 秒 + 卡片 1.5 秒节流，极快的工具可能只在最终卡片上短暂出现。
-- **超时未改**：仍为 2 分钟；`listChats` 失败不再阻断 `readReply`，但确认 chat 已关闭时不会转发。
+- **超时可配**：默认 2 分钟，面板可调 1–60 分钟；`listChats` 失败不再阻断 `readReply`，但确认 chat 已关闭时不会转发。

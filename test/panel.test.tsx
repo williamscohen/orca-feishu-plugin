@@ -12,6 +12,7 @@ const emptyConfig = {
   groupAllowlist: [] as string[],
   groupSenderAllowlist: [] as string[],
   showProgress: false,
+  replyTimeoutMinutes: 2,
   hasSecret: false
 }
 
@@ -125,6 +126,34 @@ test('the progress switch defaults off and saving persists showProgress', async 
       .map((call) => call.params as { name?: string; input?: { showProgress?: boolean } })
       .filter((params) => params.name === 'config.save')
     assert.equal(saves.at(-1)?.input?.showProgress, true)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the reply timeout slider defaults to 2 and saves the chosen minutes', async () => {
+  const host = mockHost({
+    requests: {
+      'config.get': emptyConfig,
+      'status.get': emptyStatus,
+      'bots.list': { bots: [] },
+      'config.save': { ok: true }
+    },
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const view = await mount(panel, { host })
+  const slider = { label: '最长等待（分钟）' }
+  try {
+    assert.equal(view.valueOf(slider), 2)
+    await view.slide(slider, 10)
+    assert.equal(view.valueOf(slider), 10)
+    await view.press({ role: 'button', text: '保存配置' })
+
+    const saves = host.calls
+      .map((call) => call.params as HostCall)
+      .filter((params) => params.name === 'config.save')
+    assert.equal(saves.at(-1)?.input?.replyTimeoutMinutes, 10)
     assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()

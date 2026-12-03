@@ -19,6 +19,11 @@ export interface BridgeConfig {
    * card can expose thinking, tool arguments and output, so owners opt in.
    */
   showProgress: boolean
+  /**
+   * How long one Feishu message waits for the bot's reply, in minutes. The
+   * bridge does not cancel the Orca turn; it only stops waiting and moves on.
+   */
+  replyTimeoutMinutes: number
 }
 
 export const STORAGE_KEYS = {
@@ -55,6 +60,26 @@ export function shouldReconnectOnSave(input: ReconnectOnSaveInput): boolean {
   )
 }
 
+export const REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 } as const
+
+/**
+ * Minutes one message may wait for a reply. A finite number (or a numeric
+ * string) is truncated and clamped to 1–60; anything else falls back to 2.
+ */
+export function normalizeReplyTimeoutMinutes(value: unknown): number {
+  let parsed: number
+  if (typeof value === 'number') {
+    parsed = value
+  } else if (typeof value === 'string' && value.trim() !== '') {
+    parsed = Number(value)
+  } else {
+    return REPLY_TIMEOUT_MINUTES.default
+  }
+  if (!Number.isFinite(parsed)) return REPLY_TIMEOUT_MINUTES.default
+  const whole = Math.trunc(parsed)
+  return Math.min(REPLY_TIMEOUT_MINUTES.max, Math.max(REPLY_TIMEOUT_MINUTES.min, whole))
+}
+
 export const DEFAULT_CONFIG: BridgeConfig = {
   appId: '',
   botName: '',
@@ -62,7 +87,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   groupsEnabled: false,
   groupAllowlist: [],
   groupSenderAllowlist: [],
-  showProgress: false
+  showProgress: false,
+  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -103,7 +129,9 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
     // Opt-in only: an older config without the field, or a damaged value,
     // stays off rather than silently enabling rich progress cards.
-    showProgress: value.showProgress === true
+    showProgress: value.showProgress === true,
+    // Missing or damaged means the 2-minute default, clamped to 1–60.
+    replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes)
   }
 }
 

@@ -34,8 +34,9 @@ Feishu 长连接（@larksuite/channel）
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
 - `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。
-- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间；同文本重复时取最新一条），只转发该条目之后的 assistant 回复。这样上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。
-- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题（Orca 会加 `your owner's agent: ` 前缀），最后接受唯一的新会话；最多重试 10 秒。多个新会话无法区分时放弃并提示失败，不保存假映射。
+- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间），并在正文末尾附加一条唯一 `[ref: <Feishu message_id>]`；条目必须同时包含正文前缀和该 ref，只转发该条目之后、下一条 user 消息之前的 assistant 回复。这样同文本重复、上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。
+- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题，最多重试 10 秒。多个新会话无法区分、或标题对不上时放弃并提示失败，不保存假映射（**不会**退回到“唯一新会话”）。
+- 标题预算：Orca 标题上限 80 个 UTF-16 单元，插件发送者前缀 `plugin:feishu-bridge: ` 占 22，subject 预算 58；`buildSubject` 把名称截到 48（subject ≤56，留 2 单元余量），并按 UTF-16 安全截断、去掉孤立代理项与不可见的 Cf 字符（保留 ZWNJ/ZWJ），与 Orca 写标题的口径一致。`--subject` 在 Windows `.cmd` 路径上同样截到 ≤58，避免 Orca 再次截断导致 discovery 匹配失败。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 
 ## 目录
@@ -126,6 +127,7 @@ orca plugin dev reload . --approve <fingerprint>
 | 群聊开关 + 群允许列表 | `chat_id`，每行一个；仅在开启、命中列表且直接 @机器人 时响应。**群白名单默认 = 群内所有成员都可驱动** |
 | 群内发送者白名单 | 可选，`open_id`，每行一个；非空时只有名单内发送者能在允许群里驱动 Bot，留空保持整群授权 |
 | 同步处理过程 | 默认**关闭**；开启后处理期间发进度卡片并原地更新（群聊只发基础卡，完整细节只私聊给信任的发送者） |
+| 回复等待（分钟） | 1–60，默认 2；面板滑动条调整。超时后提示并处理下一条排队消息，不取消 Orca 回合 |
 
 `secrets.protection` 返回 `unavailable` 时（系统没有可用密钥库），保存密钥会被拒绝，不会退回明文。
 
@@ -175,15 +177,15 @@ orca plugin dev reload . --approve <fingerprint>
 
 - **仅文本**：图片、文件、富文本卡片、表情等不会转发。
 - **一轮一条回复**：每轮只转发最新一条 assistant 消息；流式输出不会实时同步。
-- **2 分钟超时**：等不到回复会给 Feishu 会话发一条超时提示，然后处理下一条排队消息。
+- **回复等待可配置（默认 2 分钟）**：等不到回复会给 Feishu 会话发一条超时提示，然后处理下一条排队消息。面板可调 1–60 分钟；插件只停止等待，**不会取消** Orca 里仍在跑的回合。
 - **每个 Feishu 会话串行**：同一会话最多一个 handoff 在途，后续消息排队。
 - **一个插件配置一个 Bot**。
 - **群聊默认只在直接 @机器人 时响应**：单独的 @所有人 被拒绝（`mention_all_only`）；@所有人 + 直接 @机器人 按直接提及处理。
 - 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。
 - 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
-- 新会话发现兼容 Orca 的 `your owner's agent: ` 标题前缀，也接受唯一的新会话；但若同时出现多个新会话且无法按标题区分，会在 Feishu 提示失败，不会保存错误映射。
-- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`；并用 handoff 正文前缀把回复归属到本次发送的 user 条目。连续两轮回复相同文本也能转发；上一条迟到的回复不会串到这一条；但若我们的 handoff 或它的 assistant 回复始终没有出现在窗口里，仍会超时（宁可不转也不转错）。
-- 超时仍为 **2 分钟**，不随回复内容或工具数量变化。
+- 新会话发现按标题严格匹配（精确 → 唯一包含 subject），兼容 Orca 的 `plugin:feishu-bridge: ` 前缀；**不会**接受“唯一的新会话”兜底。多个新会话无法区分或标题对不上时会在 Feishu 提示失败，不会保存错误映射。
+- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`；并用 handoff 正文前缀 + 唯一 `[ref: …]` 把回复归属到本次发送的 user 条目。连续两轮回复相同文本也能转发；上一条迟到的回复不会串到这一条；匹配到的 handoff 之后没有新的 assistant 文本时不会转发旧回复，最终按超时处理（宁可不转也不转错）。
+- 超时可配（1–60 分钟，默认 2）；更大的值只会让该飞书会话的排队消息等更久，不改变回复内容或工具数量的处理方式。
 
 ## 构建与测试
 

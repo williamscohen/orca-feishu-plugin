@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_CONFIG, normalizeConfig, normalizeRefused, normalizeStringList, shouldReconnectOnSave } from '../src/config'
+import {
+  DEFAULT_CONFIG,
+  normalizeConfig,
+  normalizeRefused,
+  normalizeReplyTimeoutMinutes,
+  normalizeStringList,
+  REPLY_TIMEOUT_MINUTES,
+  shouldReconnectOnSave
+} from '../src/config'
 
 test('allowlist text is trimmed, de-duplicated and comments are dropped', () => {
   assert.deepEqual(normalizeStringList([' ou_a \n# comment\nou_b', 'ou_a', '', 42]), ['ou_a', 'ou_b'])
@@ -31,9 +39,29 @@ test('a valid config is normalised, including string textareas', () => {
       groupsEnabled: true,
       groupAllowlist: ['oc_1'],
       groupSenderAllowlist: ['ou_trusted'],
-      showProgress: false
+      showProgress: false,
+      replyTimeoutMinutes: 2
     }
   )
+})
+
+test('the reply timeout is truncated and clamped to 1–60 minutes', () => {
+  assert.deepEqual(REPLY_TIMEOUT_MINUTES, { min: 1, max: 60, default: 2 })
+  assert.equal(DEFAULT_CONFIG.replyTimeoutMinutes, 2)
+  assert.equal(normalizeConfig({}).replyTimeoutMinutes, 2)
+  assert.equal(normalizeReplyTimeoutMinutes(undefined), 2)
+  assert.equal(normalizeReplyTimeoutMinutes(null), 2)
+  assert.equal(normalizeReplyTimeoutMinutes(Number.NaN), 2)
+  assert.equal(normalizeReplyTimeoutMinutes(Number.POSITIVE_INFINITY), 2)
+  assert.equal(normalizeReplyTimeoutMinutes('abc'), 2)
+  assert.equal(normalizeReplyTimeoutMinutes(''), 2)
+  assert.equal(normalizeReplyTimeoutMinutes('   '), 2)
+  assert.equal(normalizeReplyTimeoutMinutes(0), 1)
+  assert.equal(normalizeReplyTimeoutMinutes(-3), 1)
+  assert.equal(normalizeReplyTimeoutMinutes(1000), 60)
+  assert.equal(normalizeReplyTimeoutMinutes(2.9), 2)
+  assert.equal(normalizeReplyTimeoutMinutes('10'), 10)
+  assert.equal(normalizeReplyTimeoutMinutes(60), 60)
 })
 
 test('the group sender allowlist defaults empty and only accepts strings', () => {

@@ -67,6 +67,9 @@ interface SetupOverrides {
   journal?: JournalProgressReader
   /** Replaces the fake CLI; used to hold a turn in flight deterministically. */
   gateway?: BridgeGateway
+  /** Virtual clock seams for the reply-timeout tests. */
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
 }
 
 function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
@@ -141,9 +144,11 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
       refused.push(value)
     },
     options: { ...FAST, ...overrides.options },
-    journal
+    journal,
+    now: overrides.now,
+    sleep: overrides.sleep
   })
-  return { bridge, sent, refused, stateFile, storage, mappings, updates, recalls, logs }
+  return { bridge, sent, refused, stateFile, storage, mappings, updates, recalls, logs, config }
 }
 
 function cardHeader(card: object): { template: string; title: { content: string } } {
@@ -168,15 +173,20 @@ function dm(messageId: string, content = 'hello'): IncomingMessage {
   }
 }
 
-/** The real `orca agent read` shape of a handoff: a mail envelope around the body. */
-function handoffEntry(body: string, sender = 'user-1'): Record<string, string> {
+/**
+ * The real `orca agent read` shape of a handoff: a mail envelope around the
+ * body. `ref` is the per-message marker the bridge appends; a test transcript
+ * must carry the same id as the Feishu message it answers.
+ */
+function handoffEntry(body: string, sender = 'user-1', ref?: string): Record<string, string> {
+  const payload = ref ? `${body}\n[ref: ${ref}]` : body
   return {
     kind: 'message',
     role: 'user',
     text: [
       '──── From: PLUGIN:FEISHU-BRIDGE (plugin:feishu-bridge) (handoff) ────',
       `Subject: Feishu: ${sender}`,
-      body,
+      payload,
       '[Payload: {"botRequest":{"from":"plugin:feishu-bridge","kind":"handoff"}}]',
       '[Reply: orca orchestration reply --id msg_1 --from orca_session_id:x --body "..."]',
       '────────────────────────────────────────────────────────────'
@@ -315,6 +325,21 @@ function scriptedGateway(options: { gateFirst?: boolean } = {}): {
   return { gateway, handoffs, release: () => gates.shift()?.() }
 }
 
+/** A chat that never answers: `readReply` always reports a busy turn. */
+function idleGateway(): BridgeGateway {
+  return {
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }
+      ]
+    },
+    async readReply() {
+      return { text: null, state: 'working', entries: [], limited: false }
+    },
+    async sendHandoff() {}
+  }
+}
+
 test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'Reply **one**' })
   try {
@@ -325,7 +350,7 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(after.sent.length, 1)
     assert.equal(after.sent[0].chat, 'new')
-    assert.equal(after.sent[0].body, '[Feishu DM] user-1: hello')
+    assert.equal(after.sent[0].body, '[Feishu DM] user-1: hello\n[ref: m1]')
     assert.equal(after.sent[0].subject, 'Feishu: user-1')
 
     assert.equal(ctx.sent.length, 1)
@@ -468,7 +493,7 @@ test('an existing chat forwards only replies that appear after the send', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'new reply' }
             ]
           },
@@ -477,7 +502,7 @@ test('an existing chat forwards only replies that appear after the send', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'new reply' }
             ]
           },
@@ -486,9 +511,9 @@ test('an existing chat forwards only replies that appear after the send', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'new reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm2'),
               { kind: 'message', role: 'assistant', text: 'third reply' }
             ]
           }
@@ -544,7 +569,7 @@ test('a chat whose lastSaid is null still forwards the transcript reply', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'reply despite null lastSaid' }
             ]
           }
@@ -597,7 +622,7 @@ test('an unchanged transcript after the send never forwards the previous reply',
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'previous reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'fresh reply' }
             ]
           }
@@ -625,7 +650,7 @@ test('a partial assistant message while working is not forwarded', async () => {
     entries: [
       { kind: 'message', role: 'user', text: 'earlier' },
       { kind: 'message', role: 'assistant', text: 'old reply' },
-      handoffEntry('[Feishu DM] user-1: hello'),
+      handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
       { kind: 'message', role: 'assistant', text: 'partial reply' }
     ]
   }
@@ -659,7 +684,7 @@ test('a partial assistant message while working is not forwarded', async () => {
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
           }
@@ -689,13 +714,13 @@ test('two identical replies in a row are both forwarded', async () => {
     ...extra
   ]
   const firstTurn = rounds([
-    handoffEntry('[Feishu DM] user-1: hello'),
+    handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
     { kind: 'message', role: 'assistant', text: 'same reply' }
   ])
   const secondTurn = rounds([
-    handoffEntry('[Feishu DM] user-1: hello'),
+    handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
     { kind: 'message', role: 'assistant', text: 'same reply' },
-    handoffEntry('[Feishu DM] user-1: again'),
+    handoffEntry('[Feishu DM] user-1: again', 'user-1', 'm2'),
     { kind: 'message', role: 'assistant', text: 'same reply' }
   ])
   const ctx = setup(
@@ -725,7 +750,7 @@ test('two identical replies in a row are both forwarded', async () => {
   try {
     await ctx.bridge.handleMessage(dm('m1'))
     await settle(ctx.bridge)
-    await ctx.bridge.handleMessage(dm('m2'))
+    await ctx.bridge.handleMessage(dm('m2', 'again'))
     await settle(ctx.bridge)
     const markdowns = ctx.sent
       .filter((record) => 'markdown' in record.input)
@@ -803,7 +828,10 @@ test('group messages need a direct @-mention and are not recorded when they lack
     assert.equal(ctx.sent.length, 1)
     assert.deepEqual(ctx.sent[0].input, { markdown: 'group reply' })
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
-    assert.equal(after.sent[0].body, '[Feishu group] group-1 / user-1: hi group')
+    assert.equal(
+      after.sent[0].body,
+      '[Feishu group] group-1 / user-1: hi group\n[ref: g2]'
+    )
   } finally {
     ctx.stateFile.cleanup()
   }
@@ -910,7 +938,7 @@ const GROUP_TRANSCRIPT = {
   entries: [
     { kind: 'message', role: 'user', text: 'earlier' },
     { kind: 'message', role: 'assistant', text: 'old reply' },
-    { kind: 'message', role: 'user', text: '[Feishu group] security-group / group-user: hello group' },
+    { kind: 'message', role: 'user', text: '[Feishu group] security-group / group-user: hello group\n[ref: g1]' },
     { kind: 'tool', name: 'Bash', state: 'completed' },
     { kind: 'approval', text: 'Allow Edit /etc/passwd?', pending: true },
     { kind: 'error', text: 'ENOENT /home/user/secret' }
@@ -949,7 +977,7 @@ function groupReadingState(finalReply: string) {
             {
               kind: 'message',
               role: 'user',
-              text: '[Feishu group] security-group / group-user: hello group'
+              text: '[Feishu group] security-group / group-user: hello group\n[ref: g1]'
             },
             { kind: 'tool', name: 'Bash', state: 'completed' },
             { kind: 'message', role: 'assistant', text: finalReply }
@@ -1252,7 +1280,7 @@ test('the card shows only the current turn, plus pending approval and error text
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'tool', name: 'Read', state: 'running' },
               { kind: 'approval', text: 'Allow Edit?', pending: true },
@@ -1265,7 +1293,7 @@ test('the card shows only the current turn, plus pending approval and error text
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
@@ -1409,7 +1437,7 @@ test('the progress card shows thinking and tool detail from the journal', { skip
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello')
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1')
             ]
           },
           {
@@ -1417,7 +1445,7 @@ test('the progress card shows thinking and tool detail from the journal', { skip
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              handoffEntry('[Feishu DM] user-1: hello'),
+              handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
           }
@@ -1472,9 +1500,9 @@ test('without a progress card the local journal is never read', async () => {
 
 test('a previous turn finishing after our send is not forwarded as this reply', async () => {
   const old = Date.now() - 60_000
-  const previousHandoff = handoffEntry('[Feishu DM] user-1: first')
+  const previousHandoff = handoffEntry('[Feishu DM] user-1: first', 'user-1', 'm0')
   const previousReply = { kind: 'message', role: 'assistant', text: 'reply to first' }
-  const ourHandoff = handoffEntry('[Feishu DM] user-1: hello')
+  const ourHandoff = handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1')
   const previousWorking = { state: 'working', entries: [previousHandoff] }
   const previousDone = { state: 'done', entries: [previousHandoff, previousReply] }
   const ctx = setup(
@@ -1522,6 +1550,232 @@ test('a previous turn finishing after our send is not forwarded as this reply', 
       .map((record) => (record.input as { markdown: string }).markdown)
     assert.deepEqual(markdowns, ['reply to hello'])
     assert.equal(markdowns.includes('reply to first'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('the saved reply timeout (minutes) bounds an unanswered turn', async () => {
+  let clock = 0
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: idleGateway(),
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      config: { replyTimeoutMinutes: 1 },
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      // Clear FAST's test override so the saved minutes decide.
+      options: { pollIntervalMs: 50, replyTimeoutMs: undefined }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /超时/)
+    assert.ok(clock >= 60_000, 'waits the configured minute')
+    assert.ok(clock < 60_000 + 50)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('BridgeOptions.replyTimeoutMs still overrides the saved minutes', async () => {
+  let clock = 0
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: idleGateway(),
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      config: { replyTimeoutMinutes: 60 },
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      options: { pollIntervalMs: 50, replyTimeoutMs: 4000 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.ok(clock >= 4000, 'the explicit override wins over the config')
+    assert.ok(clock < 4000 + 50)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a config change while waiting applies to the next turn, not the current one', async () => {
+  let clock = 0
+  let changed = false
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: idleGateway(),
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      config: { replyTimeoutMinutes: 1 },
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+        if (!changed && clock >= 1000) {
+          // The owner saves 3 minutes while the first message is still waiting.
+          ctx.config.replyTimeoutMinutes = 3
+          changed = true
+        }
+      },
+      // Clear FAST's test override so the saved minutes decide.
+      options: { pollIntervalMs: 50, replyTimeoutMs: undefined }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const firstElapsed = clock
+    assert.ok(firstElapsed >= 60_000, 'the in-flight wait keeps its original deadline')
+    assert.ok(firstElapsed < 60_000 + 50)
+
+    await ctx.bridge.handleMessage(dm('m2'))
+    await settle(ctx.bridge)
+    const secondElapsed = clock - firstElapsed
+    assert.ok(secondElapsed >= 180_000, 'the next turn uses the saved 3 minutes')
+    assert.ok(secondElapsed < 180_000 + 50)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a done turn whose matched handoff has no new assistant text is not forwarded', async () => {
+  const old = Date.now() - 60_000
+  const baseline = [
+    { kind: 'message', role: 'user', text: 'earlier' },
+    { kind: 'message', role: 'assistant', text: 'old answer' }
+  ]
+  const after = [
+    ...baseline,
+    handoffEntry('[Feishu DM] user-1: hello', 'user-1', 'm1'),
+    { kind: 'tool', name: 'Bash', state: 'completed' }
+  ]
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: old,
+          lastAsked: 'earlier',
+          lastSaid: 'old answer',
+          closed: false
+        }
+      ],
+      readSequence: {
+        'chat-1': [
+          { state: 'done', entries: baseline },
+          { state: 'done', entries: after }
+        ]
+      }
+    },
+    {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      options: { replyTimeoutMs: 2000 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    // The old fallback forwarded the newest assistant text ("old answer") here.
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(markdowns, [])
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /超时/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a late reply to the first of two identical texts is not forwarded to the second', async () => {
+  let clock = 0
+  const entries: TranscriptEntry[] = [
+    { kind: 'message', role: 'user', text: 'earlier' },
+    { kind: 'message', role: 'assistant', text: 'old reply' }
+  ]
+  const handoffs: string[] = []
+  let readsAfterSecond = 0
+  let secondHandoffAdded = false
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }
+      ]
+    },
+    async readReply() {
+      if (handoffs.length === 2) {
+        readsAfterSecond += 1
+        if (readsAfterSecond === 1) {
+          // The first turn finishes late while the second one waits: the
+          // transcript changes, but the second handoff is not in it yet.
+          return {
+            text: null,
+            state: 'done',
+            entries: [
+              ...entries,
+              { kind: 'message', role: 'assistant', text: 'reply to first' }
+            ],
+            limited: false
+          }
+        }
+        if (!secondHandoffAdded) {
+          secondHandoffAdded = true
+          entries.push({ kind: 'message', role: 'assistant', text: 'reply to first' })
+          entries.push({ kind: 'message', role: 'user', text: handoffs[1] ?? '' })
+          entries.push({ kind: 'message', role: 'assistant', text: 'reply to second' })
+        }
+      }
+      return {
+        text: null,
+        state: handoffs.length === 2 ? 'done' : 'working',
+        entries: entries.map((entry) => ({ ...entry })),
+        limited: false
+      }
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+      if (handoffs.length === 1) entries.push({ kind: 'message', role: 'user', text: body })
+      // The second handoff reaches the transcript only later.
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      config: { replyTimeoutMinutes: 1 },
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      // Clear FAST's test override so the saved minutes decide.
+      options: { pollIntervalMs: 50, replyTimeoutMs: undefined }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1', 'hello'))
+    await ctx.bridge.handleMessage(dm('m2', 'hello'))
+    await settle(ctx.bridge)
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(markdowns, ['reply to second'])
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1, 'only the first turn timed out')
+    assert.match(notices[0], /超时/)
   } finally {
     ctx.stateFile.cleanup()
   }

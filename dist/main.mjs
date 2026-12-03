@@ -133160,12 +133160,23 @@ function cardActionId(action) {
   return `${action.tag}|${action.name ?? ""}|${action.option ?? ""}|${valuePart}`;
 }
 
+// src/bridge.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+
 // src/chunk.ts
 var ANSI_CSI = /\u001B\[[0-?]*[ -/]*[@-~]/g;
 var ANSI_OSC = /\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g;
 var C0_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 function stripAnsi(text) {
   return text.replace(ANSI_OSC, "").replace(ANSI_CSI, "").replace(C0_CONTROLS, "");
+}
+function truncateUtf16(text, maxLength) {
+  if (maxLength <= 0) return "";
+  if (text.length <= maxLength) return text;
+  let end = maxLength;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 55296 && code <= 56319) end -= 1;
+  return text.slice(0, end);
 }
 function fenceAt(line) {
   const trimmed = line.trimStart();
@@ -133342,6 +133353,9 @@ function evaluatePolicy(message, config, options) {
   if (config.groupSenderAllowlist.length > 0 && !config.groupSenderAllowlist.includes(message.senderId)) {
     return { allowed: false, reason: "group_sender_not_allowed" };
   }
+  if (message.mentionAll === true && message.mentionedBot !== true) {
+    return { allowed: false, reason: "mention_all_only" };
+  }
   if (!message.mentionedBot) return { allowed: false, reason: "no_mention" };
   return { allowed: true };
 }
@@ -133439,10 +133453,10 @@ function sanitizeCliText(input, maxLength = 300) {
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}\u2026` : cleaned;
 }
 var CMD_SAFE_SUBJECT = "Feishu: message";
-var CMD_SUBJECT_MAX_LENGTH = 80;
+var CMD_SUBJECT_MAX_LENGTH = 58;
 function sanitizeCmdSubject(value) {
-  const cleaned = value.normalize("NFC").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim().slice(0, CMD_SUBJECT_MAX_LENGTH).trim();
-  return cleaned || CMD_SAFE_SUBJECT;
+  const cleaned = value.normalize("NFC").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim();
+  return truncateUtf16(cleaned, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT;
 }
 function parseEnvelope(stdout) {
   const text = stdout.replace(/^﻿/, "").trim();
@@ -133708,25 +133722,40 @@ function newestAssistantText(entries) {
   }
   return null;
 }
-function latestAssistantAfter(entries, start) {
-  for (let index = entries.length - 1; index > start; index -= 1) {
+function latestAssistantAfter(entries, start, end = entries.length) {
+  for (let index = end - 1; index > start; index -= 1) {
     const entry = entries[index];
     if (!entry || entry.kind !== "message" || entry.role !== "assistant") continue;
     if (typeof entry.text === "string" && entry.text.trim()) return entry.text;
   }
   return null;
 }
+var HANDOFF_REF_PATTERN = /\n\[ref: ([^\]\r\n]+)\]\s*$/;
+function appendHandoffRef(body, ref) {
+  return `${body}
+[ref: ${ref}]`;
+}
+function handoffRef(body) {
+  if (typeof body !== "string") return null;
+  const match = HANDOFF_REF_PATTERN.exec(body);
+  return match ? match[1].trim() : null;
+}
 function handoffPrefix(body) {
-  return typeof body === "string" ? body.trim().slice(0, 120) : "";
+  if (typeof body !== "string") return "";
+  return body.replace(HANDOFF_REF_PATTERN, "").trim().slice(0, 120);
 }
 function handoffEntryIndex(entries, body) {
   if (!Array.isArray(entries)) return -1;
   const prefix = handoffPrefix(body);
   if (!prefix) return -1;
+  const ref = handoffRef(body);
+  const refMarker = ref === null ? null : `[ref: ${ref}]`;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (!entry || entry.kind !== "message" || entry.role !== "user") continue;
-    if (typeof entry.text === "string" && entry.text.includes(prefix)) return index;
+    if (typeof entry.text !== "string" || !entry.text.includes(prefix)) continue;
+    if (refMarker !== null && !entry.text.includes(refMarker)) continue;
+    return index;
   }
   return -1;
 }
@@ -133734,7 +133763,15 @@ function handoffReplyText(entries, body) {
   if (!Array.isArray(entries)) return null;
   const start = handoffEntryIndex(entries, body);
   if (start < 0) return null;
-  return latestAssistantAfter(entries, start);
+  let end = entries.length;
+  for (let index = start + 1; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (entry && entry.kind === "message" && entry.role === "user") {
+      end = index;
+      break;
+    }
+  }
+  return latestAssistantAfter(entries, start, end);
 }
 function progressView(entries, maxSteps = 8, detail = true) {
   if (!Array.isArray(entries)) return { steps: [] };
@@ -133769,6 +133806,90 @@ function progressView(entries, maxSteps = 8, detail = true) {
   if (pending) view.pending = pending;
   if (error) view.error = error;
   return view;
+}
+
+// src/config.ts
+var STORAGE_KEYS = {
+  config: "config",
+  mappings: "mappings",
+  lastRefused: "lastRefused",
+  lastStatus: "lastStatus"
+};
+var SECRET_KEY = "appSecret";
+function shouldReconnectOnSave(input) {
+  return input.hasChannel && input.previousAppId !== input.nextAppId && input.skipReconnect !== true;
+}
+var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
+function normalizeReplyTimeoutMinutes(value) {
+  let parsed;
+  if (typeof value === "number") {
+    parsed = value;
+  } else if (typeof value === "string" && value.trim() !== "") {
+    parsed = Number(value);
+  } else {
+    return REPLY_TIMEOUT_MINUTES.default;
+  }
+  if (!Number.isFinite(parsed)) return REPLY_TIMEOUT_MINUTES.default;
+  const whole = Math.trunc(parsed);
+  return Math.min(REPLY_TIMEOUT_MINUTES.max, Math.max(REPLY_TIMEOUT_MINUTES.min, whole));
+}
+var DEFAULT_CONFIG = {
+  appId: "",
+  botName: "",
+  dmAllowlist: [],
+  groupsEnabled: false,
+  groupAllowlist: [],
+  groupSenderAllowlist: [],
+  showProgress: false,
+  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
+};
+function normalizeStringList(raw) {
+  if (typeof raw === "string") return normalizeStringList([raw]);
+  if (!Array.isArray(raw)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    for (const line of item.split(/\r?\n/)) {
+      const value = line.trim();
+      if (!value || value.startsWith("#")) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
+function asString3(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function normalizeConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
+  const value = raw;
+  return {
+    appId: asString3(value.appId),
+    botName: asString3(value.botName),
+    dmAllowlist: normalizeStringList(value.dmAllowlist),
+    groupsEnabled: value.groupsEnabled === true,
+    groupAllowlist: normalizeStringList(value.groupAllowlist),
+    // Absent or damaged means "no second-level gate", preserving the old
+    // whole-group behaviour for existing configs.
+    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
+    // Opt-in only: an older config without the field, or a damaged value,
+    // stays off rather than silently enabling rich progress cards.
+    showProgress: value.showProgress === true,
+    // Missing or damaged means the 2-minute default, clamped to 1–60.
+    replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes)
+  };
+}
+function normalizeRefused(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw;
+  const kind = value.kind;
+  const id = typeof value.id === "string" ? value.id.trim() : "";
+  const at = typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0;
+  if (kind !== "dm" && kind !== "group" || !id) return null;
+  return { kind, id, at };
 }
 
 // src/progress.ts
@@ -134109,7 +134230,7 @@ var DETAIL_KEYS = [
 function asRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
-function asString3(value) {
+function asString4(value) {
   return typeof value === "string" ? value : "";
 }
 function firstLine(value, maxLength = DEFAULTS3.outputLength) {
@@ -134159,7 +134280,7 @@ function blockText(blocks) {
   for (const block of blocks) {
     const record = asRecord(block);
     if (!record || record.type !== "text") continue;
-    const text = asString3(record.text);
+    const text = asString4(record.text);
     if (text.trim()) parts.push(text);
   }
   return parts.join("\n");
@@ -134167,7 +134288,7 @@ function blockText(blocks) {
 function outputHead(output) {
   if (typeof output === "string") return output;
   const record = asRecord(output);
-  return record ? asString3(record.head) : "";
+  return record ? asString4(record.head) : "";
 }
 var JournalProgressReader = class {
   log;
@@ -134234,7 +134355,7 @@ var JournalProgressReader = class {
     try {
       const db = new sqlite.DatabaseSync(path2, { readOnly: true });
       const columns = new Set(
-        db.prepare("PRAGMA table_info(journal_items)").all().map((row) => asString3(asRecord(row)?.name))
+        db.prepare("PRAGMA table_info(journal_items)").all().map((row) => asString4(asRecord(row)?.name))
       );
       const missing = REQUIRED_COLUMNS.filter((column) => !columns.has(column));
       if (missing.length > 0) {
@@ -134280,8 +134401,8 @@ var JournalProgressReader = class {
       const body = bodies[index];
       if (!body) continue;
       if (body.kind === "tool-call") {
-        const name = sanitizeCliText(asString3(body.name), 60) || "\u5DE5\u5177";
-        const state = asString3(body.state) || void 0;
+        const name = sanitizeCliText(asString4(body.name), 60) || "\u5DE5\u5177";
+        const state = asString4(body.state) || void 0;
         const detail = summarizeInput(body.input);
         const output = firstLine(outputHead(body.output));
         const step = { name };
@@ -134371,7 +134492,6 @@ function positiveInt(value, fallback) {
 // src/bridge.ts
 var DEFAULTS4 = {
   pollIntervalMs: 2e3,
-  replyTimeoutMs: 12e4,
   newChatTimeoutMs: 1e4,
   newChatPollMs: 400,
   chunkLimit: 4e3,
@@ -134384,17 +134504,24 @@ var DEFAULTS4 = {
 var NOTIFY = {
   noBot: "\u5C1A\u672A\u9009\u62E9 Orca Bot\u3002\u8BF7\u5728 Orca \u7684 Feishu \u9762\u677F\u4E2D\u9009\u62E9\u4E00\u4E2A Bot\u3002",
   createFailed: "\u672A\u80FD\u5728 Orca \u4E2D\u521B\u5EFA Bot \u4F1A\u8BDD\u3002\u8BF7\u68C0\u67E5\u6240\u9009 Bot \u662F\u5426\u53EF\u7528\uFF0C\u7136\u540E\u91CD\u8BD5\u3002",
-  timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\uFF08\u7EA6 2 \u5206\u949F\uFF09\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
+  timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
   forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
   queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
   senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
 };
-function sanitizeLabel(raw, fallback) {
-  const cleaned = stripAnsi(raw ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
-  return cleaned || fallback;
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+var INVISIBLE_FORMAT = new RegExp("(?![\u200C\u200D])\\p{Cf}", "gu");
+function sanitizeLabel(raw, fallback, maxLength = 60) {
+  const cleaned = stripAnsi(raw ?? "").replace(LONE_SURROGATE, "").replace(INVISIBLE_FORMAT, "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  return truncateUtf16(cleaned, maxLength).trimEnd() || fallback;
 }
+var SUBJECT_LABEL_MAX = 48;
 function buildSubject(message) {
-  return `Feishu: ${sanitizeLabel(message.senderName || message.chatName, "message")}`;
+  return `Feishu: ${sanitizeLabel(
+    message.senderName || message.chatName,
+    "message",
+    SUBJECT_LABEL_MAX
+  )}`;
 }
 function isTrustedDetailSender(message, config) {
   const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
@@ -134407,6 +134534,10 @@ function buildBody(message) {
   if (message.chatType === "p2p") return `[Feishu DM] ${sender}: ${text}`;
   const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
   return `[Feishu group] ${group} / ${sender}: ${text}`;
+}
+function handoffRefFor(message) {
+  const id = typeof message.messageId === "string" ? message.messageId.replace(/[\r\n[\]]+/g, "").trim().slice(0, 120) : "";
+  return id || randomUUID3();
 }
 function detailContext(message) {
   const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
@@ -134424,7 +134555,8 @@ var Bridge = class {
   onRefused;
   dedup;
   pollIntervalMs;
-  replyTimeoutMs;
+  /** An explicit test/dev wait; when absent, the saved config decides. */
+  replyTimeoutOverrideMs;
   newChatTimeoutMs;
   newChatPollMs;
   chunkLimit;
@@ -134453,7 +134585,7 @@ var Bridge = class {
     this.onRefused = deps.onRefused;
     this.dedup = deps.dedup ?? new Deduper();
     this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS4.pollIntervalMs;
-    this.replyTimeoutMs = deps.options?.replyTimeoutMs ?? DEFAULTS4.replyTimeoutMs;
+    this.replyTimeoutOverrideMs = deps.options?.replyTimeoutMs;
     this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS4.newChatTimeoutMs;
     this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS4.newChatPollMs;
     this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS4.chunkLimit;
@@ -134637,7 +134769,7 @@ var Bridge = class {
     }
     const rawSubject = buildSubject(item);
     const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
-    const body = buildBody(item);
+    const body = appendHandoffRef(buildBody(item), handoffRefFor(item));
     let baseline = emptyTranscriptSnapshot();
     let sentAt;
     if (!orcaChatId) {
@@ -134782,8 +134914,17 @@ var Bridge = class {
       return null;
     }
   }
+  /**
+   * The wait for one turn. An explicit option wins (tests, development);
+   * otherwise the saved config decides. It is snapshotted once per turn, so a
+   * config change while waiting affects the next message, not this one.
+   */
+  resolveReplyTimeoutMs() {
+    if (this.replyTimeoutOverrideMs !== void 0) return this.replyTimeoutOverrideMs;
+    return normalizeReplyTimeoutMinutes(this.getConfig().replyTimeoutMinutes) * 6e4;
+  }
   async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false) {
-    const deadline = this.now() + this.replyTimeoutMs;
+    const deadline = this.now() + this.resolveReplyTimeoutMs();
     let warned = false;
     while (!this.stopped && this.now() < deadline) {
       let chatClosed = false;
@@ -134810,9 +134951,7 @@ var Bridge = class {
           onProgress(basic, detail, reply.state);
         }
         if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
-          const turn = handoffReplyText(reply.entries, body);
-          const matched = handoffEntryIndex(reply.entries, body) >= 0;
-          const text = turn ?? (matched && reply.state === "done" ? reply.text : null);
+          const text = handoffReplyText(reply.entries, body);
           if (typeof text === "string" && text.trim()) return { text, basic, detail };
         }
       }
@@ -134913,70 +135052,6 @@ var Bridge = class {
 function describeError2(error) {
   if (error instanceof Error) return sanitizeCliText(error.message);
   return sanitizeCliText(String(error));
-}
-
-// src/config.ts
-var STORAGE_KEYS = {
-  config: "config",
-  mappings: "mappings",
-  lastRefused: "lastRefused",
-  lastStatus: "lastStatus"
-};
-var SECRET_KEY = "appSecret";
-var DEFAULT_CONFIG = {
-  appId: "",
-  botName: "",
-  dmAllowlist: [],
-  groupsEnabled: false,
-  groupAllowlist: [],
-  groupSenderAllowlist: [],
-  showProgress: false
-};
-function normalizeStringList(raw) {
-  if (typeof raw === "string") return normalizeStringList([raw]);
-  if (!Array.isArray(raw)) return [];
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    for (const line of item.split(/\r?\n/)) {
-      const value = line.trim();
-      if (!value || value.startsWith("#")) continue;
-      if (seen.has(value)) continue;
-      seen.add(value);
-      out.push(value);
-    }
-  }
-  return out;
-}
-function asString4(value) {
-  return typeof value === "string" ? value.trim() : "";
-}
-function normalizeConfig(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
-  const value = raw;
-  return {
-    appId: asString4(value.appId),
-    botName: asString4(value.botName),
-    dmAllowlist: normalizeStringList(value.dmAllowlist),
-    groupsEnabled: value.groupsEnabled === true,
-    groupAllowlist: normalizeStringList(value.groupAllowlist),
-    // Absent or damaged means "no second-level gate", preserving the old
-    // whole-group behaviour for existing configs.
-    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
-    // Opt-in only: an older config without the field, or a damaged value,
-    // stays off rather than silently enabling rich progress cards.
-    showProgress: value.showProgress === true
-  };
-}
-function normalizeRefused(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const value = raw;
-  const kind = value.kind;
-  const id = typeof value.id === "string" ? value.id.trim() : "";
-  const at = typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0;
-  if (kind !== "dm" && kind !== "group" || !id) return null;
-  return { kind, id, at };
 }
 
 // src/logger.ts
@@ -135250,7 +135325,8 @@ var FeishuBridgeRuntime = class {
       groupsEnabled: input?.groupsEnabled === true,
       groupAllowlist: normalizeStringList(input?.groupAllowlist),
       groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
-      showProgress: input?.showProgress
+      showProgress: input?.showProgress,
+      replyTimeoutMinutes: input?.replyTimeoutMinutes
     });
     try {
       await this.orca.storage.set(STORAGE_KEYS.config, this.config);
@@ -135263,7 +135339,12 @@ var FeishuBridgeRuntime = class {
     } catch {
     }
     this.postStatus();
-    if (this.channel && previousAppId !== this.config.appId) {
+    if (shouldReconnectOnSave({
+      hasChannel: this.channel !== null,
+      previousAppId,
+      nextAppId: this.config.appId,
+      skipReconnect: input?.skipReconnect
+    })) {
       void this.connect().catch(() => {
       });
     }
@@ -135347,8 +135428,11 @@ var FeishuBridgeRuntime = class {
           transport: "websocket",
           source: "orca-feishu-bridge",
           resolveSenderNames: true,
-          // The bridge applies its own allowlists; the SDK only drops group
-          // messages that do not mention the bot.
+          // The bridge applies its own allowlists. requireMention drops group
+          // messages without a direct @bot before they reach us, including
+          // @all-only ones. respondToMentionAll must stay true: turning it off
+          // would also drop @all + @bot, so that combination reaches policy,
+          // which refuses @all-only explicitly and allows a direct @bot.
           policy: { dmMode: "open", requireMention: true, respondToMentionAll: true },
           outbound: { textChunkLimit: 5e3 },
           // The SDK logs the raw AxiosError on a failed tenant_access_token

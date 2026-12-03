@@ -15,12 +15,14 @@ import {
   Select,
   Separator,
   set,
+  Slider,
   Stack,
   Switch,
   Text,
   Textarea,
   type PanelContext
 } from 'orca'
+import { REPLY_TIMEOUT_MINUTES } from './config'
 import type {
   BotView,
   ConfigInput,
@@ -37,6 +39,7 @@ const EMPTY_CONFIG: ConfigView = {
   groupAllowlist: [],
   groupSenderAllowlist: [],
   showProgress: false,
+  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
   hasSecret: false
 }
 
@@ -54,6 +57,7 @@ const groupsEnabled = atom(false)
 const groupAllowlist = atom('')
 const groupSenderAllowlist = atom('')
 const showProgress = atom(false)
+const replyTimeoutMinutes = atom<number>(REPLY_TIMEOUT_MINUTES.default)
 const secretInput = atom('')
 
 const notice = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
@@ -88,6 +92,7 @@ function applyConfig(view: ConfigView): void {
   set(groupAllowlist, view.groupAllowlist.join('\n'))
   set(groupSenderAllowlist, view.groupSenderAllowlist.join('\n'))
   set(showProgress, view.showProgress)
+  set(replyTimeoutMinutes, view.replyTimeoutMinutes)
 }
 
 async function refreshConfig(): Promise<void> {
@@ -139,7 +144,8 @@ function configInput(): ConfigInput {
     groupsEnabled: read(groupsEnabled),
     groupAllowlist: linesToArray(read(groupAllowlist)),
     groupSenderAllowlist: linesToArray(read(groupSenderAllowlist)),
-    showProgress: read(showProgress)
+    showProgress: read(showProgress),
+    replyTimeoutMinutes: read(replyTimeoutMinutes)
   }
 }
 
@@ -369,6 +375,26 @@ export default function Panel() {
         </Stack>
       </Card>
 
+      <Card
+        title="回复等待"
+        description="每条 Feishu 消息最多等待多久；超时后提示并处理下一条排队消息，不会取消 Orca 里正在跑的回合。"
+      >
+        <Stack gap="sm">
+          <Slider
+            label="最长等待（分钟）"
+            min={REPLY_TIMEOUT_MINUTES.min}
+            max={REPLY_TIMEOUT_MINUTES.max}
+            step={1}
+            value={read(replyTimeoutMinutes)}
+            showValue
+            onChange={(value) => set(replyTimeoutMinutes, value)}
+          />
+          <Text muted size="xs">
+            默认 2 分钟，范围 1–60。调大后，该飞书会话的排队消息会等更久。
+          </Text>
+        </Stack>
+      </Card>
+
       <Card title="处理过程" description="默认关闭。开启后，Bot 处理时在飞书里发一张会原地更新的卡片。">
         <Stack gap="sm">
           <Switch
@@ -466,7 +492,7 @@ export default function Panel() {
       </Card>
 
       <Text muted size="xs">
-        只处理文本消息；每条消息最多等待回复约 2 分钟；长回复按 4000 字符分段。卸载插件会删除映射和已保存的密钥。
+        只处理文本消息；每条消息最多等待回复 {read(replyTimeoutMinutes)} 分钟；长回复按 4000 字符分段。卸载插件会删除映射和已保存的密钥。
       </Text>
     </Stack>
   )

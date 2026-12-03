@@ -18,6 +18,7 @@ const EMPTY_CONFIG = {
   groupAllowlist: [],
   groupSenderAllowlist: [],
   showProgress: false,
+  replyTimeoutMinutes: 2,
   hasSecret: false
 }
 
@@ -45,7 +46,8 @@ test('config is saved to storage and the app secret never comes back', async () 
       groupsEnabled: true,
       groupAllowlist: ['oc_b'],
       groupSenderAllowlist: ['ou_b'],
-      showProgress: false
+      showProgress: false,
+      replyTimeoutMinutes: 2
     })) as { ok: boolean }
     assert.equal(saved.ok, true)
 
@@ -85,6 +87,7 @@ test('skipReconnect is accepted on save but never reaches config or storage', as
       groupAllowlist: [],
       groupSenderAllowlist: [],
       showProgress: false,
+      replyTimeoutMinutes: 2,
       skipReconnect: true
     })) as { ok: boolean }
     assert.equal(saved.ok, true)
@@ -98,6 +101,31 @@ test('skipReconnect is accepted on save but never reaches config or storage', as
     assert.equal(stored.appId, 'cli_example')
     assert.equal(Object.hasOwn(stored, 'skipReconnect'), false)
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the reply timeout is saved and returned; the secret still never comes back', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = (await worker.request('config.save', {
+      appId: 'cli_example',
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 10
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+
+    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    assert.equal(view.replyTimeoutMinutes, 10)
+    assert.equal(view.hasSecret, false)
+    assert.equal(JSON.stringify(view).includes('secret'), false)
   } finally {
     await worker.deactivate()
   }
