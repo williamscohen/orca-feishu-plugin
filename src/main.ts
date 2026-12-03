@@ -267,8 +267,11 @@ class FeishuBridgeRuntime {
           transport: 'websocket',
           source: 'orca-feishu-bridge',
           resolveSenderNames: true,
-          // The bridge applies its own allowlists; the SDK only drops group
-          // messages that do not mention the bot.
+          // The bridge applies its own allowlists. requireMention drops group
+          // messages without a direct @bot before they reach us, including
+          // @all-only ones. respondToMentionAll must stay true: turning it off
+          // would also drop @all + @bot, so that combination reaches policy,
+          // which refuses @all-only explicitly and allows a direct @bot.
           policy: { dmMode: 'open', requireMention: true, respondToMentionAll: true },
           outbound: { textChunkLimit: 5000 },
           // The SDK logs the raw AxiosError on a failed tenant_access_token

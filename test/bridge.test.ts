@@ -671,6 +671,30 @@ test('group messages need a direct @-mention and are not recorded when they lack
   }
 })
 
+test('an @all-only group message is dropped silently; @all plus the bot is forwarded', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'group reply' })
+  try {
+    const allOnly = { ...group('g1'), mentionedBot: false, mentionAll: true }
+    assert.deepEqual(await ctx.bridge.handleMessage(allOnly), {
+      allowed: false,
+      reason: 'mention_all_only'
+    })
+    assert.equal(ctx.refused.length, 0)
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 0)
+
+    assert.deepEqual(
+      await ctx.bridge.handleMessage({ ...allOnly, messageId: 'g2', mentionedBot: true }),
+      { allowed: true }
+    )
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0].input, { markdown: 'group reply' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('the same Feishu message id is handled once', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'once' })
   try {

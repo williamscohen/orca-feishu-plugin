@@ -66,15 +66,16 @@ test('a group without an @-mention is denied but is not an allowlist refusal', (
   assert.equal(isAllowlistRefusal('no_mention'), false)
 })
 
-test('@all alone does not count; @all plus the bot does', () => {
-  assert.deepEqual(
-    evaluatePolicy(
-      message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: false, mentionAll: true }),
-      config,
-      OPTIONS
-    ),
-    { allowed: false, reason: 'no_mention' }
+test('@all alone is refused as mention_all_only; @all plus the bot is allowed', () => {
+  const allOnly = evaluatePolicy(
+    message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: false, mentionAll: true }),
+    config,
+    OPTIONS
   )
+  assert.deepEqual(allOnly, { allowed: false, reason: 'mention_all_only' })
+  // A broadcast is not an allowlist problem, so the panel helper ignores it.
+  assert.equal(isAllowlistRefusal('mention_all_only'), false)
+
   assert.deepEqual(
     evaluatePolicy(
       message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: true, mentionAll: true }),
@@ -82,6 +83,58 @@ test('@all alone does not count; @all plus the bot does', () => {
       OPTIONS
     ),
     { allowed: true }
+  )
+})
+
+test('a missing or false mentionAll with no direct bot mention is no_mention', () => {
+  for (const mentionAll of [undefined, false]) {
+    assert.deepEqual(
+      evaluatePolicy(
+        message({ chatType: 'group', chatId: 'oc_allowed', mentionedBot: false, mentionAll }),
+        config,
+        OPTIONS
+      ),
+      { allowed: false, reason: 'no_mention' }
+    )
+  }
+})
+
+test('@all in a DM is ignored; the DM allowlist still decides', () => {
+  assert.deepEqual(
+    evaluatePolicy(message({ mentionAll: true, mentionedBot: false }), config, OPTIONS),
+    { allowed: true }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ senderId: 'ou_stranger', mentionAll: true, mentionedBot: false }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'dm_not_allowed' }
+  )
+})
+
+test('group and sender allowlists are checked before mention_all_only', () => {
+  const allOnly = { chatType: 'group' as const, mentionedBot: false, mentionAll: true }
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ ...allOnly, chatId: 'oc_allowed' }),
+      { ...config, groupsEnabled: false },
+      OPTIONS
+    ),
+    { allowed: false, reason: 'group_disabled' }
+  )
+  assert.deepEqual(
+    evaluatePolicy(message({ ...allOnly, chatId: 'oc_other' }), config, OPTIONS),
+    { allowed: false, reason: 'group_not_allowed' }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ ...allOnly, chatId: 'oc_allowed', senderId: 'ou_stranger' }),
+      { ...config, groupSenderAllowlist: ['ou_trusted'] },
+      OPTIONS
+    ),
+    { allowed: false, reason: 'group_sender_not_allowed' }
   )
 })
 
