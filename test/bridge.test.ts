@@ -165,6 +165,22 @@ function dm(messageId: string, content = 'hello'): IncomingMessage {
   }
 }
 
+/** The real `orca agent read` shape of a handoff: a mail envelope around the body. */
+function handoffEntry(body: string, sender = 'user-1'): Record<string, string> {
+  return {
+    kind: 'message',
+    role: 'user',
+    text: [
+      '──── From: PLUGIN:FEISHU-BRIDGE (plugin:feishu-bridge) (handoff) ────',
+      `Subject: Feishu: ${sender}`,
+      body,
+      '[Payload: {"botRequest":{"from":"plugin:feishu-bridge","kind":"handoff"}}]',
+      '[Reply: orca orchestration reply --id msg_1 --from orca_session_id:x --body "..."]',
+      '────────────────────────────────────────────────────────────'
+    ].join('\n')
+  }
+}
+
 function group(
   messageId: string,
   senderId = 'ou_stranger',
@@ -314,7 +330,7 @@ test('an existing chat forwards only replies that appear after the send', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'new reply' }
             ]
           },
@@ -323,7 +339,7 @@ test('an existing chat forwards only replies that appear after the send', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'new reply' }
             ]
           },
@@ -332,9 +348,9 @@ test('an existing chat forwards only replies that appear after the send', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'new reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'third reply' }
             ]
           }
@@ -390,7 +406,7 @@ test('a chat whose lastSaid is null still forwards the transcript reply', async 
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'reply despite null lastSaid' }
             ]
           }
@@ -443,7 +459,7 @@ test('an unchanged transcript after the send never forwards the previous reply',
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'previous reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'fresh reply' }
             ]
           }
@@ -471,7 +487,7 @@ test('a partial assistant message while working is not forwarded', async () => {
     entries: [
       { kind: 'message', role: 'user', text: 'earlier' },
       { kind: 'message', role: 'assistant', text: 'old reply' },
-      { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+      handoffEntry('[Feishu DM] user-1: hello'),
       { kind: 'message', role: 'assistant', text: 'partial reply' }
     ]
   }
@@ -505,7 +521,7 @@ test('a partial assistant message while working is not forwarded', async () => {
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
           }
@@ -535,13 +551,13 @@ test('two identical replies in a row are both forwarded', async () => {
     ...extra
   ]
   const firstTurn = rounds([
-    { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+    handoffEntry('[Feishu DM] user-1: hello'),
     { kind: 'message', role: 'assistant', text: 'same reply' }
   ])
   const secondTurn = rounds([
-    { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+    handoffEntry('[Feishu DM] user-1: hello'),
     { kind: 'message', role: 'assistant', text: 'same reply' },
-    { kind: 'message', role: 'user', text: '[Feishu DM] user-1: again' },
+    handoffEntry('[Feishu DM] user-1: again'),
     { kind: 'message', role: 'assistant', text: 'same reply' }
   ])
   const ctx = setup(
@@ -1074,7 +1090,7 @@ test('the card shows only the current turn, plus pending approval and error text
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'tool', name: 'Read', state: 'running' },
               { kind: 'approval', text: 'Allow Edit?', pending: true },
@@ -1087,7 +1103,7 @@ test('the card shows only the current turn, plus pending approval and error text
               { kind: 'message', role: 'user', text: 'earlier question' },
               { kind: 'tool', name: 'OldTool', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'tool', name: 'Bash', state: 'completed' },
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
@@ -1231,7 +1247,7 @@ test('the progress card shows thinking and tool detail from the journal', { skip
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' }
+              handoffEntry('[Feishu DM] user-1: hello')
             ]
           },
           {
@@ -1239,7 +1255,7 @@ test('the progress card shows thinking and tool detail from the journal', { skip
             entries: [
               { kind: 'message', role: 'user', text: 'earlier' },
               { kind: 'message', role: 'assistant', text: 'old reply' },
-              { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' },
+              handoffEntry('[Feishu DM] user-1: hello'),
               { kind: 'message', role: 'assistant', text: 'final reply' }
             ]
           }
@@ -1294,9 +1310,9 @@ test('without a progress card the local journal is never read', async () => {
 
 test('a previous turn finishing after our send is not forwarded as this reply', async () => {
   const old = Date.now() - 60_000
-  const previousHandoff = { kind: 'message', role: 'user', text: '[Feishu DM] user-1: first' }
+  const previousHandoff = handoffEntry('[Feishu DM] user-1: first')
   const previousReply = { kind: 'message', role: 'assistant', text: 'reply to first' }
-  const ourHandoff = { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello' }
+  const ourHandoff = handoffEntry('[Feishu DM] user-1: hello')
   const previousWorking = { state: 'working', entries: [previousHandoff] }
   const previousDone = { state: 'done', entries: [previousHandoff, previousReply] }
   const ctx = setup(

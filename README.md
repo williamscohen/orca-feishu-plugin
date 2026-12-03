@@ -23,7 +23,8 @@ Feishu 长连接（@larksuite/channel）
        │    --from plugin:feishu-bridge --body-file <临时文件>
        ├─ 每 2 秒轮询 bot chats（确认未关闭）+ agent read，等 transcript 变化
        ├─ orca agent read orca_session_id:<chatId> --limit 100 --json
-       │    找到以我们 handoff 正文开头的 user 条目，
+       │    在带邮件信封的 user 条目（──── From: … ────）里
+       │    找到包含我们 handoff 正文的一条，
        │    取它之后最新的 assistant 完整文本
        └─ 按 4000 字符分段（优先按行/代码围栏），发回 Feishu
 ```
@@ -33,7 +34,7 @@ Feishu 长连接（@larksuite/channel）
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
 - `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。
-- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里以它开头的 user 条目（同文本重复时取最新一条），只转发该条目之后的 assistant 回复。这样上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。
+- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间；同文本重复时取最新一条），只转发该条目之后的 assistant 回复。这样上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。
 - 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题（Orca 会加 `your owner's agent: ` 前缀），最后接受唯一的新会话；最多重试 10 秒。多个新会话无法区分时放弃并提示失败，不保存假映射。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 

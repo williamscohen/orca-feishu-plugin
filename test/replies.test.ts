@@ -96,15 +96,25 @@ test('an empty assistant after the last user message does not reuse an older rep
   )
 })
 
-test('a handoff reply is anchored to the user entry starting with our body', () => {
+/** The real `orca agent read` shape for a handoff: a mail envelope around the body. */
+function handoffEnvelope(body: string, sender = '用户'): string {
+  return [
+    '──── From: PLUGIN:FEISHU-BRIDGE (plugin:feishu-bridge) (handoff) ────',
+    `Subject: Feishu: ${sender}`,
+    body,
+    '[Payload: {"botRequest":{"from":"plugin:feishu-bridge","kind":"handoff"}}]',
+    '[Reply: orca orchestration reply --id msg_1 --from orca_session_id:x --body "..."]',
+    '────────────────────────────────────────────────────────────',
+    '',
+    '[Agent mail. Status never wakes: put where your work stands on your item (bot) or task (worker).]'
+  ].join('\n')
+}
+
+test('a handoff reply is anchored to the mail envelope carrying our body', () => {
   const entries = [
     { kind: 'message', role: 'user', text: 'unrelated question' },
     { kind: 'message', role: 'assistant', text: 'unrelated answer' },
-    {
-      kind: 'message',
-      role: 'user',
-      text: '[Feishu DM] 用户: 你好\n[Payload: {"botRequest":{}}]'
-    },
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: 你好') },
     { kind: 'tool', name: 'Bash', state: 'completed' },
     { kind: 'message', role: 'assistant', text: '你好！有什么可以帮你？' }
   ]
@@ -112,11 +122,22 @@ test('a handoff reply is anchored to the user entry starting with our body', () 
   assert.equal(handoffEntryIndex(entries, '[Feishu DM] 用户: 你好'), 2)
 })
 
+test('unrelated user entries never match the handoff body', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: 别的消息') },
+    { kind: 'message', role: 'assistant', text: '别的回答' },
+    { kind: 'message', role: 'user', text: 'just a plain question' },
+    { kind: 'message', role: 'assistant', text: 'plain answer' }
+  ]
+  assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), null)
+  assert.equal(handoffEntryIndex(entries, '[Feishu DM] 用户: 你好'), -1)
+})
+
 test('the latest matching handoff wins when the same Feishu text repeats', () => {
   const entries = [
-    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: 你好' },
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: 你好') },
     { kind: 'message', role: 'assistant', text: 'first answer' },
-    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: 你好' },
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: 你好') },
     { kind: 'message', role: 'assistant', text: 'second answer' }
   ]
   assert.equal(handoffEntryIndex(entries, '[Feishu DM] 用户: 你好'), 2)
@@ -125,7 +146,7 @@ test('the latest matching handoff wins when the same Feishu text repeats', () =>
 
 test('a late reply from a different handoff is never returned', () => {
   const entries = [
-    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: first' },
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: first') },
     { kind: 'message', role: 'assistant', text: 'reply to first' }
   ]
   assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), null)
@@ -135,7 +156,7 @@ test('a late reply from a different handoff is never returned', () => {
 test('a matching handoff with no assistant after it has no reply', () => {
   const entries = [
     { kind: 'message', role: 'assistant', text: 'old answer' },
-    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: 你好' },
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: 你好') },
     { kind: 'tool', name: 'Bash', state: 'running' }
   ]
   assert.equal(handoffReplyText(entries, '[Feishu DM] 用户: 你好'), null)
@@ -143,7 +164,7 @@ test('a matching handoff with no assistant after it has no reply', () => {
 
 test('handoff matching trims the body, caps the prefix and tolerates missing input', () => {
   const entries = [
-    { kind: 'message', role: 'user', text: '[Feishu DM] 用户: hi  tail' },
+    { kind: 'message', role: 'user', text: handoffEnvelope('[Feishu DM] 用户: hi  tail') },
     { kind: 'message', role: 'assistant', text: 'hi' }
   ]
   assert.equal(handoffReplyText(entries, '  [Feishu DM] 用户: hi  '), 'hi')
