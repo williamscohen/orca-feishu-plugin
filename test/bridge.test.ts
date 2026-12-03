@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   Bridge,
+  buildSubject,
+  sanitizeLabel,
+  SUBJECT_LABEL_MAX,
   type BridgeGateway,
   type BridgeOptions,
   type ChannelPort,
@@ -181,6 +184,40 @@ function handoffEntry(body: string, sender = 'user-1'): Record<string, string> {
   }
 }
 
+// The title Orca actually writes for a plugin handoff: its address prefix plus
+// the subject clipped at a word boundary to the remaining 58 units.
+const TITLE_PREFIX = "plugin:feishu-bridge: "
+const TITLE_SUBJECT_MAX = 58
+
+function clipAtWord(value: string, max: number): string {
+  if (value.length <= max) return value
+  let cut = max - 1
+  const code = value.charCodeAt(cut - 1)
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1
+  const slice = value.slice(0, cut)
+  const space = slice.lastIndexOf(' ')
+  return `${(space > 0 ? slice.slice(0, space) : slice).trimEnd()}…`
+}
+
+function orcaTitle(subject: string): string {
+  return TITLE_PREFIX + clipAtWord(subject, TITLE_SUBJECT_MAX)
+}
+
+/** True when `value` contains a high surrogate without its low half, or vice versa. */
+function hasLoneSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true
+      index += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
 function group(
   messageId: string,
   senderId = 'ou_stranger',
@@ -246,7 +283,7 @@ function scriptedGateway(options: { gateFirst?: boolean } = {}): {
         limited: false
       }
     },
-    async sendHandoff({ chat, body }) {
+    async sendHandoff({ chat, subject, body }) {
       if (options.gateFirst && handoffs.length === 0) {
         await new Promise<void>((resolve) => gates.push(resolve))
       }
@@ -255,7 +292,8 @@ function scriptedGateway(options: { gateFirst?: boolean } = {}): {
         chatId = `chat-new-${(chatSeq += 1)}`
         chats.push({
           id: chatId,
-          title: 'Feishu: user-1',
+          // Mirror Orca's real title so discovery sees a realistic value.
+          title: orcaTitle(subject),
           lastActivityAt: 0,
           lastSaid: null,
           closed: false
@@ -296,6 +334,106 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
     const mapping = await ctx.mappings.get('oc_dm_1')
     assert.equal(mapping?.orcaChatId, 'chat-new-1')
     assert.equal(typeof mapping?.updatedAt, 'number')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('buildSubject stays inside the 56-unit budget without lone surrogates', () => {
+  const names = [
+    'a'.repeat(200),
+    '汉'.repeat(200),
+    'word '.repeat(80),
+    '😀'.repeat(80),
+    '名字😀'.repeat(60)
+  ]
+  for (const senderName of names) {
+    const subject = buildSubject({ ...dm('m1'), senderName })
+    assert.ok(subject.length <= 56, `${subject.length} <= 56`)
+    assert.ok(subject.startsWith('Feishu: '))
+    assert.equal(hasLoneSurrogate(subject), false)
+  }
+  assert.equal(
+    buildSubject({ ...dm('m1'), senderName: '   ', chatName: undefined }),
+    'Feishu: message'
+  )
+  assert.equal(buildSubject({ ...dm('m1'), senderName: undefined }), 'Feishu: message')
+})
+
+test('a surrogate pair on the truncation boundary is dropped whole', () => {
+  // The label budget is 48 UTF-16 units; 46 letters + one emoji (2 units) fits.
+  const fits = `${'a'.repeat(46)}😀`
+  assert.equal(sanitizeLabel(fits, 'x', SUBJECT_LABEL_MAX), fits)
+  // 47 letters + one emoji is 49 units; the cut must not split the pair.
+  assert.equal(sanitizeLabel(`${'a'.repeat(47)}😀`, 'x', SUBJECT_LABEL_MAX), 'a'.repeat(47))
+})
+
+test('sanitizeLabel drops lone surrogates and invisible format characters', () => {
+  assert.equal(sanitizeLabel('user​name', 'x'), 'username')
+  assert.equal(sanitizeLabel('a\uD800b', 'x'), 'ab')
+  assert.equal(sanitizeLabel('a\uDFFFb', 'x'), 'ab')
+  // ZWNJ and ZWJ are meaningful in names and stay.
+  assert.equal(sanitizeLabel('a‌b‍c', 'x'), 'a‌b‍c')
+  assert.equal(
+    buildSubject({ ...dm('m1'), senderName: 'u​ser' }).includes('​'),
+    false
+  )
+})
+
+test('a very long DM sender name still creates, discovers and binds a new chat', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'long-name reply' })
+  try {
+    const senderName = `😀${'长'.repeat(200)}`
+    assert.deepEqual(await ctx.bridge.handleMessage({ ...dm('m1', 'hello'), senderName }), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+
+    const after = ctx.stateFile.read<{
+      sent: Array<{ subject: string }>
+      chats: Array<{ title: string }>
+    }>()
+    assert.equal(after.sent.length, 1)
+    const subject = after.sent[0].subject
+    assert.ok(subject.length <= 56)
+    assert.equal(hasLoneSurrogate(subject), false)
+    const title = after.chats[0].title
+    assert.ok(title.length <= 80, `${title.length} <= 80 UTF-16 units`)
+    assert.ok(title.includes(subject), 'the stored title keeps the full subject')
+
+    const mapping = await ctx.mappings.get('oc_dm_1')
+    assert.equal(mapping?.orcaChatId, 'chat-new-1')
+    assert.deepEqual(ctx.sent[0].input, { markdown: 'long-name reply' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a long group name with no sender name still creates, discovers and binds a new chat', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'long-group reply' })
+  try {
+    const chatName = '群'.repeat(200)
+    assert.deepEqual(
+      await ctx.bridge.handleMessage({ ...group('g1'), chatName, senderName: undefined }),
+      { allowed: true }
+    )
+    await settle(ctx.bridge)
+
+    const after = ctx.stateFile.read<{
+      sent: Array<{ subject: string; body: string }>
+      chats: Array<{ title: string }>
+    }>()
+    assert.equal(after.sent.length, 1)
+    const subject = after.sent[0].subject
+    assert.ok(subject.length <= 56)
+    assert.equal(hasLoneSurrogate(subject), false)
+    const title = after.chats[0].title
+    assert.ok(title.length <= 80)
+    assert.ok(title.includes(subject))
+
+    const mapping = await ctx.mappings.get('oc_group')
+    assert.equal(mapping?.orcaChatId, 'chat-new-1')
+    assert.deepEqual(ctx.sent[0].input, { markdown: 'long-group reply' })
   } finally {
     ctx.stateFile.cleanup()
   }

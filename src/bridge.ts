@@ -3,7 +3,7 @@
 //   Orca chat when needed -> snapshot the transcript -> send the handoff ->
 //   poll `bot chats` + `agent read` -> forward the new assistant reply back.
 // At most one handoff per Feishu chat is in flight; replies time out after ~2 min.
-import { chunkText, stripAnsi } from './chunk'
+import { chunkText, stripAnsi, truncateUtf16 } from './chunk'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
@@ -104,18 +104,49 @@ export const NOTIFY = {
   senderRateLimited: '发送过于频繁，请稍后再试。'
 } as const
 
-/** A short, single-line title built only from names, never from message text. */
-export function sanitizeLabel(raw: string | undefined | null, fallback: string): string {
+/** A high surrogate not followed by a low one, or a low one without a high one. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+/** Format (Cf) characters Orca drops from a chat name; ZWNJ/ZWJ stay. */
+const INVISIBLE_FORMAT = /(?![‌‍])\p{Cf}/gu
+
+/**
+ * A short, single-line title built only from names, never from message text.
+ *
+ * Orca writes a chat name after dropping lone surrogates and non-rendering
+ * format characters and folding whitespace. Apply the same rules here before
+ * the budget cut, otherwise a name carrying U+200B (or similar) would keep it
+ * in the subject while Orca drops it from the title, and discovery's
+ * `includes(subject)` would never match.
+ */
+export function sanitizeLabel(
+  raw: string | undefined | null,
+  fallback: string,
+  maxLength = 60
+): string {
   const cleaned = stripAnsi(raw ?? '')
+    .replace(LONE_SURROGATE, '')
+    .replace(INVISIBLE_FORMAT, '')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 60)
-  return cleaned || fallback
+  return truncateUtf16(cleaned, maxLength).trimEnd() || fallback
 }
 
+/**
+ * Orca caps a chat title at 80 UTF-16 units and prefixes a plugin sender's
+ * title with its address: `plugin:feishu-bridge: ` is 22 units, leaving 58 for
+ * the subject. `Feishu: ` is 8, so the label gets 48: subject ≤ 56, with two
+ * units of margin. Going over means Orca clips the title and `discoverNewChat`
+ * can no longer match the new chat.
+ */
+export const SUBJECT_LABEL_MAX = 48
+
 export function buildSubject(message: IncomingMessage): string {
-  return `Feishu: ${sanitizeLabel(message.senderName || message.chatName, 'message')}`
+  return `Feishu: ${sanitizeLabel(
+    message.senderName || message.chatName,
+    'message',
+    SUBJECT_LABEL_MAX
+  )}`
 }
 
 /**

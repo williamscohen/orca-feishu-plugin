@@ -9,6 +9,25 @@ if (!statePath) {
   process.exit(2)
 }
 
+// Orca caps a chat title at 80 UTF-16 units, prefixes a plugin sender's title
+// with its address (22 units) and clips the subject at a word boundary to the
+// remaining 58. Mirror that shape so tests catch a subject that would no
+// longer be discoverable.
+const TITLE_PREFIX = "plugin:feishu-bridge: "
+const TITLE_SUBJECT_MAX = 58
+
+function clipAtWord(value, max) {
+  if (value.length <= max) return value
+  // The ellipsis counts toward the cap.
+  let cut = max - 1
+  const code = value.charCodeAt(cut - 1)
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1
+  const slice = value.slice(0, cut)
+  const space = slice.lastIndexOf(' ')
+  const clipped = space > 0 ? slice.slice(0, space) : slice
+  return `${clipped.trimEnd()}…`
+}
+
 const args = process.argv.slice(2)
 const command = args.slice(0, 2).join(' ')
 const state = JSON.parse(readFileSync(statePath, 'utf8'))
@@ -87,7 +106,7 @@ if (command === 'bot list') {
     chatId = `chat-new-${state.newChatSeq}`
     state.chats.push({
       id: chatId,
-      title: subject,
+      title: TITLE_PREFIX + clipAtWord(subject, TITLE_SUBJECT_MAX),
       lastActivityAt: Date.now(),
       lastAsked: body,
       lastSaid: state.autoReply ?? null,

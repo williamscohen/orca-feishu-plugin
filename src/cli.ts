@@ -21,6 +21,7 @@ import { basename, dirname, extname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { BotChatView, TranscriptEntry } from './replies'
 import { newestAssistantText } from './replies'
+import { truncateUtf16 } from './chunk'
 
 export interface BotInfo {
   id: string
@@ -162,8 +163,13 @@ export function sanitizeCliText(input: unknown, maxLength = 300): string {
 /** A subject that stays meaningful but cannot be interpreted by cmd.exe. */
 export const CMD_SAFE_SUBJECT = 'Feishu: message'
 
-/** Leaves room for the "Feishu: " prefix while keeping the chat title short. */
-const CMD_SUBJECT_MAX_LENGTH = 80
+/**
+ * Orca caps a title at 80 UTF-16 units and prefixes a plugin sender with
+ * `plugin:feishu-bridge: ` (22 units), so `--subject` must stay within 58.
+ * Then Orca's own `clipAtWord(subject, 58)` never truncates the title and
+ * `discoverNewChat` can still match the new chat.
+ */
+const CMD_SUBJECT_MAX_LENGTH = 58
 
 /**
  * `cmd.exe /c` expands `%VAR%` even inside double quotes, so any text derived
@@ -179,9 +185,7 @@ export function sanitizeCmdSubject(value: string): string {
     .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, CMD_SUBJECT_MAX_LENGTH)
-    .trim()
-  return cleaned || CMD_SAFE_SUBJECT
+  return truncateUtf16(cleaned, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT
 }
 
 interface Envelope {

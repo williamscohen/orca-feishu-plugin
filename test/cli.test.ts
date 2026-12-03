@@ -126,7 +126,11 @@ test('sanitizeCmdSubject keeps ordinary Chinese and English names', () => {
 test('sanitizeCmdSubject falls back when nothing safe remains and caps length', () => {
   assert.equal(sanitizeCmdSubject('&&&'), CMD_SAFE_SUBJECT)
   assert.equal(sanitizeCmdSubject(''), CMD_SAFE_SUBJECT)
-  assert.equal(sanitizeCmdSubject('a'.repeat(200)).length, 80)
+  // Orca reserves 22 units for "plugin:feishu-bridge: " out of an 80-unit title.
+  assert.equal(sanitizeCmdSubject('a'.repeat(200)).length, 58)
+  // A CJK Extension B letter is astral (two UTF-16 units) and is allowed.
+  const astralAtCut = sanitizeCmdSubject(`${'a'.repeat(57)}\u{20000}`)
+  assert.equal(astralAtCut.length, 57, 'never leaves a lone high surrogate')
 })
 
 test('chatSubject sanitizes only on the Windows .cmd path', () => {
