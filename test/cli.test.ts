@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { OrcaCli, OrcaCliError, resolveOrcaCommand, sanitizeCliText } from '../src/cli'
+import {
+  CMD_SAFE_SUBJECT,
+  OrcaCli,
+  OrcaCliError,
+  quoteForCmd,
+  resolveOrcaCommand,
+  sanitizeCliText,
+  sanitizeCmdSubject
+} from '../src/cli'
 import { createStateFile, fakeEnv, fakeOrcaCmd, fakeOrcaScript } from './helpers'
 
 const BOT = { id: 'bot-1', name: 'TestBot', agent: 'claude', paused: false }
@@ -75,6 +83,65 @@ test('a missing CLI is cli_not_found', () => {
     () => resolveOrcaCommand({ env: {}, platform: 'linux', which: () => null }),
     (error: unknown) => error instanceof OrcaCliError && error.code === 'cli_not_found'
   )
+})
+
+test('quoteForCmd quotes whitespace and cmd metacharacters', () => {
+  assert.equal(quoteForCmd('orca'), 'orca')
+  assert.equal(quoteForCmd('C:\\Program Files\\orca\\orca.cmd'), '"C:\\Program Files\\orca\\orca.cmd"')
+  assert.equal(quoteForCmd('a&calc'), '"a&calc"')
+  assert.equal(quoteForCmd('a"b'), '"a""b"')
+})
+
+test('sanitizeCmdSubject removes cmd metacharacters and newlines', () => {
+  const samples = [
+    'a%PATH%b',
+    'a!x!b',
+    'a&calc',
+    'a|calc',
+    'a"b',
+    'a<b>c',
+    'a(b)c',
+    'a^b',
+    'line1\r\nline2',
+    'a\x00b'
+  ]
+  for (const sample of samples) {
+    const output = sanitizeCmdSubject(`Feishu: ${sample}`)
+    assert.doesNotMatch(output, /[%!^&|<>()"\r\n\u0000-\u001F]/)
+  }
+  assert.equal(sanitizeCmdSubject('Feishu: a%PATH%b'), 'Feishu: aPATHb')
+  assert.equal(sanitizeCmdSubject('Feishu: a!x!b'), 'Feishu: axb')
+  assert.equal(sanitizeCmdSubject('Feishu: a&calc'), 'Feishu: acalc')
+  assert.equal(sanitizeCmdSubject('Feishu: a"b'), 'Feishu: ab')
+  assert.equal(sanitizeCmdSubject('Feishu: line1\r\nline2'), 'Feishu: line1 line2')
+})
+
+test('sanitizeCmdSubject keeps ordinary Chinese and English names', () => {
+  assert.equal(sanitizeCmdSubject('Feishu: 张三'), 'Feishu: 张三')
+  assert.equal(sanitizeCmdSubject('Feishu: 产品-讨论 2'), 'Feishu: 产品-讨论 2')
+  assert.equal(sanitizeCmdSubject('Feishu: 王小明'), 'Feishu: 王小明')
+  assert.equal(sanitizeCmdSubject("Feishu: O'Brien"), "Feishu: O'Brien")
+})
+
+test('sanitizeCmdSubject falls back when nothing safe remains and caps length', () => {
+  assert.equal(sanitizeCmdSubject('&&&'), CMD_SAFE_SUBJECT)
+  assert.equal(sanitizeCmdSubject(''), CMD_SAFE_SUBJECT)
+  assert.equal(sanitizeCmdSubject('a'.repeat(200)).length, 80)
+})
+
+test('chatSubject sanitizes only on the Windows .cmd path', () => {
+  const cmd = new OrcaCli({
+    command: { command: 'C:/bin/orca.cmd', kind: 'cmd' },
+    platform: 'win32',
+    env: {}
+  })
+  assert.equal(cmd.chatSubject('Feishu: a&B'), 'Feishu: aB')
+  const exe = new OrcaCli({
+    command: { command: 'C:/bin/orca.exe', kind: 'exe' },
+    platform: 'win32',
+    env: {}
+  })
+  assert.equal(exe.chatSubject('Feishu: a&B'), 'Feishu: a&B')
 })
 
 test('error text is stripped of ANSI and capped', () => {
@@ -215,3 +282,36 @@ test('a .cmd launcher runs through cmd.exe on Windows', { skip: process.platform
     state.cleanup()
   }
 })
+
+test(
+  'a .cmd launcher never hands a raw subject to cmd.exe',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const state = createStateFile({ bots: [BOT], chats: [], autoReply: 'hi' })
+    try {
+      const cli = new OrcaCli({
+        command: fakeOrcaCmd,
+        env: {
+          ...fakeEnv(state.path),
+          FAKE_NODE: process.execPath,
+          FAKE_SCRIPT: fakeOrcaScript
+        }
+      })
+      await cli.sendHandoff({
+        bot: 'TestBot',
+        chat: 'new',
+        // %FAKE_ORCA_STATE% would expand inside quotes; & and ! would be parsed.
+        subject: 'Feishu: a%FAKE_ORCA_STATE%b!x!&calc',
+        body: 'hello'
+      })
+      const after = state.read<{ sent: Array<Record<string, string>> }>()
+      assert.equal(after.sent.length, 1)
+      assert.equal(after.sent[0].subject, 'Feishu: aFAKE_ORCA_STATEbxcalc')
+      assert.doesNotMatch(after.sent[0].subject, /[%!^&|<>()"\r\n]/)
+      assert.equal(after.sent[0].body, 'hello')
+      assert.ok(!after.sent[0].subject.includes(state.path))
+    } finally {
+      state.cleanup()
+    }
+  }
+)

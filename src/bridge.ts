@@ -40,6 +40,12 @@ export interface BridgeGateway {
   listChats(bot: string): Promise<BotChatView[]>
   readReply(chatId: string): Promise<ReadReplyResult>
   sendHandoff(options: { bot: string; chat: string; subject: string; body: string }): Promise<void>
+  /**
+   * Maps a subject to the title the CLI will actually create. The Windows
+   * `.cmd` path sanitizes it, so discovery must look for the same value;
+   * gateways that never rewrite the subject can omit this.
+   */
+  chatSubject?(subject: string): string
 }
 
 export interface ChannelPort {
@@ -407,7 +413,10 @@ export class Bridge {
       orcaChatId = null
     }
 
-    const subject = buildSubject(item)
+    // The `.cmd` path sanitizes the subject before it becomes the chat title;
+    // discovery below must search for that same sanitized value.
+    const rawSubject = buildSubject(item)
+    const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject
     const body = buildBody(item)
     // Snapshot the transcript before sending: a reply is only forwarded when
     // the transcript changes after this point, so an older reply still in the

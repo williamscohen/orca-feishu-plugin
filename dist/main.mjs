@@ -133438,6 +133438,12 @@ function sanitizeCliText(input, maxLength = 300) {
   const cleaned = text.replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, "").replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}\u2026` : cleaned;
 }
+var CMD_SAFE_SUBJECT = "Feishu: message";
+var CMD_SUBJECT_MAX_LENGTH = 80;
+function sanitizeCmdSubject(value) {
+  const cleaned = value.normalize("NFC").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim().slice(0, CMD_SUBJECT_MAX_LENGTH).trim();
+  return cleaned || CMD_SAFE_SUBJECT;
+}
 function parseEnvelope(stdout) {
   const text = stdout.replace(/^﻿/, "").trim();
   if (!text) return null;
@@ -133492,6 +133498,17 @@ var OrcaCli = class {
   }
   get command() {
     return this.resolved;
+  }
+  /**
+   * The subject as the CLI will turn it into a chat title on this invocation
+   * path. Callers that discover the new chat by title must use this value so a
+   * sanitized title still matches. The `.exe`/Node path is left untouched.
+   */
+  chatSubject(subject) {
+    return this.usesCmdShell() ? sanitizeCmdSubject(subject) : subject;
+  }
+  usesCmdShell() {
+    return this.resolved.kind === "cmd" && this.platform === "win32";
   }
   async listBots() {
     const result = await this.call(["bot", "list", "--json"]);
@@ -133557,7 +133574,7 @@ var OrcaCli = class {
         "--type",
         "handoff",
         "--subject",
-        options.subject,
+        this.chatSubject(options.subject),
         "--from",
         "plugin:feishu-bridge",
         "--body-file",
@@ -133591,7 +133608,7 @@ var OrcaCli = class {
     if (this.resolved.kind === "js") {
       file = process.execPath;
       finalArgs = [this.resolved.command, ...args];
-    } else if (this.resolved.kind === "cmd" && this.platform === "win32") {
+    } else if (this.usesCmdShell()) {
       file = this.env.ComSpec || process.env.ComSpec || "cmd.exe";
       const line = [quoteForCmd(this.resolved.command), ...args.map(quoteForCmd)].join(" ");
       finalArgs = ["/d", "/s", "/c", `"${line}"`];
@@ -134618,7 +134635,8 @@ var Bridge = class {
       await this.mappings.remove(item.chatId);
       orcaChatId = null;
     }
-    const subject = buildSubject(item);
+    const rawSubject = buildSubject(item);
+    const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
     const body = buildBody(item);
     let baseline = emptyTranscriptSnapshot();
     let sentAt;
