@@ -35,7 +35,8 @@ const EMPTY_CONFIG: ConfigView = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true,
+  groupSenderAllowlist: [],
+  showProgress: false,
   hasSecret: false
 }
 
@@ -51,7 +52,8 @@ const botName = atom('')
 const dmAllowlist = atom('')
 const groupsEnabled = atom(false)
 const groupAllowlist = atom('')
-const showProgress = atom(true)
+const groupSenderAllowlist = atom('')
+const showProgress = atom(false)
 const secretInput = atom('')
 
 const notice = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
@@ -84,6 +86,7 @@ function applyConfig(view: ConfigView): void {
   set(dmAllowlist, view.dmAllowlist.join('\n'))
   set(groupsEnabled, view.groupsEnabled)
   set(groupAllowlist, view.groupAllowlist.join('\n'))
+  set(groupSenderAllowlist, view.groupSenderAllowlist.join('\n'))
   set(showProgress, view.showProgress)
 }
 
@@ -135,6 +138,7 @@ function configInput(): ConfigInput {
     dmAllowlist: linesToArray(read(dmAllowlist)),
     groupsEnabled: read(groupsEnabled),
     groupAllowlist: linesToArray(read(groupAllowlist)),
+    groupSenderAllowlist: linesToArray(read(groupSenderAllowlist)),
     showProgress: read(showProgress)
   }
 }
@@ -361,7 +365,7 @@ export default function Panel() {
         </Stack>
       </Card>
 
-      <Card title="处理过程" description="Bot 处理时，在飞书里发一张卡片并原地更新。">
+      <Card title="处理过程" description="默认关闭。开启后，Bot 处理时在飞书里发一张会原地更新的卡片。">
         <Stack gap="sm">
           <Switch
             label="同步处理过程（进度卡片）"
@@ -369,12 +373,15 @@ export default function Panel() {
             onChange={(checked) => set(showProgress, checked)}
           />
           <Text muted size="xs">
-            显示思考摘要、工具命令与输出摘要；读不到 Orca 聊天日志时退回工具名与状态。
+            群聊只发基础卡（状态、工具名与耗时）；思考摘要、命令参数与输出只私聊发给 DM 白名单里的发送者，并在渲染前脱敏。读不到 Orca 聊天日志时退回工具名与状态。
           </Text>
         </Stack>
       </Card>
 
-      <Card title="访问控制" description="默认拒绝。任何被允许的人都能驱动这个 Orca Bot。">
+      <Card
+        title="访问控制"
+        description="默认拒绝。DM 仅限白名单 open_id；群白名单授权整群，配置发送者白名单后仅名单内成员可驱动。"
+      >
         <Stack gap="sm">
           <Textarea
             label="DM 允许的 open_id（每行一个）"
@@ -397,8 +404,18 @@ export default function Panel() {
             disabled={!read(groupsEnabled)}
             onChange={(value) => set(groupAllowlist, value)}
           />
+          <Textarea
+            label="群内发送者 open_id 白名单（可选，每行一个）"
+            rows={4}
+            value={read(groupSenderAllowlist)}
+            placeholder="ou_xxxxxxxxxxxxxxxx"
+            disabled={!read(groupsEnabled)}
+            onChange={(value) => set(groupSenderAllowlist, value)}
+          />
           <Text muted size="xs">
-            群聊只在开启、chat_id 在列表内，并且消息直接 @ 机器人时响应。@所有人 不算。
+            群白名单 = 群内所有成员都可驱动，除非填写了发送者白名单。填写后只有名单内的 open_id
+            能在这些群里驱动 Bot，建议只加小范围可信群。群聊仍需开启、chat_id 在列表内，并且消息直接 @
+            机器人；@所有人 不算。
           </Text>
         </Stack>
       </Card>

@@ -21,7 +21,8 @@ test('a valid config is normalised, including string textareas', () => {
       botName: ' Bot ',
       dmAllowlist: 'ou_a\nou_b',
       groupsEnabled: true,
-      groupAllowlist: ['oc_1', 'oc_1']
+      groupAllowlist: ['oc_1', 'oc_1'],
+      groupSenderAllowlist: ' ou_trusted \n# note\nou_trusted'
     }),
     {
       appId: 'cli_1',
@@ -29,17 +30,30 @@ test('a valid config is normalised, including string textareas', () => {
       dmAllowlist: ['ou_a', 'ou_b'],
       groupsEnabled: true,
       groupAllowlist: ['oc_1'],
-      showProgress: true
+      groupSenderAllowlist: ['ou_trusted'],
+      showProgress: false
     }
   )
 })
 
-test('showProgress defaults to true and only an explicit false disables it', () => {
-  assert.equal(normalizeConfig({}).showProgress, true)
+test('the group sender allowlist defaults empty and only accepts strings', () => {
+  assert.deepEqual(DEFAULT_CONFIG.groupSenderAllowlist, [])
+  assert.deepEqual(normalizeConfig({}).groupSenderAllowlist, [])
+  assert.deepEqual(normalizeConfig({ groupSenderAllowlist: 42 }).groupSenderAllowlist, [])
+  assert.deepEqual(
+    normalizeConfig({ groupSenderAllowlist: ['ou_a', 42, 'ou_a'] }).groupSenderAllowlist,
+    ['ou_a']
+  )
+})
+
+test('showProgress defaults to false and only an explicit true enables it', () => {
+  assert.equal(normalizeConfig({}).showProgress, false)
   assert.equal(normalizeConfig({ showProgress: true }).showProgress, true)
   assert.equal(normalizeConfig({ showProgress: false }).showProgress, false)
-  assert.equal(normalizeConfig({ showProgress: 'no' }).showProgress, true)
-  assert.equal(normalizeConfig(null).showProgress, true)
+  assert.equal(normalizeConfig({ showProgress: 'no' }).showProgress, false)
+  assert.equal(normalizeConfig({ showProgress: 1 }).showProgress, false)
+  assert.equal(normalizeConfig(null).showProgress, false)
+  assert.equal(DEFAULT_CONFIG.showProgress, false)
 })
 
 test('the last-refused helper accepts only a source id', () => {

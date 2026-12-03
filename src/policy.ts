@@ -1,7 +1,8 @@
 // Who may drive the Orca Bot. Default deny:
 // - a DM needs its sender open_id in the DM allowlist;
 // - a group needs groups enabled, its chat_id in the group allowlist, and a
-//   direct @-mention of the bot.
+//   direct @-mention of the bot; if a group sender allowlist is configured,
+//   the sender open_id must also be in it.
 // Bot/self messages and non-text messages are dropped before this point.
 import type { BridgeConfig } from './config'
 
@@ -13,8 +14,13 @@ export type RefusalReason =
   | 'duplicate'
   | 'group_disabled'
   | 'group_not_allowed'
+  | 'group_sender_not_allowed'
   | 'dm_not_allowed'
   | 'no_mention'
+  // Not policy: the bridge admits a message only when its chat queue and the
+  // sender's token bucket have room. Both are reported like other drops.
+  | 'queue_full'
+  | 'rate_limited'
 
 /** Only these refusals are worth showing in the panel's allowlist helper. */
 const ALLOWLIST_REASONS = new Set<RefusalReason>(['group_disabled', 'group_not_allowed', 'dm_not_allowed'])
@@ -66,6 +72,14 @@ export function evaluatePolicy(
   if (!config.groupsEnabled) return { allowed: false, reason: 'group_disabled' }
   if (!config.groupAllowlist.includes(message.chatId)) {
     return { allowed: false, reason: 'group_not_allowed' }
+  }
+  // An empty sender allowlist keeps the original whole-group behaviour; only
+  // when the owner opts in does the sender open_id become a second gate.
+  if (
+    config.groupSenderAllowlist.length > 0 &&
+    !config.groupSenderAllowlist.includes(message.senderId)
+  ) {
+    return { allowed: false, reason: 'group_sender_not_allowed' }
   }
   if (!message.mentionedBot) return { allowed: false, reason: 'no_mention' }
   return { allowed: true }

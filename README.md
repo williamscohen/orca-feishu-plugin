@@ -6,7 +6,7 @@
 
 - 插件 id：`feishu-bridge`，显示名 `Feishu Bridge`。
 - 运行方式：`trusted-worker`，一个 Node worker 进程（`dist/main.mjs`）。
-- 入站只支持文本消息；不支持图片、文件、流式输出和终端 Agent。出站会发一张处理进度卡片（见「处理过程同步」）。
+- 入站只支持文本消息；不支持图片、文件、流式输出和终端 Agent。开启「同步处理过程」后会发处理进度卡片（默认关闭，见「处理过程同步」）。
 - 不发布、不联网（除了 Feishu 长连接和本机 `orca` CLI），没有遥测。
 
 ## 工作原理
@@ -14,7 +14,7 @@
 ```
 Feishu 长连接（@larksuite/channel）
   └─ message 事件
-       ├─ 策略：默认拒绝（DM open_id 白名单 / 群 chat_id 白名单 + 直接 @机器人）
+       ├─ 策略：默认拒绝（DM open_id 白名单 / 群 chat_id 白名单 + 直接 @机器人；可选群内发送者 open_id 白名单）
        ├─ 按 message_id 去重
        ├─ 每个 Feishu 会话一个队列，最多一个 handoff 在途
        ├─ 查/建 Feishu 会话 → Orca Bot chat 的映射
@@ -104,7 +104,7 @@ orca plugin dev reload . --approve <fingerprint>
 2. 填写 **App ID**（`cli_...`）。
 3. 输入 **App Secret**，点 **保存密钥**。密钥只写入系统密钥库，面板永远不显示它。
 4. 点 **刷新 Bot 列表**，选择目标 Orca Bot。
-5. 填写 **DM 允许的 open_id**（每行一个）；需要群聊时打开开关并填写 **群 chat_id** 允许列表。
+5. 填写 **DM 允许的 open_id**（每行一个）；需要群聊时打开开关并填写 **群 chat_id** 允许列表。需要限制群内发送者时，再填写可选的 **群内发送者 open_id 白名单**；留空表示整群成员都可驱动。
 6. 点 **保存配置**，再点 **连接**（连接会先保存当前面板内容）。
 7. 状态栏出现 **Feishu 已连接**，面板状态变为“已连接”。
 
@@ -113,6 +113,7 @@ orca plugin dev reload . --approve <fingerprint>
 - 默认拒绝时，面板的 **最近被拒绝的来源** 会显示最近一个被拒绝的 DM `open_id` 或群 `chat_id`（不含消息内容）。
 - 把它加入对应允许列表，保存后重试即可。
 - 群聊还需要机器人被拉进群，并且消息**直接 @ 机器人**；@所有人 不算。
+- 群内发送者 `open_id` 与 DM 使用同一种 `ou_…` 标识。填入 **群内发送者 open_id 白名单** 后，只有名单内的发送者能在这些允许群里驱动 Bot；留空则保持整群授权（群内所有成员都可驱动）。
 
 ## 配置项
 
@@ -122,38 +123,52 @@ orca plugin dev reload . --approve <fingerprint>
 | App Secret | 只写入 `secrets`；面板只显示“已保存/未保存” |
 | Orca Bot | 通过 `orca bot list --json` 读取 |
 | DM 允许列表 | Feishu `open_id`，每行一个；默认拒绝 |
-| 群聊开关 + 群允许列表 | `chat_id`，每行一个；仅在开启、命中列表且直接 @机器人 时响应 |
-| 同步处理过程 | 默认开启；处理期间发一张进度卡片并原地更新 |
+| 群聊开关 + 群允许列表 | `chat_id`，每行一个；仅在开启、命中列表且直接 @机器人 时响应。**群白名单默认 = 群内所有成员都可驱动** |
+| 群内发送者白名单 | 可选，`open_id`，每行一个；非空时只有名单内发送者能在允许群里驱动 Bot，留空保持整群授权 |
+| 同步处理过程 | 默认**关闭**；开启后处理期间发进度卡片并原地更新（群聊只发基础卡，完整细节只私聊给信任的发送者） |
 
 `secrets.protection` 返回 `unavailable` 时（系统没有可用密钥库），保存密钥会被拒绝，不会退回明文。
 
 ## 处理过程同步（进度卡片）
 
-每条 Feishu 消息发出 handoff 后，插件会在同一个 Feishu 会话里发一张**进度卡片**（`replyTo` 原消息），然后每 2 秒轮询一次 `orca agent read`，把当前一轮的处理过程**原地更新**到卡片上。若本机 Orca 聊天日志库可读，卡片还会显示：
+「同步处理过程」**默认关闭**。开启后，每条 Feishu 消息发出 handoff 后，插件会发一张**进度卡片**（`replyTo` 原消息），然后每 2 秒轮询一次 `orca agent read`，把当前一轮的处理过程**原地更新**到卡片上。
+
+卡片内容按会话类型分两级，避免把细节发给任意群成员：
+
+- **群聊 → 基础卡**：只显示状态（处理中/完成/超时/失败）、工具名/工具状态与已用时间。不显示思考摘要、命令参数、输出、pending approval 或错误文本；群基础卡也**不读取**本机聊天日志库。
+- **私聊 → 完整卡**：私聊本来就是与信任发送者的单聊，直接显示完整细节。
+- **群聊中的信任发送者 → 额外私聊细节卡**：仅当发送者的 `open_id`（必须形如 `ou_…`，`user_id`/`union_id` 回退值一律不发）出现在 **DM 允许列表**中时，插件才会另外私聊给他一张**细节卡**；群里其他成员仍然只看到基础卡。群白名单只授权整个群（见 #3），不代表群里每个成员都可信。
+- **细节卡**带群名与原消息摘要，方便对应；每条消息一张，沿用 1.5 秒节流。群基础卡与私聊细节卡的更新、超时、撤回**分别处理**。
+- **脱敏兜底**：完整卡渲染前会把 `sk-…`、`ghp_…`/`gho_…` 等 GitHub token、`AKIA…`、`Bearer …`、`app_secret=…`/`access_token=…`/`token=…` 等常见凭据替换为 `[已隐藏]`。这是兜底，不能替代谨慎授权。
+
+完整卡（私聊或信任发送者）在日志库可读时还会显示：
 
 - **思考摘要**：最新一条 reasoning 文本（`💭 …`，去 ANSI、压成一行、截断约 200 字符）。
 - **工具命令/参数**：每步显示 `工具名：参数摘要`，参数按 `command` → `file_path`/`path` → `pattern`/`glob` → `query` → `url` → `description` → `prompt` 的顺序取一个，截断约 90 字符。
 - **输出摘要**：仅**最新一步**附带 `↳ 输出首行`（截断约 120 字符），避免刷屏。
 - **工具状态**：`✅` 完成 / `🔄` 进行中 / `❌` 失败，只保留当前这一轮（最后一条 user 消息之后）的最后 8 步。
-- **等待确认 / 错误**：最新的 pending approval / question 与 error 文本。
+- **等待确认 / 错误**：最新的 pending approval / question 与 error 文本（只在完整卡上出现）。
 - **已用时间**：从发出 handoff 起算。
 
 数据来自本机 Orca 的聊天日志库（`agent-session-domain.db`，内部格式）：插件以**只读**、尽力而为的方式打开它，不联网、不写库、不做统计。读不到日志库、缺少表/列、`node:sqlite` 不可用或某行 JSON 损坏时，思考与命令/输出部分自动省略，**退回只显示工具名与状态**；不影响回复转发。卡片正文全部使用 `plain_text`，避免消息内容里的 Markdown 影响卡片排版。
 
 最终回复仍然按原有逻辑作为**一条新消息**发回 Feishu（不是编辑卡片）。卡片随后变为「✅ 已完成」；超时改为「⏱ 等待超时」，转发失败改为「❌ 回复转发失败」。卡片存在时不再额外发超时/失败文本，避免两条提示。
 
-- **开关**：面板「处理过程」里的「同步处理过程（进度卡片）」，默认开启；关闭后不发送卡片，也不会读取聊天日志库。
-- **权限**：发送与更新卡片都使用已有的 `im:message:send_as_bot`，不需要新增权限。
-- **降级**：卡片发送失败、或连续 3 次更新失败时，插件只记日志；更新失败会尝试撤回一次残留的「处理中」卡片，之后回退到纯文本提示。
+- **开关**：面板「处理过程」里的「同步处理过程（进度卡片）」，默认关闭；关闭后不发送卡片，也不会读取聊天日志库。旧配置缺少该字段时同样按关闭处理，需要显式打开。
+- **权限**：发送与更新卡片（包括按 `open_id` 私聊）都使用已有的 `im:message:send_as_bot`，不需要新增权限。
+- **私聊可达性**：Feishu 对机器人主动私聊有可用范围/会话限制。发送者从未与机器人建立私聊、或应用私聊范围不允许时，私聊细节卡可能被拒绝；插件只记日志并**静默降级为「只有群基础卡」**，不影响群内更新，也不影响回复转发。
+- **降级**：卡片发送失败、或连续 3 次更新失败时，插件只记日志；更新失败会尝试撤回一次残留的「处理中」卡片，之后回退到纯文本提示。两张卡各自独立计数与撤回。
 - **已知限制**：worker 重启会留下未完成的「处理中」卡片（不会自动撤回）；卡片更新有 1.5 秒节流，且内容无变化时跳过；日志库是 Orca 的内部格式，未来版本可能变化，届时只会退回工具名。
 
 ## 安全模型（请务必阅读）
 
 - **任何被允许的 Feishu 用户（或允许群里的成员）都能驱动你选择的 Orca Bot**，使用的是你本机 Orca 的身份与权限。只把信任的人/群加入允许列表。
-- 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单且直接 @机器人。
+- 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单且直接 @机器人。**群白名单 = 群内所有成员都可驱动**，除非另外配置了 **群内发送者 open_id 白名单**；配置后只有名单内的发送者可以驱动。建议只添加小范围可信群。
 - App Secret 只存在系统密钥库；不会进入日志、面板或 storage。
 - 插件日志不含消息正文、App Secret、token。CLI 错误会去 ANSI、压缩空白并截断后展示。
-- **进度卡片会把你本机 Bot 的思考摘要、工具命令与输出首行发送到对应的 Feishu 会话**。只对信任的人/群开启「同步处理过程」；关闭后既不读日志库也不发卡片。日志库读取是只读的，不联网、不上报。
+- **进度卡片默认关闭**。开启后，群聊只收到基础卡（状态、工具名/状态、耗时），不读日志库、不含思考/命令/输出/pending/error；完整细节只发到私聊，或发到 DM 白名单中信任发送者的私聊。群白名单默认是**整群授权**（配置发送者白名单后仅名单内成员可驱动），不会让群成员自动获得细节。
+- **私聊细节卡按 `open_id` 发送**，拿不到 `open_id`（回退成 `user_id`/`union_id`）时不发细节，失败关闭。私聊发送失败会静默降级为基础卡。
+- 完整卡渲染前会脱敏常见凭据（`sk-…`、`ghp_…`、`AKIA…`、`Bearer …`、`app_secret=…`、`token=…` 等），但脱敏是兜底：日志库读取仍是只读的，不联网、不上报。
 - 卸载插件会删除插件数据（映射、lastRefused）和保存的密钥。
 
 ## 已知限制
@@ -187,6 +202,36 @@ orca plugin check .   # 用 mock host 渲染面板
 - 测试使用 `test/fake-orca.mjs` 假 CLI 和内存 channel，**不会**连接 Feishu 或真实 Bot。
 - 面板没有网络：只通过 `window.orca` 与 Orca 通信。
 
+## CI 与安全扫描
+
+GitHub Actions 在 `pull_request`（opened/synchronize/reopened/ready_for_review）和 push 到 `main` 时并行运行六个检查，job 名固定，便于设为必需状态检查：
+
+| Job | 内容 |
+| --- | --- |
+| `ci-build` | `npm ci` → `npm run build` → `git diff --exit-code dist/main.mjs`，保证提交的 bundle 与 `src/` 一致。 |
+| `ci-test` | `npm run test:ci`：`scripts/test-ci.mjs` 自动发现 `test/` 下所有不依赖 Orca 测试宿主的 `*.test.ts(x)`（排除 `panel.test.tsx`、`worker.test.ts`），用 `tsx` + `node --test` 运行；新增测试文件无需改列表。 |
+| `ci-lint` | `npm run lint`（oxlint）。控制字符正则用于 ANSI 清洗，`.oxlintrc.json` 中关闭了 `no-control-regex`。 |
+| `sec-dependency-audit` | `npm audit --omit=dev --audit-level=high`，只对运行时依赖的 high/critical 告警失败。 |
+| `sec-sast` | CodeQL（`javascript-typescript`），忽略 `dist/`，结果上传到 Security → Code scanning。 |
+| `sec-secret-scan` | gitleaks OSS（下载后校验 SHA256）扫描完整 git 历史；`.gitleaksignore` 只基线引入假 AWS/Header 样例的两个历史提交（`main` 的 #7 提交，以及仍存在的 `issue-7-progress-security` 分支），当前树里的样例已换成不命中任何规则的字面量。 |
+
+**分工**：GitHub 托管 runner 没有 Orca CLI，也没有 `orca/testing` 测试宿主，因此以下 gate 留在本地执行：
+
+```sh
+npx tsc --noEmit      # 依赖 Orca 生成的 .orca/types，CI 无此目录
+npm test              # 构建 + orca plugin test（含 test/panel.test.tsx、test/worker.test.ts）
+npm run validate      # orca plugin validate .
+npm run check         # orca plugin check .
+```
+
+新增的开发依赖只有 `tsx`（跑 TypeScript 单测）和 `oxlint`（lint）。
+
+**仓库设置建议（需 owner 在合并后手动配置，本仓库不提交 `dependabot.yml`）**：
+
+- 开启 Dependabot alerts 和 security updates；
+- `main` 分支保护：仅允许 PR 合并、禁止 force push、要求上述六个检查通过；
+- secret scanning 已开启；可再开启 non-provider patterns 与 validity checks。
+
 ## 手动端到端检查清单（需要你的 Feishu 凭据）
 
 1. `orca plugin validate .` 通过；`orca plugin dev load .` 后批准。
@@ -194,17 +239,18 @@ orca plugin check .   # 用 mock host 渲染面板
 3. 用**允许列表内**的账号私聊机器人，发送 `你好` → 应收到 Bot 的完整回复（回复引用你的原消息）。
 4. 用**不在允许列表**的账号私聊 → 无回复；面板“最近被拒绝的来源”出现该 `open_id`。加入允许列表并保存后重试 → 收到回复。
 5. 群里：打开群聊开关、加入该群 `chat_id`、把机器人拉进群；直接 @机器人 提问 → 收到回复；不 @ 或只 @所有人 → 无响应。
-6. 发一个很长的问题，让 Bot 回复超过 4000 字符 → 应收到 `(1/2)`、`(2/2)` 分段。
-7. 点“断开”后发消息 → 不应有回复；点“重新连接”后恢复。
-8. 重启 Orca → 插件应自动用已保存的凭据重连（状态栏/面板状态恢复）。
-9. 在 Orca 中卸载插件 → 映射与密钥被删除（需重新配置）。
+6. 群内发送者白名单：先在群允许列表内留空发送者白名单 → 群内任意成员 @机器人 都应收到回复；再把某个成员的 `open_id` 填入 **群内发送者 open_id 白名单** 并保存 → 只有该成员能驱动，其他成员 @机器人 无回复，DM 行为不受影响。
+7. 发一个很长的问题，让 Bot 回复超过 4000 字符 → 应收到 `(1/2)`、`(2/2)` 分段。
+8. 点“断开”后发消息 → 不应有回复；点“重新连接”后恢复。
+9. 重启 Orca → 插件应自动用已保存的凭据重连（状态栏/面板状态恢复）。
+10. 在 Orca 中卸载插件 → 映射与密钥被删除（需重新配置）。
 
 ## 排错
 
 - **“找不到 orca 命令行”**：把 `orca` 加入 PATH，或设置环境变量 `ORCA_CLI_COMMAND` 为 `orca.exe` 的完整路径。
 - **`no_active_sender_terminal`**：说明 `--from plugin:feishu-bridge` 被去掉了；这是插件身份，必须保留。
 - **连接错误**：面板显示去敏后的错误；检查 appId/appSecret、应用是否已发布、是否启用了机器人能力、是否订阅了 `im.message.receive_v1` 长连接。
-- **收不到群消息**：确认群开关、`chat_id` 白名单、机器人已入群、消息直接 @机器人。
+- **收不到群消息**：确认群开关、`chat_id` 白名单、机器人已入群、消息直接 @机器人；若配置了群内发送者白名单，确认发送者 `open_id` 在名单内。
 - **没有新会话 id**：确认所选 Bot 名称正确（`orca bot list --json`），并查看 `orca plugin logs local.feishu-bridge`。
 - **消息重复**：插件按 `message_id` 去重；如果两个客户端同时连同一个 Feishu app，事件会被拆分，必须只保留一个。
 

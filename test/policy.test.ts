@@ -85,6 +85,55 @@ test('@all alone does not count; @all plus the bot does', () => {
   )
 })
 
+test('an empty group sender allowlist keeps the whole group allowed', () => {
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ chatType: 'group', chatId: 'oc_allowed', senderId: 'ou_anyone', mentionedBot: true }),
+      config,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+})
+
+test('a group sender in the configured allowlist is allowed', () => {
+  const withSenders = { ...config, groupSenderAllowlist: ['ou_trusted', 'ou_other'] }
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ chatType: 'group', chatId: 'oc_allowed', senderId: 'ou_trusted', mentionedBot: true }),
+      withSenders,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+})
+
+test('a configured group sender allowlist rejects senders not in it', () => {
+  const withSenders = { ...config, groupSenderAllowlist: ['ou_trusted'] }
+  const decision = evaluatePolicy(
+    message({ chatType: 'group', chatId: 'oc_allowed', senderId: 'ou_stranger', mentionedBot: true }),
+    withSenders,
+    OPTIONS
+  )
+  assert.deepEqual(decision, { allowed: false, reason: 'group_sender_not_allowed' })
+  // The panel helper cannot offer a meaningful id for this refusal, so it is
+  // not recorded as an allowlist denial.
+  assert.equal(isAllowlistRefusal('group_sender_not_allowed'), false)
+})
+
+test('the group sender allowlist does not affect DMs', () => {
+  const withSenders = { ...config, groupSenderAllowlist: ['ou_trusted'] }
+  // An allowlisted DM sender who is absent from the group sender list still works.
+  assert.deepEqual(evaluatePolicy(message({ senderId: 'ou_allowed' }), withSenders, OPTIONS), {
+    allowed: true
+  })
+  // And being in the group sender list alone does not grant DM access.
+  assert.deepEqual(
+    evaluatePolicy(message({ senderId: 'ou_trusted' }), withSenders, OPTIONS),
+    { allowed: false, reason: 'dm_not_allowed' }
+  )
+})
+
 test('bot senders, non-text messages and empty text are dropped', () => {
   assert.deepEqual(evaluatePolicy(message({ senderIsBot: true }), config, OPTIONS), {
     allowed: false,

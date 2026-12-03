@@ -8,7 +8,16 @@ export interface BridgeConfig {
   dmAllowlist: string[]
   groupsEnabled: boolean
   groupAllowlist: string[]
-  /** Post and update a progress card while the bot works. */
+  /**
+   * Optional second-level allowlist of sender open_ids for group chats. Empty
+   * means every member of an allowed group may drive the bot; when non-empty,
+   * only these senders may drive it in any allowed group.
+   */
+  groupSenderAllowlist: string[]
+  /**
+   * Post and update a progress card while the bot works. Off by default: the
+   * card can expose thinking, tool arguments and output, so owners opt in.
+   */
   showProgress: boolean
 }
 
@@ -27,7 +36,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true
+  groupSenderAllowlist: [],
+  showProgress: false
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -63,7 +73,12 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),
-    showProgress: value.showProgress !== false
+    // Absent or damaged means "no second-level gate", preserving the old
+    // whole-group behaviour for existing configs.
+    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
+    // Opt-in only: an older config without the field, or a damaged value,
+    // stays off rather than silently enabling rich progress cards.
+    showProgress: value.showProgress === true
   }
 }
 

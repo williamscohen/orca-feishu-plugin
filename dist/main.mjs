@@ -10776,121 +10776,6 @@ var require_browser = __commonJS({
   }
 });
 
-// ../../../../node_modules/has-flag/index.js
-var require_has_flag = __commonJS({
-  "../../../../node_modules/has-flag/index.js"(exports, module) {
-    "use strict";
-    module.exports = (flag, argv = process.argv) => {
-      const prefix = flag.startsWith("-") ? "" : flag.length === 1 ? "-" : "--";
-      const position = argv.indexOf(prefix + flag);
-      const terminatorPosition = argv.indexOf("--");
-      return position !== -1 && (terminatorPosition === -1 || position < terminatorPosition);
-    };
-  }
-});
-
-// ../../../../node_modules/supports-color/index.js
-var require_supports_color = __commonJS({
-  "../../../../node_modules/supports-color/index.js"(exports, module) {
-    "use strict";
-    var os = __require("os");
-    var tty = __require("tty");
-    var hasFlag = require_has_flag();
-    var { env } = process;
-    var forceColor;
-    if (hasFlag("no-color") || hasFlag("no-colors") || hasFlag("color=false") || hasFlag("color=never")) {
-      forceColor = 0;
-    } else if (hasFlag("color") || hasFlag("colors") || hasFlag("color=true") || hasFlag("color=always")) {
-      forceColor = 1;
-    }
-    if ("FORCE_COLOR" in env) {
-      if (env.FORCE_COLOR === "true") {
-        forceColor = 1;
-      } else if (env.FORCE_COLOR === "false") {
-        forceColor = 0;
-      } else {
-        forceColor = env.FORCE_COLOR.length === 0 ? 1 : Math.min(parseInt(env.FORCE_COLOR, 10), 3);
-      }
-    }
-    function translateLevel(level) {
-      if (level === 0) {
-        return false;
-      }
-      return {
-        level,
-        hasBasic: true,
-        has256: level >= 2,
-        has16m: level >= 3
-      };
-    }
-    function supportsColor(haveStream, streamIsTTY) {
-      if (forceColor === 0) {
-        return 0;
-      }
-      if (hasFlag("color=16m") || hasFlag("color=full") || hasFlag("color=truecolor")) {
-        return 3;
-      }
-      if (hasFlag("color=256")) {
-        return 2;
-      }
-      if (haveStream && !streamIsTTY && forceColor === void 0) {
-        return 0;
-      }
-      const min = forceColor || 0;
-      if (env.TERM === "dumb") {
-        return min;
-      }
-      if (process.platform === "win32") {
-        const osRelease = os.release().split(".");
-        if (Number(osRelease[0]) >= 10 && Number(osRelease[2]) >= 10586) {
-          return Number(osRelease[2]) >= 14931 ? 3 : 2;
-        }
-        return 1;
-      }
-      if ("CI" in env) {
-        if (["TRAVIS", "CIRCLECI", "APPVEYOR", "GITLAB_CI", "GITHUB_ACTIONS", "BUILDKITE"].some((sign) => sign in env) || env.CI_NAME === "codeship") {
-          return 1;
-        }
-        return min;
-      }
-      if ("TEAMCITY_VERSION" in env) {
-        return /^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/.test(env.TEAMCITY_VERSION) ? 1 : 0;
-      }
-      if (env.COLORTERM === "truecolor") {
-        return 3;
-      }
-      if ("TERM_PROGRAM" in env) {
-        const version = parseInt((env.TERM_PROGRAM_VERSION || "").split(".")[0], 10);
-        switch (env.TERM_PROGRAM) {
-          case "iTerm.app":
-            return version >= 3 ? 3 : 2;
-          case "Apple_Terminal":
-            return 2;
-        }
-      }
-      if (/-256(color)?$/i.test(env.TERM)) {
-        return 2;
-      }
-      if (/^screen|^xterm|^vt100|^vt220|^rxvt|color|ansi|cygwin|linux/i.test(env.TERM)) {
-        return 1;
-      }
-      if ("COLORTERM" in env) {
-        return 1;
-      }
-      return min;
-    }
-    function getSupportLevel(stream) {
-      const level = supportsColor(stream, stream && stream.isTTY);
-      return translateLevel(level);
-    }
-    module.exports = {
-      supportsColor: getSupportLevel,
-      stdout: translateLevel(supportsColor(true, tty.isatty(1))),
-      stderr: translateLevel(supportsColor(true, tty.isatty(2)))
-    };
-  }
-});
-
 // node_modules/debug/src/node.js
 var require_node = __commonJS({
   "node_modules/debug/src/node.js"(exports, module) {
@@ -10909,7 +10794,7 @@ var require_node = __commonJS({
     );
     exports.colors = [6, 2, 3, 4, 5, 1];
     try {
-      const supportsColor = require_supports_color();
+      const supportsColor = __require("supports-color");
       if (supportsColor && (supportsColor.stderr || supportsColor).level >= 2) {
         exports.colors = [
           20,
@@ -12200,10 +12085,10 @@ var require_axios = __commonJS({
     var isString = typeOfTest("string");
     var isFunction$1 = typeOfTest("function");
     var isNumber = typeOfTest("number");
-    var isObject = (thing) => thing !== null && typeof thing === "object";
+    var isObject2 = (thing) => thing !== null && typeof thing === "object";
     var isBoolean = (thing) => thing === true || thing === false;
     var isPlainObject = (val) => {
-      if (!isObject(val)) {
+      if (!isObject2(val)) {
         return false;
       }
       const prototype2 = getPrototypeOf(val);
@@ -12219,7 +12104,7 @@ var require_axios = __commonJS({
       (isPrototypeBoundary(val, prototype2, true) || !hasOwnProperty(val, toStringTag) && !hasOwnProperty(val, iterator));
     };
     var isEmptyObject = (val) => {
-      if (!isObject(val) || isBuffer(val)) {
+      if (!isObject2(val) || isBuffer(val)) {
         return false;
       }
       try {
@@ -12237,7 +12122,7 @@ var require_axios = __commonJS({
     var isBlob = kindOfTest("Blob");
     var isFileList = kindOfTest("FileList");
     var isSet = kindOfTest("Set");
-    var isStream = (val) => isObject(val) && isFunction$1(val.pipe);
+    var isStream = (val) => isObject2(val) && isFunction$1(val.pipe);
     function getGlobal() {
       if (typeof globalThis !== "undefined") return globalThis;
       if (typeof self !== "undefined") return self;
@@ -12552,7 +12437,7 @@ var require_axios = __commonJS({
     var toJSONObject = (obj) => {
       const visited = /* @__PURE__ */ new WeakSet();
       const visit2 = (source) => {
-        if (isObject(source)) {
+        if (isObject2(source)) {
           if (visited.has(source)) {
             return;
           }
@@ -12584,7 +12469,7 @@ var require_axios = __commonJS({
       return visit2(obj);
     };
     var isAsyncFn = kindOfTest("AsyncFunction");
-    var isThenable = (thing) => thing && (isObject(thing) || isFunction$1(thing)) && isFunction$1(thing.then) && isFunction$1(thing.catch);
+    var isThenable = (thing) => thing && (isObject2(thing) || isFunction$1(thing)) && isFunction$1(thing.then) && isFunction$1(thing.catch);
     var _setImmediate = ((setImmediateSupported, postMessageSupported) => {
       if (setImmediateSupported) {
         return setImmediate;
@@ -12616,7 +12501,7 @@ var require_axios = __commonJS({
       isString,
       isNumber,
       isBoolean,
-      isObject,
+      isObject: isObject2,
       isPlainObject,
       isEmptyObject,
       isReadableStream,
@@ -13062,7 +12947,7 @@ var require_axios = __commonJS({
       };
     });
     utils$1.freezeMethods(AxiosHeaders);
-    var REDACTED = "[REDACTED ****]";
+    var REDACTED2 = "[REDACTED ****]";
     function hasOwnOrPrototypeToJSON(source) {
       if (utils$1.hasOwnProp(source, "toJSON")) {
         return true;
@@ -13103,7 +12988,7 @@ var require_axios = __commonJS({
           }
           result = /* @__PURE__ */ Object.create(null);
           for (const [key, value] of Object.entries(source)) {
-            const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED : visit2(value);
+            const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED2 : visit2(value);
             if (!utils$1.isUndefined(reducedValue)) {
               result[key] = reducedValue;
             }
@@ -13662,10 +13547,10 @@ var require_axios = __commonJS({
         ...options
       });
     }
-    var MAX_DEPTH = DEFAULT_FORM_DATA_MAX_DEPTH;
+    var MAX_DEPTH2 = DEFAULT_FORM_DATA_MAX_DEPTH;
     function throwIfDepthExceeded(index) {
-      if (index > MAX_DEPTH) {
-        throw new AxiosError("FormData field is too deeply nested (" + index + " levels). Max depth: " + MAX_DEPTH, AxiosError.ERR_FORM_DATA_DEPTH_EXCEEDED);
+      if (index > MAX_DEPTH2) {
+        throw new AxiosError("FormData field is too deeply nested (" + index + " levels). Max depth: " + MAX_DEPTH2, AxiosError.ERR_FORM_DATA_DEPTH_EXCEEDED);
       }
     }
     function parsePropPath(name) {
@@ -13923,14 +13808,14 @@ var require_axios = __commonJS({
         return fragment;
       }
       return fragment.replace(/(^|&)([^=&]*=)?[^&]+/g, (match, separator, parameterName = "") => {
-        return `${separator}${parameterName}${REDACTED}`;
+        return `${separator}${parameterName}${REDACTED2}`;
       });
     }
     function redactSensitiveURLParts(url2) {
-      const redactedURL = url2.replace(/^(https?:\/{0,2})[^/?#]*@/i, `$1${REDACTED}@`);
+      const redactedURL = url2.replace(/^(https?:\/{0,2})[^/?#]*@/i, `$1${REDACTED2}@`);
       const fragmentIndex = redactedURL.indexOf("#");
       const urlWithoutFragment = fragmentIndex === -1 ? redactedURL : redactedURL.slice(0, fragmentIndex);
-      const redactedURLWithoutFragment = urlWithoutFragment.replace(/([?&][^=&#]*=)[^&#]*/g, `$1${REDACTED}`);
+      const redactedURLWithoutFragment = urlWithoutFragment.replace(/([?&][^=&#]*=)[^&#]*/g, `$1${REDACTED2}`);
       if (fragmentIndex === -1) {
         return redactedURLWithoutFragment;
       }
@@ -20519,7 +20404,7 @@ var require_lodash2 = __commonJS({
       if (value === other) {
         return true;
       }
-      if (value == null || other == null || !isObject(value) && !isObjectLike(other)) {
+      if (value == null || other == null || !isObject2(value) && !isObjectLike(other)) {
         return value !== value && other !== other;
       }
       return baseIsEqualDeep(value, other, baseIsEqual, customizer, bitmask, stack);
@@ -20585,7 +20470,7 @@ var require_lodash2 = __commonJS({
       return true;
     }
     function baseIsNative(value) {
-      if (!isObject(value) || isMasked(value)) {
+      if (!isObject2(value) || isMasked(value)) {
         return false;
       }
       var pattern = isFunction(value) || isHostObject(value) ? reIsNative : reIsHostCtor;
@@ -20619,7 +20504,7 @@ var require_lodash2 = __commonJS({
       return result;
     }
     function baseKeysIn(object) {
-      if (!isObject(object)) {
+      if (!isObject2(object)) {
         return nativeKeysIn(object);
       }
       var isProto = isPrototype(object), result = [];
@@ -20897,7 +20782,7 @@ var require_lodash2 = __commonJS({
       return value === proto;
     }
     function isStrictComparable(value) {
-      return value === value && !isObject(value);
+      return value === value && !isObject2(value);
     }
     function matchesStrictComparable(key, srcValue) {
       return function(object) {
@@ -20978,13 +20863,13 @@ var require_lodash2 = __commonJS({
       return isObjectLike(value) && isArrayLike(value);
     }
     function isFunction(value) {
-      var tag = isObject(value) ? objectToString.call(value) : "";
+      var tag = isObject2(value) ? objectToString.call(value) : "";
       return tag == funcTag || tag == genTag;
     }
     function isLength(value) {
       return typeof value == "number" && value > -1 && value % 1 == 0 && value <= MAX_SAFE_INTEGER;
     }
-    function isObject(value) {
+    function isObject2(value) {
       var type = typeof value;
       return !!value && (type == "object" || type == "function");
     }
@@ -21162,7 +21047,7 @@ var require_lodash3 = __commonJS({
       function object() {
       }
       return function(proto) {
-        if (!isObject(proto)) {
+        if (!isObject2(proto)) {
           return {};
         }
         if (objectCreate) {
@@ -21395,7 +21280,7 @@ var require_lodash3 = __commonJS({
       return isObjectLike(value) && baseGetTag(value) == argsTag;
     }
     function baseIsNative(value) {
-      if (!isObject(value) || isMasked(value)) {
+      if (!isObject2(value) || isMasked(value)) {
         return false;
       }
       var pattern = isFunction(value) ? reIsNative : reIsHostCtor;
@@ -21405,7 +21290,7 @@ var require_lodash3 = __commonJS({
       return isObjectLike(value) && isLength(value.length) && !!typedArrayTags[baseGetTag(value)];
     }
     function baseKeysIn(object) {
-      if (!isObject(object)) {
+      if (!isObject2(object)) {
         return nativeKeysIn(object);
       }
       var isProto = isPrototype(object), result = [];
@@ -21422,7 +21307,7 @@ var require_lodash3 = __commonJS({
       }
       baseFor(source, function(srcValue, key) {
         stack || (stack = new Stack());
-        if (isObject(srcValue)) {
+        if (isObject2(srcValue)) {
           baseMergeDeep(object, source, key, srcIndex, baseMerge, customizer, stack);
         } else {
           var newValue = customizer ? customizer(safeGet(object, key), srcValue, key + "", object, source, stack) : void 0;
@@ -21462,7 +21347,7 @@ var require_lodash3 = __commonJS({
           newValue = objValue;
           if (isArguments(objValue)) {
             newValue = toPlainObject(objValue);
-          } else if (!isObject(objValue) || isFunction(objValue)) {
+          } else if (!isObject2(objValue) || isFunction(objValue)) {
             newValue = initCloneObject(srcValue);
           }
         } else {
@@ -21594,7 +21479,7 @@ var require_lodash3 = __commonJS({
       return !!length && (type == "number" || type != "symbol" && reIsUint.test(value)) && (value > -1 && value % 1 == 0 && value < length);
     }
     function isIterateeCall(value, index, object) {
-      if (!isObject(object)) {
+      if (!isObject2(object)) {
         return false;
       }
       var type = typeof index;
@@ -21697,7 +21582,7 @@ var require_lodash3 = __commonJS({
     }
     var isBuffer = nativeIsBuffer || stubFalse;
     function isFunction(value) {
-      if (!isObject(value)) {
+      if (!isObject2(value)) {
         return false;
       }
       var tag = baseGetTag(value);
@@ -21706,7 +21591,7 @@ var require_lodash3 = __commonJS({
     function isLength(value) {
       return typeof value == "number" && value > -1 && value % 1 == 0 && value <= MAX_SAFE_INTEGER;
     }
-    function isObject(value) {
+    function isObject2(value) {
       var type = typeof value;
       return value != null && (type == "object" || type == "function");
     }
@@ -27121,7 +27006,7 @@ var require_minimal = __commonJS({
     util.isString = function isString(value) {
       return typeof value === "string" || value instanceof String;
     };
-    util.isObject = function isObject(value) {
+    util.isObject = function isObject2(value) {
       return value && typeof value === "object";
     };
     util.isset = /**
@@ -133424,7 +133309,6 @@ async function discoverNewChat(options) {
     if (exact.length === 0) {
       const containing = wanted ? fresh.filter((chat) => normalizeTitle(chat.title).includes(wanted)) : [];
       if (containing.length === 1) return containing[0];
-      if (fresh.length === 1) return fresh[0];
     }
     if (now() >= deadline) return null;
     await sleep2(intervalMs);
@@ -133454,6 +133338,9 @@ function evaluatePolicy(message, config, options) {
   if (!config.groupsEnabled) return { allowed: false, reason: "group_disabled" };
   if (!config.groupAllowlist.includes(message.chatId)) {
     return { allowed: false, reason: "group_not_allowed" };
+  }
+  if (config.groupSenderAllowlist.length > 0 && !config.groupSenderAllowlist.includes(message.senderId)) {
+    return { allowed: false, reason: "group_sender_not_allowed" };
   }
   if (!message.mentionedBot) return { allowed: false, reason: "no_mention" };
   return { allowed: true };
@@ -133551,6 +133438,12 @@ function sanitizeCliText(input, maxLength = 300) {
   const cleaned = text.replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, "").replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}\u2026` : cleaned;
 }
+var CMD_SAFE_SUBJECT = "Feishu: message";
+var CMD_SUBJECT_MAX_LENGTH = 80;
+function sanitizeCmdSubject(value) {
+  const cleaned = value.normalize("NFC").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, "").replace(/\s+/g, " ").trim().slice(0, CMD_SUBJECT_MAX_LENGTH).trim();
+  return cleaned || CMD_SAFE_SUBJECT;
+}
 function parseEnvelope(stdout) {
   const text = stdout.replace(/^﻿/, "").trim();
   if (!text) return null;
@@ -133605,6 +133498,17 @@ var OrcaCli = class {
   }
   get command() {
     return this.resolved;
+  }
+  /**
+   * The subject as the CLI will turn it into a chat title on this invocation
+   * path. Callers that discover the new chat by title must use this value so a
+   * sanitized title still matches. The `.exe`/Node path is left untouched.
+   */
+  chatSubject(subject) {
+    return this.usesCmdShell() ? sanitizeCmdSubject(subject) : subject;
+  }
+  usesCmdShell() {
+    return this.resolved.kind === "cmd" && this.platform === "win32";
   }
   async listBots() {
     const result = await this.call(["bot", "list", "--json"]);
@@ -133670,7 +133574,7 @@ var OrcaCli = class {
         "--type",
         "handoff",
         "--subject",
-        options.subject,
+        this.chatSubject(options.subject),
         "--from",
         "plugin:feishu-bridge",
         "--body-file",
@@ -133704,7 +133608,7 @@ var OrcaCli = class {
     if (this.resolved.kind === "js") {
       file = process.execPath;
       finalArgs = [this.resolved.command, ...args];
-    } else if (this.resolved.kind === "cmd" && this.platform === "win32") {
+    } else if (this.usesCmdShell()) {
       file = this.env.ComSpec || process.env.ComSpec || "cmd.exe";
       const line = [quoteForCmd(this.resolved.command), ...args.map(quoteForCmd)].join(" ");
       finalArgs = ["/d", "/s", "/c", `"${line}"`];
@@ -133832,7 +133736,7 @@ function handoffReplyText(entries, body) {
   if (start < 0) return null;
   return latestAssistantAfter(entries, start);
 }
-function progressView(entries, maxSteps = 8) {
+function progressView(entries, maxSteps = 8, detail = true) {
   if (!Array.isArray(entries)) return { steps: [] };
   let start = 0;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -133852,6 +133756,8 @@ function progressView(entries, maxSteps = 8) {
       const name = sanitizeCliText(entry.name ?? "", 60) || "\u5DE5\u5177";
       const state = typeof entry.state === "string" && entry.state ? entry.state : void 0;
       steps.push(state ? { name, state } : { name });
+    } else if (!detail) {
+      continue;
     } else if ((entry.kind === "approval" || entry.kind === "question") && entry.pending === true) {
       pending = sanitizeCliText(entry.text ?? "", 200);
     } else if (entry.kind === "error") {
@@ -133878,7 +133784,33 @@ var DEFAULTS2 = {
   heartbeatMs: 1e4,
   maxFailures: 3
 };
-var FOOTER = "\u542B\u601D\u8003\u6458\u8981\u3001\u5DE5\u5177\u547D\u4EE4\u4E0E\u8F93\u51FA\u6458\u8981";
+var FOOTER_DETAIL = "\u542B\u601D\u8003\u6458\u8981\u3001\u5DE5\u5177\u547D\u4EE4\u4E0E\u8F93\u51FA\u6458\u8981\uFF08\u5DF2\u8131\u654F\uFF09";
+var FOOTER_BASIC = "\u4EC5\u663E\u793A\u72B6\u6001\u4E0E\u5DE5\u5177\u8FDB\u5EA6";
+var SECRET_PATTERNS = [
+  // Provider API keys such as `sk-…` / `sk-proj-…`.
+  [/\bsk-[A-Za-z0-9_-]{8,}/gi, "[\u5DF2\u9690\u85CF]"],
+  // GitHub tokens (`ghp_…`, `gho_…`, `ghs_…`, `ghu_…`, `ghr_…`).
+  [/\bgh[pousr]_[A-Za-z0-9]{8,}/gi, "[\u5DF2\u9690\u85CF]"],
+  // AWS access key ids.
+  [/\bAKIA[0-9A-Z]{12,}\b/gi, "[\u5DF2\u9690\u85CF]"],
+  // HTTP authorization headers; token-shaped values only, so prose stays intact.
+  [/\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*/gi, "Bearer [\u5DF2\u9690\u85CF]"],
+  // `app_secret=…`, `"access_token": "…"`, `?token=…` and friends.
+  [
+    /\b(app_secret|client_secret|secret_key|access_token|refresh_token|api_?key|token|password|passwd)\b(\s*["']?\s*[:=]\s*)(["']?)[^\s"',;&]+/gi,
+    "$1$2$3[\u5DF2\u9690\u85CF]"
+  ]
+];
+function redactSecrets(text) {
+  if (!text) return "";
+  let out = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
+}
+function cardText(value, maxLength) {
+  if (!value) return "";
+  return sanitizeCliText(redactSecrets(value), maxLength);
+}
 function stepIcon(state) {
   switch (state) {
     case "completed":
@@ -133908,6 +133840,7 @@ function describeError(error) {
   return sanitizeCliText(String(error));
 }
 function buildProgressCard(input) {
+  const detail = input.detail !== false;
   const meta = STATUS[input.status] ?? STATUS.working;
   const maxSteps = Number.isFinite(input.maxSteps) ? Math.max(0, Math.trunc(input.maxSteps)) : DEFAULTS2.maxSteps;
   const elapsed = elapsedSeconds(input.startedAt, input.now);
@@ -133916,13 +133849,17 @@ function buildProgressCard(input) {
       tag: "div",
       text: {
         tag: "plain_text",
-        content: `Bot\uFF1A${input.botName || "\uFF08\u672A\u547D\u540D\uFF09"}
+        content: `Bot\uFF1A${cardText(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
 \u72B6\u6001\uFF1A${meta.label}
 \u5DF2\u7528\uFF1A${elapsed}s`
       }
     }
   ];
-  const thinking = sanitizeCliText(input.view.thinking ?? "", 200);
+  const context = detail ? cardText(input.context, 300) : "";
+  if (context) {
+    elements.push({ tag: "div", text: { tag: "plain_text", content: context } });
+  }
+  const thinking = detail ? cardText(input.view.thinking, 200) : "";
   if (thinking) {
     elements.push({
       tag: "div",
@@ -133934,9 +133871,14 @@ function buildProgressCard(input) {
     const shown = maxSteps > 0 ? steps.slice(0, maxSteps) : [];
     const lines = [];
     for (const step of shown) {
-      const detail = sanitizeCliText(step.detail ?? "", 90);
-      lines.push(`${stepIcon(step.state)} ${step.name}${detail ? `\uFF1A${detail}` : ""}`);
-      const output = sanitizeCliText(step.output ?? "", 120);
+      const name = cardText(step.name, 60) || "\u5DE5\u5177";
+      if (!detail) {
+        lines.push(`${stepIcon(step.state)} ${name}`);
+        continue;
+      }
+      const stepDetail = cardText(step.detail, 90);
+      lines.push(`${stepIcon(step.state)} ${name}${stepDetail ? `\uFF1A${stepDetail}` : ""}`);
+      const output = cardText(step.output, 120);
       if (output) lines.push(`   \u21B3 ${output}`);
     }
     const hidden = steps.length - shown.length;
@@ -133945,16 +133887,22 @@ function buildProgressCard(input) {
   } else if (input.status === "working" && !input.view.pending && !input.view.error) {
     elements.push({ tag: "div", text: { tag: "plain_text", content: "\u7B49\u5F85 Bot \u5F00\u59CB\u2026" } });
   }
-  if (input.view.pending) {
+  if (detail && input.view.pending) {
     elements.push({
       tag: "div",
-      text: { tag: "plain_text", content: `\u23F3 \u7B49\u5F85\u786E\u8BA4\uFF1A${input.view.pending}` }
+      text: { tag: "plain_text", content: `\u23F3 \u7B49\u5F85\u786E\u8BA4\uFF1A${cardText(input.view.pending, 200)}` }
     });
   }
-  if (input.view.error) {
-    elements.push({ tag: "div", text: { tag: "plain_text", content: `\u26A0\uFE0F ${input.view.error}` } });
+  if (detail && input.view.error) {
+    elements.push({
+      tag: "div",
+      text: { tag: "plain_text", content: `\u26A0\uFE0F ${cardText(input.view.error, 200)}` }
+    });
   }
-  elements.push({ tag: "note", elements: [{ tag: "plain_text", content: FOOTER }] });
+  elements.push({
+    tag: "note",
+    elements: [{ tag: "plain_text", content: detail ? FOOTER_DETAIL : FOOTER_BASIC }]
+  });
   return {
     config: { wide_screen_mode: true },
     header: { template: meta.template, title: { tag: "plain_text", content: meta.title } },
@@ -133972,6 +133920,8 @@ var ProgressCard = class {
   startedAt;
   now;
   maxSteps;
+  detail;
+  context;
   lastSummary = null;
   lastAttemptAt = Number.NEGATIVE_INFINITY;
   failures = 0;
@@ -133989,6 +133939,8 @@ var ProgressCard = class {
     this.botName = options.botName ?? "";
     this.startedAt = typeof options.startedAt === "number" ? options.startedAt : this.now();
     this.maxSteps = options.maxSteps ?? DEFAULTS2.maxSteps;
+    this.detail = options.detail !== false;
+    this.context = options.context;
   }
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
   update(view, status = "working") {
@@ -134055,7 +134007,9 @@ var ProgressCard = class {
           startedAt: this.startedAt,
           now: this.now(),
           view,
-          maxSteps: this.maxSteps
+          maxSteps: this.maxSteps,
+          detail: this.detail,
+          context: this.context
         })
       );
       this.lastSummary = summary;
@@ -134080,6 +134034,42 @@ var ProgressCard = class {
     } catch (error) {
       this.log(`\u64A4\u56DE\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError(error)}`);
     }
+  }
+};
+var ProgressCards = class {
+  bindings;
+  constructor(bindings) {
+    this.bindings = bindings;
+  }
+  /** True when any card shows full detail, so the journal is worth reading. */
+  get needsDetail() {
+    return this.bindings.some((binding) => binding.level === "detail");
+  }
+  async update(basic, detail, status = "working") {
+    await Promise.all(
+      this.bindings.map((binding) => binding.card.update(this.viewFor(binding, basic, detail), status))
+    );
+  }
+  /**
+   * Forced terminal update; resolves to whether the primary (conversation) card
+   * was written. A detail-only set has no primary — the group card failed to
+   * post — so it reports false and the caller still sends the text notice.
+   */
+  async finish(status, basic, detail) {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.finish(status, this.viewFor(binding, basic, detail))
+      }))
+    );
+    const primary = results.find((result) => result.primary);
+    return primary ? primary.written : false;
+  }
+  dispose() {
+    for (const binding of this.bindings) binding.card.dispose();
+  }
+  viewFor(binding, basic, detail) {
+    return binding.level === "detail" ? detail ?? basic : basic;
   }
 };
 
@@ -134385,13 +134375,19 @@ var DEFAULTS4 = {
   newChatTimeoutMs: 1e4,
   newChatPollMs: 400,
   chunkLimit: 4e3,
-  staleMs: 5 * 60 * 1e3
+  staleMs: 5 * 60 * 1e3,
+  queueLimit: 20,
+  queueNoticeIntervalMs: 3e4,
+  senderRateLimit: 10,
+  senderRateWindowMs: 6e4
 };
 var NOTIFY = {
   noBot: "\u5C1A\u672A\u9009\u62E9 Orca Bot\u3002\u8BF7\u5728 Orca \u7684 Feishu \u9762\u677F\u4E2D\u9009\u62E9\u4E00\u4E2A Bot\u3002",
   createFailed: "\u672A\u80FD\u5728 Orca \u4E2D\u521B\u5EFA Bot \u4F1A\u8BDD\u3002\u8BF7\u68C0\u67E5\u6240\u9009 Bot \u662F\u5426\u53EF\u7528\uFF0C\u7136\u540E\u91CD\u8BD5\u3002",
   timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\uFF08\u7EA6 2 \u5206\u949F\uFF09\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
-  forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002"
+  forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
+  queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
+  senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
 };
 function sanitizeLabel(raw, fallback) {
   const cleaned = stripAnsi(raw ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
@@ -134400,12 +134396,23 @@ function sanitizeLabel(raw, fallback) {
 function buildSubject(message) {
   return `Feishu: ${sanitizeLabel(message.senderName || message.chatName, "message")}`;
 }
+function isTrustedDetailSender(message, config) {
+  const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
+  if (!senderId.startsWith("ou_")) return false;
+  return config.dmAllowlist.includes(senderId);
+}
 function buildBody(message) {
   const sender = sanitizeLabel(message.senderName, "\u7528\u6237");
   const text = (message.content ?? "").trim();
   if (message.chatType === "p2p") return `[Feishu DM] ${sender}: ${text}`;
   const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
   return `[Feishu group] ${group} / ${sender}: ${text}`;
+}
+function detailContext(message) {
+  const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
+  const summary = sanitizeLabel(message.content, "\uFF08\u65E0\u6587\u672C\uFF09");
+  return `\u7FA4\uFF1A${group}
+\u539F\u6D88\u606F\uFF1A${summary}`;
 }
 var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var Bridge = class {
@@ -134422,11 +134429,19 @@ var Bridge = class {
   newChatPollMs;
   chunkLimit;
   staleMs;
+  queueLimit;
+  queueNoticeIntervalMs;
+  senderRateLimit;
+  senderRateWindowMs;
   now;
   sleep;
   journal;
   journalResolved;
   queues = /* @__PURE__ */ new Map();
+  /** Per-sender token buckets; keyed by sender id. */
+  senderBuckets = /* @__PURE__ */ new Map();
+  /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
+  lastDropNoticeAt = /* @__PURE__ */ new Map();
   idleWaiters = [];
   stopped = false;
   constructor(deps) {
@@ -134443,14 +134458,19 @@ var Bridge = class {
     this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS4.newChatPollMs;
     this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS4.chunkLimit;
     this.staleMs = deps.options?.staleMs ?? DEFAULTS4.staleMs;
+    this.queueLimit = deps.options?.queueLimit ?? DEFAULTS4.queueLimit;
+    this.queueNoticeIntervalMs = deps.options?.queueNoticeIntervalMs ?? DEFAULTS4.queueNoticeIntervalMs;
+    this.senderRateLimit = deps.options?.senderRateLimit ?? DEFAULTS4.senderRateLimit;
+    this.senderRateWindowMs = deps.options?.senderRateWindowMs ?? DEFAULTS4.senderRateWindowMs;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
     this.journal = deps.journal ?? null;
     this.journalResolved = deps.journal !== void 0;
   }
   /**
-   * Applies policy and dedup, then queues the message for its Feishu chat.
-   * Returns the policy decision so callers and tests can see why a message was dropped.
+   * Applies policy and dedup, then admits the message to its Feishu chat's
+   * queue. Returns the decision so callers and tests can see why a message was
+   * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message) {
     if (this.stopped) return { allowed: false, reason: "stale" };
@@ -134475,13 +134495,21 @@ var Bridge = class {
     if (!this.dedup.first(message.messageId, this.now())) {
       return { allowed: false, reason: "duplicate" };
     }
-    this.enqueue(message);
-    return decision;
+    const admission = this.enqueue(message);
+    if (admission === "queued") return decision;
+    if (admission === "queue_full") {
+      await this.noticeDrop(message, NOTIFY.queueFull);
+      return { allowed: false, reason: "queue_full" };
+    }
+    await this.noticeDrop(message, NOTIFY.senderRateLimited);
+    return { allowed: false, reason: "rate_limited" };
   }
   stop() {
     this.stopped = true;
     for (const queue of this.queues.values()) queue.items.length = 0;
     this.queues.clear();
+    this.senderBuckets.clear();
+    this.lastDropNoticeAt.clear();
     if (this.journalResolved && this.journal) {
       try {
         this.journal.close();
@@ -134497,14 +134525,76 @@ var Bridge = class {
     }
     return new Promise((resolve) => this.idleWaiters.push(resolve));
   }
+  /**
+   * Bounds a chat's backlog and each sender's burst rate before queueing:
+   * the cap protects memory and agent spend, the bucket stops one member from
+   * filling the queue instantly. A rejected message never reaches the queue.
+   */
   enqueue(message) {
-    let queue = this.queues.get(message.chatId);
-    if (!queue) {
-      queue = { items: [], running: false };
-      this.queues.set(message.chatId, queue);
+    const queue = this.queues.get(message.chatId);
+    if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
+      return "queue_full";
     }
-    queue.items.push(message);
-    if (!queue.running) void this.drain(message.chatId);
+    if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+      return "rate_limited";
+    }
+    let target = queue;
+    if (!target) {
+      target = { items: [], running: false };
+      this.queues.set(message.chatId, target);
+    }
+    target.items.push(message);
+    if (!target.running) void this.drain(message.chatId);
+    return "queued";
+  }
+  /**
+   * A token bucket per sender: `senderRateLimit` messages may burst, then the
+   * bucket refills evenly over `senderRateWindowMs`. A non-positive limit
+   * disables the check.
+   */
+  takeSenderToken(senderId, now) {
+    const capacity = this.senderRateLimit;
+    if (capacity <= 0) return true;
+    const windowMs = this.senderRateWindowMs > 0 ? this.senderRateWindowMs : 1;
+    let bucket = this.senderBuckets.get(senderId);
+    if (!bucket) {
+      bucket = { tokens: capacity, updatedAt: now };
+      if (this.senderBuckets.size >= 1e3) this.evictSenderBuckets(capacity);
+      this.senderBuckets.set(senderId, bucket);
+    } else {
+      const elapsed = Math.max(0, now - bucket.updatedAt);
+      bucket.tokens = Math.min(capacity, bucket.tokens + elapsed * capacity / windowMs);
+      bucket.updatedAt = now;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+  /** Keeps the bucket map bounded without resetting recently active senders. */
+  evictSenderBuckets(capacity) {
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.tokens >= capacity) this.senderBuckets.delete(key);
+    }
+    if (this.senderBuckets.size < 1e3) return;
+    let oldestKey = null;
+    let oldestAt = Number.POSITIVE_INFINITY;
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.updatedAt < oldestAt) {
+        oldestAt = bucket.updatedAt;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey) this.senderBuckets.delete(oldestKey);
+  }
+  /** At most one drop notice per chat every `queueNoticeIntervalMs`. */
+  async noticeDrop(message, text) {
+    const now = this.now();
+    const last = this.lastDropNoticeAt.get(message.chatId);
+    if (this.queueNoticeIntervalMs > 0 && last !== void 0 && now - last < this.queueNoticeIntervalMs) {
+      return;
+    }
+    this.lastDropNoticeAt.set(message.chatId, now);
+    await this.notify(message, text, true);
   }
   async drain(chatId) {
     const queue = this.queues.get(chatId);
@@ -134545,7 +134635,8 @@ var Bridge = class {
       await this.mappings.remove(item.chatId);
       orcaChatId = null;
     }
-    const subject = buildSubject(item);
+    const rawSubject = buildSubject(item);
+    const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
     const body = buildBody(item);
     let baseline = emptyTranscriptSnapshot();
     let sentAt;
@@ -134578,57 +134669,97 @@ var Bridge = class {
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
-    const card = await this.startProgressCard(item, bot, sentAt);
-    let lastView = { steps: [] };
+    const progress = await this.startProgressCard(item, bot, sentAt);
+    let lastBasic = { steps: [] };
+    let lastDetail = null;
     const reply = await this.waitForReply(
       bot,
       orcaChatId,
       baseline,
       sentAt,
       body,
-      card ? (view) => {
-        lastView = view;
-        void card.update(view, "working");
-      } : void 0
+      progress ? (basic, detail) => {
+        lastBasic = basic;
+        lastDetail = detail;
+        void progress.update(basic, detail, "working");
+      } : void 0,
+      progress ? progress.needsDetail : false
     );
     if (reply) {
       const forwarded = await this.forward(item, reply.text);
-      if (card) {
-        const finished = await card.finish(forwarded ? "done" : "failed", reply.view);
+      if (progress) {
+        const finished = await progress.finish(
+          forwarded ? "done" : "failed",
+          reply.basic,
+          reply.detail
+        );
         if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
       } else if (!forwarded) {
         await this.notify(item, NOTIFY.forwardFailed, false);
       }
       return;
     }
-    if (card) {
-      const finished = await card.finish("timeout", lastView);
+    if (progress) {
+      const finished = await progress.finish("timeout", lastBasic, lastDetail);
       if (!finished) await this.notify(item, NOTIFY.timedOut, true);
     } else {
       await this.notify(item, NOTIFY.timedOut, true);
     }
   }
   /**
-   * Posts the "processing" card once. Returns null when progress is disabled,
-   * the channel cannot update cards, or the send failed — callers then fall
+   * Posts the "processing" card(s) once. Returns null when progress is disabled,
+   * the channel cannot update cards, or every send failed — callers then fall
    * back to the existing text notices.
+   *
+   * A DM gets a single detail card in the already-private chat. A group always
+   * gets the basic card; a trusted sender (`open_id` in the DM allowlist) also
+   * gets a detail card by DM. The two cards update, finish and recall
+   * independently, and a failed DM send silently degrades to the basic card.
    */
   async startProgressCard(item, bot, startedAt) {
     if (!this.getConfig().showProgress) return null;
     if (typeof this.channel.updateCard !== "function") return null;
+    const bindings = [];
+    if (item.chatType === "p2p") {
+      const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
+        detail: true,
+        replyTo: item.messageId
+      });
+      if (card) bindings.push({ card, level: "detail", primary: true });
+      return bindings.length > 0 ? new ProgressCards(bindings) : null;
+    }
+    const base = await this.sendProgressCard(item.chatId, bot, startedAt, {
+      detail: false,
+      replyTo: item.messageId
+    });
+    if (base) bindings.push({ card: base, level: "basic", primary: true });
+    if (isTrustedDetailSender(item, this.getConfig())) {
+      const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
+        detail: true,
+        context: detailContext(item),
+        label: "\u79C1\u804A\u7EC6\u8282\u5361"
+      });
+      if (detail) bindings.push({ card: detail, level: "detail" });
+    }
+    return bindings.length > 0 ? new ProgressCards(bindings) : null;
+  }
+  /** Posts one card and returns its updater; logs and returns null on failure. */
+  async sendProgressCard(chatId, bot, startedAt, options) {
     try {
       const result = await this.channel.send(
-        item.chatId,
+        chatId,
         {
           card: buildProgressCard({
             status: "working",
             botName: bot,
             startedAt,
             now: this.now(),
-            view: { steps: [] }
+            view: { steps: [] },
+            detail: options.detail,
+            context: options.context
           })
         },
-        { replyTo: item.messageId }
+        options.replyTo ? { replyTo: options.replyTo } : void 0
       );
       const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
       if (typeof messageId !== "string" || !messageId) {
@@ -134638,14 +134769,20 @@ var Bridge = class {
       return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
         botName: bot,
         startedAt,
-        now: this.now
+        now: this.now,
+        detail: options.detail,
+        context: options.context
       });
     } catch (error) {
-      this.log(`\u8FDB\u5EA6\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
+      const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
+      this.log(`${label}\u53D1\u9001\u5931\u8D25\uFF1A${describeError2(error)}`);
+      if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
+        this.log("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002");
+      }
       return null;
     }
   }
-  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress) {
+  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false) {
     const deadline = this.now() + this.replyTimeoutMs;
     let warned = false;
     while (!this.stopped && this.now() < deadline) {
@@ -134665,13 +134802,18 @@ var Bridge = class {
         }
       }
       if (reply) {
-        const view = onProgress ? this.progressFor(orcaChatId, reply.entries) : progressView(reply.entries, 8);
-        onProgress?.(view, reply.state);
+        let basic = { steps: [] };
+        let detail = null;
+        if (onProgress) {
+          basic = progressView(reply.entries, 8, false);
+          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries);
+          onProgress(basic, detail, reply.state);
+        }
         if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
           const turn = handoffReplyText(reply.entries, body);
           const matched = handoffEntryIndex(reply.entries, body) >= 0;
           const text = turn ?? (matched && reply.state === "done" ? reply.text : null);
-          if (typeof text === "string" && text.trim()) return { text, view };
+          if (typeof text === "string" && text.trim()) return { text, basic, detail };
         }
       }
       await this.sleep(this.pollIntervalMs);
@@ -134689,11 +134831,12 @@ var Bridge = class {
     }
   }
   /**
-   * Merges the local journal's thinking/tool detail into the transcript view.
-   * Only called while a progress card exists, so the log is read only then.
+   * The full detail view: the transcript's current turn, pending/error text and
+   * the local journal's thinking/tool arguments merged in. Only called when a
+   * detail card exists, so a group's basic card never reads the journal.
    */
   progressFor(orcaChatId, entries) {
-    const base = progressView(entries, 8);
+    const base = progressView(entries, 8, true);
     const journal = this.getJournal();
     if (!journal) return base;
     let rich = null;
@@ -134702,7 +134845,7 @@ var Bridge = class {
     } catch {
       rich = null;
     }
-    if (!rich || rich.steps.length === 0) return base;
+    if (!rich || rich.steps.length === 0 && !rich.thinking) return base;
     const view = { steps: rich.steps };
     if (base.pending) view.pending = base.pending;
     if (base.error) view.error = base.error;
@@ -134786,7 +134929,8 @@ var DEFAULT_CONFIG = {
   dmAllowlist: [],
   groupsEnabled: false,
   groupAllowlist: [],
-  showProgress: true
+  groupSenderAllowlist: [],
+  showProgress: false
 };
 function normalizeStringList(raw) {
   if (typeof raw === "string") return normalizeStringList([raw]);
@@ -134817,7 +134961,12 @@ function normalizeConfig(raw) {
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),
-    showProgress: value.showProgress !== false
+    // Absent or damaged means "no second-level gate", preserving the old
+    // whole-group behaviour for existing configs.
+    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
+    // Opt-in only: an older config without the field, or a damaged value,
+    // stays off rather than silently enabling rich progress cards.
+    showProgress: value.showProgress === true
   };
 }
 function normalizeRefused(raw) {
@@ -134828,6 +134977,126 @@ function normalizeRefused(raw) {
   const at = typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0;
   if (kind !== "dm" && kind !== "group" || !id) return null;
   return { kind, id, at };
+}
+
+// src/logger.ts
+var REDACTED = "[redacted]";
+var DEFAULT_MAX_LENGTH = 500;
+var MAX_DEPTH = 4;
+function isObject(value) {
+  return typeof value === "object" && value !== null;
+}
+function readField(value, key) {
+  try {
+    return value[key];
+  } catch {
+    return void 0;
+  }
+}
+function scrubSecrets(text, secrets) {
+  let result = text;
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    result = result.split(secret).join(REDACTED);
+  }
+  return result.replace(
+    /("?(?:app_secret|appSecret|tenant_access_token)"?\s*[:=]\s*)("[^"]*"|[^\s,;}]+)/gi,
+    `$1${REDACTED}`
+  ).replace(
+    /("?authorization"?\s*[:=]\s*)("[^"]*"|(?:Bearer\s+)?[^\s,;}]+)/gi,
+    `$1${REDACTED}`
+  );
+}
+function sanitizeString(value, secrets, maxLength) {
+  const scrubbed = scrubSecrets(value, secrets);
+  return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}\u2026` : scrubbed;
+}
+function sanitizePrimitive(value, secrets, maxLength) {
+  if (typeof value === "string") return sanitizeString(value, secrets, maxLength);
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (typeof value === "boolean") return value;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "symbol") return value.toString();
+  if (value === null || value === void 0) return value;
+  return void 0;
+}
+function safeFieldsOf(value, secrets, maxLength) {
+  const safe = {};
+  const name = readField(value, "name");
+  if (typeof name === "string") safe.name = sanitizeString(name, secrets, maxLength);
+  const message = readField(value, "message");
+  if (typeof message === "string") safe.message = sanitizeString(message, secrets, maxLength);
+  const code = readField(value, "code");
+  if (typeof code === "string") safe.code = sanitizeString(code, secrets, maxLength);
+  else if (typeof code === "number" && Number.isFinite(code)) safe.code = code;
+  const ownStatus = readField(value, "status");
+  if (typeof ownStatus === "number" && Number.isFinite(ownStatus)) safe.status = ownStatus;
+  const ownStatusText = readField(value, "statusText");
+  if (typeof ownStatusText === "string") safe.statusText = sanitizeString(ownStatusText, secrets, maxLength);
+  const response = readField(value, "response");
+  if (isObject(response)) {
+    const status = readField(response, "status");
+    if (typeof status === "number" && Number.isFinite(status)) safe.status = status;
+    const statusText = readField(response, "statusText");
+    if (typeof statusText === "string") safe.statusText = sanitizeString(statusText, secrets, maxLength);
+  }
+  return safe;
+}
+function redactLogValue(value, options = {}, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
+  const secrets = [...options.secrets ?? []].filter((secret) => typeof secret === "string" && secret.length > 0);
+  const maxLength = options.maxLength && options.maxLength > 0 ? options.maxLength : DEFAULT_MAX_LENGTH;
+  return redact(value, secrets, maxLength, depth, seen);
+}
+function redact(value, secrets, maxLength, depth, seen) {
+  const primitive = sanitizePrimitive(value, secrets, maxLength);
+  if (primitive !== void 0 || value === void 0 || value === null) return primitive;
+  if (typeof value === "function") return "[function]";
+  if (!isObject(value)) return String(value);
+  if (seen.has(value)) return "[circular]";
+  if (depth >= MAX_DEPTH) return Array.isArray(value) ? "[array]" : "[object]";
+  seen.add(value);
+  try {
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      return `[binary ${value.byteLength} bytes]`;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => redact(item, secrets, maxLength, depth + 1, seen));
+    }
+    const fields = safeFieldsOf(value, secrets, maxLength);
+    return Object.keys(fields).length > 0 ? fields : "[object]";
+  } finally {
+    seen.delete(value);
+  }
+}
+function stringifySafe(value) {
+  if (typeof value === "string") return value;
+  try {
+    const json = JSON.stringify(value);
+    return json === void 0 ? String(value) : json;
+  } catch {
+    return "[unserializable]";
+  }
+}
+function redactLogArgs(args, options = {}) {
+  return args.map((arg) => stringifySafe(redactLogValue(arg, options))).join(" ").trim();
+}
+function createRedactingLogger(options = {}) {
+  const sink = options.sink ?? console;
+  const redaction = { secrets: options.secrets, maxLength: options.maxLength };
+  const emit = (level, args) => {
+    try {
+      const write = sink[level];
+      if (typeof write === "function") write.call(sink, `[${level}] ${redactLogArgs(args, redaction)}`);
+    } catch {
+    }
+  };
+  return {
+    error: (...msg) => emit("error", msg),
+    warn: (...msg) => emit("warn", msg),
+    info: (...msg) => emit("info", msg),
+    debug: (...msg) => emit("debug", msg),
+    trace: (...msg) => emit("trace", msg)
+  };
 }
 
 // src/mapping.ts
@@ -134980,6 +135249,7 @@ var FeishuBridgeRuntime = class {
       dmAllowlist: normalizeStringList(input?.dmAllowlist),
       groupsEnabled: input?.groupsEnabled === true,
       groupAllowlist: normalizeStringList(input?.groupAllowlist),
+      groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
       showProgress: input?.showProgress
     });
     try {
@@ -135081,8 +135351,12 @@ var FeishuBridgeRuntime = class {
           // messages that do not mention the bot.
           policy: { dmMode: "open", requireMention: true, respondToMentionAll: true },
           outbound: { textChunkLimit: 5e3 },
-          // Never log message bodies. 1 is LoggerLevel.error in the Lark SDK.
-          loggerLevel: 1
+          // The SDK logs the raw AxiosError on a failed tenant_access_token
+          // request, including the request body with app_secret. Redact it
+          // structurally, and ask for LoggerLevel.fatal (0) as well; the SDK's
+          // inner Client falls back to info for 0, so the logger still matters.
+          logger: createRedactingLogger({ secrets: [secret] }),
+          loggerLevel: 0
         });
         this.attachChannelHandlers(channel);
         await channel.connect();
