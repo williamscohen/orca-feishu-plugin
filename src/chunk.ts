@@ -6,9 +6,14 @@ const ANSI_CSI = /\u001B\[[0-?]*[ -/]*[@-~]/g
 const ANSI_OSC = /\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g
 const C0_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
 
+/** Removes ANSI OSC/CSI escape sequences, leaving other control characters. */
+export function stripAnsiSequences(text: string): string {
+  return text.replace(ANSI_OSC, '').replace(ANSI_CSI, '')
+}
+
 /** Removes ANSI escape sequences and control characters, keeping newlines and tabs. */
 export function stripAnsi(text: string): string {
-  return text.replace(ANSI_OSC, '').replace(ANSI_CSI, '').replace(C0_CONTROLS, '')
+  return stripAnsiSequences(text).replace(C0_CONTROLS, '')
 }
 
 /**

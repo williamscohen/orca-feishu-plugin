@@ -393,34 +393,39 @@ test('a surrogate pair on the truncation boundary is dropped whole', () => {
   assert.equal(sanitizeLabel(`${'a'.repeat(47)}😀`, 'x', SUBJECT_LABEL_MAX), 'a'.repeat(47))
 })
 
-test('sanitizeLabel drops lone surrogates and invisible format characters', () => {
-  assert.equal(sanitizeLabel('user​name', 'x'), 'username')
+test('sanitizeLabel drops lone surrogates and folds non-joiner format characters', () => {
+  assert.equal(sanitizeLabel('user\u200Bname', 'x'), 'user name')
   assert.equal(sanitizeLabel('a\uD800b', 'x'), 'ab')
   assert.equal(sanitizeLabel('a\uDFFFb', 'x'), 'ab')
   // ZWNJ and ZWJ are meaningful in names and stay.
   assert.equal(sanitizeLabel('a‌b‍c', 'x'), 'a‌b‍c')
   assert.equal(
-    buildSubject({ ...dm('m1'), senderName: 'u​ser' }).includes('​'),
+    buildSubject({ ...dm('m1'), senderName: 'u\u200Bser' }).includes('\u200B'),
     false
   )
 })
 
-test('sanitizeLabel folds C1 controls the way Orca folds them', () => {
+test('sanitizeLabel folds all Cc controls and non-joiner format characters', () => {
   assert.equal(sanitizeLabel('a\u0085b', 'x'), 'a b')
   assert.equal(sanitizeLabel('a\u0080b', 'x'), 'a b')
+  assert.equal(sanitizeLabel('a\u0001b', 'x'), 'a b')
+  assert.equal(sanitizeLabel('a\u007Fb', 'x'), 'a b')
+  assert.equal(sanitizeLabel('a\u2028b', 'x'), 'a b')
   assert.equal(sanitizeLabel('a \u0085 b', 'x'), 'a b')
   assert.equal(sanitizeLabel('\u0085', 'x'), 'x')
 
-  // Orca's UNRENDERABLE_RUN turns Cc and whitespace runs into one space before
-  // writing the title. The subject must survive that unchanged, or discovery's
-  // includes(subject) can never match the new chat.
+  // Orca's UNRENDERABLE_RUN turns Cc, whitespace and non-joiner Cf runs into
+  // one space before writing the title. The subject must be a fixed point of
+  // that normalization, or discovery's includes(subject) can never match.
   const orcaName = (raw: string): string =>
     raw.replace(/(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?![‌‍])\p{Cf})+/gu, ' ').trim()
-  const rawSender = '张\u0085三'
-  const subject = buildSubject({ ...dm('m1'), senderName: rawSender })
-  const title = `plugin:feishu-bridge: Feishu: ${orcaName(rawSender)}`
-  assert.equal(subject, 'Feishu: 张 三')
-  assert.ok(title.includes(subject), `${JSON.stringify(title)} includes ${JSON.stringify(subject)}`)
+  for (const rawSender of ['张\u0085三', '张\u0001三', '张\u007F三', '张\u2028三', '张\u200B三']) {
+    const subject = buildSubject({ ...dm('m1'), senderName: rawSender })
+    assert.equal(subject, 'Feishu: 张 三')
+    assert.equal(orcaName(subject), subject)
+    const title = `plugin:feishu-bridge: ${orcaName(`Feishu: ${rawSender}`)}`
+    assert.ok(title.includes(subject), `${JSON.stringify(title)} includes ${JSON.stringify(subject)}`)
+  }
 })
 
 test('a very long DM sender name still creates, discovers and binds a new chat', async () => {

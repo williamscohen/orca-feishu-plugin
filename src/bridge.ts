@@ -5,7 +5,7 @@
 // At most one handoff per Feishu chat is in flight; replies time out after the
 // configured wait (2 minutes by default).
 import { randomUUID } from 'node:crypto'
-import { chunkText, stripAnsi, truncateUtf16 } from './chunk'
+import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
@@ -108,36 +108,30 @@ export const NOTIFY = {
 
 /** A high surrogate not followed by a low one, or a low one without a high one. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
-/** Format (Cf) characters Orca drops from a chat name; ZWNJ/ZWJ stay. */
-const INVISIBLE_FORMAT = /(?![‌‍])\p{Cf}/gu
 /**
- * C1 controls are `\p{Cc}` but not `\s`, so whitespace folding alone misses
- * them. Orca's UNRENDERABLE_RUN collapses them together with whitespace into a
- * single space; do the same so the subject is a fixed point of Orca's naming
- * and discovery's `includes(subject)` still matches.
+ * Orca's UNRENDERABLE_RUN for chat names: whitespace, all Cc (C0, DEL and C1),
+ * Zl, Zp and non-joiner Cf collapse into one space. ZWNJ/ZWJ stay because
+ * Persian, Hindi and joined emoji need them.
  */
-const C1_CONTROLS = /[\u0080-\u009F]+/g
+const UNRENDERABLE_RUN = /(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?![‌‍])\p{Cf})+/gu
 
 /**
  * A short, single-line title built only from names, never from message text.
  *
- * Orca writes a chat name after dropping lone surrogates and non-rendering
- * format characters and folding whitespace. Apply the same rules here before
- * the budget cut, otherwise a name carrying U+200B (or similar) would keep it
- * in the subject while Orca drops it from the title, and discovery's
- * `includes(subject)` would never match.
+ * Orca writes a chat name by dropping lone surrogates and collapsing the
+ * UNRENDERABLE_RUN classes (whitespace, Cc, Zl, Zp, non-joiner Cf) into one
+ * space. Apply the same rules here before the budget cut, otherwise the
+ * subject keeps a character (U+200B, U+0001, U+0085…) that the title replaces
+ * with a space, and discovery's `includes(subject)` would never match.
  */
 export function sanitizeLabel(
   raw: string | undefined | null,
   fallback: string,
   maxLength = 60
 ): string {
-  const cleaned = stripAnsi(raw ?? '')
+  const cleaned = stripAnsiSequences(raw ?? '')
     .replace(LONE_SURROGATE, '')
-    .replace(INVISIBLE_FORMAT, '')
-    .replace(C1_CONTROLS, ' ')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(UNRENDERABLE_RUN, ' ')
     .trim()
   return truncateUtf16(cleaned, maxLength).trimEnd() || fallback
 }
