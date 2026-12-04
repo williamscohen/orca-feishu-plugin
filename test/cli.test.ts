@@ -1,12 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  buildCmdCommandLine,
   CMD_SAFE_SUBJECT,
   OrcaCli,
   OrcaCliError,
   quoteForCmd,
   resolveOrcaCommand,
   sanitizeCliText,
+  sanitizeCmdArgument,
   sanitizeCmdSubject
 } from '../src/cli'
 import { createStateFile, fakeEnv, fakeOrcaCmd, fakeOrcaScript } from './helpers'
@@ -90,6 +92,50 @@ test('quoteForCmd quotes whitespace and cmd metacharacters', () => {
   assert.equal(quoteForCmd('C:\\Program Files\\orca\\orca.cmd'), '"C:\\Program Files\\orca\\orca.cmd"')
   assert.equal(quoteForCmd('a&calc'), '"a&calc"')
   assert.equal(quoteForCmd('a"b'), '"a""b"')
+})
+
+/** Reverses buildCmdCommandLine's quoting/escaping for a single token. */
+function decodeCmdToken(token: string): string {
+  let value = token
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.slice(1, -1).replace(/""/g, '"')
+  }
+  return value.replace(/%%/g, '%')
+}
+
+test('sanitizeCmdArgument doubles percent and drops CR/LF/NUL', () => {
+  assert.equal(sanitizeCmdArgument('a%PATH%b'), 'a%%PATH%%b')
+  assert.equal(sanitizeCmdArgument('a\r\nb\u0000c'), 'abc')
+  assert.doesNotMatch(sanitizeCmdArgument('a\u0000b'), /[\u0000\r\n]/)
+})
+
+test('buildCmdCommandLine sanitizes every interpolated value', () => {
+  const line = buildCmdCommandLine('C:/a%b/orca.cmd', [
+    'orchestration',
+    'send',
+    '--to',
+    'bot:na%PATH%me',
+    '--chat',
+    'oc_1',
+    '--subject',
+    'Feishu: a"b\r\nc',
+    '--note',
+    '^&|<>'
+  ])
+  assert.doesNotMatch(line, /[\r\n\u0000]/)
+  // Every percent belongs to a doubled pair: no bare `%VAR%` survives.
+  assert.doesNotMatch(line, /(?<!%)%(?!%)/)
+  assert.ok(line.includes('C:/a%%b/orca.cmd'), 'the launcher path is escaped too')
+  assert.ok(line.includes('bot:na%%PATH%%me'))
+  assert.ok(line.includes('"Feishu: a""bc"'))
+  assert.ok(line.includes('"^&|<>"'))
+})
+
+test('quoted cmd arguments keep their decoded value', () => {
+  for (const value of ['TestBot', 'oc_123', '产品-讨论 2', "O'Brien", 'a"b', 'a%PATH%b']) {
+    const token = quoteForCmd(sanitizeCmdArgument(value))
+    assert.equal(decodeCmdToken(token), value, `${JSON.stringify(value)} round-trips`)
+  }
 })
 
 test('sanitizeCmdSubject removes cmd metacharacters and newlines', () => {

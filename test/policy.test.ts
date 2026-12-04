@@ -20,6 +20,7 @@ function message(overrides: Record<string, unknown> = {}) {
     senderId: 'ou_allowed',
     mentionedBot: false,
     mentionAll: false,
+    senderType: 'user',
     rawContentType: 'text',
     content: 'hello',
     createTime: NOW - 1000,
@@ -199,6 +200,40 @@ test('bot senders, non-text messages and empty text are dropped', () => {
   assert.deepEqual(evaluatePolicy(message({ content: '   ' }), config, OPTIONS), {
     allowed: false,
     reason: 'empty_text'
+  })
+})
+
+test('a missing or unexpected sender_type fails closed', () => {
+  for (const senderType of [undefined, '', 'system', 'anonymous', 'weird']) {
+    const decision = evaluatePolicy(message({ senderType }), config, OPTIONS)
+    assert.deepEqual(decision, { allowed: false, reason: 'unknown_sender_type' })
+    // A malformed event is not an allowlist denial and must not reach the panel helper.
+    assert.equal(isAllowlistRefusal('unknown_sender_type'), false)
+  }
+  // The existing bot refusal keeps its own reason and priority.
+  assert.deepEqual(
+    evaluatePolicy(message({ senderType: 'bot', senderIsBot: true }), config, OPTIONS),
+    { allowed: false, reason: 'bot_sender' }
+  )
+  assert.deepEqual(
+    evaluatePolicy(message({ senderType: 'bot' }), config, OPTIONS),
+    { allowed: false, reason: 'bot_sender' }
+  )
+})
+
+test('a missing or empty message_type fails closed; known non-text keeps unsupported_type', () => {
+  for (const rawContentType of [undefined, '', '   ']) {
+    const decision = evaluatePolicy(message({ rawContentType }), config, OPTIONS)
+    assert.deepEqual(decision, { allowed: false, reason: 'unknown_message_type' })
+    assert.equal(isAllowlistRefusal('unknown_message_type'), false)
+  }
+  assert.deepEqual(evaluatePolicy(message({ rawContentType: 'image' }), config, OPTIONS), {
+    allowed: false,
+    reason: 'unsupported_type'
+  })
+  assert.deepEqual(evaluatePolicy(message({ rawContentType: 'post' }), config, OPTIONS), {
+    allowed: false,
+    reason: 'unsupported_type'
   })
 })
 

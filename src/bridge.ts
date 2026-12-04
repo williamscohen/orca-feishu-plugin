@@ -6,6 +6,7 @@
 // configured wait (2 minutes by default).
 import { randomUUID } from 'node:crypto'
 import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk'
+import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
@@ -100,20 +101,12 @@ const DEFAULTS = {
 export const NOTIFY = {
   noBot: '尚未选择 Orca Bot。请在 Orca 的 Feishu 面板中选择一个 Bot。',
   createFailed: '未能在 Orca 中创建 Bot 会话。请检查所选 Bot 是否可用，然后重试。',
+  chatListFailed: '暂时无法读取 Orca Bot 会话，请稍后重试。',
   timedOut: '⏱ 等待机器人回复超时。请稍后在 Orca 中查看结果。',
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
   senderRateLimited: '发送过于频繁，请稍后再试。'
 } as const
-
-/** A high surrogate not followed by a low one, or a low one without a high one. */
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
-/**
- * Orca's UNRENDERABLE_RUN for chat names: whitespace, all Cc (C0, DEL and C1),
- * Zl, Zp and non-joiner Cf collapse into one space. ZWNJ/ZWJ stay because
- * Persian, Hindi and joined emoji need them.
- */
-const UNRENDERABLE_RUN = /(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?![‌‍])\p{Cf})+/gu
 
 /**
  * A short, single-line title built only from names, never from message text.
@@ -129,10 +122,7 @@ export function sanitizeLabel(
   fallback: string,
   maxLength = 60
 ): string {
-  const cleaned = stripAnsiSequences(raw ?? '')
-    .replace(LONE_SURROGATE, '')
-    .replace(UNRENDERABLE_RUN, ' ')
-    .trim()
+  const cleaned = collapseInlineUnrenderable(stripAnsiSequences(raw ?? '')).trim()
   return truncateUtf16(cleaned, maxLength).trimEnd() || fallback
 }
 
@@ -168,7 +158,9 @@ export function isTrustedDetailSender(message: IncomingMessage, config: BridgeCo
 
 export function buildBody(message: IncomingMessage): string {
   const sender = sanitizeLabel(message.senderName, '用户')
-  const text = (message.content ?? '').trim()
+  // Keep Markdown structure (`\n`, `\t`) but drop C1/bidi/format controls and
+  // NUL so an untrusted message cannot disguise the handoff body in Orca.
+  const text = sanitizeHandoffText(message.content ?? '').trim()
   if (message.chatType === 'p2p') return `[Feishu DM] ${sender}: ${text}`
   const group = sanitizeLabel(message.chatName, '群聊')
   return `[Feishu group] ${group} / ${sender}: ${text}`
@@ -448,18 +440,28 @@ export class Bridge {
     }
 
     const mapping = await this.mappings.get(item.chatId)
-    let chats: BotChatView[] = []
+    // A handoff may only proceed after a successful read of the pre-send chat
+    // list. Without it there is no trustworthy `beforeIds` baseline, so a
+    // later title match could bind an older same-title chat. A read failure
+    // also proves nothing about the mapped chat: do not delete its mapping.
+    let chats: BotChatView[]
     try {
-      chats = await this.gateway.listChats(bot)
+      chats = await this.listChats(bot)
     } catch (error) {
       this.log(`读取 Bot 会话失败：${describeError(error)}`)
+      await this.notify(item, NOTIFY.chatListFailed, false)
+      return
     }
 
     let orcaChatId = mapping?.orcaChatId ?? null
-    let existing = orcaChatId ? chats.find((chat) => chat.id === orcaChatId && !chat.closed) : undefined
-    if (!existing && orcaChatId) {
-      // The mapped chat is gone or closed: start over rather than dead-end.
-      await this.mappings.remove(item.chatId)
+    if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
+      // Only a successful list that omits the mapped chat confirms it is gone
+      // or closed; read that as a dead end and start over.
+      try {
+        await this.mappings.remove(item.chatId)
+      } catch (error) {
+        this.log(`删除失效会话映射失败：${describeError(error)}`)
+      }
       orcaChatId = null
     }
 
@@ -478,16 +480,12 @@ export class Bridge {
     let sentAt: number
 
     if (!orcaChatId) {
-      let beforeIds = new Set(chats.map((chat) => chat.id))
-      try {
-        beforeIds = new Set((await this.gateway.listChats(bot)).map((chat) => chat.id))
-      } catch {
-        // Use the earlier snapshot.
-      }
+      // The successful read above is the pre-send baseline; never guess one.
+      const beforeIds = new Set(chats.map((chat) => chat.id))
       sentAt = this.now()
       await this.gateway.sendHandoff({ bot, chat: 'new', subject, body })
       const discovered = await discoverNewChat({
-        listChats: () => this.gateway.listChats(bot),
+        listChats: () => this.listChats(bot),
         beforeIds,
         subject,
         timeoutMs: this.newChatTimeoutMs,
@@ -726,6 +724,16 @@ export class Bridge {
       await this.sleep(this.pollIntervalMs)
     }
     return null
+  }
+
+  /**
+   * Reads the chat list and treats a malformed response as a failed read, so a
+   * gateway bug can never produce an empty or partial discovery baseline.
+   */
+  private async listChats(bot: string): Promise<BotChatView[]> {
+    const chats = await this.gateway.listChats(bot)
+    if (!Array.isArray(chats)) throw new Error('Bot 会话列表格式异常')
+    return chats
   }
 
   /** The transcript fingerprint to diff against; empty when it cannot be read. */

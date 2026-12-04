@@ -32,7 +32,9 @@ export async function discoverNewChat(options: DiscoverOptions): Promise<BotChat
   for (;;) {
     let chats: BotChatView[] = []
     try {
-      chats = await listChats()
+      const listed = await listChats()
+      // A malformed response is a failed read, not an empty chat list.
+      chats = Array.isArray(listed) ? listed : []
     } catch {
       // A transient CLI failure is retried until the deadline.
     }

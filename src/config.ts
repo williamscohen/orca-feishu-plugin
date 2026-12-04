@@ -1,6 +1,8 @@
 // Non-secret configuration lives in the plugin's storage. The app secret never
 // passes through here: it lives only in the plugin's encrypted secrets store.
 import type { LastRefused } from './protocol'
+import { REFUSED_ID_MAX_LENGTH } from './refused'
+import { collapseInlineUnrenderable } from './text'
 
 export interface BridgeConfig {
   appId: string
@@ -140,7 +142,10 @@ export function normalizeRefused(raw: unknown): LastRefused | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = raw as Record<string, unknown>
   const kind = value.kind
-  const id = typeof value.id === 'string' ? value.id.trim() : ''
+  const id =
+    typeof value.id === 'string'
+      ? collapseInlineUnrenderable(value.id).trim().slice(0, REFUSED_ID_MAX_LENGTH)
+      : ''
   const at = typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : 0
   if ((kind !== 'dm' && kind !== 'group') || !id) return null
   return { kind, id, at }

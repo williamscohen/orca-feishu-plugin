@@ -133262,6 +133262,30 @@ function chunkText(input, limit = 4e3) {
   return nonEmpty.map((part, index) => `(${index + 1}/${nonEmpty.length}) ${part}`);
 }
 
+// src/text.ts
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+var ZWNJ = String.fromCharCode(8204);
+var ZWJ = String.fromCharCode(8205);
+var INLINE_UNRENDERABLE_RUN = new RegExp(
+  String.raw`(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?!(?:${ZWNJ}|${ZWJ}))\p{Cf})+`,
+  "gu"
+);
+function collapseInlineUnrenderable(value) {
+  return value.replace(LONE_SURROGATE, "").replace(INLINE_UNRENDERABLE_RUN, " ");
+}
+var HANDOFF_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0080-\u009F]/g;
+var HANDOFF_FORMAT = new RegExp(
+  String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
+  "gu"
+);
+var LINE_SEPARATORS = new RegExp(
+  `[${String.fromCharCode(8232)}${String.fromCharCode(8233)}]`,
+  "g"
+);
+function sanitizeHandoffText(value) {
+  return value.replace(HANDOFF_CONTROLS, "").replace(HANDOFF_FORMAT, "").replace(LINE_SEPARATORS, "\n");
+}
+
 // src/dedup.ts
 var Deduper = class {
   constructor(ttlMs = 10 * 60 * 1e3, maxEntries = 2e3) {
@@ -133314,7 +133338,8 @@ async function discoverNewChat(options) {
   for (; ; ) {
     let chats = [];
     try {
-      chats = await listChats();
+      const listed = await listChats();
+      chats = Array.isArray(listed) ? listed : [];
     } catch {
     }
     const fresh = chats.filter((chat) => !chat.closed && !beforeIds.has(chat.id));
@@ -133335,8 +133360,16 @@ function isAllowlistRefusal(reason) {
   return ALLOWLIST_REASONS.has(reason);
 }
 function evaluatePolicy(message, config, options) {
-  if (message.senderIsBot === true) return { allowed: false, reason: "bot_sender" };
-  if (message.rawContentType !== void 0 && message.rawContentType !== "text") {
+  if (message.senderIsBot === true || message.senderType === "bot") {
+    return { allowed: false, reason: "bot_sender" };
+  }
+  if (message.senderType !== "user") {
+    return { allowed: false, reason: "unknown_sender_type" };
+  }
+  if (typeof message.rawContentType !== "string" || message.rawContentType.trim() === "") {
+    return { allowed: false, reason: "unknown_message_type" };
+  }
+  if (message.rawContentType !== "text") {
     return { allowed: false, reason: "unsupported_type" };
   }
   if (!message.content || !message.content.trim()) return { allowed: false, reason: "empty_text" };
@@ -133452,7 +133485,7 @@ function resolveOrcaCommand(options = {}) {
 }
 function sanitizeCliText(input, maxLength = 300) {
   const text = typeof input === "string" ? input : input == null ? "" : String(input);
-  const cleaned = text.replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, "").replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+  const cleaned = collapseInlineUnrenderable(stripAnsiSequences(text)).trim();
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}\u2026` : cleaned;
 }
 var CMD_SAFE_SUBJECT = "Feishu: message";
@@ -133633,8 +133666,7 @@ var OrcaCli = class {
       finalArgs = [this.resolved.command, ...args];
     } else if (this.usesCmdShell()) {
       file = this.env.ComSpec || process.env.ComSpec || "cmd.exe";
-      const line = [quoteForCmd(this.resolved.command), ...args.map(quoteForCmd)].join(" ");
-      finalArgs = ["/d", "/s", "/c", `"${line}"`];
+      finalArgs = ["/d", "/s", "/c", buildCmdCommandLine(this.resolved.command, args)];
       windowsVerbatimArguments = true;
     } else {
       file = this.resolved.command;
@@ -133691,6 +133723,13 @@ var OrcaCli = class {
 function quoteForCmd(value) {
   if (!/[\s"&|<>^]/.test(value)) return value;
   return `"${value.replace(/"/g, '""')}"`;
+}
+function sanitizeCmdArgument(value) {
+  return value.replace(/[\u0000\r\n]/g, "").replace(/%/g, "%%");
+}
+function buildCmdCommandLine(command, args) {
+  const line = [command, ...args].map((value) => quoteForCmd(sanitizeCmdArgument(value))).join(" ");
+  return `"${line}"`;
 }
 function createOrcaCli(options = {}) {
   return new OrcaCli(options);
@@ -133809,6 +133848,66 @@ function progressView(entries, maxSteps = 8, detail = true) {
   return view;
 }
 
+// src/refused.ts
+var REFUSED_WINDOW_MS = 6e4;
+var REFUSED_ID_MAX_LENGTH = 128;
+var MAX_TRACKED_CONVERSATIONS = 500;
+function normalizeRefusedValue(input, at) {
+  if (input.kind !== "dm" && input.kind !== "group") return null;
+  const id = typeof input.id === "string" ? collapseInlineUnrenderable(input.id).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
+  if (!id) return null;
+  return { kind: input.kind, id, at: Number.isFinite(at) ? at : 0 };
+}
+var RefusedRecorder = class {
+  writeValue;
+  notify;
+  now;
+  windowMs;
+  lastWriteAt = /* @__PURE__ */ new Map();
+  last;
+  constructor(options) {
+    this.writeValue = options.write;
+    this.notify = options.notify;
+    this.now = options.now ?? Date.now;
+    this.windowMs = typeof options.windowMs === "number" && options.windowMs >= 0 ? options.windowMs : REFUSED_WINDOW_MS;
+    this.last = options.initial ?? null;
+  }
+  /** The last accepted refusal, for the status view. */
+  get current() {
+    return this.last;
+  }
+  /** Returns true when this refusal was accepted for storage/notification. */
+  async record(input) {
+    const now = this.now();
+    const value = normalizeRefusedValue(input, now);
+    if (!value) return false;
+    const key = `${value.kind}:${value.id}`;
+    const previous = this.lastWriteAt.get(key);
+    if (previous !== void 0 && now - previous < this.windowMs) return false;
+    this.lastWriteAt.set(key, now);
+    this.prune(now);
+    this.last = value;
+    try {
+      await this.writeValue(value);
+    } catch {
+    }
+    try {
+      this.notify?.(value);
+    } catch {
+    }
+    return true;
+  }
+  /** Drops expired entries, then the oldest ones if still over the cap. */
+  prune(now) {
+    for (const [key, at] of this.lastWriteAt) {
+      if (now - at >= this.windowMs) this.lastWriteAt.delete(key);
+    }
+    if (this.lastWriteAt.size <= MAX_TRACKED_CONVERSATIONS) return;
+    const oldest = [...this.lastWriteAt.entries()].sort((a, b) => a[1] - b[1]).slice(0, this.lastWriteAt.size - MAX_TRACKED_CONVERSATIONS);
+    for (const [key] of oldest) this.lastWriteAt.delete(key);
+  }
+};
+
 // src/config.ts
 var STORAGE_KEYS = {
   config: "config",
@@ -133887,7 +133986,7 @@ function normalizeRefused(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw;
   const kind = value.kind;
-  const id = typeof value.id === "string" ? value.id.trim() : "";
+  const id = typeof value.id === "string" ? collapseInlineUnrenderable(value.id).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
   const at = typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0;
   if (kind !== "dm" && kind !== "group" || !id) return null;
   return { kind, id, at };
@@ -134505,15 +134604,14 @@ var DEFAULTS4 = {
 var NOTIFY = {
   noBot: "\u5C1A\u672A\u9009\u62E9 Orca Bot\u3002\u8BF7\u5728 Orca \u7684 Feishu \u9762\u677F\u4E2D\u9009\u62E9\u4E00\u4E2A Bot\u3002",
   createFailed: "\u672A\u80FD\u5728 Orca \u4E2D\u521B\u5EFA Bot \u4F1A\u8BDD\u3002\u8BF7\u68C0\u67E5\u6240\u9009 Bot \u662F\u5426\u53EF\u7528\uFF0C\u7136\u540E\u91CD\u8BD5\u3002",
+  chatListFailed: "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6 Orca Bot \u4F1A\u8BDD\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
   timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
   forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
   queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
   senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
 };
-var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
-var UNRENDERABLE_RUN = new RegExp("(?:[\\s\\p{Cc}\\p{Zl}\\p{Zp}]|(?![\u200C\u200D])\\p{Cf})+", "gu");
 function sanitizeLabel(raw, fallback, maxLength = 60) {
-  const cleaned = stripAnsiSequences(raw ?? "").replace(LONE_SURROGATE, "").replace(UNRENDERABLE_RUN, " ").trim();
+  const cleaned = collapseInlineUnrenderable(stripAnsiSequences(raw ?? "")).trim();
   return truncateUtf16(cleaned, maxLength).trimEnd() || fallback;
 }
 var SUBJECT_LABEL_MAX = 48;
@@ -134531,7 +134629,7 @@ function isTrustedDetailSender(message, config) {
 }
 function buildBody(message) {
   const sender = sanitizeLabel(message.senderName, "\u7528\u6237");
-  const text = (message.content ?? "").trim();
+  const text = sanitizeHandoffText(message.content ?? "").trim();
   if (message.chatType === "p2p") return `[Feishu DM] ${sender}: ${text}`;
   const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
   return `[Feishu group] ${group} / ${sender}: ${text}`;
@@ -134756,16 +134854,21 @@ var Bridge = class {
       return;
     }
     const mapping = await this.mappings.get(item.chatId);
-    let chats = [];
+    let chats;
     try {
-      chats = await this.gateway.listChats(bot);
+      chats = await this.listChats(bot);
     } catch (error) {
       this.log(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError2(error)}`);
+      await this.notify(item, NOTIFY.chatListFailed, false);
+      return;
     }
     let orcaChatId = mapping?.orcaChatId ?? null;
-    let existing = orcaChatId ? chats.find((chat) => chat.id === orcaChatId && !chat.closed) : void 0;
-    if (!existing && orcaChatId) {
-      await this.mappings.remove(item.chatId);
+    if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
+      try {
+        await this.mappings.remove(item.chatId);
+      } catch (error) {
+        this.log(`\u5220\u9664\u5931\u6548\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError2(error)}`);
+      }
       orcaChatId = null;
     }
     const rawSubject = buildSubject(item);
@@ -134774,15 +134877,11 @@ var Bridge = class {
     let baseline = emptyTranscriptSnapshot();
     let sentAt;
     if (!orcaChatId) {
-      let beforeIds = new Set(chats.map((chat) => chat.id));
-      try {
-        beforeIds = new Set((await this.gateway.listChats(bot)).map((chat) => chat.id));
-      } catch {
-      }
+      const beforeIds = new Set(chats.map((chat) => chat.id));
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
       const discovered = await discoverNewChat({
-        listChats: () => this.gateway.listChats(bot),
+        listChats: () => this.listChats(bot),
         beforeIds,
         subject,
         timeoutMs: this.newChatTimeoutMs,
@@ -134959,6 +135058,15 @@ var Bridge = class {
       await this.sleep(this.pollIntervalMs);
     }
     return null;
+  }
+  /**
+   * Reads the chat list and treats a malformed response as a failed read, so a
+   * gateway bug can never produce an empty or partial discovery baseline.
+   */
+  async listChats(bot) {
+    const chats = await this.gateway.listChats(bot);
+    if (!Array.isArray(chats)) throw new Error("Bot \u4F1A\u8BDD\u5217\u8868\u683C\u5F0F\u5F02\u5E38");
+    return chats;
   }
   /** The transcript fingerprint to diff against; empty when it cannot be read. */
   async readSnapshot(orcaChatId) {
@@ -135241,6 +135349,7 @@ var FeishuBridgeRuntime = class {
   state = "disconnected";
   lastError = null;
   lastRefused = null;
+  refusedRecorder = null;
   channel = null;
   bridge = null;
   connectedAppId = "";
@@ -135543,6 +135652,7 @@ var FeishuBridgeRuntime = class {
         senderName: message.senderName,
         chatName,
         content: message.content,
+        senderType: message.senderType,
         rawContentType: message.rawContentType,
         mentionedBot: message.mentionedBot === true,
         mentionAll: message.mentionAll === true,
@@ -135568,13 +135678,28 @@ var FeishuBridgeRuntime = class {
     this.chatNames.set(chatId, name);
     return name;
   }
-  async recordRefused(refused) {
-    this.lastRefused = refused;
-    try {
-      await this.orca.storage.set(STORAGE_KEYS.lastRefused, refused);
-    } catch {
+  /**
+   * The panel helper is best-effort and unauthenticated: any Feishu user can
+   * trigger a refusal. `RefusedRecorder` bounds storage writes and status
+   * pushes to once per conversation per window.
+   */
+  getRefusedRecorder() {
+    if (!this.refusedRecorder) {
+      this.refusedRecorder = new RefusedRecorder({
+        initial: this.lastRefused,
+        write: async (value) => {
+          await this.orca.storage.set(STORAGE_KEYS.lastRefused, value);
+        },
+        notify: (value) => {
+          this.lastRefused = value;
+          this.postStatus();
+        }
+      });
     }
-    this.postStatus();
+    return this.refusedRecorder;
+  }
+  async recordRefused(refused) {
+    await this.getRefusedRecorder().record(refused);
   }
   logDrop(reason) {
     if (this.loggedDrop >= 50) return;

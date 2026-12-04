@@ -27,6 +27,7 @@ import {
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
+import { RefusedRecorder } from './refused'
 import type {
   ActionResult,
   BotView,
@@ -59,6 +60,7 @@ class FeishuBridgeRuntime {
   private state: ConnectionState = 'disconnected'
   private lastError: string | null = null
   private lastRefused: LastRefused | null = null
+  private refusedRecorder: RefusedRecorder | null = null
 
   private channel: LarkChannel | null = null
   private bridge: Bridge | null = null
@@ -398,6 +400,7 @@ class FeishuBridgeRuntime {
         senderName: message.senderName,
         chatName,
         content: message.content,
+        senderType: message.senderType,
         rawContentType: message.rawContentType,
         mentionedBot: message.mentionedBot === true,
         mentionAll: message.mentionAll === true,
@@ -428,14 +431,29 @@ class FeishuBridgeRuntime {
     return name
   }
 
-  private async recordRefused(refused: LastRefused): Promise<void> {
-    this.lastRefused = refused
-    try {
-      await this.orca.storage.set(STORAGE_KEYS.lastRefused, refused as unknown as JsonValue)
-    } catch {
-      // The panel helper is best-effort.
+  /**
+   * The panel helper is best-effort and unauthenticated: any Feishu user can
+   * trigger a refusal. `RefusedRecorder` bounds storage writes and status
+   * pushes to once per conversation per window.
+   */
+  private getRefusedRecorder(): RefusedRecorder {
+    if (!this.refusedRecorder) {
+      this.refusedRecorder = new RefusedRecorder({
+        initial: this.lastRefused,
+        write: async (value) => {
+          await this.orca.storage.set(STORAGE_KEYS.lastRefused, value as unknown as JsonValue)
+        },
+        notify: (value) => {
+          this.lastRefused = value
+          this.postStatus()
+        }
+      })
     }
-    this.postStatus()
+    return this.refusedRecorder
+  }
+
+  private async recordRefused(refused: LastRefused): Promise<void> {
+    await this.getRefusedRecorder().record(refused)
   }
 
   private logDrop(reason: string): void {

@@ -167,6 +167,7 @@ function dm(messageId: string, content = 'hello'): IncomingMessage {
     senderId: 'ou_user',
     senderName: 'user-1',
     content,
+    senderType: 'user',
     rawContentType: 'text',
     mentionedBot: false,
     createTime: Date.now()
@@ -241,6 +242,7 @@ function group(
     senderName: 'group-user',
     chatName: 'security-group',
     content,
+    senderType: 'user',
     rawContentType: 'text',
     mentionedBot: true,
     createTime: Date.now()
@@ -1890,6 +1892,193 @@ test('a sender over the token bucket is dropped and notices once', async () => {
 
     await settle(ctx.bridge)
     assert.equal(scripted.handoffs.length, 2)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a new-chat handoff fails closed when the pre-send chat list cannot be read', async () => {
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      throw new Error('chats down')
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup({ bots: [], chats: [] }, { gateway })
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+
+    assert.equal(handoffs, 0, 'no handoff without a pre-send baseline')
+    assert.equal(await ctx.mappings.get('oc_dm_1'), null, 'no mapping is saved')
+    assert.ok(ctx.logs.some((line) => line.includes('读取 Bot 会话失败')))
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /无法读取 Orca Bot 会话/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a malformed chat-list response is treated as a failed read', async () => {
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return null as unknown as BotChatView[]
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup({ bots: [], chats: [] }, { gateway })
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(handoffs, 0)
+    assert.equal(await ctx.mappings.get('oc_dm_1'), null)
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /无法读取 Orca Bot 会话/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a chat-list read failure keeps an existing mapping and does not send', async () => {
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      throw new Error('chats down')
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(handoffs, 0)
+    const mapping = await ctx.mappings.get('oc_dm_1')
+    assert.equal(mapping?.orcaChatId, 'chat-1', 'a read failure is not a deleted chat')
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /无法读取 Orca Bot 会话/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('after a read failure the same Feishu chat reuses its mapping', async () => {
+  let listCalls = 0
+  let sent = false
+  const entries: TranscriptEntry[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 1) throw new Error('transient read failure')
+      return [
+        { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }
+      ]
+    },
+    async readReply() {
+      return {
+        text: null,
+        state: sent ? 'done' : 'working',
+        entries: sent ? [...entries, { kind: 'message', role: 'assistant', text: 'recovered reply' }] : [],
+        limited: false
+      }
+    },
+    async sendHandoff({ chat, body }) {
+      assert.equal(chat, 'chat-1')
+      sent = true
+      entries.push({ kind: 'message', role: 'user', text: body })
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(sent, false)
+    assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-1')
+
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(sent, true)
+    assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-1')
+    const replies = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.deepEqual(replies, ['recovered reply'])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a confirmed missing mapped chat is removed before a new chat is discovered', async () => {
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway: scripted.gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-gone', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(scripted.handoffs.length, 1)
+    assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-new-1')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('handoff bodies keep Markdown newlines but drop controls and bidi', async () => {
+  const rlo = String.fromCharCode(0x202e)
+  const nel = String.fromCharCode(0x0085)
+  const nul = String.fromCharCode(0)
+  const content = `\`\`\`ts\n\tconst a = 1\n\`\`\`\na${rlo}b${nel}c${nul}d`
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' })
+  try {
+    await ctx.bridge.handleMessage(dm('m1', content))
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<{ body: string }> }>()
+    assert.equal(after.sent.length, 1)
+    const body = after.sent[0].body
+    assert.ok(body.includes('```ts\n\tconst a = 1\n```'), 'the code block and tab survive')
+    assert.ok(body.includes('abcd'))
+    for (const bad of [rlo, nel, nul]) {
+      assert.equal(body.includes(bad), false)
+    }
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('allowed messages never record a refusal', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' })
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.refused.length, 0)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0].input, { markdown: 'ok' })
   } finally {
     ctx.stateFile.cleanup()
   }

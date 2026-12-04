@@ -10,9 +10,10 @@
 // and a 16 MiB output cap. Long handoff bodies go through `--body-file`.
 //
 // A `.cmd`/`.bat` launcher has to run through `cmd.exe /d /s /c`, which parses
-// the whole line: `%VAR%` is expanded even inside double quotes. Only fixed
-// arguments and a strictly sanitized subject reach that path; message bodies
-// never do because they are always passed with `--body-file`.
+// the whole line: `%VAR%` is expanded even inside double quotes. Every value
+// interpolated into that line (the launcher path, bot name, chat id, subject
+// and the temp body path) goes through `sanitizeCmdArgument` first. Message
+// bodies never reach the command line because they use `--body-file`.
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
@@ -21,7 +22,8 @@ import { basename, dirname, extname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { BotChatView, TranscriptEntry } from './replies'
 import { newestAssistantText } from './replies'
-import { truncateUtf16 } from './chunk'
+import { stripAnsiSequences, truncateUtf16 } from './chunk'
+import { collapseInlineUnrenderable } from './text'
 
 export interface BotInfo {
   id: string
@@ -148,15 +150,14 @@ export function resolveOrcaCommand(options: ResolveOptions = {}): ResolvedComman
   )
 }
 
-/** Removes ANSI codes and control characters and caps the length shown in the panel/log. */
+/**
+ * Removes ANSI codes and every unrenderable character (C0/C1 controls, lone
+ * surrogates, Zl/Zp and non-joiner format characters), collapses whitespace to
+ * one line, and caps the length shown in the panel/log.
+ */
 export function sanitizeCliText(input: unknown, maxLength = 300): string {
   const text = typeof input === 'string' ? input : input == null ? '' : String(input)
-  const cleaned = text
-    .replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, '')
-    .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const cleaned = collapseInlineUnrenderable(stripAnsiSequences(text)).trim()
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned
 }
 
@@ -424,8 +425,7 @@ export class OrcaCli {
       finalArgs = [this.resolved.command, ...args]
     } else if (this.usesCmdShell()) {
       file = this.env.ComSpec || process.env.ComSpec || 'cmd.exe'
-      const line = [quoteForCmd(this.resolved.command), ...args.map(quoteForCmd)].join(' ')
-      finalArgs = ['/d', '/s', '/c', `"${line}"`]
+      finalArgs = ['/d', '/s', '/c', buildCmdCommandLine(this.resolved.command, args)]
       windowsVerbatimArguments = true
     } else {
       file = this.resolved.command
@@ -488,6 +488,29 @@ export class OrcaCli {
 export function quoteForCmd(value: string): string {
   if (!/[\s"&|<>^]/.test(value)) return value
   return `"${value.replace(/"/g, '""')}"`
+}
+
+/**
+ * Neutralizes a dynamic value before it is interpolated into a `.cmd` line.
+ * CR/LF/NUL are dropped (cmd cannot carry them), and `%` is doubled so a
+ * `%VAR%` sequence is no longer a bare expansion. Quoting itself is done by
+ * `quoteForCmd`, which wraps whitespace/metacharacters and doubles `"`, so a
+ * normal value still reaches the launcher as one argument of the same text.
+ */
+export function sanitizeCmdArgument(value: string): string {
+  return value.replace(/[\u0000\r\n]/g, '').replace(/%/g, '%%')
+}
+
+/**
+ * Builds the single line passed to `cmd.exe /d /s /c` for a `.cmd`/`.bat`
+ * launcher. Every token is sanitized and quoted, and the whole line is wrapped
+ * in the outer pair that `/s` strips. Pure, so the escaping is unit-testable.
+ */
+export function buildCmdCommandLine(command: string, args: readonly string[]): string {
+  const line = [command, ...args]
+    .map((value) => quoteForCmd(sanitizeCmdArgument(value)))
+    .join(' ')
+  return `"${line}"`
 }
 
 export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
