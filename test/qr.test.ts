@@ -3,6 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  describeQrError,
   QrAuthManager,
   type QrAuthResult,
   type QrRegisterOptions,
@@ -335,4 +336,43 @@ test('a persistence failure is reported as an error and never logs the secret', 
   assert.ok(log.events.some((event) => event.status === 'error'))
   assert.equal(JSON.stringify(log.events).includes('secret-should-not-leak'), false)
   assert.equal(logs.join(' ').includes('secret-should-not-leak'), false)
+})
+
+test('TLS trust failures map to an actionable message within the panel limit', () => {
+  const messages = [
+    'self signed certificate in certificate chain',
+    'unable to get local issuer certificate',
+    'unable to verify the first certificate'
+  ]
+  for (const message of messages) {
+    const mapped = describeQrError(new Error(message)) ?? ''
+    assert.match(mapped, /证书链不受信任/)
+    assert.match(mapped, /NODE_EXTRA_CA_CERTS/)
+    assert.ok(mapped.length <= 300)
+  }
+  assert.match(
+    describeQrError({ code: 'SELF_SIGNED_CERT_IN_CHAIN', description: 'x' }) ?? '',
+    /证书链不受信任/
+  )
+})
+
+test('a TLS failure keeps the raw SDK text in the log but not in the panel message', async () => {
+  const log = recorder()
+  const logs: string[] = []
+  const raw = 'self signed certificate in certificate chain'
+  const manager = new QrAuthManager({
+    renderQr: async () => QR_DATA_URI,
+    onUpdate: log.onUpdate,
+    log: (message) => logs.push(message),
+    register: async () => {
+      throw new Error(raw)
+    }
+  })
+
+  const start = await manager.start({ domain: 'feishu' })
+  assert.equal(start.ok, false)
+  assert.match(start.error ?? '', /证书链不受信任/)
+  assert.equal((start.error ?? '').includes(raw), false)
+  assert.match(logs.join(' '), new RegExp(raw))
+  assert.deepEqual(log.events.map((event) => event.status), ['error'])
 })

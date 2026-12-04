@@ -32,6 +32,7 @@ import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
 import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
 import { RefusedRecorder } from './refused'
+import { installSystemCaTrust } from './system-ca'
 import type {
   ActionResult,
   BotView,
@@ -606,6 +607,19 @@ class FeishuBridgeRuntime {
 let runtime: FeishuBridgeRuntime | null = null
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  // Corporate TLS interception: trust the same roots the OS/browser trusts
+  // before any SDK request runs. Counts only; certificate data never reaches
+  // the log.
+  const ca = installSystemCaTrust()
+  try {
+    orca.log(
+      ca.installed
+        ? `已合并系统根证书（system ${ca.system} 个，共 ${ca.total} 个）`
+        : '未能合并系统根证书，TLS 校验仍使用 Node 默认根证书。'
+    )
+  } catch {
+    // Logging must not block activation.
+  }
   runtime = new FeishuBridgeRuntime(orca)
   await runtime.init()
 }

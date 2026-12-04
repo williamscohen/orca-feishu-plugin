@@ -206,6 +206,7 @@ orca plugin dev reload . --approve <fingerprint>
 - 事件字段 fail closed：缺少 `sender_type` 或它不是 `user` 时拒绝（`unknown_sender_type`），缺少 `message_type` 或为空时拒绝（`unknown_message_type`）；已有的 bot 拒绝与非文本拒绝逻辑保持不变。
 - App Secret 只存在系统密钥库；不会进入日志、面板或 storage。一键授权的 `client_secret` 只从 worker 直接写入 `secrets.set`，`qr.update` 事件与任何面板可见类型都不含它；二维码 PNG 与授权 URL 也不会写进日志。
 - 一键授权需要可用的系统密钥库（`secrets.protection` 必须为 `os-keyring`），否则拒绝保存并提示，不会退回明文。授权会以**你的租户**身份创建一个应用，请确认应用名（`Feishu Bridge`，不含 Orca）与预填的 scopes/事件；平台未开启 `addons` 灰度时会静默忽略预填项，需要手动核对。
+- **TLS 校验保持开启**：worker 启动时把操作系统信任库（`tls.getCACertificates('system')`）合并进 Node 的默认根证书，使浏览器信任的企业/网关根证书在 worker 中同样生效；只记录证书数量，从不读取或记录证书内容。若运行环境没有该 API 或读取失败，会退回 Node 默认根证书并在日志中提示；仍失败时可在启动 Orca 前设置 `NODE_EXTRA_CA_CERTS` 指向企业根证书，或让网络放行 `accounts.feishu.cn` / `accounts.larksuite.com`。绝不会关闭证书校验（不设置 `rejectUnauthorized: false`）。
 - 插件日志不含消息正文、App Secret、token。CLI 错误会去 ANSI、压缩空白并截断后展示。
 - **控制字符/双向文本卫生**：日志与进度卡片文本会把 C1（U+0080..U+009F）、bidi（U+202A..U+202E、U+2066..U+2069）和其他非连接符格式字符折叠为单行空格；handoff 正文则保留 `\n`/`\t`（代码块不受影响），清除 NUL、C1、bidi 等控制/格式字符。ANSI 清理语义不变。
 - **进度卡片默认关闭**。开启后，群聊只收到基础卡（状态、工具名/状态、耗时），不读日志库、不含思考/命令/输出/pending/error；完整细节只发到私聊，或发到 DM 白名单中信任发送者的私聊。群白名单默认是**整群授权**（配置发送者白名单后仅名单内成员可驱动），不会让群成员自动获得细节。

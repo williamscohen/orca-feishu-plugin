@@ -23899,7 +23899,7 @@ var require_websocket = __commonJS({
     var http3 = __require("http");
     var net3 = __require("net");
     var querystring = __require("querystring");
-    var tls2 = __require("tls");
+    var tls3 = __require("tls");
     var { randomBytes, createHash: createHash2 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL3 } = __require("url");
@@ -24679,7 +24679,7 @@ var require_websocket = __commonJS({
       if (!options.servername && options.servername !== "") {
         options.servername = net3.isIP(options.host) ? "" : options.host;
       }
-      return tls2.connect(options);
+      return tls3.connect(options);
     }
     function abortHandshake(websocket, stream, message) {
       websocket._readyState = WebSocket.CLOSING;
@@ -139894,6 +139894,12 @@ var TENANT_EVENTS = ["im.message.receive_v1"];
 var CANCELLED_MESSAGE = "\u6388\u6743\u5DF2\u53D6\u6D88\u3002";
 var TIMEOUT_MESSAGE = "\u751F\u6210\u6388\u6743\u4E8C\u7EF4\u7801\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5\u3002";
 var FALLBACK_MESSAGE = "\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002";
+var TLS_TRUST_MESSAGE = "\u8BC1\u4E66\u94FE\u4E0D\u53D7\u4FE1\u4EFB\uFF1A\u5F53\u524D\u7F51\u7EDC\u5BF9\u98DE\u4E66\u8D26\u53F7\u57DF\u540D\u505A\u4E86 TLS \u62E6\u622A\uFF0C\u4E14\u7CFB\u7EDF\u6839\u8BC1\u4E66\u672A\u751F\u6548\u3002\u8BF7\u91CD\u542F Orca \u540E\u91CD\u8BD5\uFF1B\u4ECD\u5931\u8D25\u65F6\uFF0C\u8BF7\u5728\u542F\u52A8 Orca \u524D\u8BBE\u7F6E NODE_EXTRA_CA_CERTS \u6307\u5411\u4F01\u4E1A\u6839\u8BC1\u4E66\uFF0C\u6216\u8BA9\u7F51\u7EDC\u653E\u884C accounts.feishu.cn / accounts.larksuite.com\u3002";
+var TLS_TRUST_MARKERS = [
+  "self signed certificate in certificate chain",
+  "unable to get local issuer certificate",
+  "unable to verify the first certificate"
+];
 function readField2(value, key) {
   if (!value || typeof value !== "object") return void 0;
   try {
@@ -139912,11 +139918,17 @@ function errorDescriptionOf(error) {
   if (error instanceof Error && error.message) return error.message;
   return "";
 }
+function isTlsTrustFailure(error) {
+  if (errorCodeOf(error) === "SELF_SIGNED_CERT_IN_CHAIN") return true;
+  const description = errorDescriptionOf(error).toLowerCase();
+  return TLS_TRUST_MARKERS.some((marker) => description.includes(marker));
+}
 function describeQrError(error) {
   const code = errorCodeOf(error);
   if (code === "abort") return null;
   if (code === "access_denied") return "\u7528\u6237\u53D6\u6D88\u6388\u6743\u3002";
   if (code === "expired_token") return "\u6388\u6743\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210\u3002";
+  if (isTlsTrustFailure(error)) return TLS_TRUST_MESSAGE;
   return errorDescriptionOf(error) || FALLBACK_MESSAGE;
 }
 function domainFromTenantBrand(brand) {
@@ -140062,7 +140074,7 @@ var QrAuthManager = class {
     this.settle(session);
     const message = describeQrError(error);
     if (message) {
-      this.log(`\u4E8C\u7EF4\u7801\u6388\u6743\u5931\u8D25\uFF1A${session.id} ${message}`);
+      this.log(`\u4E8C\u7EF4\u7801\u6388\u6743\u5931\u8D25\uFF1A${session.id} ${errorDescriptionOf(error) || message}`);
       this.emit({ sessionId: session.id, status: "error", error: message });
     }
     this.settleStart(session, message ? { ok: false, error: message } : { ok: false, error: CANCELLED_MESSAGE });
@@ -140101,6 +140113,37 @@ var QrAuthManager = class {
     }
   }
 };
+
+// src/system-ca.ts
+import * as tls2 from "node:tls";
+function readCertificates(api, type) {
+  const get = api.getCACertificates;
+  if (typeof get !== "function") throw new Error("getCACertificates unavailable");
+  const certificates = get.call(api, type);
+  if (!Array.isArray(certificates)) throw new Error("getCACertificates returned no list");
+  return certificates.filter((certificate) => typeof certificate === "string" && certificate !== "");
+}
+function installSystemCaTrust(api) {
+  const result = { default: 0, system: 0, total: 0, installed: false };
+  try {
+    const tlsApi = api ?? tls2;
+    if (typeof tlsApi.getCACertificates !== "function" || typeof tlsApi.setDefaultCACertificates !== "function") {
+      return result;
+    }
+    const defaults = readCertificates(tlsApi, "default");
+    const system = readCertificates(tlsApi, "system");
+    const merged = [.../* @__PURE__ */ new Set([...defaults, ...system])];
+    result.default = defaults.length;
+    result.system = system.length;
+    result.total = merged.length;
+    if (merged.length === 0) return result;
+    tlsApi.setDefaultCACertificates(merged);
+    result.installed = true;
+  } catch {
+    result.installed = false;
+  }
+  return result;
+}
 
 // src/main.ts
 var STATUS_BAR_ID = "feishu";
@@ -140579,6 +140622,13 @@ var FeishuBridgeRuntime = class {
 };
 var runtime = null;
 async function activate(orca) {
+  const ca = installSystemCaTrust();
+  try {
+    orca.log(
+      ca.installed ? `\u5DF2\u5408\u5E76\u7CFB\u7EDF\u6839\u8BC1\u4E66\uFF08system ${ca.system} \u4E2A\uFF0C\u5171 ${ca.total} \u4E2A\uFF09` : "\u672A\u80FD\u5408\u5E76\u7CFB\u7EDF\u6839\u8BC1\u4E66\uFF0CTLS \u6821\u9A8C\u4ECD\u4F7F\u7528 Node \u9ED8\u8BA4\u6839\u8BC1\u4E66\u3002"
+    );
+  } catch {
+  }
   runtime = new FeishuBridgeRuntime(orca);
   await runtime.init();
 }

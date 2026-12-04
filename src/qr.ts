@@ -100,6 +100,19 @@ const TENANT_EVENTS = ['im.message.receive_v1'] as const
 const CANCELLED_MESSAGE = '授权已取消。'
 const TIMEOUT_MESSAGE = '生成授权二维码超时，请重试。'
 const FALLBACK_MESSAGE = '授权失败，请重试。'
+// A TLS-intercepting gateway on the network serves an untrusted chain for the
+// account domains. Point at the fix without suggesting that verification be
+// turned off.
+const TLS_TRUST_MESSAGE =
+  '证书链不受信任：当前网络对飞书账号域名做了 TLS 拦截，且系统根证书未生效。请重启 Orca 后重试；' +
+  '仍失败时，请在启动 Orca 前设置 NODE_EXTRA_CA_CERTS 指向企业根证书，' +
+  '或让网络放行 accounts.feishu.cn / accounts.larksuite.com。'
+
+const TLS_TRUST_MARKERS = [
+  'self signed certificate in certificate chain',
+  'unable to get local issuer certificate',
+  'unable to verify the first certificate'
+] as const
 
 interface Session {
   id: string
@@ -135,6 +148,17 @@ function errorDescriptionOf(error: unknown): string {
 }
 
 /**
+ * A TLS trust failure is actionable: the network is intercepting the account
+ * domains and Node does not trust the gateway's root. Match the OpenSSL code
+ * and the common Node/OpenSSL messages.
+ */
+function isTlsTrustFailure(error: unknown): boolean {
+  if (errorCodeOf(error) === 'SELF_SIGNED_CERT_IN_CHAIN') return true
+  const description = errorDescriptionOf(error).toLowerCase()
+  return TLS_TRUST_MARKERS.some((marker) => description.includes(marker))
+}
+
+/**
  * Maps an SDK rejection to a panel message. `abort` is silent (the caller
  * cancelled deliberately and has already been told); everything else gets a
  * message.
@@ -144,6 +168,7 @@ export function describeQrError(error: unknown): string | null {
   if (code === 'abort') return null
   if (code === 'access_denied') return '用户取消授权。'
   if (code === 'expired_token') return '授权已过期，请重新生成。'
+  if (isTlsTrustFailure(error)) return TLS_TRUST_MESSAGE
   return errorDescriptionOf(error) || FALLBACK_MESSAGE
 }
 
@@ -318,7 +343,9 @@ export class QrAuthManager {
     this.settle(session)
     const message = describeQrError(error)
     if (message) {
-      this.log(`二维码授权失败：${session.id} ${message}`)
+      // Keep the raw SDK text for diagnosis (it carries no secret even when
+      // the panel message is the friendlier TLS hint).
+      this.log(`二维码授权失败：${session.id} ${errorDescriptionOf(error) || message}`)
       this.emit({ sessionId: session.id, status: 'error', error: message })
     }
     this.settleStart(session, message ? { ok: false, error: message } : { ok: false, error: CANCELLED_MESSAGE })
