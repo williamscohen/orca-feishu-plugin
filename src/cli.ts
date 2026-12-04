@@ -12,7 +12,7 @@
 // A `.cmd`/`.bat` launcher has to run through `cmd.exe /d /s /c`, which parses
 // the whole line: `%VAR%` is expanded even inside double quotes. Every value
 // interpolated into that line (the launcher path, bot name, chat id, subject
-// and the temp body path) goes through `sanitizeCmdArgument` first. Message
+// and the temp body path) goes through `quoteCmdArgument` first. Message
 // bodies never reach the command line because they use `--body-file`.
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -342,9 +342,19 @@ export class OrcaCli {
     if (!bot.trim()) throw new OrcaCliError('invalid_bot', '未选择 Orca Bot。')
     const result = await this.call(['bot', 'chats', '--bot', bot, '--json'])
     const record = result && typeof result === 'object' ? (result as Record<string, unknown>) : {}
-    return asArray(record.chats).flatMap((raw) => {
+    // A malformed response is a failed read, never an empty chat list: the
+    // bridge uses this result as its discovery baseline, so accepting a partial
+    // list would let a handoff bind a pre-existing same-title chat. An empty
+    // array is still valid (a new account really has no chats).
+    if (!Array.isArray(record.chats)) {
+      throw new OrcaCliError('cli_bad_output', 'orca bot chats 返回的会话列表格式异常。')
+    }
+    return record.chats.map((raw) => {
       const chat = toBotChat(raw)
-      return chat ? [chat] : []
+      if (!chat) {
+        throw new OrcaCliError('cli_bad_output', 'orca bot chats 返回了格式异常的会话条目。')
+      }
+      return chat
     })
   }
 
@@ -485,31 +495,42 @@ export class OrcaCli {
   }
 }
 
-export function quoteForCmd(value: string): string {
-  if (!/[\s"&|<>^]/.test(value)) return value
-  return `"${value.replace(/"/g, '""')}"`
-}
+/** Characters that force double quoting on a `cmd.exe /c` command line. */
+const CMD_QUOTE_TRIGGER = /[\s"&|<>^]/
 
 /**
- * Neutralizes a dynamic value before it is interpolated into a `.cmd` line.
- * CR/LF/NUL are dropped (cmd cannot carry them), and `%` is doubled so a
- * `%VAR%` sequence is no longer a bare expansion. Quoting itself is done by
- * `quoteForCmd`, which wraps whitespace/metacharacters and doubles `"`, so a
- * normal value still reaches the launcher as one argument of the same text.
+ * Neutralizes and quotes one dynamic value for the `cmd.exe /d /s /c` line.
+ *
+ * NUL/CR/LF are dropped because cmd cannot carry them. A token that needs no
+ * quoting (no whitespace, `"`, `&`, `|`, `<`, `>`, `^`) escapes every `%` as
+ * `^%`: cmd consumes the caret, so the value arrives with its literal `%` and
+ * nothing expands (`bot:100%` arrives as `bot:100%`). Inside double quotes `^`
+ * is not an escape and `%VAR%` still expands, so a quoted token cannot keep a
+ * `%` at all — every `%` is deleted there instead. `"` is doubled (cmd's
+ * in-quote escape here), and a run of N trailing backslashes is written as 2N
+ * before the closing quote so `"C:\dir with space\\"` does not swallow the
+ * next argument.
+ *
+ * Remaining limitation: a backslash immediately followed by an embedded `"`
+ * (e.g. `a\"b`) cannot round-trip under the `""` rule. No value the bridge
+ * interpolates (bot name, chat id, subject, temp path) can produce that shape.
  */
-export function sanitizeCmdArgument(value: string): string {
-  return value.replace(/[\u0000\r\n]/g, '').replace(/%/g, '%%')
+export function quoteCmdArgument(value: string): string {
+  const cleaned = value.replace(/[\u0000\r\n]/g, '')
+  if (!CMD_QUOTE_TRIGGER.test(cleaned)) return cleaned.replace(/%/g, '^%')
+  const escaped = cleaned.replace(/%/g, '').replace(/"/g, '""')
+  const trailing = escaped.match(/\\+$/)?.[0].length ?? 0
+  return `"${escaped}${'\\'.repeat(trailing)}"`
 }
 
 /**
  * Builds the single line passed to `cmd.exe /d /s /c` for a `.cmd`/`.bat`
- * launcher. Every token is sanitized and quoted, and the whole line is wrapped
- * in the outer pair that `/s` strips. Pure, so the escaping is unit-testable.
+ * launcher. Every token is sanitized and quoted by `quoteCmdArgument`, and the
+ * whole line is wrapped in the outer pair that `/s` strips. Pure, so the
+ * escaping is unit-testable.
  */
 export function buildCmdCommandLine(command: string, args: readonly string[]): string {
-  const line = [command, ...args]
-    .map((value) => quoteForCmd(sanitizeCmdArgument(value)))
-    .join(' ')
+  const line = [command, ...args].map(quoteCmdArgument).join(' ')
   return `"${line}"`
 }
 

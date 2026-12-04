@@ -34,8 +34,8 @@ export function collapseInlineUnrenderable(value: string): string {
   return value.replace(LONE_SURROGATE, '').replace(INLINE_UNRENDERABLE_RUN, ' ')
 }
 
-/** C0 controls except `\t`/`\n`, DEL, and C1 controls. */
-const HANDOFF_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0080-\u009F]/g
+/** C0 controls except `\t`/`\n` (so `\r` is dropped too), DEL, and C1 controls. */
+const HANDOFF_CONTROLS = /[\u0000-\u0008\u000B-\u001F\u007F\u0080-\u009F]/g
 /** Every Cf except ZWNJ/ZWJ. */
 const HANDOFF_FORMAT = new RegExp(
   String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
@@ -54,6 +54,11 @@ const LINE_SEPARATORS = new RegExp(
  */
 export function sanitizeHandoffText(value: string): string {
   return value
+    // A lone surrogate cannot be written to disk as itself: the OS replaces it
+    // with U+FFFD while the in-memory string keeps the original, so a handoff
+    // body would never match the transcript and every reply would time out.
+    // Drop it here so the written and matched strings stay identical.
+    .replace(LONE_SURROGATE, '')
     .replace(HANDOFF_CONTROLS, '')
     .replace(HANDOFF_FORMAT, '')
     .replace(LINE_SEPARATORS, '\n')

@@ -73,7 +73,13 @@ export class RefusedRecorder {
 
     const key = `${value.kind}:${value.id}`
     const previous = this.lastWriteAt.get(key)
-    if (previous !== undefined && now - previous < this.windowMs) return false
+    // A clock that went backwards is not a reason to suppress this conversation
+    // until the wall clock catches up again: treat `now < previous` as an
+    // expired window, allow the write, and store the current time so a repeat
+    // right after is throttled normally.
+    if (previous !== undefined && now >= previous && now - previous < this.windowMs) {
+      return false
+    }
 
     this.lastWriteAt.set(key, now)
     this.prune(now)

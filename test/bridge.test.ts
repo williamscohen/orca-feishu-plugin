@@ -1953,6 +1953,72 @@ test('a malformed chat-list response is treated as a failed read', async () => {
   }
 })
 
+test('a chat-list response without chats fails closed and keeps the old mapping', async () => {
+  // The real CLI path: `{ok:true,result:{bot}}` has no chat array at all, so
+  // OrcaCli.listChats must throw instead of returning an empty baseline.
+  const ctx = setup(
+    { bots: [], chatsRaw: { bot: 'TestBot' }, autoReply: 'x' },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent?: unknown[] }>()
+    assert.equal(after.sent, undefined, 'no handoff was sent')
+    const mapping = await ctx.mappings.get('oc_dm_1')
+    assert.equal(mapping?.orcaChatId, 'chat-1', 'the old mapping is not deleted')
+    assert.ok(ctx.logs.some((line) => line.includes('读取 Bot 会话失败')))
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /无法读取 Orca Bot 会话/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('queued chat-list failures send one notice per window and still retry', async () => {
+  let clock = 0
+  let listCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      throw new Error('chats down')
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      now: () => clock,
+      sleep: async () => {},
+      options: { queueNoticeIntervalMs: 60_000 }
+    }
+  )
+  try {
+    for (const id of ['m1', 'm2', 'm3']) {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(id)), { allowed: true })
+    }
+    await settle(ctx.bridge)
+    assert.equal(listCalls, 3, 'every queued message retries the read')
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(notices.length, 1, 'three failures in the window send one notice')
+    assert.match(notices[0], /无法读取 Orca Bot 会话/)
+
+    clock += 60_000
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(listCalls, 4)
+    const all = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(all.length, 2, 'the next window sends the notice again')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('a chat-list read failure keeps an existing mapping and does not send', async () => {
   let handoffs = 0
   const gateway: BridgeGateway = {
@@ -2066,6 +2132,27 @@ test('handoff bodies keep Markdown newlines but drop controls and bidi', async (
     for (const bad of [rlo, nel, nul]) {
       assert.equal(body.includes(bad), false)
     }
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a lone surrogate is removed so the written body matches the matched body', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' })
+  // U+D800 has no low half; written to disk as-is it would become U+FFFD and
+  // the handoff body would never match the transcript.
+  const content = `a${String.fromCharCode(0xd800)}b\rc`
+  try {
+    await ctx.bridge.handleMessage(dm('m1', content))
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<{ body: string }> }>()
+    assert.equal(after.sent.length, 1)
+    // The same string the bridge wrote is the one the transcript carries, so
+    // the reply was matched and forwarded instead of timing out.
+    assert.equal(after.sent[0].body, '[Feishu DM] user-1: abc\n[ref: m1]')
+    assert.deepEqual(ctx.sent.map((record) => ('markdown' in record.input ? record.input.markdown : null)).filter(Boolean), [
+      'ok'
+    ])
   } finally {
     ctx.stateFile.cleanup()
   }

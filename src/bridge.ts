@@ -449,7 +449,9 @@ export class Bridge {
       chats = await this.listChats(bot)
     } catch (error) {
       this.log(`读取 Bot 会话失败：${describeError(error)}`)
-      await this.notify(item, NOTIFY.chatListFailed, false)
+      // A burst of queued messages all fail here; one notice per chat/window is
+      // enough. The next message still retries the read.
+      await this.noticeDrop(item, NOTIFY.chatListFailed)
       return
     }
 

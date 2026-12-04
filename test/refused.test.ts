@@ -72,6 +72,29 @@ test('each conversation keeps its own throttle window', async () => {
   assert.equal(writes.length, 3)
 })
 
+test('a backwards clock does not keep a conversation suppressed', async () => {
+  const time = clock()
+  const writes: LastRefused[] = []
+  const recorder = new RefusedRecorder({
+    write: async (value) => {
+      writes.push(value)
+    },
+    now: time.now
+  })
+
+  assert.equal(await recorder.record({ kind: 'dm', id: 'ou_a', at: time.now() }), true)
+  time.advance(REFUSED_WINDOW_MS)
+  assert.equal(await recorder.record({ kind: 'dm', id: 'ou_a', at: time.now() }), true)
+
+  // The wall clock rolls back 120 s: `now < previous` is an expired window, so
+  // the refusal is recorded now instead of waiting out `previous + windowMs`.
+  time.advance(-120_000)
+  assert.equal(await recorder.record({ kind: 'dm', id: 'ou_a', at: time.now() }), true)
+  // ...and the new write resets the window normally.
+  assert.equal(await recorder.record({ kind: 'dm', id: 'ou_a', at: time.now() }), false)
+  assert.equal(writes.length, 3)
+})
+
 test('the stored id is bounded and stripped of control/bidi characters', () => {
   const value = normalizeRefusedValue(
     { kind: 'dm', id: `ou_${RLO}${'x'.repeat(500)}${NEL}`, at: 5 },

@@ -133273,7 +133273,7 @@ var INLINE_UNRENDERABLE_RUN = new RegExp(
 function collapseInlineUnrenderable(value) {
   return value.replace(LONE_SURROGATE, "").replace(INLINE_UNRENDERABLE_RUN, " ");
 }
-var HANDOFF_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0080-\u009F]/g;
+var HANDOFF_CONTROLS = /[\u0000-\u0008\u000B-\u001F\u007F\u0080-\u009F]/g;
 var HANDOFF_FORMAT = new RegExp(
   String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
   "gu"
@@ -133283,7 +133283,7 @@ var LINE_SEPARATORS = new RegExp(
   "g"
 );
 function sanitizeHandoffText(value) {
-  return value.replace(HANDOFF_CONTROLS, "").replace(HANDOFF_FORMAT, "").replace(LINE_SEPARATORS, "\n");
+  return value.replace(LONE_SURROGATE, "").replace(HANDOFF_CONTROLS, "").replace(HANDOFF_FORMAT, "").replace(LINE_SEPARATORS, "\n");
 }
 
 // src/dedup.ts
@@ -133588,9 +133588,15 @@ var OrcaCli = class {
     if (!bot.trim()) throw new OrcaCliError("invalid_bot", "\u672A\u9009\u62E9 Orca Bot\u3002");
     const result = await this.call(["bot", "chats", "--bot", bot, "--json"]);
     const record = result && typeof result === "object" ? result : {};
-    return asArray2(record.chats).flatMap((raw) => {
+    if (!Array.isArray(record.chats)) {
+      throw new OrcaCliError("cli_bad_output", "orca bot chats \u8FD4\u56DE\u7684\u4F1A\u8BDD\u5217\u8868\u683C\u5F0F\u5F02\u5E38\u3002");
+    }
+    return record.chats.map((raw) => {
       const chat = toBotChat(raw);
-      return chat ? [chat] : [];
+      if (!chat) {
+        throw new OrcaCliError("cli_bad_output", "orca bot chats \u8FD4\u56DE\u4E86\u683C\u5F0F\u5F02\u5E38\u7684\u4F1A\u8BDD\u6761\u76EE\u3002");
+      }
+      return chat;
     });
   }
   async readReply(chatId) {
@@ -133720,15 +133726,16 @@ var OrcaCli = class {
     });
   }
 };
-function quoteForCmd(value) {
-  if (!/[\s"&|<>^]/.test(value)) return value;
-  return `"${value.replace(/"/g, '""')}"`;
-}
-function sanitizeCmdArgument(value) {
-  return value.replace(/[\u0000\r\n]/g, "").replace(/%/g, "%%");
+var CMD_QUOTE_TRIGGER = /[\s"&|<>^]/;
+function quoteCmdArgument(value) {
+  const cleaned = value.replace(/[\u0000\r\n]/g, "");
+  if (!CMD_QUOTE_TRIGGER.test(cleaned)) return cleaned.replace(/%/g, "^%");
+  const escaped = cleaned.replace(/%/g, "").replace(/"/g, '""');
+  const trailing = escaped.match(/\\+$/)?.[0].length ?? 0;
+  return `"${escaped}${"\\".repeat(trailing)}"`;
 }
 function buildCmdCommandLine(command, args) {
-  const line = [command, ...args].map((value) => quoteForCmd(sanitizeCmdArgument(value))).join(" ");
+  const line = [command, ...args].map(quoteCmdArgument).join(" ");
   return `"${line}"`;
 }
 function createOrcaCli(options = {}) {
@@ -133883,7 +133890,9 @@ var RefusedRecorder = class {
     if (!value) return false;
     const key = `${value.kind}:${value.id}`;
     const previous = this.lastWriteAt.get(key);
-    if (previous !== void 0 && now - previous < this.windowMs) return false;
+    if (previous !== void 0 && now >= previous && now - previous < this.windowMs) {
+      return false;
+    }
     this.lastWriteAt.set(key, now);
     this.prune(now);
     this.last = value;
@@ -134859,7 +134868,7 @@ var Bridge = class {
       chats = await this.listChats(bot);
     } catch (error) {
       this.log(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError2(error)}`);
-      await this.notify(item, NOTIFY.chatListFailed, false);
+      await this.noticeDrop(item, NOTIFY.chatListFailed);
       return;
     }
     let orcaChatId = mapping?.orcaChatId ?? null;

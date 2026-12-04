@@ -1,17 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   buildCmdCommandLine,
   CMD_SAFE_SUBJECT,
   OrcaCli,
   OrcaCliError,
-  quoteForCmd,
+  quoteCmdArgument,
   resolveOrcaCommand,
   sanitizeCliText,
-  sanitizeCmdArgument,
   sanitizeCmdSubject
 } from '../src/cli'
-import { createStateFile, fakeEnv, fakeOrcaCmd, fakeOrcaScript } from './helpers'
+import {
+  createStateFile,
+  echoArgsCmd,
+  echoArgsScript,
+  fakeEnv,
+  fakeOrcaCmd,
+  fakeOrcaScript
+} from './helpers'
 
 const BOT = { id: 'bot-1', name: 'TestBot', agent: 'claude', paused: false }
 
@@ -87,27 +97,36 @@ test('a missing CLI is cli_not_found', () => {
   )
 })
 
-test('quoteForCmd quotes whitespace and cmd metacharacters', () => {
-  assert.equal(quoteForCmd('orca'), 'orca')
-  assert.equal(quoteForCmd('C:\\Program Files\\orca\\orca.cmd'), '"C:\\Program Files\\orca\\orca.cmd"')
-  assert.equal(quoteForCmd('a&calc'), '"a&calc"')
-  assert.equal(quoteForCmd('a"b'), '"a""b"')
+test('quoteCmdArgument escapes percent outside quotes and drops it inside', () => {
+  assert.equal(quoteCmdArgument('orca'), 'orca')
+  assert.equal(
+    quoteCmdArgument('C:\\Program Files\\orca\\orca.cmd'),
+    '"C:\\Program Files\\orca\\orca.cmd"'
+  )
+  assert.equal(quoteCmdArgument('a&calc'), '"a&calc"')
+  assert.equal(quoteCmdArgument('a"b'), '"a""b"')
+  // No quoting needed: `^%` keeps the literal percent without expanding.
+  assert.equal(quoteCmdArgument('bot:100%'), 'bot:100^%')
+  assert.equal(quoteCmdArgument('a%PATH%b'), 'a^%PATH^%b')
+  // Quoting needed: cmd expands `%VAR%` inside quotes, so `%` must be deleted.
+  assert.equal(quoteCmdArgument('a %PATH% b'), '"a PATH b"')
+  // NUL/CR/LF are always dropped.
+  assert.equal(quoteCmdArgument('a\r\nb\u0000c'), 'abc')
+  assert.doesNotMatch(quoteCmdArgument('a\u0000b'), /[\u0000\r\n]/)
+  // A run of trailing backslashes is doubled before the closing quote.
+  assert.equal(quoteCmdArgument('C:\\dir with space\\'), '"C:\\dir with space\\\\"')
 })
 
-/** Reverses buildCmdCommandLine's quoting/escaping for a single token. */
+/** Reverses quoteCmdArgument for a single token (percent-preserving cases). */
 function decodeCmdToken(token: string): string {
-  let value = token
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    value = value.slice(1, -1).replace(/""/g, '"')
+  if (token.length >= 2 && token.startsWith('"') && token.endsWith('"')) {
+    let value = token.slice(1, -1)
+    const trailing = value.match(/\\+$/)?.[0].length ?? 0
+    if (trailing > 0) value = value.slice(0, value.length - trailing / 2)
+    return value.replace(/""/g, '"')
   }
-  return value.replace(/%%/g, '%')
+  return token.replace(/\^%/g, '%')
 }
-
-test('sanitizeCmdArgument doubles percent and drops CR/LF/NUL', () => {
-  assert.equal(sanitizeCmdArgument('a%PATH%b'), 'a%%PATH%%b')
-  assert.equal(sanitizeCmdArgument('a\r\nb\u0000c'), 'abc')
-  assert.doesNotMatch(sanitizeCmdArgument('a\u0000b'), /[\u0000\r\n]/)
-})
 
 test('buildCmdCommandLine sanitizes every interpolated value', () => {
   const line = buildCmdCommandLine('C:/a%b/orca.cmd', [
@@ -123,17 +142,17 @@ test('buildCmdCommandLine sanitizes every interpolated value', () => {
     '^&|<>'
   ])
   assert.doesNotMatch(line, /[\r\n\u0000]/)
-  // Every percent belongs to a doubled pair: no bare `%VAR%` survives.
-  assert.doesNotMatch(line, /(?<!%)%(?!%)/)
-  assert.ok(line.includes('C:/a%%b/orca.cmd'), 'the launcher path is escaped too')
-  assert.ok(line.includes('bot:na%%PATH%%me'))
+  // Percent is never doubled (`%%` does not fold outside a batch file).
+  assert.doesNotMatch(line, /%%/)
+  assert.ok(line.includes('C:/a^%b/orca.cmd'), 'the launcher path is escaped too')
+  assert.ok(line.includes('bot:na^%PATH^%me'))
   assert.ok(line.includes('"Feishu: a""bc"'))
   assert.ok(line.includes('"^&|<>"'))
 })
 
 test('quoted cmd arguments keep their decoded value', () => {
-  for (const value of ['TestBot', 'oc_123', '产品-讨论 2', "O'Brien", 'a"b', 'a%PATH%b']) {
-    const token = quoteForCmd(sanitizeCmdArgument(value))
+  for (const value of ['TestBot', 'oc_123', '产品-讨论 2', "O'Brien", 'a"b', 'a%PATH%b', 'bot:100%']) {
+    const token = quoteCmdArgument(value)
     assert.equal(decodeCmdToken(token), value, `${JSON.stringify(value)} round-trips`)
   }
 })
@@ -334,6 +353,42 @@ test('a slow CLI call times out', async () => {
   }
 })
 
+test('listChats rejects a response without a chat array', async () => {
+  const state = createStateFile({ chatsRaw: { bot: 'TestBot' } })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    await assert.rejects(
+      () => cli.listChats('TestBot'),
+      (error: unknown) => error instanceof OrcaCliError && error.code === 'cli_bad_output'
+    )
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('listChats rejects an array with a malformed entry', async () => {
+  const state = createStateFile({ chats: [{ title: 'no id here' }] })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    await assert.rejects(
+      () => cli.listChats('TestBot'),
+      (error: unknown) => error instanceof OrcaCliError && error.code === 'cli_bad_output'
+    )
+  } finally {
+    state.cleanup()
+  }
+})
+
+test('listChats accepts an empty array for a new account', async () => {
+  const state = createStateFile({ chats: [] })
+  try {
+    const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(state.path) })
+    assert.deepEqual(await cli.listChats('TestBot'), [])
+  } finally {
+    state.cleanup()
+  }
+})
+
 test('a .cmd launcher runs through cmd.exe on Windows', { skip: process.platform !== 'win32' }, async () => {
   const state = createStateFile({ bots: [BOT] })
   try {
@@ -383,3 +438,70 @@ test(
     }
   }
 )
+
+/**
+ * Runs a `.cmd` launcher exactly like `OrcaCli.exec` does: cmd.exe with
+ * `/d /s /c`, the line `buildCmdCommandLine` produces, and
+ * `windowsVerbatimArguments`. Returns the arguments the receiver saw.
+ */
+function runCmdLine(args: readonly string[], env: Record<string, string> = {}): string[] {
+  const line = buildCmdCommandLine(echoArgsCmd, args)
+  const result = spawnSync('cmd.exe', ['/d', '/s', '/c', line], {
+    encoding: 'utf8',
+    windowsVerbatimArguments: true,
+    windowsHide: true,
+    env: { ...process.env, FAKE_NODE: process.execPath, FAKE_ECHO_SCRIPT: echoArgsScript, ...env }
+  })
+  assert.equal(result.status, 0, `cmd failed: ${result.stderr}`)
+  return JSON.parse(result.stdout) as string[]
+}
+
+const winOnly = { skip: process.platform !== 'win32' }
+
+test('cmd.exe delivers literal percents and never expands a variable', winOnly, () => {
+  // `%PATH%` exists and `%HOSTILE%` is set; neither may expand.
+  assert.deepEqual(runCmdLine(['bot:100%', 'a%PATH%b', 'bot%HOSTILE%'], { HOSTILE: 'PWNED' }), [
+    'bot:100%',
+    'a%PATH%b',
+    'bot%HOSTILE%'
+  ])
+})
+
+test('cmd.exe delivers spaces, Chinese, quotes and trailing backslashes intact', winOnly, () => {
+  const values = ['产品 讨论', "O'Brien", 'a"b', 'C:\\dir with space\\']
+  assert.deepEqual(runCmdLine(values), values)
+  // The trailing backslash must not swallow the next argument.
+  assert.deepEqual(runCmdLine(['C:\\dir with space\\', 'next']), [
+    'C:\\dir with space\\',
+    'next'
+  ])
+})
+
+test('a quoted value containing " and & cannot inject a command', winOnly, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-cmd-inject-'))
+  const marker = join(dir, 'pwned.txt')
+  try {
+    const payload = `a" & echo PWNED > "${marker}" & rem "`
+    const args = runCmdLine([payload, 'tail'])
+    assert.equal(existsSync(marker), false, 'no injected command ran')
+    assert.equal(args.length, 2, 'the payload stayed one argument')
+    assert.equal(args[1], 'tail')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an unexpanded %VAR% cannot turn a hostile env value into a command', winOnly, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-cmd-init-'))
+  const marker = join(dir, 'pwned.txt')
+  try {
+    const hostile = `" & echo PWNED > "${marker}" & rem "`
+    // No whitespace/metacharacters in the token itself, so it stays unquoted
+    // and `%VAR%` becomes `^%VAR^%`: cmd eats the caret, never the variable.
+    const args = runCmdLine(['bot%HOSTILE%'], { HOSTILE: hostile })
+    assert.equal(existsSync(marker), false, 'no injected command ran')
+    assert.deepEqual(args, ['bot%HOSTILE%'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

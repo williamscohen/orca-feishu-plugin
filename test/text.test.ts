@@ -39,6 +39,18 @@ test('handoff text keeps newlines and tabs but drops controls', () => {
   assert.equal(out.includes(NUL), false)
 })
 
+test('handoff text drops CR: CRLF becomes LF and a bare CR disappears', () => {
+  assert.equal(sanitizeHandoffText('a\r\nb'), 'a\nb')
+  assert.equal(sanitizeHandoffText('a\rb'), 'ab')
+})
+
+test('handoff text drops an unpaired surrogate', () => {
+  const high = code(0xd800)
+  const out = sanitizeHandoffText(`a${high}b`)
+  assert.equal(out, 'ab')
+  assert.equal(out.includes(high), false)
+})
+
 test('ZWNJ and ZWJ are preserved', () => {
   const joined = `a${ZWNJ}b${ZWJ}c`
   assert.equal(collapseInlineUnrenderable(joined), joined)
