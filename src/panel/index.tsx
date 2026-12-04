@@ -41,6 +41,10 @@ if (!root) {
 } else {
   try {
     frame.on('theme', ({ colorScheme }) => applyTheme(colorScheme))
+    // Preact appends to #root instead of replacing its children, so the
+    // first-paint boot text in index.html would survive as a trailing <p>,
+    // adding page height and leaving stale loading text below the app.
+    root.replaceChildren()
     render(<App />, root)
   } catch (error) {
     showFatal(String(error))

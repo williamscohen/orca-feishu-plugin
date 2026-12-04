@@ -1846,6 +1846,7 @@
   } else {
     try {
       frame.on("theme", ({ colorScheme }) => applyTheme(colorScheme));
+      root.replaceChildren();
       R(/* @__PURE__ */ u3(App, {}), root);
     } catch (error) {
       showFatal(String(error));
