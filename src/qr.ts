@@ -16,7 +16,7 @@
 //
 // Secret handling: the resolved `client_secret` goes only to `onSuccess` (the
 // worker stores it in the OS keychain). `QrUpdateEvent` has no secret field and
-// the QR text is never logged.
+// neither the authorization URL nor the rendered QR is ever logged.
 import { randomUUID } from 'node:crypto'
 import type { QrDomain, QrStartResult, QrUpdateEvent } from './protocol'
 
@@ -45,7 +45,10 @@ export interface QrRegisterResult {
 }
 
 export type RegisterAppFn = (options: QrRegisterOptions) => Promise<QrRegisterResult>
-/** Renders `url` as scannable ASCII. */
+/**
+ * Renders `url` as a PNG data URI the HTML panel can show in an `<img>`.
+ * Component panels cannot display images, which is why the panel is `ui: "html"`.
+ */
 export type RenderQrFn = (url: string) => Promise<string>
 
 export type QrStatusName = 'polling' | 'slow_down' | 'domain_switched'
@@ -155,8 +158,8 @@ async function defaultRegister(options: QrRegisterOptions): Promise<QrRegisterRe
 }
 
 async function defaultRenderQr(url: string): Promise<string> {
-  const { toString } = await import('qrcode')
-  return toString(url, { type: 'utf8' })
+  const { toDataURL } = await import('qrcode')
+  return toDataURL(url, { width: 260, margin: 1, errorCorrectionLevel: 'M' })
 }
 
 /**
@@ -260,13 +263,13 @@ export class QrAuthManager {
 
   private async handleQrReady(session: Session, info: { url: string; expireIn: number }): Promise<void> {
     this.clearTimer(session)
-    let qrText: string | undefined
+    let qrDataUri: string | undefined
     try {
-      qrText = await this.renderQr(info.url)
+      qrDataUri = await this.renderQr(info.url)
     } catch {
-      // Rendering the ASCII QR is not part of the authorization: the link
-      // still works, so degrade to it instead of blocking the flow.
-      qrText = undefined
+      // Rendering the QR is not part of the authorization: the link still
+      // works, so degrade to it instead of blocking the flow.
+      qrDataUri = undefined
       this.log(`二维码渲染失败，降级为授权链接：${session.id}`)
     }
     if (session.settled) return
@@ -275,7 +278,7 @@ export class QrAuthManager {
       ok: true,
       sessionId: session.id,
       authUrl: info.url,
-      qrText,
+      qrDataUri,
       expireIn: Number.isFinite(info.expireIn) ? info.expireIn : undefined
     })
   }

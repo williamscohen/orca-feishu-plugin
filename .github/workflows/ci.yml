@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The manifest runs dist/main.mjs, which is committed. Rebuild it and fail if
-  # the committed bundle differs from what src/ produces.
+  # The manifest runs dist/main.mjs and dist/panel.html, both committed.
+  # Rebuild them and fail if the committed artifacts differ from src/.
   ci-build:
     name: ci-build
     runs-on: ubuntu-latest
@@ -29,11 +29,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - name: Check dist/main.mjs matches src/
-        run: git diff --exit-code -- dist/main.mjs
+      - name: Check dist bundles match src/
+        run: git diff --exit-code -- dist/main.mjs dist/panel.html dist/panel.js dist/panel.css
 
   # Unit tests that do not need the Orca CLI or its test host. test:ci
-  # discovers them (scripts/test-ci.mjs); panel.test.tsx and worker.test.ts
+  # discovers them (scripts/test-ci.mjs); worker.test.ts
   # import `orca/testing`, so they stay in the local gate.
   ci-test:
     name: ci-test

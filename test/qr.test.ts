@@ -12,6 +12,7 @@ import {
 import type { QrUpdateEvent } from '../src/protocol'
 
 const AUTH_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/qr?code=1'
+const QR_DATA_URI = 'data:image/png;base64,ZmFrZS1xcg=='
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -51,7 +52,7 @@ test('a successful scan hands the secret to the caller but never to a panel even
   let options: QrRegisterOptions | undefined
   const manager = new QrAuthManager({
     createSessionId: () => 'session-1',
-    renderQr: async () => 'QR-TEXT',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     onSuccess: log.onSuccess,
     register: async (input) => {
@@ -69,7 +70,7 @@ test('a successful scan hands the secret to the caller but never to a panel even
   assert.equal(start.ok, true)
   assert.equal(start.sessionId, 'session-1')
   assert.equal(start.authUrl, AUTH_URL)
-  assert.equal(start.qrText, 'QR-TEXT')
+  assert.equal(start.qrDataUri, QR_DATA_URI)
   assert.equal(start.expireIn, 300)
 
   await flush()
@@ -78,7 +79,9 @@ test('a successful scan hands the secret to the caller but never to a panel even
   ])
   assert.ok(log.events.some((event) => event.status === 'success'))
   assert.equal(JSON.stringify(log.events).includes('secret-value'), false)
-  assert.equal(JSON.stringify(log.events).includes('QR-TEXT'), false)
+  assert.equal(JSON.stringify(log.events).includes(QR_DATA_URI), false)
+  // The start result is panel-visible: it carries the QR image and URL, never the secret.
+  assert.equal(JSON.stringify(start).includes('{{SECRET_izpoau7g6}}'), false)
 
   // The options match what the SDK expects (domain is a host string here).
   assert.equal(options?.domain, 'accounts.feishu.cn')
@@ -97,7 +100,7 @@ test('tenant_brand lark selects the international domain', async () => {
   const log = recorder()
   let options: QrRegisterOptions | undefined
   const manager = new QrAuthManager({
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     onSuccess: log.onSuccess,
     register: async (input) => {
@@ -123,7 +126,7 @@ test('tenant_brand lark selects the international domain', async () => {
 test('access_denied maps to a cancellation message', async () => {
   const log = recorder()
   const manager = new QrAuthManager({
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     onSuccess: log.onSuccess,
     register: async () => {
@@ -142,7 +145,7 @@ test('access_denied maps to a cancellation message', async () => {
 test('expired_token maps to an expiry message', async () => {
   const log = recorder()
   const manager = new QrAuthManager({
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     register: async () => {
       throw { code: 'expired_token', description: 'expired' }
@@ -157,7 +160,7 @@ test('expired_token maps to an expiry message', async () => {
 test('abort is silent: no error event is posted', async () => {
   const log = recorder()
   const manager = new QrAuthManager({
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     register: async () => {
       throw { code: 'abort', description: 'aborted' }
@@ -174,7 +177,7 @@ test('a QR code that never arrives times out, aborts and drops the session', asy
   let signal: AbortSignal | undefined
   const manager = new QrAuthManager({
     qrTimeoutMs: 10,
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     register: (options) => {
       signal = options.signal
@@ -215,7 +218,7 @@ test('a QR rendering failure degrades to the authorization URL and keeps the ses
   // The link is still the authorization artifact: no error, no QR text.
   assert.equal(start.ok, true)
   assert.equal(start.authUrl, AUTH_URL)
-  assert.equal(start.qrText, undefined)
+  assert.equal(start.qrDataUri, undefined)
   assert.equal(signal?.aborted, false)
 
   pending.resolve({
@@ -236,7 +239,7 @@ test('cancel stops the in-flight session and reports cancelled once', async () =
   let signal: AbortSignal | undefined
   const manager = new QrAuthManager({
     createSessionId: () => 'session-cancel',
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     register: (options) => {
       signal = options.signal
@@ -259,7 +262,7 @@ test('cancelAll stops every open session', async () => {
   let next = 0
   const manager = new QrAuthManager({
     createSessionId: () => `session-${++next}`,
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     register: (options) => {
       options.onQRCodeReady({ url: AUTH_URL, expireIn: 60 })
@@ -281,7 +284,7 @@ test('SDK status changes are forwarded with the session id', async () => {
   const ready = deferred<void>()
   const manager = new QrAuthManager({
     createSessionId: () => 'session-status',
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     onStatusChange: log.onStatusChange,
     register: async (options) => {
@@ -309,7 +312,7 @@ test('a persistence failure is reported as an error and never logs the secret', 
   const log = recorder()
   const logs: string[] = []
   const manager = new QrAuthManager({
-    renderQr: async () => 'QR',
+    renderQr: async () => QR_DATA_URI,
     onUpdate: log.onUpdate,
     log: (message) => logs.push(message),
     onSuccess: () => {

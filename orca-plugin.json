@@ -18,8 +18,8 @@
         "id": "feishu",
         "title": "Feishu",
         "icon": "bot",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "dist/panel.html",
+        "ui": "html"
       }
     ],
     "statusBarItems": [

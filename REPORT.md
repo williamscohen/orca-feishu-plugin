@@ -1,8 +1,8 @@
 # Feishu ↔ Orca Bots MVP — 工作报告
 
-日期：2026-12-02  
-分支：`feishu-mvp`（worker worktree）  
-状态：**实现完成，离线验证通过；真实 Feishu 连接尚未测试（需要 owner 的凭据）。**
+日期：2026-12-04  
+分支：`feat/qr-onboarding`（QR onboarding worktree）  
+状态：**HTML 面板（首次接入 / 设置）实现完成，全部门禁通过；真实 Feishu 连接仍只在假 channel 上验证。**
 
 ## 交付内容
 
@@ -18,12 +18,11 @@
 | `src/mapping.ts` | Feishu chat → Orca chat 映射持久化 |
 | `src/replies.ts` | `lastSaid` 变化检测、最新 assistant 消息 |
 | `src/discovery.ts` | 新 Bot 聊天发现（标题匹配、重试） |
-| `src/panel.tsx` | 组件面板：状态、凭据、Bot、白名单、最近拒绝 |
-| `src/panel.check.ts` | 面板 check 场景（empty / configured / error） |
-| `test/*.test.ts` | 18 个测试文件，共 239 个测试（含进度卡片与一键授权） |
+| `src/panel/` | HTML 面板（Preact + 自绘 CSS）：首次接入 / 设置两个视图、二维码 PNG、toast/确认框 |
+| `test/*.test.ts` | 18 个测试文件，共 236 个测试（含 `panel-state` 纯状态测试与一键授权） |
 | `test/fake-orca.mjs` | 假 `orca` 可执行文件 |
-| `build.mjs` | esbuild 打包到 `dist/main.mjs` |
-| `dist/main.mjs` | 已提交的 6.2 MB bundle |
+| `build.mjs` | esbuild 打包 worker 与 HTML 面板 |
+| `dist/main.mjs` / `dist/panel.{html,js,css}` | 已提交的 worker 与面板产物 |
 | `README.md` | 中文安装/配置/安全/限制/排错/E2E 清单 |
 
 `node_modules/`、`.orca/` 未提交（见 `.gitignore`）。`dist/` 已提交，克隆后可直接作为开发文件夹加载。
@@ -33,21 +32,21 @@
 ### `npm test`（先 `npm run build`，再 `orca plugin test .`）
 
 ```
-✔ ...（239 个测试全部通过）
-ℹ tests 239
+✔ ...（236 个测试全部通过）
+ℹ tests 236
 ℹ suites 0
-ℹ pass 239
+ℹ pass 236
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 33593.6531
+ℹ duration_ms 33356.7883
 18 test file(s) passed (node).
 ```
 
 > `test/worker.test.ts` 加载的是打包后的 `dist/main.mjs`，所以测试脚本先构建；单独运行 `orca plugin test .` 前请先 `npm run build`。
 
-覆盖：allowlist 策略、去重/TTL/容量、分段/ANSI/代码围栏、映射读写与损坏数据、baseline 检测、最新 assistant 消息、新会话发现、CLI 解析/`.cmd`/超时/错误/坏 JSON、配置归一化，以及两个真实 spawn 假 CLI 的集成场景（新建会话并转发、已有会话 baseline 两轮、超时提示、Markdown 失败回退、拒绝记录、群 @ 规则、重复消息）。
+覆盖：allowlist 策略、去重/TTL/容量、分段/ANSI/代码围栏、映射读写与损坏数据、baseline 检测、最新 assistant 消息、新会话发现、CLI 解析/`.cmd`/超时/错误/坏 JSON、配置归一化、面板纯状态（视图判断/draft/QR reducer），以及两个真实 spawn 假 CLI 的集成场景（新建会话并转发、已有会话 baseline 两轮、超时提示、Markdown 失败回退、拒绝记录、群 @ 规则、重复消息）。
 
 ### `npm run build`
 
@@ -57,7 +56,12 @@
 
   dist\main.mjs  6.4mb
 
-Done in 153ms
+Done in 235ms
+
+  dist\panel.js   82.2kb
+  dist\panel.css  20.4kb
+
+Done in 43ms
 ```
 
 ### `orca plugin validate .`
@@ -79,16 +83,10 @@ local.feishu-bridge 0.1.0 (trusted-worker)
 
 ```
 ...\orca-plugin.json: ok
-feishu (src/panel.tsx, scenario "empty"): rendered 26 element(s)
-  Heading "Feishu Bridge"
-feishu (src/panel.tsx, scenario "configured"): rendered 28 element(s)
-  Heading "Feishu Bridge"
-feishu (src/panel.tsx, scenario "error"): rendered 28 element(s)
-  Heading "Feishu Bridge"
-  Callout danger "最近错误"
+No components panels or custom editors to check.
 ```
 
-退出码 0，三个场景均成功渲染。
+退出码 0。HTML 面板不再由 `orca plugin check` 渲染；manifest 与入口通过校验。
 
 ### bundle 在纯 Node 中可加载
 
@@ -110,12 +108,12 @@ $ npx tsc -p . --noEmit
 
 ```
 local.feishu-bridge 0.1.0 (trusted-worker)
-Content hash: <每次运行不同；见文件数与字节数> (57 files, ~7011 KB)
+Content hash: <每次运行不同；见文件数与字节数> (69 files, ~7197 KB)
 ```
 
 > `content hash` 覆盖整棵目录树，包括本报告，所以这里不锁定具体值；关键是 `orca plugin inspect` 退出码 0，且文件数/总大小远低于限制。
 
-约 57 个文件 / 7.0 MB，低于 2,000 文件 / 50 MiB 限制；入口 6,694,027 字节（6.38 MiB），低于 10 MiB。
+约 69 个文件 / 7.2 MB，低于 2,000 文件 / 50 MiB 限制；入口 `dist/main.mjs` 约 6.4 MiB，低于 10 MiB；面板脚本约 82 KB。
 
 > 注意：在**当前工作目录**直接运行 `orca plugin inspect .` 会把本地 `node_modules` 计入大小并报“exceeds the 52428800-byte limit”。提交的仓库不含 `node_modules`，开发文件夹模式也会跳过它；请不要提交 `node_modules`。
 
@@ -325,3 +323,27 @@ local.feishu-bridge 0.1.0 (trusted-worker)
 - **ASCII 二维码可扫描性**：受面板宽度与等宽字体影响；渲染失败时降级为授权链接，不阻塞授权。
 - **域名推导只信 `tenant_brand`**：缺失时按 `feishu` 处理；Lark 租户需正确返回该字段，否则会连错开放平台。
 - **超时/取消只清理插件侧会话**：SDK 的授权页可能仍在浏览器里，需要用户自行关闭。
+
+## 本次改动：HTML 面板 + PNG 二维码（2026-12-04）
+
+owner 真机试用反馈：组件面板的 ASCII 二维码过大且无法显示图片；授权完成后需要正式设置页。组件面板的 `Image` 只接受插件目录静态文件，不能显示 data URI，因此面板改为 `ui: "html"`。
+
+| 文件 | 改动 |
+| --- | --- |
+| `orca-plugin.json` | panel 改为 `entry: dist/panel.html`、`ui: "html"`；capabilities 不变 |
+| `src/panel/`（新） | `index.html` / `index.tsx` / `app.tsx` / `setup.tsx` / `settings.tsx` / `components.tsx` / `state.ts` / `api.ts` / `styles.css`；Preact 打包进 `dist/panel.js`，CSS 输出 `dist/panel.css` |
+| `src/panel/state.ts` | 纯函数：`decideView`、draft/`isConfigDirty`、`parseIdLines`/`appendAllowedId`、QR reducer |
+| `src/protocol.ts` | `QrStartResult.qrText` → `qrDataUri`（PNG data URI，不写日志） |
+| `src/qr.ts` | 默认渲染改为 `qrcode.toDataURL(url, { width: 260, margin: 1, errorCorrectionLevel: 'M' })` |
+| `build.mjs` | 新增 panel bundle（IIFE、browser、Preact JSX、CSS loader）并复制 `panel.html` |
+| `test/qr.test.ts` / `test/worker.test.ts` | 断言改为 `qrDataUri`，仍验证 secret 不出现在面板可见结果中 |
+| `test/panel-state.test.ts`（新） | 视图判断、dirty 比较、id 解析/追加、QR reducer |
+| `test/panel.test.tsx` / `src/panel.check.ts` / `src/panel.tsx` | 删除（组件面板测试与 check 场景只适用于组件面板） |
+| `scripts/test-ci.mjs` | `ORCA_HOST_TESTS` 只保留 `worker.test.ts` |
+| `.github/workflows/ci.yml` | 构建一致性检查覆盖四个 dist 产物 |
+
+**面板结构**：视图 A「首次接入」= 品牌栏 + Hero + 三步卡 + 一键授权（二维码卡、浏览器打开、可选中 URL、取消）/ 手动填写（App ID、Secret、开放平台、保存并进入设置）；视图 B「设置」= 状态卡 + 连接 / 访问控制 / 应用三个 Tab，含 Bot、回复等待、处理过程、三组白名单、最近被拒绝来源（加入白名单）、重新授权与清除密钥确认。
+
+**验证**：`npm run build`、`npm test`（236 通过 / 18 文件）、`npm run test:ci`（226 通过）、`npx tsc --noEmit`、`npm run lint`、`orca plugin validate .`、`orca plugin check .` 全部通过。另用 `orca plugin shot` 在 720px 与 360px 下检查了首次接入、设置（连接/访问控制/应用）与二维码卡片，无横向溢出、无控制台错误。
+
+**剩余风险**：HTML 面板在 dev 插件中的加载依赖 Orca 的 isolated frame（`img-src data:` 已允许）；本次已用本机 dev 插件实际截图验证。真实 Feishu 扫码建应用（`registerApp`）与 owner 凭据连接仍未在本轮复测。

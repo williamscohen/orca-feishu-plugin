@@ -139927,8 +139927,8 @@ async function defaultRegister(options) {
   return registerApp2(options);
 }
 async function defaultRenderQr(url) {
-  const { toString } = await Promise.resolve().then(() => __toESM(require_lib3(), 1));
-  return toString(url, { type: "utf8" });
+  const { toDataURL } = await Promise.resolve().then(() => __toESM(require_lib3(), 1));
+  return toDataURL(url, { width: 260, margin: 1, errorCorrectionLevel: "M" });
 }
 var QrAuthManager = class {
   sessions = /* @__PURE__ */ new Map();
@@ -140013,11 +140013,11 @@ var QrAuthManager = class {
   }
   async handleQrReady(session, info) {
     this.clearTimer(session);
-    let qrText;
+    let qrDataUri;
     try {
-      qrText = await this.renderQr(info.url);
+      qrDataUri = await this.renderQr(info.url);
     } catch {
-      qrText = void 0;
+      qrDataUri = void 0;
       this.log(`\u4E8C\u7EF4\u7801\u6E32\u67D3\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u6388\u6743\u94FE\u63A5\uFF1A${session.id}`);
     }
     if (session.settled) return;
@@ -140026,7 +140026,7 @@ var QrAuthManager = class {
       ok: true,
       sessionId: session.id,
       authUrl: info.url,
-      qrText,
+      qrDataUri,
       expireIn: Number.isFinite(info.expireIn) ? info.expireIn : void 0
     });
   }

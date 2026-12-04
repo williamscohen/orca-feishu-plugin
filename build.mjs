@@ -1,13 +1,16 @@
-// Bundles the plugin worker into dist/main.mjs.
+// Bundles the plugin worker into dist/main.mjs and the HTML panel into
+// dist/panel.js + dist/panel.css + dist/panel.html.
 //
-// The manifest points `main` at the bundle so Orca loads a single ES module.
-// `@larksuite/channel` and its dependencies are bundled in; node: builtins stay
-// external. The bundle is not minified: the repository keeps the sources next to
+// The manifest points `main` at the worker bundle so Orca loads a single ES
+// module, and `contributes.panels[].entry` at the HTML document. The panel is a
+// Preact app bundled with esbuild; nothing is loaded from a CDN or the network.
+// The worker bundle is not minified: the repository keeps the sources next to
 // it, and the listing policy allows bundled output as long as the source ships.
 import { build } from 'esbuild'
-import { mkdir } from 'node:fs/promises'
+import { copyFile, mkdir } from 'node:fs/promises'
 
 await mkdir('dist', { recursive: true })
+
 await build({
   entryPoints: ['src/main.ts'],
   outfile: 'dist/main.mjs',
@@ -39,3 +42,27 @@ await build({
     ].join('\n')
   }
 })
+
+// `import './styles.css'` in the panel entry makes esbuild emit dist/panel.css
+// beside the JS bundle. `legalComments: 'eof'` keeps the MIT notices of the
+// bundled dependencies (Preact) at the end of each output file.
+await build({
+  entryPoints: ['src/panel/index.tsx'],
+  outfile: 'dist/panel.js',
+  bundle: true,
+  platform: 'browser',
+  format: 'iife',
+  target: 'chrome120',
+  jsx: 'automatic',
+  jsxImportSource: 'preact',
+  sourcemap: false,
+  minify: false,
+  legalComments: 'eof',
+  loader: { '.css': 'css' },
+  banner: {
+    js: '/*! Bundled dependencies: Preact — MIT License, Copyright (c) 2015-present Jason Miller. */'
+  },
+  logLevel: 'info'
+})
+
+await copyFile('src/panel/index.html', 'dist/panel.html')

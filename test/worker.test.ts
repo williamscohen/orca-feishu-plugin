@@ -209,7 +209,7 @@ test('disconnect is safe when nothing is connected', async () => {
 test('qr.start saves the secret, config and DM allowlist, then connects', async () => {
   let connects = 0
   main.setQrRuntimeOverrides({
-    renderQr: async () => 'QR-ASCII',
+    renderQr: async () => 'data:image/png;base64,ZmFrZS1xcg==',
     register: async (options) => {
       options.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/1', expireIn: 300 })
       return {
@@ -230,12 +230,12 @@ test('qr.start saves the secret, config and DM allowlist, then connects', async 
       ok: boolean
       sessionId?: string
       authUrl?: string
-      qrText?: string
+      qrDataUri?: string
     }
     assert.equal(start.ok, true)
     assert.ok(start.sessionId)
     assert.ok(start.authUrl)
-    assert.equal(start.qrText, 'QR-ASCII')
+    assert.equal(start.qrDataUri, 'data:image/png;base64,ZmFrZS1xcg==')
 
     await waitFor(() => host.data().secrets?.appSecret === 'credential-under-test')
     await waitFor(() => connects === 1)
