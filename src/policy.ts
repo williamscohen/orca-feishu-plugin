@@ -7,11 +7,15 @@
 // refused (`mention_all_only`), while an @all that also mentions the bot is
 // treated like any other direct mention.
 // Bot/self messages and non-text messages are dropped before this point.
+// A missing or unexpected `sender_type`/`message_type` fails closed instead of
+// being treated as a normal text message from a user.
 import type { BridgeConfig } from './config'
 
 export type RefusalReason =
   | 'bot_sender'
+  | 'unknown_sender_type'
   | 'unsupported_type'
+  | 'unknown_message_type'
   | 'empty_text'
   | 'stale'
   | 'duplicate'
@@ -26,7 +30,11 @@ export type RefusalReason =
   | 'queue_full'
   | 'rate_limited'
 
-/** Only these refusals are worth showing in the panel's allowlist helper. */
+/**
+ * Only these refusals are worth showing in the panel's allowlist helper.
+ * `unknown_sender_type`/`unknown_message_type` describe a malformed event, not
+ * an allowlist decision, so they are deliberately not recorded there.
+ */
 const ALLOWLIST_REASONS = new Set<RefusalReason>(['group_disabled', 'group_not_allowed', 'dm_not_allowed'])
 
 export interface PolicyMessage {
@@ -35,7 +43,10 @@ export interface PolicyMessage {
   senderId: string
   mentionedBot: boolean
   mentionAll?: boolean
+  /** Raw `sender.sender_type`; only `user` is an expected message source. */
+  senderType?: string
   senderIsBot?: boolean
+  /** Raw `message.message_type`; only `text` is supported. */
   rawContentType?: string
   content?: string
   createTime?: number
@@ -57,8 +68,20 @@ export function evaluatePolicy(
   config: BridgeConfig,
   options: PolicyOptions
 ): Decision {
-  if (message.senderIsBot === true) return { allowed: false, reason: 'bot_sender' }
-  if (message.rawContentType !== undefined && message.rawContentType !== 'text') {
+  if (message.senderIsBot === true || message.senderType === 'bot') {
+    return { allowed: false, reason: 'bot_sender' }
+  }
+  // Fail closed on a missing or unexpected sender_type. The SDK passes it
+  // through from `sender.sender_type`; anything but a user message is refused.
+  if (message.senderType !== 'user') {
+    return { allowed: false, reason: 'unknown_sender_type' }
+  }
+  // Fail closed on a missing message_type, and keep refusing every non-text
+  // type (`image`, `post`, …) with its own reason.
+  if (typeof message.rawContentType !== 'string' || message.rawContentType.trim() === '') {
+    return { allowed: false, reason: 'unknown_message_type' }
+  }
+  if (message.rawContentType !== 'text') {
     return { allowed: false, reason: 'unsupported_type' }
   }
   if (!message.content || !message.content.trim()) return { allowed: false, reason: 'empty_text' }

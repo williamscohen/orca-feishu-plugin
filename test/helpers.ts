@@ -6,6 +6,8 @@ import type { JsonStorage } from '../src/mapping'
 
 export const fakeOrcaScript = fileURLToPath(new URL('./fake-orca.mjs', import.meta.url))
 export const fakeOrcaCmd = fileURLToPath(new URL('./fixtures/fake-orca.cmd', import.meta.url))
+export const echoArgsCmd = fileURLToPath(new URL('./fixtures/echo-args.cmd', import.meta.url))
+export const echoArgsScript = fileURLToPath(new URL('./fixtures/echo-args.mjs', import.meta.url))
 
 export interface StateFile {
   path: string

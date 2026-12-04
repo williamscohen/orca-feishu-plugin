@@ -36,6 +36,15 @@ async function normalizeEvent(mentions: RawMessageEvent['message']['mentions']) 
   })
 }
 
+test('SDK: a normal text user message fills senderType and rawContentType', { skip }, async () => {
+  // policy fails closed on a missing sender_type/message_type; the SDK must
+  // keep populating both for an ordinary user text event.
+  const message = await normalizeEvent([])
+  assert.equal(message.senderType, 'user')
+  assert.equal(message.senderIsBot, false)
+  assert.equal(message.rawContentType, 'text')
+})
+
 test('SDK: an @all-only event sets mentionAll but not mentionedBot', { skip }, async () => {
   const message = await normalizeEvent([{ key: '@_all', id: {}, name: '所有人' }])
   assert.equal(message.mentionAll, true)

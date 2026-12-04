@@ -35,8 +35,8 @@ Feishu 长连接（@larksuite/channel）
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
 - `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。
 - 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间），并在正文末尾附加一条唯一 `[ref: <Feishu message_id>]`；条目必须同时包含正文前缀和该 ref，然后转发该条目之后最新的 assistant 文本（**不**以下一条 user 条目为界：steer、合流的 mail、usage-limit/restart 续跑都会写成同一回合里的 user 条目，按 user 条目截断会丢掉最终答案）。这样同文本重复、上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。剩余限制：等待期间 owner 在同一条 Orca 会话里发消息、且新回合在桥的下一次轮询（约 2 秒）前就跑完时，可能把新回合的答案当成本条转发；彻底区分需要 Orca 提供 turn id。
-- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题，最多重试 10 秒。多个新会话无法区分、或标题对不上时放弃并提示失败，不保存假映射（**不会**退回到“唯一新会话”）。
-- 标题预算：Orca 标题上限 80 个 UTF-16 单元，插件发送者前缀 `plugin:feishu-bridge: ` 占 22，subject 预算 58；`buildSubject` 把名称截到 48（subject ≤56，留 2 单元余量），按 UTF-16 安全截断，并按 Orca 的 `UNRENDERABLE_RUN` 把空白、Cc（含 C0/DEL/C1）、Zl/Zp 和非连接符 Cf 折叠成一个空格（保留 ZWNJ/ZWJ），与 Orca 写标题的口径一致。`--subject` 在 Windows `.cmd` 路径上同样截到 ≤58，避免 Orca 再次截断导致 discovery 匹配失败。
+- 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题，最多重试 10 秒。多个新会话无法区分、或标题对不上时放弃并提示失败，不保存假映射（**不会**退回到“唯一新会话”）。发送 handoff **之前**必须先成功读到一次 `bot chats` 作为 `beforeIds` 基线；读失败或返回格式异常时本次 handoff 直接失败并提示，不继续 discovery、不保存映射。读取失败也**不会**删除已有映射——只有成功读到列表且其中不含该 chat 时才判定会话已消失。
+- 标题预算：Orca 标题上限 80 个 UTF-16 单元，插件发送者前缀 `plugin:feishu-bridge: ` 占 22，subject 预算 58；`buildSubject` 把名称截到 48（subject ≤56，留 2 单元余量），按 UTF-16 安全截断，并按 Orca 的 `UNRENDERABLE_RUN` 把空白、Cc（含 C0/DEL/C1）、Zl/Zp 和非连接符 Cf 折叠成一个空格（保留 ZWNJ/ZWJ），与 Orca 写标题的口径一致。`--subject` 在 Windows `.cmd` 路径上同样截到 ≤58，避免 Orca 再次截断导致 discovery 匹配失败。`.cmd` 命令行上的**所有**动态插值（Bot 名、chat id、subject、临时文件路径与 launcher 路径）都由同一个纯函数 `quoteCmdArgument` 处理：始终去掉 NUL/CR/LF；**不需要引用**的 token（不含空白与 `"&|<>^`）把 `%` 转义为 `^%`，cmd 吃掉 `^` 后值原样到达且不展开（如 `bot:100%` → `bot:100%`）；**需要引用**的 token 在双引号内无法既保留 `%` 又不展开（cmd 在引号内仍展开 `%VAR%`，且 `^` 不是转义），因此只能删除 `%`；`"` 按 cmd 规则双写为 `""`，结尾的 N 个反斜线双写成 2N 个再闭合引号，避免吞掉下一个参数。非 `.cmd` 路径不变。剩余限制：引号内的 `%` 无法保留；反斜线紧邻内嵌 `"` 的组合（如 `a\"b`）在 `""` 规则下不能完美往返，但 Bot 名/chat id/subject/临时路径到不了这种值；没有改用 `\"` 反斜线转义（实测它会重新打开 cmd 的引号/元字符解析）。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
 
 ## 目录
@@ -47,7 +47,9 @@ Feishu 长连接（@larksuite/channel）
 | `src/main.ts` | worker 入口：连接生命周期、面板请求、状态栏 |
 | `src/bridge.ts` | 每个 Feishu 会话的队列、handoff、轮询、回复转发 |
 | `src/cli.ts` | 本机 `orca` CLI 解析与调用（无 shell、20 秒超时、16 MiB 输出上限） |
-| `src/policy.ts` | 默认拒绝的允许列表策略 |
+| `src/policy.ts` | 默认拒绝的允许列表策略（类型字段缺失时 fail closed） |
+| `src/refused.ts` | `lastRefused` 的有界写入与按会话节流 |
+| `src/text.ts` | 日志/卡片/正文的 C1、bidi 与格式控制符净化 |
 | `src/dedup.ts` | 按 `message_id` 去重（TTL + 容量上限） |
 | `src/chunk.ts` | 去除 ANSI、按行/代码围栏分段 |
 | `src/mapping.ts` | Feishu 会话 → Orca chat 映射持久化 |
@@ -111,7 +113,7 @@ orca plugin dev reload . --approve <fingerprint>
 
 ### 获取 open_id / chat_id
 
-- 默认拒绝时，面板的 **最近被拒绝的来源** 会显示最近一个被拒绝的 DM `open_id` 或群 `chat_id`（不含消息内容）。
+- 默认拒绝时，面板的 **最近被拒绝的来源** 会显示最近一个被拒绝的 DM `open_id` 或群 `chat_id`（不含消息内容）。为避免任意用户刷写入/刷面板，同一会话在 60 秒窗口内最多记录一次并推送一次状态；存储的 id 会去控制字符并截断到 128 字符。
 - 把它加入对应允许列表，保存后重试即可。
 - 群聊还需要机器人被拉进群，并且消息**直接 @ 机器人**。单独的 **@所有人 不算**（按广播拒绝）；**@所有人 同时直接 @ 机器人**则会正常处理。
 - 群内发送者 `open_id` 与 DM 使用同一种 `ou_…` 标识。填入 **群内发送者 open_id 白名单** 后，只有名单内的发送者能在这些允许群里驱动 Bot；留空则保持整群授权（群内所有成员都可驱动）。
@@ -166,8 +168,10 @@ orca plugin dev reload . --approve <fingerprint>
 
 - **任何被允许的 Feishu 用户（或允许群里的成员）都能驱动你选择的 Orca Bot**，使用的是你本机 Orca 的身份与权限。只把信任的人/群加入允许列表。
 - 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单且直接 @机器人。**群白名单 = 群内所有成员都可驱动**，除非另外配置了 **群内发送者 open_id 白名单**；配置后只有名单内的发送者可以驱动。建议只添加小范围可信群。
+- 事件字段 fail closed：缺少 `sender_type` 或它不是 `user` 时拒绝（`unknown_sender_type`），缺少 `message_type` 或为空时拒绝（`unknown_message_type`）；已有的 bot 拒绝与非文本拒绝逻辑保持不变。
 - App Secret 只存在系统密钥库；不会进入日志、面板或 storage。
 - 插件日志不含消息正文、App Secret、token。CLI 错误会去 ANSI、压缩空白并截断后展示。
+- **控制字符/双向文本卫生**：日志与进度卡片文本会把 C1（U+0080..U+009F）、bidi（U+202A..U+202E、U+2066..U+2069）和其他非连接符格式字符折叠为单行空格；handoff 正文则保留 `\n`/`\t`（代码块不受影响），清除 NUL、C1、bidi 等控制/格式字符。ANSI 清理语义不变。
 - **进度卡片默认关闭**。开启后，群聊只收到基础卡（状态、工具名/状态、耗时），不读日志库、不含思考/命令/输出/pending/error；完整细节只发到私聊，或发到 DM 白名单中信任发送者的私聊。群白名单默认是**整群授权**（配置发送者白名单后仅名单内成员可驱动），不会让群成员自动获得细节。
 - **私聊细节卡按 `open_id` 发送**，拿不到 `open_id`（回退成 `user_id`/`union_id`）时不发细节，失败关闭。私聊发送失败会静默降级为基础卡。
 - 完整卡渲染前会脱敏常见凭据（`sk-…`、`ghp_…`、`AKIA…`、`Bearer …`、`app_secret=…`、`token=…` 等），但脱敏是兜底：日志库读取仍是只读的，不联网、不上报。
@@ -183,7 +187,7 @@ orca plugin dev reload . --approve <fingerprint>
 - **群聊默认只在直接 @机器人 时响应**：单独的 @所有人 由 SDK 的 `requireMention` 按未提及丢弃，不会到达桥（若到达，policy 也会以 `mention_all_only` 拒绝）；@所有人 + 直接 @机器人 按直接提及处理。
 - 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。
 - 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
-- 新会话发现按标题严格匹配（精确 → 唯一包含 subject），兼容 Orca 的 `plugin:feishu-bridge: ` 前缀；**不会**接受“唯一的新会话”兜底。多个新会话无法区分或标题对不上时会在 Feishu 提示失败，不会保存错误映射。
+- 新会话发现按标题严格匹配（精确 → 唯一包含 subject），且只接受不在发送前基线里的会话，兼容 Orca 的 `plugin:feishu-bridge: ` 前缀；**不会**接受“唯一的新会话”兜底。多个新会话无法区分或标题对不上时会在 Feishu 提示失败，不会保存错误映射；发送前读取 `bot chats` 失败同样按失败处理，不猜测基线。
 - 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`；并用 handoff 正文前缀 + 唯一 `[ref: …]` 把回复归属到本次发送的 user 条目。连续两轮回复相同文本也能转发；上一条迟到的回复不会串到这一条；匹配到的 handoff 之后没有新的 assistant 文本时不会转发旧回复，最终按超时处理（宁可不转也不转错）。
 - 超时可配（1–60 分钟，默认 2）；更大的值只会让该飞书会话的排队消息等更久，不改变回复内容或工具数量的处理方式。
 

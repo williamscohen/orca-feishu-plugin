@@ -59,7 +59,12 @@ const flag = (name) => {
 if (command === 'bot list') {
   finish({ ok: true, result: { bots: state.bots ?? [] } })
 } else if (command === 'bot chats') {
-  finish({ ok: true, result: { bot: flag('--bot') ?? null, chats: state.chats ?? [] } })
+  // `chatsRaw` lets a test return a malformed envelope result (e.g. no chats).
+  const result =
+    state.chatsRaw !== undefined
+      ? state.chatsRaw
+      : { bot: flag('--bot') ?? null, chats: state.chats ?? [] }
+  finish({ ok: true, result })
 } else if (command === 'agent read') {
   const raw = args[2] ?? ''
   const chatId = raw.replace(/^orca_session_id:/, '')
