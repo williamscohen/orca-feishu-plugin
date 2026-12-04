@@ -2,8 +2,10 @@
 //   policy + dedup -> one in-flight handoff per Feishu chat -> discover the new
 //   Orca chat when needed -> snapshot the transcript -> send the handoff ->
 //   poll `bot chats` + `agent read` -> forward the new assistant reply back.
-// At most one handoff per Feishu chat is in flight; replies time out after ~2 min.
-import { chunkText, stripAnsi } from './chunk'
+// At most one handoff per Feishu chat is in flight; replies time out after the
+// configured wait (2 minutes by default).
+import { randomUUID } from 'node:crypto'
+import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
@@ -14,8 +16,8 @@ import {
   type PolicyMessage
 } from './policy'
 import {
+  appendHandoffRef,
   emptyTranscriptSnapshot,
-  handoffEntryIndex,
   handoffReplyText,
   progressView,
   transcriptChanged,
@@ -25,7 +27,7 @@ import {
   type TranscriptEntry,
   type TranscriptSnapshot
 } from './replies'
-import type { BridgeConfig } from './config'
+import { normalizeReplyTimeoutMinutes, type BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type ReadReplyResult } from './cli'
 import {
@@ -67,6 +69,7 @@ export interface IncomingMessage extends PolicyMessage {
 
 export interface BridgeOptions {
   pollIntervalMs?: number
+  /** Test/development override for the wait; production uses the saved config. */
   replyTimeoutMs?: number
   newChatTimeoutMs?: number
   newChatPollMs?: number
@@ -84,7 +87,6 @@ export interface BridgeOptions {
 
 const DEFAULTS = {
   pollIntervalMs: 2000,
-  replyTimeoutMs: 120_000,
   newChatTimeoutMs: 10_000,
   newChatPollMs: 400,
   chunkLimit: 4000,
@@ -98,24 +100,57 @@ const DEFAULTS = {
 export const NOTIFY = {
   noBot: '尚未选择 Orca Bot。请在 Orca 的 Feishu 面板中选择一个 Bot。',
   createFailed: '未能在 Orca 中创建 Bot 会话。请检查所选 Bot 是否可用，然后重试。',
-  timedOut: '⏱ 等待机器人回复超时（约 2 分钟）。请稍后在 Orca 中查看结果。',
+  timedOut: '⏱ 等待机器人回复超时。请稍后在 Orca 中查看结果。',
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
   senderRateLimited: '发送过于频繁，请稍后再试。'
 } as const
 
-/** A short, single-line title built only from names, never from message text. */
-export function sanitizeLabel(raw: string | undefined | null, fallback: string): string {
-  const cleaned = stripAnsi(raw ?? '')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
+/** A high surrogate not followed by a low one, or a low one without a high one. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+/**
+ * Orca's UNRENDERABLE_RUN for chat names: whitespace, all Cc (C0, DEL and C1),
+ * Zl, Zp and non-joiner Cf collapse into one space. ZWNJ/ZWJ stay because
+ * Persian, Hindi and joined emoji need them.
+ */
+const UNRENDERABLE_RUN = /(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?![‌‍])\p{Cf})+/gu
+
+/**
+ * A short, single-line title built only from names, never from message text.
+ *
+ * Orca writes a chat name by dropping lone surrogates and collapsing the
+ * UNRENDERABLE_RUN classes (whitespace, Cc, Zl, Zp, non-joiner Cf) into one
+ * space. Apply the same rules here before the budget cut, otherwise the
+ * subject keeps a character (U+200B, U+0001, U+0085…) that the title replaces
+ * with a space, and discovery's `includes(subject)` would never match.
+ */
+export function sanitizeLabel(
+  raw: string | undefined | null,
+  fallback: string,
+  maxLength = 60
+): string {
+  const cleaned = stripAnsiSequences(raw ?? '')
+    .replace(LONE_SURROGATE, '')
+    .replace(UNRENDERABLE_RUN, ' ')
     .trim()
-    .slice(0, 60)
-  return cleaned || fallback
+  return truncateUtf16(cleaned, maxLength).trimEnd() || fallback
 }
 
+/**
+ * Orca caps a chat title at 80 UTF-16 units and prefixes a plugin sender's
+ * title with its address: `plugin:feishu-bridge: ` is 22 units, leaving 58 for
+ * the subject. `Feishu: ` is 8, so the label gets 48: subject ≤ 56, with two
+ * units of margin. Going over means Orca clips the title and `discoverNewChat`
+ * can no longer match the new chat.
+ */
+export const SUBJECT_LABEL_MAX = 48
+
 export function buildSubject(message: IncomingMessage): string {
-  return `Feishu: ${sanitizeLabel(message.senderName || message.chatName, 'message')}`
+  return `Feishu: ${sanitizeLabel(
+    message.senderName || message.chatName,
+    'message',
+    SUBJECT_LABEL_MAX
+  )}`
 }
 
 /**
@@ -137,6 +172,20 @@ export function buildBody(message: IncomingMessage): string {
   if (message.chatType === 'p2p') return `[Feishu DM] ${sender}: ${text}`
   const group = sanitizeLabel(message.chatName, '群聊')
   return `[Feishu group] ${group} / ${sender}: ${text}`
+}
+
+/**
+ * A per-message marker attached to the handoff body. The same Feishu text sent
+ * twice yields the same body prefix; only this ref tells the two turns apart,
+ * so a late reply (or a repeated-text handoff) cannot be attributed across
+ * turns. The Feishu message id is unique; a nonce covers a missing one.
+ */
+export function handoffRefFor(message: IncomingMessage): string {
+  const id =
+    typeof message.messageId === 'string'
+      ? message.messageId.replace(/[\r\n[\]]+/g, '').trim().slice(0, 120)
+      : ''
+  return id || randomUUID()
 }
 
 /** The DM detail card's header context: which group and message it belongs to. */
@@ -178,7 +227,8 @@ export class Bridge {
   private readonly onRefused?: (refused: LastRefused) => void | Promise<void>
   private readonly dedup: Deduper
   private readonly pollIntervalMs: number
-  private readonly replyTimeoutMs: number
+  /** An explicit test/dev wait; when absent, the saved config decides. */
+  private readonly replyTimeoutOverrideMs: number | undefined
   private readonly newChatTimeoutMs: number
   private readonly newChatPollMs: number
   private readonly chunkLimit: number
@@ -209,7 +259,7 @@ export class Bridge {
     this.onRefused = deps.onRefused
     this.dedup = deps.dedup ?? new Deduper()
     this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS.pollIntervalMs
-    this.replyTimeoutMs = deps.options?.replyTimeoutMs ?? DEFAULTS.replyTimeoutMs
+    this.replyTimeoutOverrideMs = deps.options?.replyTimeoutMs
     this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS.newChatTimeoutMs
     this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS.newChatPollMs
     this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS.chunkLimit
@@ -413,11 +463,14 @@ export class Bridge {
       orcaChatId = null
     }
 
-    // The `.cmd` path sanitizes the subject before it becomes the chat title;
-    // discovery below must search for that same sanitized value.
+    // The `.cmd` path sanitizes the subject before it becomes the chat title.
+    // sendHandoff sanitizes it again, which is safe because sanitizeCmdSubject
+    // is idempotent; discovery must search for this same value.
     const rawSubject = buildSubject(item)
     const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject
-    const body = buildBody(item)
+    // Anchor replies to this exact message: a repeated Feishu text produces the
+    // same body, and only the ref distinguishes this turn from an earlier one.
+    const body = appendHandoffRef(buildBody(item), handoffRefFor(item))
     // Snapshot the transcript before sending: a reply is only forwarded when
     // the transcript changes after this point, so an older reply still in the
     // window can never be mistaken for the current turn's answer.
@@ -598,6 +651,16 @@ export class Bridge {
     }
   }
 
+  /**
+   * The wait for one turn. An explicit option wins (tests, development);
+   * otherwise the saved config decides. It is snapshotted once per turn, so a
+   * config change while waiting affects the next message, not this one.
+   */
+  private resolveReplyTimeoutMs(): number {
+    if (this.replyTimeoutOverrideMs !== undefined) return this.replyTimeoutOverrideMs
+    return normalizeReplyTimeoutMinutes(this.getConfig().replyTimeoutMinutes) * 60_000
+  }
+
   private async waitForReply(
     bot: string,
     orcaChatId: string,
@@ -611,7 +674,7 @@ export class Bridge {
     ) => void,
     wantDetail = false
   ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
-    const deadline = this.now() + this.replyTimeoutMs
+    const deadline = this.now() + this.resolveReplyTimeoutMs()
     let warned = false
     while (!this.stopped && this.now() < deadline) {
       // `listChats` only confirms the chat is still open; a failure here must
@@ -645,19 +708,18 @@ export class Bridge {
           if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries)
           onProgress(basic, detail, reply.state)
         }
-        // A transcript that changed after the send, in a settled state, with
-        // the current turn's assistant text. The same text twice in a row still
-        // counts because the entry count/signature moved. Replies are anchored
-        // to the handoff body we sent: a previous turn that finishes late is
-        // never attributed to this Feishu message.
+        // A transcript that changed after the send, in a settled state, with a
+        // new assistant text after our own handoff entry (prefix + ref). The
+        // same text twice in a row still counts because the entry count/signature
+        // moved. When the matched handoff has no assistant text after it we keep
+        // waiting and eventually time out: forwarding the newest assistant text
+        // instead could hand back the previous turn's answer.
         if (
           !chatClosed &&
           reply.state !== 'working' &&
           transcriptChanged(baseline, reply.entries)
         ) {
-          const turn = handoffReplyText(reply.entries, body)
-          const matched = handoffEntryIndex(reply.entries, body) >= 0
-          const text = turn ?? (matched && reply.state === 'done' ? reply.text : null)
+          const text = handoffReplyText(reply.entries, body)
           if (typeof text === 'string' && text.trim()) return { text, basic, detail }
         }
       }

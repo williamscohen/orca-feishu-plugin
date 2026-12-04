@@ -6,9 +6,28 @@ const ANSI_CSI = /\u001B\[[0-?]*[ -/]*[@-~]/g
 const ANSI_OSC = /\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g
 const C0_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
 
+/** Removes ANSI OSC/CSI escape sequences, leaving other control characters. */
+export function stripAnsiSequences(text: string): string {
+  return text.replace(ANSI_OSC, '').replace(ANSI_CSI, '')
+}
+
 /** Removes ANSI escape sequences and control characters, keeping newlines and tabs. */
 export function stripAnsi(text: string): string {
-  return text.replace(ANSI_OSC, '').replace(ANSI_CSI, '').replace(C0_CONTROLS, '')
+  return stripAnsiSequences(text).replace(C0_CONTROLS, '')
+}
+
+/**
+ * Cuts `text` to at most `maxLength` UTF-16 units. A cut that would split a
+ * surrogate pair backs off one unit, so the result never ends in a lone
+ * surrogate (Orca counts chat titles in UTF-16 units).
+ */
+export function truncateUtf16(text: string, maxLength: number): string {
+  if (maxLength <= 0) return ''
+  if (text.length <= maxLength) return text
+  let end = maxLength
+  const code = text.charCodeAt(end - 1)
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  return text.slice(0, end)
 }
 
 interface Fence {

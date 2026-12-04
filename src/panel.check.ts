@@ -10,6 +10,7 @@ const emptyConfig = {
   groupAllowlist: [],
   groupSenderAllowlist: [],
   showProgress: false,
+  replyTimeoutMinutes: 2,
   hasSecret: false
 }
 
@@ -30,6 +31,7 @@ const configuredConfig = {
   groupAllowlist: ['oc_allowed'],
   groupSenderAllowlist: ['ou_trusted'],
   showProgress: true,
+  replyTimeoutMinutes: 10,
   hasSecret: true
 }
 

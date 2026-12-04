@@ -12,6 +12,7 @@ const emptyConfig = {
   groupAllowlist: [] as string[],
   groupSenderAllowlist: [] as string[],
   showProgress: false,
+  replyTimeoutMinutes: 2,
   hasSecret: false
 }
 
@@ -22,6 +23,29 @@ const emptyStatus = {
   appId: '',
   hasSecret: false,
   botName: ''
+}
+
+const connectedConfig = {
+  ...emptyConfig,
+  appId: 'cli_old',
+  botName: 'TestBot',
+  hasSecret: true
+}
+
+const connectedStatus = {
+  ...emptyStatus,
+  state: 'connected' as const,
+  appId: 'cli_old',
+  hasSecret: true,
+  botName: 'TestBot'
+}
+
+type HostCall = { name?: string; input?: Record<string, unknown> }
+
+function requestCalls(host: ReturnType<typeof mockHost>, names: readonly string[]): HostCall[] {
+  return host.calls
+    .map((call) => call.params as HostCall)
+    .filter((params) => params.name !== undefined && names.includes(params.name))
 }
 
 test('saving the secret keeps an unsaved App ID and enables Connect', async () => {
@@ -102,6 +126,108 @@ test('the progress switch defaults off and saving persists showProgress', async 
       .map((call) => call.params as { name?: string; input?: { showProgress?: boolean } })
       .filter((params) => params.name === 'config.save')
     assert.equal(saves.at(-1)?.input?.showProgress, true)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the reply timeout slider defaults to 2 and saves the chosen minutes', async () => {
+  const host = mockHost({
+    requests: {
+      'config.get': emptyConfig,
+      'status.get': emptyStatus,
+      'bots.list': { bots: [] },
+      'config.save': { ok: true }
+    },
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const view = await mount(panel, { host })
+  const slider = { label: '最长等待（分钟）' }
+  try {
+    assert.equal(view.valueOf(slider), 2)
+    await view.slide(slider, 10)
+    assert.equal(view.valueOf(slider), 10)
+    await view.press({ role: 'button', text: '保存配置' })
+
+    const saves = host.calls
+      .map((call) => call.params as HostCall)
+      .filter((params) => params.name === 'config.save')
+    assert.equal(saves.at(-1)?.input?.replyTimeoutMinutes, 10)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('reconnecting after an App ID change saves once with skipReconnect, then connects once', async () => {
+  const host = mockHost({
+    requests: {
+      'config.get': connectedConfig,
+      'status.get': connectedStatus,
+      'bots.list': { bots: [] },
+      'config.save': { ok: true },
+      'bridge.connect': { ok: true }
+    },
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.type({ label: 'App ID' }, 'cli_new', { replace: true })
+    await view.press({ role: 'button', text: '重新连接' })
+
+    const calls = requestCalls(host, ['config.save', 'bridge.connect'])
+    assert.deepEqual(
+      calls.map((params) => params.name),
+      ['config.save', 'bridge.connect'],
+      'the save must come first, and each must happen exactly once'
+    )
+    assert.equal(calls[0].input?.appId, 'cli_new')
+    assert.equal(calls[0].input?.skipReconnect, true)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the plain save button never sends skipReconnect', async () => {
+  const host = mockHost({
+    requests: {
+      'config.get': emptyConfig,
+      'status.get': emptyStatus,
+      'bots.list': { bots: [] },
+      'config.save': { ok: true }
+    },
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.press({ role: 'button', text: '保存配置' })
+    const saves = requestCalls(host, ['config.save'])
+    assert.equal(saves.length, 1)
+    assert.equal(Object.hasOwn(saves[0].input ?? {}, 'skipReconnect'), false)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('a failed save on Connect never calls bridge.connect', async () => {
+  const host = mockHost({
+    requests: {
+      'config.get': connectedConfig,
+      'status.get': connectedStatus,
+      'bots.list': { bots: [] },
+      'config.save': { ok: false, error: '保存失败。' },
+      'bridge.connect': { ok: true }
+    },
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.type({ label: 'App ID' }, 'cli_new', { replace: true })
+    await view.press({ role: 'button', text: '重新连接' })
+    assert.deepEqual(requestCalls(host, ['bridge.connect']), [])
     assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()

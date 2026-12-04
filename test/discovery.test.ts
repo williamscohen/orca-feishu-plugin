@@ -88,12 +88,12 @@ test('a single new chat with no title is not bound', async () => {
   assert.equal(found, null)
 })
 
-test('accepts the decorated title Orca actually creates ("your owner\'s agent: ...")', async () => {
+test('accepts the decorated title Orca actually creates ("plugin:feishu-bridge: ...")', async () => {
   const time = clock()
   const found = await discoverNewChat({
     listChats: async () => [
       chat('old', 'Other'),
-      chat('new1', "your owner's agent: Feishu: user-1")
+      chat('new1', 'plugin:feishu-bridge: Feishu: user-1')
     ],
     beforeIds: new Set(['old']),
     subject: SUBJECT,
@@ -103,6 +103,26 @@ test('accepts the decorated title Orca actually creates ("your owner\'s agent: .
     sleep: time.sleep
   })
   assert.equal(found?.id, 'new1')
+})
+
+test('a subject over the 58-unit budget cannot match Orca\'s clipped title', async () => {
+  // Orca prefixes 22 units and clips the subject to the remaining 58; a
+  // 59+-unit subject is therefore never contained in the stored title.
+  const subject = `Feishu: ${'a'.repeat(51)}` // 59 units
+  const time = clock()
+  const found = await discoverNewChat({
+    listChats: async () => [
+      chat('old', 'Other'),
+      chat('new1', `plugin:feishu-bridge: ${subject.slice(0, 57)}…`)
+    ],
+    beforeIds: new Set(['old']),
+    subject,
+    timeoutMs: 25,
+    intervalMs: 10,
+    now: time.now,
+    sleep: time.sleep
+  })
+  assert.equal(found, null)
 })
 
 test('does not bind the only fresh chat when its title does not match', async () => {
@@ -123,7 +143,7 @@ test('never guesses between two fresh chats that both contain the subject', asyn
   const time = clock()
   const found = await discoverNewChat({
     listChats: async () => [
-      chat('a', `your owner's agent: ${SUBJECT}`),
+      chat('a', `plugin:feishu-bridge: ${SUBJECT}`),
       chat('b', `another: ${SUBJECT}`)
     ],
     beforeIds: new Set(),

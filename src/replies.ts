@@ -111,12 +111,13 @@ export function newestAssistantText(entries: readonly TranscriptEntry[] | null |
   return null
 }
 
-/** The newest non-empty assistant text after `start` (exclusive). */
+/** The newest non-empty assistant text after `start` (exclusive), before `end`. */
 function latestAssistantAfter(
   entries: readonly TranscriptEntry[],
-  start: number
+  start: number,
+  end = entries.length
 ): string | null {
-  for (let index = entries.length - 1; index > start; index -= 1) {
+  for (let index = end - 1; index > start; index -= 1) {
     const entry = entries[index]
     if (!entry || entry.kind !== 'message' || entry.role !== 'assistant') continue
     if (typeof entry.text === 'string' && entry.text.trim()) return entry.text
@@ -144,15 +145,38 @@ export function turnReplyText(
   return latestAssistantAfter(entries, start)
 }
 
+/**
+ * Ref markers are appended to the handoff body as a final short line:
+ * `…\n[ref: <message id>]`. They let a repeated body distinguish this turn's
+ * entry from an earlier one carrying the same Feishu text.
+ */
+const HANDOFF_REF_PATTERN = /\n\[ref: ([^\]\r\n]+)\]\s*$/
+
+/** Appends the unique ref that the bridge attaches to every handoff. */
+export function appendHandoffRef(body: string, ref: string): string {
+  return `${body}\n[ref: ${ref}]`
+}
+
+/** The unique ref appended to a handoff body, or null for a body without one. */
+export function handoffRef(body: string | null | undefined): string | null {
+  if (typeof body !== 'string') return null
+  const match = HANDOFF_REF_PATTERN.exec(body)
+  return match ? match[1].trim() : null
+}
+
 /** The first 120 characters of the handoff body, used to recognise our entry. */
 export function handoffPrefix(body: string | null | undefined): string {
-  return typeof body === 'string' ? body.trim().slice(0, 120) : ''
+  if (typeof body !== 'string') return ''
+  return body.replace(HANDOFF_REF_PATTERN, '').trim().slice(0, 120)
 }
 
 /**
  * The newest transcript user entry carrying our handoff body. A previous turn
  * that finishes late must not be attributed to this Feishu message, so replies
- * are anchored to the handoff text we actually sent. Returns -1 when absent.
+ * are anchored to the handoff text we actually sent. The ref appended by
+ * `appendHandoffRef` must match too: the same Feishu text sent twice produces
+ * the same prefix, and only the ref tells the two handoffs apart. Returns -1
+ * when absent.
  *
  * The real entry is a mail envelope, not the bare body: `orca agent read`
  * returns it as `──── From: PLUGIN:FEISHU-BRIDGE … ────\nSubject: …\n<body>
@@ -165,10 +189,14 @@ export function handoffEntryIndex(
   if (!Array.isArray(entries)) return -1
   const prefix = handoffPrefix(body)
   if (!prefix) return -1
+  const ref = handoffRef(body)
+  const refMarker = ref === null ? null : `[ref: ${ref}]`
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]
     if (!entry || entry.kind !== 'message' || entry.role !== 'user') continue
-    if (typeof entry.text === 'string' && entry.text.includes(prefix)) return index
+    if (typeof entry.text !== 'string' || !entry.text.includes(prefix)) continue
+    if (refMarker !== null && !entry.text.includes(refMarker)) continue
+    return index
   }
   return -1
 }
@@ -177,6 +205,17 @@ export function handoffEntryIndex(
  * The newest assistant reply after the user entry matching our handoff body.
  * Returns null when our handoff is not in the window yet, so a still-running
  * previous turn can never be forwarded as this message's answer.
+ *
+ * Do not stop at the next user entry: Orca writes steer messages, mail merged
+ * into the turn and usage-limit/restart continuations as plain user-role
+ * entries inside the same turn, so a cut there would return a pre-steer answer
+ * or time out despite the final answer being present.
+ *
+ * Remaining limitation: if the owner sends a message in the same Orca chat
+ * while we wait, and that new turn finishes before the bridge's next poll
+ * (~2s), its answer can be forwarded as this handoff's reply. This is the
+ * pre-existing behaviour; fully separating the turns needs a turn id from
+ * Orca.
  */
 export function handoffReplyText(
   entries: readonly TranscriptEntry[] | null | undefined,

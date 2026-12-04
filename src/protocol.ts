@@ -23,6 +23,7 @@ export interface ConfigView {
   groupAllowlist: string[]
   groupSenderAllowlist: string[]
   showProgress: boolean
+  replyTimeoutMinutes: number
   hasSecret: boolean
 }
 
@@ -34,6 +35,12 @@ export interface ConfigInput {
   groupAllowlist: string[]
   groupSenderAllowlist: string[]
   showProgress: boolean
+  replyTimeoutMinutes: number
+  /**
+   * Request-only: the panel saves the form and then connects itself, so the
+   * save must not also reconnect on an App ID change. Never persisted.
+   */
+  skipReconnect?: boolean
 }
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'

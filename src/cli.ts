@@ -21,6 +21,7 @@ import { basename, dirname, extname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { BotChatView, TranscriptEntry } from './replies'
 import { newestAssistantText } from './replies'
+import { truncateUtf16 } from './chunk'
 
 export interface BotInfo {
   id: string
@@ -162,8 +163,13 @@ export function sanitizeCliText(input: unknown, maxLength = 300): string {
 /** A subject that stays meaningful but cannot be interpreted by cmd.exe. */
 export const CMD_SAFE_SUBJECT = 'Feishu: message'
 
-/** Leaves room for the "Feishu: " prefix while keeping the chat title short. */
-const CMD_SUBJECT_MAX_LENGTH = 80
+/**
+ * Orca caps a title at 80 UTF-16 units and prefixes a plugin sender with
+ * `plugin:feishu-bridge: ` (22 units), so `--subject` must stay within 58.
+ * Then Orca's own `clipAtWord(subject, 58)` never truncates the title and
+ * `discoverNewChat` can still match the new chat.
+ */
+const CMD_SUBJECT_MAX_LENGTH = 58
 
 /**
  * `cmd.exe /c` expands `%VAR%` even inside double quotes, so any text derived
@@ -173,15 +179,25 @@ const CMD_SUBJECT_MAX_LENGTH = 80
  * metacharacter (`% ! ^ & | < > ( ) "`).
  */
 export function sanitizeCmdSubject(value: string): string {
-  const cleaned = value
-    .normalize('NFC')
-    .replace(/[\u0000-\u001F\u007F]/g, ' ')
-    .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, CMD_SUBJECT_MAX_LENGTH)
-    .trim()
-  return cleaned || CMD_SAFE_SUBJECT
+  let cleaned = value.normalize('NFC')
+  // Filtering can drop a separator between a base letter and its combining
+  // mark, and composing them can produce a character outside the allowed class
+  // (e.g. '=' + U+0338 becomes '≠', which the next pass would delete). Repeat
+  // filter -> NFC until stable: sendHandoff sanitizes the already-sanitized
+  // subject again, and discovery must use the string the title is built from.
+  // Each round only removes characters or composes them, so 8 rounds is ample.
+  for (let round = 0; round < 8; round += 1) {
+    const next = cleaned
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .normalize('NFC')
+    if (next === cleaned) break
+    cleaned = next
+  }
+  const normalized = cleaned
+  return truncateUtf16(normalized, CMD_SUBJECT_MAX_LENGTH).trimEnd() || CMD_SAFE_SUBJECT
 }
 
 interface Envelope {

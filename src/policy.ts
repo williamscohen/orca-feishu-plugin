@@ -3,6 +3,9 @@
 // - a group needs groups enabled, its chat_id in the group allowlist, and a
 //   direct @-mention of the bot; if a group sender allowlist is configured,
 //   the sender open_id must also be in it.
+// `@all` is a broadcast, not a mention of the bot: an @all-only message is
+// refused (`mention_all_only`), while an @all that also mentions the bot is
+// treated like any other direct mention.
 // Bot/self messages and non-text messages are dropped before this point.
 import type { BridgeConfig } from './config'
 
@@ -16,6 +19,7 @@ export type RefusalReason =
   | 'group_not_allowed'
   | 'group_sender_not_allowed'
   | 'dm_not_allowed'
+  | 'mention_all_only'
   | 'no_mention'
   // Not policy: the bridge admits a message only when its chat queue and the
   // sender's token bucket have room. Both are reported like other drops.
@@ -80,6 +84,11 @@ export function evaluatePolicy(
     !config.groupSenderAllowlist.includes(message.senderId)
   ) {
     return { allowed: false, reason: 'group_sender_not_allowed' }
+  }
+  // @all broadcasts to the group, not to the bot. Only a direct @bot authorizes
+  // the bot to act; an @all that also @s the bot still passes.
+  if (message.mentionAll === true && message.mentionedBot !== true) {
+    return { allowed: false, reason: 'mention_all_only' }
   }
   if (!message.mentionedBot) return { allowed: false, reason: 'no_mention' }
   return { allowed: true }

@@ -126,7 +126,29 @@ test('sanitizeCmdSubject keeps ordinary Chinese and English names', () => {
 test('sanitizeCmdSubject falls back when nothing safe remains and caps length', () => {
   assert.equal(sanitizeCmdSubject('&&&'), CMD_SAFE_SUBJECT)
   assert.equal(sanitizeCmdSubject(''), CMD_SAFE_SUBJECT)
-  assert.equal(sanitizeCmdSubject('a'.repeat(200)).length, 80)
+  // Orca reserves 22 units for "plugin:feishu-bridge: " out of an 80-unit title.
+  assert.equal(sanitizeCmdSubject('a'.repeat(200)).length, 58)
+  // A CJK Extension B letter is astral (two UTF-16 units) and is allowed.
+  const astralAtCut = sanitizeCmdSubject(`${'a'.repeat(57)}\u{20000}`)
+  assert.equal(astralAtCut.length, 57, 'never leaves a lone high surrogate')
+})
+
+test('sanitizeCmdSubject is idempotent after removing a separator before a combining mark', () => {
+  const cases: Array<[string, string]> = [
+    ['Feishu: a%\u0301', 'Feishu: á'],
+    ['Feishu: a\u200C\u0301', 'Feishu: á'],
+    // '=' + U+0338 composes to '≠' (Sm), which the next pass must delete.
+    ['Feishu: =%\u0338', 'Feishu:'],
+    ['Feishu: =%\u200C\u0338', 'Feishu:']
+  ]
+  for (const [sample, expected] of cases) {
+    const once = sanitizeCmdSubject(sample)
+    // '%' and ZWNJ are removed before truncation, so the base letter and the
+    // combining mark must be composed again; otherwise a second pass through
+    // sendHandoff would produce a different subject than discovery searched for.
+    assert.equal(once, expected)
+    assert.equal(sanitizeCmdSubject(once), once)
+  }
 })
 
 test('chatSubject sanitizes only on the Windows .cmd path', () => {

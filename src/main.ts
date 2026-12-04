@@ -20,6 +20,7 @@ import {
   normalizeRefused,
   normalizeStringList,
   SECRET_KEY,
+  shouldReconnectOnSave,
   STORAGE_KEYS,
   type BridgeConfig
 } from './config'
@@ -152,7 +153,8 @@ class FeishuBridgeRuntime {
       groupsEnabled: input?.groupsEnabled === true,
       groupAllowlist: normalizeStringList(input?.groupAllowlist),
       groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
-      showProgress: input?.showProgress
+      showProgress: input?.showProgress,
+      replyTimeoutMinutes: input?.replyTimeoutMinutes
     })
     try {
       await this.orca.storage.set(STORAGE_KEYS.config, this.config as unknown as JsonValue)
@@ -166,8 +168,17 @@ class FeishuBridgeRuntime {
       // No open panel.
     }
     this.postStatus()
-    if (this.channel && previousAppId !== this.config.appId) {
+    if (
+      shouldReconnectOnSave({
+        hasChannel: this.channel !== null,
+        previousAppId,
+        nextAppId: this.config.appId,
+        skipReconnect: input?.skipReconnect
+      })
+    ) {
       // A Feishu app has one connection; replacing the appId means reconnecting.
+      // The panel's Connect button saves with skipReconnect and connects itself,
+      // so this path only runs for a plain "save" with a new App ID.
       void this.connect().catch(() => {})
     }
     return { ok: true }
@@ -257,8 +268,11 @@ class FeishuBridgeRuntime {
           transport: 'websocket',
           source: 'orca-feishu-bridge',
           resolveSenderNames: true,
-          // The bridge applies its own allowlists; the SDK only drops group
-          // messages that do not mention the bot.
+          // The bridge applies its own allowlists. requireMention drops group
+          // messages without a direct @bot before they reach us, including
+          // @all-only ones. respondToMentionAll must stay true: turning it off
+          // would also drop @all + @bot, so that combination reaches policy,
+          // which refuses @all-only explicitly and allows a direct @bot.
           policy: { dmMode: 'open', requireMention: true, respondToMentionAll: true },
           outbound: { textChunkLimit: 5000 },
           // The SDK logs the raw AxiosError on a failed tenant_access_token
