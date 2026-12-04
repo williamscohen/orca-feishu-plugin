@@ -20,7 +20,7 @@
 | `src/discovery.ts` | 新 Bot 聊天发现（标题匹配、重试） |
 | `src/panel.tsx` | 组件面板：状态、凭据、Bot、白名单、最近拒绝 |
 | `src/panel.check.ts` | 面板 check 场景（empty / configured / error） |
-| `test/*.test.ts` | 12 个测试文件，共 92 个测试（含本次进度卡片） |
+| `test/*.test.ts` | 18 个测试文件，共 239 个测试（含进度卡片与一键授权） |
 | `test/fake-orca.mjs` | 假 `orca` 可执行文件 |
 | `build.mjs` | esbuild 打包到 `dist/main.mjs` |
 | `dist/main.mjs` | 已提交的 6.2 MB bundle |
@@ -33,16 +33,16 @@
 ### `npm test`（先 `npm run build`，再 `orca plugin test .`）
 
 ```
-✔ ...（64 个测试全部通过）
-ℹ tests 64
+✔ ...（239 个测试全部通过）
+ℹ tests 239
 ℹ suites 0
-ℹ pass 64
+ℹ pass 239
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 11590.4706
-10 test file(s) passed (node).
+ℹ duration_ms 33593.6531
+18 test file(s) passed (node).
 ```
 
 > `test/worker.test.ts` 加载的是打包后的 `dist/main.mjs`，所以测试脚本先构建；单独运行 `orca plugin test .` 前请先 `npm run build`。
@@ -55,7 +55,7 @@
 > orca-feishu-bridge@0.1.0 build
 > node build.mjs
 
-  dist\main.mjs  6.2mb
+  dist\main.mjs  6.4mb
 
 Done in 153ms
 ```
@@ -79,11 +79,11 @@ local.feishu-bridge 0.1.0 (trusted-worker)
 
 ```
 ...\orca-plugin.json: ok
-feishu (src/panel.tsx, scenario "empty"): rendered 20 element(s)
+feishu (src/panel.tsx, scenario "empty"): rendered 26 element(s)
   Heading "Feishu Bridge"
-feishu (src/panel.tsx, scenario "configured"): rendered 23 element(s)
+feishu (src/panel.tsx, scenario "configured"): rendered 28 element(s)
   Heading "Feishu Bridge"
-feishu (src/panel.tsx, scenario "error"): rendered 22 element(s)
+feishu (src/panel.tsx, scenario "error"): rendered 28 element(s)
   Heading "Feishu Bridge"
   Callout danger "最近错误"
 ```
@@ -110,12 +110,12 @@ $ npx tsc -p . --noEmit
 
 ```
 local.feishu-bridge 0.1.0 (trusted-worker)
-Content hash: <每次运行不同；见文件数与字节数> (37 files, ~6665 KB)
+Content hash: <每次运行不同；见文件数与字节数> (57 files, ~7011 KB)
 ```
 
 > `content hash` 覆盖整棵目录树，包括本报告，所以这里不锁定具体值；关键是 `orca plugin inspect` 退出码 0，且文件数/总大小远低于限制。
 
-约 37 个文件 / 6.67 MB，低于 2,000 文件 / 50 MiB 限制；入口 6,492,486 字节（6.49 MB），低于 10 MiB。
+约 57 个文件 / 7.0 MB，低于 2,000 文件 / 50 MiB 限制；入口 6,694,027 字节（6.38 MiB），低于 10 MiB。
 
 > 注意：在**当前工作目录**直接运行 `orca plugin inspect .` 会把本地 `node_modules` 计入大小并报“exceeds the 52428800-byte limit”。提交的仓库不含 `node_modules`，开发文件夹模式也会跳过它；请不要提交 `node_modules`。
 
@@ -183,10 +183,10 @@ orca plugin dev reload . --approve <fingerprint>
 
 ```
 $ npm test
-ℹ tests 92
-ℹ pass 92
+ℹ tests 239
+ℹ pass 239
 ℹ fail 0
-12 test file(s) passed (node).
+18 test file(s) passed (node).
 
 $ npx tsc -p . --noEmit
 （无输出，退出码 0）
@@ -196,9 +196,9 @@ orca-plugin.json: ok
 local.feishu-bridge 0.1.0 (trusted-worker)
 
 $ orca plugin check .
-feishu (src/panel.tsx, scenario "empty"): rendered 24 element(s)
-feishu (src/panel.tsx, scenario "configured"): rendered 26 element(s)
-feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
+feishu (src/panel.tsx, scenario "empty"): rendered 26 element(s)
+feishu (src/panel.tsx, scenario "configured"): rendered 28 element(s)
+feishu (src/panel.tsx, scenario "error"): rendered 28 element(s)
 退出码 0
 ```
 
@@ -241,11 +241,11 @@ feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
 
 ```
 $ npm test
-ℹ tests 110
-ℹ pass 110
+ℹ tests 239
+ℹ pass 239
 ℹ fail 0
 ℹ skipped 0
-13 test file(s) passed (node).
+18 test file(s) passed (node).
 
 $ npx tsc -p . --noEmit
 （无输出，退出码 0）
@@ -255,9 +255,9 @@ orca-plugin.json: ok
 local.feishu-bridge 0.1.0 (trusted-worker)
 
 $ orca plugin check .
-feishu (src/panel.tsx, scenario "empty"): rendered 24 element(s)
-feishu (src/panel.tsx, scenario "configured"): rendered 26 element(s)
-feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
+feishu (src/panel.tsx, scenario "empty"): rendered 26 element(s)
+feishu (src/panel.tsx, scenario "configured"): rendered 28 element(s)
+feishu (src/panel.tsx, scenario "error"): rendered 28 element(s)
 退出码 0
 ```
 
@@ -268,3 +268,60 @@ feishu (src/panel.tsx, scenario "error"): rendered 26 element(s)
 - **隐私**：思考摘要、工具命令与输出首行会随卡片发到对应 Feishu 会话；只应对信任的人/群开启，README 已写明。
 - **卡片细节延迟**：轮询 2 秒 + 卡片 1.5 秒节流，极快的工具可能只在最终卡片上短暂出现。
 - **超时可配**：默认 2 分钟，面板可调 1–60 分钟；`listChats` 失败不再阻断 `readReply`，但确认 chat 已关闭时不会转发。
+
+## 本次改动（三）：一键授权创建飞书应用（QR onboarding）
+
+在面板凭据卡片新增 **Tabs**：「一键授权（推荐）」与「手动填写」。手动流程行为保持不变；一键授权调用 `@larksuiteoapi/node-sdk` 的 `registerApp`，扫码创建/更新应用后把凭据写入插件。
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/qr.ts`（新） | `QrAuthManager`：注入 `registerApp`/`renderQr`（默认懒加载 SDK 与 `qrcode`）；`start`/`cancel`/`cancelAll`；15 秒 `onQRCodeReady` 超时；`access_denied`/`expired_token`/`abort` 错误映射；`tenant_brand` 推导域名；`addons` 预填 scopes/events（不加 callbacks）；secret 只经 `onSuccess` 交给 worker，`qr.update` 不含 secret，QR 文本不进日志 |
+| `src/protocol.ts` | 新增 `QrDomain`、`QrStartResult`、`QrUpdateEvent`；`ConfigView`/`ConfigInput` 增加 `domain`；注册 `qr.start` / `qr.cancel` 请求与 `qr.update` 事件；面板可见类型均无 App Secret |
+| `src/config.ts` | `BridgeConfig.domain`（默认 `feishu`），`normalizeConfig` 只接受 `lark` 显式值 |
+| `src/main.ts` | 注册 `qr.start`/`qr.cancel` 并转发 `qr.update`；成功时复用 `secrets.protection` 预检 → `secrets.set` → 更新 `appId`/`domain`/DM 白名单 → 持久化 → `config.changed`/`status.changed` → `connect()`；`connect()` 把 domain 映射为 `Domain.Feishu`/`Domain.Lark`；appSecret 加入 `createRedactingLogger` 的 secrets；`dispose()` 调 `cancelAll()`；测试用 `setQrRuntimeOverrides` 注入 `registerApp`/`renderQr`/`connect` |
+| `src/panel.tsx` | 凭据卡片改为 Tabs；一键授权视图含开放平台选择、生成/取消、URL（`Code` + `Link`）、ASCII 二维码（`Code block`）、状态 Badge 与错误 Callout；成功后自动填 App ID、提示「App Secret 已保存」并刷新 status/config；手动字段不变 |
+| `src/panel.check.ts` | 场景配置补 `domain` |
+| `test/qr.test.ts`（新） | 成功（secret 只给调用方、事件无 secret）、`access_denied`、`expired_token`、`abort` 静默、二维码超时、渲染失败清理、`tenant_brand` 推导、`cancel`/`cancelAll`、状态转发、持久化失败不泄漏 secret |
+| `test/worker.test.ts` | `qr.start` 成功 → `secrets.set`/config/`dmAllowlist`/`connect`，事件不含 secret；失败不写 secret；`qr.cancel` 安全 |
+| `test/panel.test.tsx` | Tab 切换、手动字段不变、一键授权显示 URL/QR、成功后填充 App ID、取消 |
+| `test/config.test.ts` / `test/sdk-contract.test.ts` | domain 归一化；`registerApp` 导出与精确锁定 `1.77.0` |
+| `package.json` / `package-lock.json` | 显式 `@larksuiteoapi/node-sdk@1.77.0`；新增 `qrcode` 与 `@types/qrcode` |
+| `dist/main.mjs` | 重新构建（6,694,027 字节） |
+
+### 验证结果（worktree `qr-onboarding`）
+
+```
+$ npm run build
+  dist\main.mjs  6.4mb
+
+$ npm test
+ℹ tests 239
+ℹ pass 239
+ℹ fail 0
+ℹ skipped 0
+18 test file(s) passed (node).
+
+$ npm run test:ci
+ℹ tests 219
+ℹ pass 219
+ℹ fail 0
+ℹ skipped 0
+
+$ npx tsc -p . --noEmit
+（无输出，退出码 0）
+
+$ npm run lint
+（仅 src/cli.ts 历史 warning）
+
+$ orca plugin validate .
+orca-plugin.json: ok
+local.feishu-bridge 0.1.0 (trusted-worker)
+```
+
+### 未验证 / 风险
+
+- **真实扫码流程未在真实租户验证**：`registerApp` 的浏览器/二维码流程、`tenant_brand`、`addons` 灰度行为都未在真实 Feishu 上跑过；所有测试都注入 fake `registerApp`。
+- **`addons` 依赖平台灰度**：未开启时静默忽略，应用使用默认模板；事件订阅方式、回调 URL、Encrypt Key 不能通过 addons 设置，README 已写明创建后核对。
+- **ASCII 二维码可扫描性**：受面板宽度与等宽字体影响；渲染失败时降级为授权链接，不阻塞授权。
+- **域名推导只信 `tenant_brand`**：缺失时按 `feishu` 处理；Lark 租户需正确返回该字段，否则会连错开放平台。
+- **超时/取消只清理插件侧会话**：SDK 的授权页可能仍在浏览器里，需要用户自行关闭。

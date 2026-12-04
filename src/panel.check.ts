@@ -4,6 +4,7 @@ import { defineCheck } from 'orca/testing'
 
 const emptyConfig = {
   appId: '',
+  domain: 'feishu' as const,
   botName: '',
   dmAllowlist: [],
   groupsEnabled: false,
@@ -25,6 +26,7 @@ const emptyStatus = {
 
 const configuredConfig = {
   appId: 'cli_example',
+  domain: 'feishu' as const,
   botName: 'TestBot',
   dmAllowlist: ['ou_allowed'],
   groupsEnabled: true,

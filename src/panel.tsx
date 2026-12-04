@@ -9,6 +9,7 @@ import {
   Code,
   Heading,
   Input,
+  Link,
   plugin,
   read,
   Row,
@@ -18,6 +19,8 @@ import {
   Slider,
   Stack,
   Switch,
+  Tab,
+  Tabs,
   Text,
   Textarea,
   type PanelContext
@@ -28,11 +31,15 @@ import type {
   ConfigInput,
   ConfigView,
   ConnectionState,
+  QrDomain,
+  QrSessionStatus,
+  QrUpdateEvent,
   StatusView
 } from './protocol'
 
 const EMPTY_CONFIG: ConfigView = {
   appId: '',
+  domain: 'feishu',
   botName: '',
   dmAllowlist: [],
   groupsEnabled: false,
@@ -61,6 +68,39 @@ const replyTimeoutMinutes = atom<number>(REPLY_TIMEOUT_MINUTES.default)
 const secretInput = atom('')
 
 const notice = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
+
+/** Which credentials method the card shows. */
+const credentialTab = atom('qr')
+/** Open platform for the one-click flow; manual saves keep the stored domain. */
+const qrDomain = atom<QrDomain>('feishu')
+const qrSession = atom<{
+  sessionId: string
+  authUrl: string
+  qrText?: string
+  expireIn?: number
+} | null>(null)
+const qrStatus = atom<QrSessionStatus | 'idle'>('idle')
+const qrError = atom<string | null>(null)
+const qrBusy = atom(false)
+
+const QR_STATUS_LABEL: Record<QrSessionStatus | 'idle', string> = {
+  idle: '未开始',
+  polling: '等待手机确认',
+  success: '已成功授权',
+  error: '授权失败',
+  cancelled: '已取消'
+}
+
+const QR_STATUS_TONE: Record<
+  QrSessionStatus | 'idle',
+  'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+> = {
+  idle: 'neutral',
+  polling: 'accent',
+  success: 'success',
+  error: 'danger',
+  cancelled: 'warning'
+}
 
 const STATE_LABEL: Record<ConnectionState, string> = {
   connected: '已连接',
@@ -139,6 +179,8 @@ async function load(): Promise<void> {
 function configInput(): ConfigInput {
   return {
     appId: read(appId),
+    // The manual form never edits the domain; preserve what the QR flow stored.
+    domain: read(config).domain,
     botName: read(botName),
     dmAllowlist: linesToArray(read(dmAllowlist)),
     groupsEnabled: read(groupsEnabled),
@@ -219,6 +261,71 @@ async function refreshStatus(): Promise<void> {
   }
 }
 
+async function startQr(): Promise<void> {
+  set(qrBusy, true)
+  set(qrError, null)
+  set(notice, null)
+  set(qrSession, null)
+  set(qrStatus, 'idle')
+  try {
+    const result = await plugin.request('qr.start', { domain: read(qrDomain) })
+    if (result.ok && result.sessionId) {
+      set(qrSession, {
+        sessionId: result.sessionId,
+        authUrl: result.authUrl ?? '',
+        qrText: result.qrText,
+        expireIn: result.expireIn
+      })
+      set(qrStatus, 'polling')
+    } else {
+      set(qrStatus, 'error')
+      set(qrError, result.error ?? '生成授权链接失败。')
+    }
+  } catch (error) {
+    set(qrStatus, 'error')
+    set(qrError, describe(error))
+  } finally {
+    set(qrBusy, false)
+  }
+}
+
+async function cancelQr(): Promise<void> {
+  const session = read(qrSession)
+  if (!session) return
+  set(qrBusy, true)
+  try {
+    await plugin.request('qr.cancel', { sessionId: session.sessionId })
+    set(qrSession, null)
+    set(qrStatus, 'cancelled')
+    set(qrError, null)
+  } catch (error) {
+    set(qrError, describe(error))
+  } finally {
+    set(qrBusy, false)
+  }
+}
+
+/** The worker posts progress; success refreshes config so the App ID appears. */
+function onQrUpdate(event: QrUpdateEvent): void {
+  set(qrStatus, event.status)
+  if (event.status === 'success') {
+    set(qrError, null)
+    set(qrBusy, false)
+    // The authorization is done; drop the link/QR and the Cancel button.
+    set(qrSession, null)
+    if (event.appId) set(appId, event.appId)
+    set(notice, { tone: 'success', text: 'App Secret 已保存到系统密钥库。' })
+    void (async () => {
+      await refreshConfig()
+      await refreshStatus()
+    })()
+    return
+  }
+  if (event.status === 'error' || event.status === 'cancelled') {
+    set(qrError, event.error ?? (event.status === 'cancelled' ? '授权已取消。' : '授权失败。'))
+  }
+}
+
 async function connect(): Promise<void> {
   set(busy, true)
   set(notice, null)
@@ -282,7 +389,8 @@ function botOptions(): { value: string; label: string }[] {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('status.changed', (view) => set(status, view)),
-    plugin.on('config.changed', (view) => applyConfig(view))
+    plugin.on('config.changed', (view) => applyConfig(view)),
+    plugin.on('qr.update', (event) => onQrUpdate(event))
   )
   void load()
 }
@@ -318,39 +426,106 @@ export default function Panel() {
       ) : null}
 
       <Card title="Feishu 应用凭据" description="App ID 保存在普通配置中；App Secret 只写入系统密钥库。">
-        <Stack gap="sm">
-          <Input
-            label="App ID"
-            value={read(appId)}
-            placeholder="cli_xxxxxxxxxxxxxxxx"
-            onChange={(value) => set(appId, value)}
-          />
-          <Input
-            label="App Secret"
-            type="password"
-            value={read(secretInput)}
-            placeholder={view.hasSecret ? '已保存；留空则保持不变' : '未保存'}
-            onChange={(value) => set(secretInput, value)}
-          />
-          <Row gap="xs" align="center">
-            <Button onPress={saveSecret} disabled={read(busy)}>
-              保存密钥
-            </Button>
-            <Button
-              variant="outline"
-              onPress={clearSecret}
-              disabled={read(busy) || !view.hasSecret}
-            >
-              清除密钥
-            </Button>
-            <Text muted size="xs">
-              {view.hasSecret ? '密钥：已保存（不显示）' : '密钥：未保存'}
-            </Text>
-          </Row>
-          <Text muted size="xs">
-            填好 App ID 并保存密钥后，直接点下方「连接」即可（会先保存当前面板）。
-          </Text>
-        </Stack>
+        <Tabs
+          label="接入方式"
+          value={read(credentialTab)}
+          onChange={(value) => set(credentialTab, value)}
+        >
+          <Tab value="qr" label="一键授权（推荐）">
+            <Stack gap="sm">
+              <Text size="sm">
+                扫码后会在你的飞书租户里创建一个应用（名称不带 Orca），自动开通所需权限，并把扫码人的
+                open_id 加入 DM 白名单。App Secret 只写入系统密钥库，不在面板显示。
+              </Text>
+              <Select
+                label="开放平台"
+                value={read(qrDomain)}
+                options={[
+                  { value: 'feishu', label: '飞书（中国）' },
+                  { value: 'lark', label: 'Lark（国际版）' }
+                ]}
+                disabled={read(qrBusy) || read(qrSession) !== null}
+                onChange={(value) => set(qrDomain, value === 'lark' ? 'lark' : 'feishu')}
+              />
+              <Row gap="xs" align="center" wrap>
+                <Button onPress={startQr} disabled={read(busy) || read(qrBusy)}>
+                  生成授权链接
+                </Button>
+                {read(qrSession) ? (
+                  <Button variant="outline" onPress={cancelQr} disabled={read(qrBusy)}>
+                    取消授权
+                  </Button>
+                ) : null}
+                <Badge tone={QR_STATUS_TONE[read(qrStatus)]}>
+                  {QR_STATUS_LABEL[read(qrStatus)]}
+                </Badge>
+              </Row>
+
+              {read(qrError) ? (
+                <Callout tone="danger" title="授权未完成">
+                  <Text>{read(qrError)}</Text>
+                </Callout>
+              ) : null}
+
+              {read(qrSession) ? (
+                <Stack gap="sm">
+                  <Text size="sm">在浏览器打开下面的链接，或用飞书扫描二维码并在手机上确认：</Text>
+                  <Code block>{read(qrSession)?.authUrl ?? ''}</Code>
+                  <Link href={read(qrSession)?.authUrl ?? ''}>在浏览器中打开授权页</Link>
+                  {read(qrSession)?.qrText ? (
+                    <Code block>{read(qrSession)?.qrText ?? ''}</Code>
+                  ) : (
+                    <Text muted size="xs">
+                      二维码渲染失败，请直接打开上面的链接。
+                    </Text>
+                  )}
+                  <Text muted size="xs">
+                    {read(qrSession)?.expireIn
+                      ? `链接约 ${Math.max(1, Math.round((read(qrSession)?.expireIn ?? 0) / 60))} 分钟内有效。`
+                      : '链接有时效，过期后请重新生成。'}
+                    授权成功后 App ID 会自动填入，App Secret 只保存在系统密钥库。
+                  </Text>
+                </Stack>
+              ) : null}
+            </Stack>
+          </Tab>
+
+          <Tab value="manual" label="手动填写">
+            <Stack gap="sm">
+              <Input
+                label="App ID"
+                value={read(appId)}
+                placeholder="cli_xxxxxxxxxxxxxxxx"
+                onChange={(value) => set(appId, value)}
+              />
+              <Input
+                label="App Secret"
+                type="password"
+                value={read(secretInput)}
+                placeholder={view.hasSecret ? '已保存；留空则保持不变' : '未保存'}
+                onChange={(value) => set(secretInput, value)}
+              />
+              <Row gap="xs" align="center">
+                <Button onPress={saveSecret} disabled={read(busy)}>
+                  保存密钥
+                </Button>
+                <Button
+                  variant="outline"
+                  onPress={clearSecret}
+                  disabled={read(busy) || !view.hasSecret}
+                >
+                  清除密钥
+                </Button>
+                <Text muted size="xs">
+                  {view.hasSecret ? '密钥：已保存（不显示）' : '密钥：未保存'}
+                </Text>
+              </Row>
+              <Text muted size="xs">
+                填好 App ID 并保存密钥后，直接点下方「连接」即可（会先保存当前面板）。
+              </Text>
+            </Stack>
+          </Tab>
+        </Tabs>
       </Card>
 
       <Card title="Orca Bot" description="一条 Feishu 消息会作为 handoff 发到这个 Bot 的一个聊天，并读取该聊天的完整回复。">

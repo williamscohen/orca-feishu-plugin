@@ -7,6 +7,9 @@ import {
   type LarkChannel,
   type NormalizedMessage
 } from '@larksuite/channel'
+// `Domain` is the numeric enum the channel SDK expects (Feishu = 0, Lark = 1);
+// `@larksuite/channel` re-exports neither, so it comes from the node SDK.
+import { Domain } from '@larksuiteoapi/node-sdk'
 import {
   Bridge,
   describeError,
@@ -27,6 +30,7 @@ import {
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
+import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
 import { RefusedRecorder } from './refused'
 import type {
   ActionResult,
@@ -35,6 +39,9 @@ import type {
   ConfigView,
   ConnectionState,
   LastRefused,
+  QrDomain,
+  QrStartResult,
+  QrUpdateEvent,
   StatusView
 } from './protocol'
 
@@ -48,12 +55,38 @@ const STATUS_BAR: Record<ConnectionState, { text: string; tone: 'neutral' | 'acc
   error: { text: 'Feishu 连接错误', tone: 'danger' }
 }
 
+/**
+ * Test seam for the QR flow. The real `registerApp` opens a browser login and
+ * the real `connect` opens a Feishu long connection, neither of which a unit
+ * test may do. Production never sets these.
+ */
+export interface QrRuntimeOverrides {
+  register?: RegisterAppFn
+  renderQr?: RenderQrFn
+  connect?: () => Promise<ActionResult>
+}
+
+let qrRuntimeOverrides: QrRuntimeOverrides = {}
+
+/** Replaces the QR flow's side effects for tests. */
+export function setQrRuntimeOverrides(overrides: QrRuntimeOverrides): void {
+  qrRuntimeOverrides = { ...overrides }
+}
+
+/** Restores the production QR flow. */
+export function resetQrRuntimeOverrides(): void {
+  qrRuntimeOverrides = {}
+}
+
 class FeishuBridgeRuntime {
   private readonly orca: OrcaWorkerApi
   private cliInstance: OrcaCli | null = null
   private readonly mappings: MappingStore
   private readonly dedup = new Deduper()
   private readonly chatNames = new Map<string, string | undefined>()
+  private readonly qrAuth: QrAuthManager
+  /** Every secret seen this run, so the SDK logger redacts all of them. */
+  private readonly redactedSecrets = new Set<string>()
 
   private config: BridgeConfig = { ...DEFAULT_CONFIG }
   private hasSecret = false
@@ -76,6 +109,15 @@ class FeishuBridgeRuntime {
       set: (key, value) => orca.storage.set(key, value as JsonValue)
     }
     this.mappings = new MappingStore(storage)
+    this.qrAuth = new QrAuthManager({
+      register: qrRuntimeOverrides.register,
+      renderQr: qrRuntimeOverrides.renderQr,
+      onUpdate: (event) => this.postQrUpdate(event),
+      onStatusChange: ({ sessionId }) =>
+        this.postQrUpdate({ sessionId, status: 'polling' }),
+      onSuccess: (result) => this.completeQrAuth(result),
+      log: (message) => this.log(message)
+    })
 
     orca.panels.handle('config.get', async () => this.configView())
     orca.panels.handle('config.save', async (input) => this.saveConfig(input))
@@ -85,6 +127,11 @@ class FeishuBridgeRuntime {
     orca.panels.handle('status.get', async () => this.statusView())
     orca.panels.handle('bridge.connect', async () => this.connect())
     orca.panels.handle('bridge.disconnect', async () => this.disconnect())
+    orca.panels.handle('qr.start', async (input) => this.startQr(input?.domain))
+    orca.panels.handle('qr.cancel', async ({ sessionId }) => {
+      this.qrAuth.cancel(sessionId)
+      return { ok: true }
+    })
   }
 
   /** Resolved lazily: a missing CLI should not stop the worker or the panel from opening. */
@@ -104,6 +151,7 @@ class FeishuBridgeRuntime {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.qrAuth.cancelAll()
     this.bridge?.stop()
     this.bridge = null
     await this.closeChannel()
@@ -150,6 +198,8 @@ class FeishuBridgeRuntime {
     const previousAppId = this.config.appId
     this.config = normalizeConfig({
       appId: input?.appId,
+      // The manual form does not edit the domain; keep whatever the QR flow set.
+      domain: input?.domain ?? this.config.domain,
       botName: input?.botName,
       dmAllowlist: normalizeStringList(input?.dmAllowlist),
       groupsEnabled: input?.groupsEnabled === true,
@@ -198,6 +248,7 @@ class FeishuBridgeRuntime {
         }
       }
       await this.orca.secrets.set(SECRET_KEY, secret)
+      this.redactedSecrets.add(secret)
       this.hasSecret = true
       this.postStatus()
       return { ok: true, hasSecret: true }
@@ -216,6 +267,53 @@ class FeishuBridgeRuntime {
     } catch (error) {
       this.log(`清除密钥失败：${describeError(error)}`)
       return { ok: false, error: '清除密钥失败。' }
+    }
+  }
+
+  private startQr(domain: QrDomain | undefined): Promise<QrStartResult> {
+    return this.qrAuth.start({ domain: domain === 'lark' ? 'lark' : 'feishu' })
+  }
+
+  /**
+   * Persists the scanned app's credentials and reconnects. The secret goes
+   * straight into the OS keychain; no panel-visible value carries it.
+   */
+  private async completeQrAuth(result: QrAuthResult): Promise<void> {
+    // Same pre-check as the manual path: never fall back to plaintext.
+    const protection = await this.orca.host.call('secrets.protection')
+    if (protection.status !== 'os-keyring') {
+      throw new Error('系统密钥库不可用，拒绝保存 App Secret（不会退回到明文存储）。')
+    }
+    await this.orca.secrets.set(SECRET_KEY, result.appSecret)
+    this.redactedSecrets.add(result.appSecret)
+    this.hasSecret = true
+
+    // The person who scanned is the owner: allow them in DM without unblocking
+    // anyone else. normalizeStringList dedupes.
+    const dmAllowlist = result.userOpenId
+      ? normalizeStringList([...this.config.dmAllowlist, result.userOpenId])
+      : this.config.dmAllowlist
+    this.config = normalizeConfig({
+      ...this.config,
+      appId: result.appId,
+      domain: result.domain,
+      dmAllowlist
+    })
+    await this.orca.storage.set(STORAGE_KEYS.config, this.config as unknown as JsonValue)
+    try {
+      this.orca.panels.post('config.changed', this.configView())
+    } catch {
+      // No open panel.
+    }
+    this.postStatus()
+    await (qrRuntimeOverrides.connect ?? (() => this.connect()))()
+  }
+
+  private postQrUpdate(event: QrUpdateEvent): void {
+    try {
+      this.orca.panels.post('qr.update', event)
+    } catch {
+      // No open panel.
     }
   }
 
@@ -267,6 +365,9 @@ class FeishuBridgeRuntime {
         channel = createLarkChannel({
           appId,
           appSecret: secret,
+          // `createLarkChannel` takes the Domain enum; `registerApp` takes a
+          // host string. Do not mix the two shapes up.
+          domain: this.config.domain === 'lark' ? Domain.Lark : Domain.Feishu,
           transport: 'websocket',
           source: 'orca-feishu-bridge',
           resolveSenderNames: true,
@@ -281,7 +382,7 @@ class FeishuBridgeRuntime {
           // request, including the request body with app_secret. Redact it
           // structurally, and ask for LoggerLevel.fatal (0) as well; the SDK's
           // inner Client falls back to info for 0, so the logger still matters.
-          logger: createRedactingLogger({ secrets: [secret] }),
+          logger: createRedactingLogger({ secrets: [secret, ...this.redactedSecrets] }),
           loggerLevel: 0 as never
         })
         this.attachChannelHandlers(channel)

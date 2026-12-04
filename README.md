@@ -45,6 +45,7 @@ Feishu 长连接（@larksuite/channel）
 | --- | --- |
 | `orca-plugin.json` | 清单：`trusted-worker`、面板、状态栏项、`secrets:own` + `storage:own` |
 | `src/main.ts` | worker 入口：连接生命周期、面板请求、状态栏 |
+| `src/qr.ts` | 一键授权：调用 `registerApp`、15 秒二维码超时、取消与错误映射、ASCII 二维码渲染 |
 | `src/bridge.ts` | 每个 Feishu 会话的队列、handoff、轮询、回复转发 |
 | `src/cli.ts` | 本机 `orca` CLI 解析与调用（无 shell、20 秒超时、16 MiB 输出上限） |
 | `src/policy.ts` | 默认拒绝的允许列表策略（类型字段缺失时 fail closed） |
@@ -62,7 +63,33 @@ Feishu 长连接（@larksuite/channel）
 | `test/` | 单元/集成测试 + 假 `orca` CLI |
 | `dist/main.mjs` | esbuild 打包产物（已提交，可直接加载） |
 
-## 准备 Feishu 自定义应用
+## 两种接入方式
+
+面板的「Feishu 应用凭据」卡片有两个标签页，任选其一：
+
+### 方式 A：一键授权（推荐）
+
+1. 打开右侧 **Feishu** 面板，凭据卡片默认在 **一键授权（推荐）**。
+2. 选择 **开放平台**（飞书 / Lark 国际版），点 **生成授权链接**。
+3. 在浏览器打开链接，或用手机飞书扫描面板里的 ASCII 二维码，在手机上确认。
+4. 授权成功后：App ID 自动填入，App Secret 只写入系统密钥库，扫码人的 `open_id` 自动加入 **DM 允许列表**，插件随即发起连接。
+
+一键授权会调用 Feishu 的建应用流程：在**你的租户**里创建一个应用（应用名为 `Feishu Bridge`，**不带 Orca 字样**），并预填以下权限与事件：
+
+- scopes：`im:message`、`im:chat:readonly`、`im:chat.members:read`
+- 事件：`im.message.receive_v1`
+
+注意事项：
+
+- **创建后务必在开放平台核对权限与事件**。预填的 `addons` 依赖平台灰度；未开启灰度时会被**静默忽略**，应用会使用平台默认模板，需要手动补上上面的 scopes 和事件。
+- **事件订阅方式、回调 URL、Encrypt Key 不能通过 `addons` 设置**，需要你在开放平台手动选择「使用长连接接收事件」。
+- 扫码链接有时效（面板会显示有效分钟数），过期后点 **取消授权** 再重新生成。
+- 二维码渲染失败时，面板仍会显示授权链接，直接打开链接即可；二维码文本不会写入日志。
+- **可扫描性**：ASCII 二维码用等宽 `Code` 块渲染，请保持面板足够宽、不要缩放或裁切；若终端字体导致方块字符错位而扫不出，请直接使用授权链接。
+
+### 方式 B：手动创建应用（fallback）
+
+如果一键授权不可用（平台未开放灰度、租户策略限制），按下面的步骤手动创建应用，然后在凭据卡片切到 **手动填写**。
 
 1. 在 [Feishu 开放平台](https://open.feishu.cn/app) 创建**企业自建应用**（Custom App）。
 2. **添加应用能力** → 启用**机器人**。
@@ -104,12 +131,11 @@ orca plugin dev reload . --approve <fingerprint>
 加载后：
 
 1. 打开右侧 **Feishu** 面板。
-2. 填写 **App ID**（`cli_...`）。
-3. 输入 **App Secret**，点 **保存密钥**。密钥只写入系统密钥库，面板永远不显示它。
-4. 点 **刷新 Bot 列表**，选择目标 Orca Bot。
-5. 填写 **DM 允许的 open_id**（每行一个）；需要群聊时打开开关并填写 **群 chat_id** 允许列表。需要限制群内发送者时，再填写可选的 **群内发送者 open_id 白名单**；留空表示整群成员都可驱动。
-6. 改完凭据后直接点 **连接**：它会先保存当前面板内容，再建立**一次**连接（不会因为保存时 App ID 变化再连一次）。只改白名单/Bot 等非凭据项时，点 **保存配置** 即可；保存按钮在 App ID 变化时仍会自动重连。
-7. 状态栏出现 **Feishu 已连接**，面板状态变为“已连接”。
+2. 一键授权：在 **一键授权（推荐）** 标签页点 **生成授权链接** 并扫码；或手动填写：切到 **手动填写**，输入 **App ID**（`cli_...`）和 **App Secret**，点 **保存密钥**。密钥只写入系统密钥库，面板永远不显示它。
+3. 点 **刷新 Bot 列表**，选择目标 Orca Bot。
+4. 填写 **DM 允许的 open_id**（每行一个）；需要群聊时打开开关并填写 **群 chat_id** 允许列表。需要限制群内发送者时，再填写可选的 **群内发送者 open_id 白名单**；留空表示整群成员都可驱动。一键授权会自动把扫码人的 `open_id` 加入 DM 允许列表。
+5. 改完凭据后直接点 **连接**：它会先保存当前面板内容，再建立**一次**连接（不会因为保存时 App ID 变化再连一次）。只改白名单/Bot 等非凭据项时，点 **保存配置** 即可；保存按钮在 App ID 变化时仍会自动重连。
+6. 状态栏出现 **Feishu 已连接**，面板状态变为“已连接”。
 
 ### 获取 open_id / chat_id
 
@@ -123,7 +149,8 @@ orca plugin dev reload . --approve <fingerprint>
 | 项 | 说明 |
 | --- | --- |
 | App ID | Feishu 应用 app_id，明文保存在插件 storage |
-| App Secret | 只写入 `secrets`；面板只显示“已保存/未保存” |
+| 接入方式 | 一键授权（推荐）或手动填写；两条路径最终写入同一份配置。`domain` 由扫码结果的 `tenant_brand` 推导（`lark` → Lark，否则 Feishu），手动方式保持已保存值 |
+| App Secret | 只写入 `secrets`；面板只显示“已保存/未保存”，任何面板事件都不包含它 |
 | Orca Bot | 通过 `orca bot list --json` 读取 |
 | DM 允许列表 | Feishu `open_id`，每行一个；默认拒绝 |
 | 群聊开关 + 群允许列表 | `chat_id`，每行一个；仅在开启、命中列表且直接 @机器人 时响应。**群白名单默认 = 群内所有成员都可驱动** |
@@ -169,7 +196,8 @@ orca plugin dev reload . --approve <fingerprint>
 - **任何被允许的 Feishu 用户（或允许群里的成员）都能驱动你选择的 Orca Bot**，使用的是你本机 Orca 的身份与权限。只把信任的人/群加入允许列表。
 - 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单且直接 @机器人。**群白名单 = 群内所有成员都可驱动**，除非另外配置了 **群内发送者 open_id 白名单**；配置后只有名单内的发送者可以驱动。建议只添加小范围可信群。
 - 事件字段 fail closed：缺少 `sender_type` 或它不是 `user` 时拒绝（`unknown_sender_type`），缺少 `message_type` 或为空时拒绝（`unknown_message_type`）；已有的 bot 拒绝与非文本拒绝逻辑保持不变。
-- App Secret 只存在系统密钥库；不会进入日志、面板或 storage。
+- App Secret 只存在系统密钥库；不会进入日志、面板或 storage。一键授权的 `client_secret` 只从 worker 直接写入 `secrets.set`，`qr.update` 事件与任何面板可见类型都不含它；ASCII 二维码文本也不会写进日志。
+- 一键授权需要可用的系统密钥库（`secrets.protection` 必须为 `os-keyring`），否则拒绝保存并提示，不会退回明文。授权会以**你的租户**身份创建一个应用，请确认应用名（`Feishu Bridge`，不含 Orca）与预填的 scopes/事件；平台未开启 `addons` 灰度时会静默忽略预填项，需要手动核对。
 - 插件日志不含消息正文、App Secret、token。CLI 错误会去 ANSI、压缩空白并截断后展示。
 - **控制字符/双向文本卫生**：日志与进度卡片文本会把 C1（U+0080..U+009F）、bidi（U+202A..U+202E、U+2066..U+2069）和其他非连接符格式字符折叠为单行空格；handoff 正文则保留 `\n`/`\t`（代码块不受影响），清除 NUL、C1、bidi 等控制/格式字符。ANSI 清理语义不变。
 - **进度卡片默认关闭**。开启后，群聊只收到基础卡（状态、工具名/状态、耗时），不读日志库、不含思考/命令/输出/pending/error；完整细节只发到私聊，或发到 DM 白名单中信任发送者的私聊。群白名单默认是**整群授权**（配置发送者白名单后仅名单内成员可驱动），不会让群成员自动获得细节。
@@ -202,7 +230,7 @@ orca plugin check .   # 用 mock host 渲染面板
 ```
 
 - `dist/main.mjs` 已提交，克隆后可直接作为开发文件夹加载，不需要 `npm install` 也能运行。
-- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树约 37 个文件 / 6.67 MB。
+- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树约 57 个文件 / 7.0 MB（入口 `dist/main.mjs` 6,694,027 字节）。
 - 注意：如果在包含 `node_modules` 的工作目录里直接运行 `orca plugin inspect .`，它会把依赖计入 50 MiB 限制并报错；请对提交树（不含 `node_modules`）运行，或只在开发文件夹模式下加载（Orca 会跳过 `node_modules`）。
 - 打包不压缩/不混淆，源码在 `src/` 中。
 - 测试使用 `test/fake-orca.mjs` 假 CLI 和内存 channel，**不会**连接 Feishu 或真实 Bot。
@@ -230,7 +258,7 @@ npm run validate      # orca plugin validate .
 npm run check         # orca plugin check .
 ```
 
-新增的开发依赖只有 `tsx`（跑 TypeScript 单测）和 `oxlint`（lint）。
+新增的开发依赖只有 `tsx`（跑 TypeScript 单测）、`oxlint`（lint）和 `@types/qrcode`（ASCII 二维码渲染的类型）。运行时新增 `qrcode`（二维码文本）与 `@larksuiteoapi/node-sdk@1.77.0`（`registerApp`，原本就是 `@larksuite/channel` 的传递依赖，显式锁定为精确版本）。
 
 **仓库设置建议（需 owner 在合并后手动配置，本仓库不提交 `dependabot.yml`）**：
 
