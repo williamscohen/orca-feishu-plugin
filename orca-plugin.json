@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "Feishu Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Unofficial bridge: forwards Feishu direct messages and group @-mentions to an Orca Bot chat, and posts the bot's reply back to Feishu. Not affiliated with Feishu or Lark.",
   "license": "MIT",
   "engines": {
