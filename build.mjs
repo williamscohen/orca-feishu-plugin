@@ -7,7 +7,7 @@
 // The worker bundle is not minified: the repository keeps the sources next to
 // it, and the listing policy allows bundled output as long as the source ships.
 import { build } from 'esbuild'
-import { copyFile, mkdir } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 
 await mkdir('dist', { recursive: true })
 
@@ -64,5 +64,16 @@ await build({
   },
   logLevel: 'info'
 })
+
+// esbuild adds `"use strict";` after the banner for ESM input on some
+// platforms (Windows) but not others (Linux). Normalize the directive so the
+// committed bundle is byte-identical after a clean build everywhere.
+const panelPath = 'dist/panel.js'
+const panel = await readFile(panelPath, 'utf8')
+const normalized = panel.replace(
+  /^(\/\*! Bundled dependencies:[^\n]*\*\/\r?\n)(?:"use strict";\r?\n)*/,
+  '$1"use strict";\n'
+)
+if (normalized !== panel) await writeFile(panelPath, normalized)
 
 await copyFile('src/panel/index.html', 'dist/panel.html')
