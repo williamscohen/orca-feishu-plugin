@@ -34,6 +34,7 @@ test('a valid config is normalised, including string textareas', () => {
     }),
     {
       appId: 'cli_1',
+      domain: 'feishu',
       botName: 'Bot',
       dmAllowlist: ['ou_a', 'ou_b'],
       groupsEnabled: true,
@@ -43,6 +44,14 @@ test('a valid config is normalised, including string textareas', () => {
       replyTimeoutMinutes: 2
     }
   )
+})
+
+test('the domain defaults to feishu and only accepts lark explicitly', () => {
+  assert.equal(DEFAULT_CONFIG.domain, 'feishu')
+  assert.equal(normalizeConfig({}).domain, 'feishu')
+  assert.equal(normalizeConfig({ domain: 'lark' }).domain, 'lark')
+  assert.equal(normalizeConfig({ domain: 'Lark' }).domain, 'feishu')
+  assert.equal(normalizeConfig({ domain: 42 }).domain, 'feishu')
 })
 
 test('the reply timeout is truncated and clamped to 1–60 minutes', () => {

@@ -32,11 +32,14 @@ try {
 const skipSqlite = DatabaseSync ? false : 'node:sqlite is unavailable'
 
 const FAST = {
-  pollIntervalMs: 5,
+  // These are units of *virtual* time (see the clock in `setup`), not wall
+  // clock: a slow child process can never eat the wait budget, so the number
+  // of polls is fixed by these values alone. 500 leaves room for the longest
+  // scripted read sequence (4 polls) inside a 2000 ms deadline while keeping a
+  // turn that must time out to a handful of polls instead of hundreds.
+  pollIntervalMs: 500,
   newChatTimeoutMs: 500,
   newChatPollMs: 5,
-  // Each poll spawns the fake CLI twice; Windows process startup is slow, so
-  // leave enough wall clock for several polls of a scripted transcript.
   replyTimeoutMs: 2000
 }
 
@@ -132,6 +135,19 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     (overrides.progress
       ? new JournalProgressReader({ dbPath: join(tmpdir(), `orca-feishu-missing-${process.pid}.db`) })
       : undefined)
+  // Virtual clock: deadlines (reply wait, new-chat discovery, drop notices)
+  // advance only when the bridge sleeps. A poll that spawns two child
+  // processes can take hundreds of milliseconds of wall clock, but it costs
+  // one `pollIntervalMs` of virtual time, so a slow machine can no longer
+  // expire a deadline before the scripted transcript is read. Tests that need
+  // to assert elapsed time pass their own `now`/`sleep` pair.
+  let virtualNow = Date.now()
+  const now = overrides.now ?? (() => virtualNow)
+  const sleep =
+    overrides.sleep ??
+    (async (ms: number) => {
+      virtualNow += ms
+    })
   const bridge = new Bridge({
     gateway: overrides.gateway ?? cli,
     channel,
@@ -145,8 +161,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     },
     options: { ...FAST, ...overrides.options },
     journal,
-    now: overrides.now,
-    sleep: overrides.sleep
+    now,
+    sleep
   })
   return { bridge, sent, refused, stateFile, storage, mappings, updates, recalls, logs, config }
 }
@@ -260,11 +276,30 @@ class ProgressSpyJournal extends JournalProgressReader {
   }
 }
 
+/**
+ * Waits for every queue to drain. This is event-driven: the bridge resolves
+ * `whenIdle()` exactly when the last turn finishes, so a slow child process
+ * only delays the test, it never fails it. The timer is a deadlock backstop
+ * (a bridge bug that never settles), far above the wall-clock cost of the
+ * bounded poll counts the virtual clock produces.
+ */
+const SETTLE_DEADLOCK_GUARD_MS = 60_000
+
 async function settle(bridge: Bridge): Promise<void> {
-  await Promise.race([
-    bridge.whenIdle(),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('bridge did not settle')), 5000))
-  ])
+  let guard: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      bridge.whenIdle(),
+      new Promise<never>((_, reject) => {
+        guard = setTimeout(
+          () => reject(new Error('bridge did not settle (deadlock guard)')),
+          SETTLE_DEADLOCK_GUARD_MS
+        )
+      })
+    ])
+  } finally {
+    if (guard !== undefined) clearTimeout(guard)
+  }
 }
 
 /**

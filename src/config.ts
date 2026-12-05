@@ -1,11 +1,16 @@
 // Non-secret configuration lives in the plugin's storage. The app secret never
 // passes through here: it lives only in the plugin's encrypted secrets store.
-import type { LastRefused } from './protocol'
+import type { LastRefused, QrDomain } from './protocol'
 import { REFUSED_ID_MAX_LENGTH } from './refused'
 import { collapseInlineUnrenderable } from './text'
 
 export interface BridgeConfig {
   appId: string
+  /**
+   * Which open platform the app lives on. Feishu (China) is the default; Lark
+   * (international) routes to `accounts.larksuite.com` and `Domain.Lark`.
+   */
+  domain: QrDomain
   botName: string
   dmAllowlist: string[]
   groupsEnabled: boolean
@@ -84,6 +89,7 @@ export function normalizeReplyTimeoutMinutes(value: unknown): number {
 
 export const DEFAULT_CONFIG: BridgeConfig = {
   appId: '',
+  domain: 'feishu',
   botName: '',
   dmAllowlist: [],
   groupsEnabled: false,
@@ -122,6 +128,8 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
   const value = raw as Record<string, unknown>
   return {
     appId: asString(value.appId),
+    // Only the international brand is distinct; missing or damaged means Feishu.
+    domain: value.domain === 'lark' ? 'lark' : 'feishu',
     botName: asString(value.botName),
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,

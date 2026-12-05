@@ -3,6 +3,7 @@
 // future SDK changes that, policy would silently stop refusing @all-only.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import type { RawMessageEvent } from '@larksuite/channel'
 
 let sdk: typeof import('@larksuite/channel') | null = null
@@ -35,6 +36,29 @@ async function normalizeEvent(mentions: RawMessageEvent['message']['mentions']) 
     botIdentity: { openId: BOT_OPEN_ID, name: 'Bot' }
   })
 }
+
+test('SDK: @larksuiteoapi/node-sdk exports registerApp for the QR flow', async () => {
+  // The QR module calls the SDK's top-level `registerApp`; a future major that
+  // moves it would break one-click authorization with no other signal.
+  let nodeSdk: typeof import('@larksuiteoapi/node-sdk') | null = null
+  try {
+    nodeSdk = await import('@larksuiteoapi/node-sdk')
+  } catch {
+    nodeSdk = null
+  }
+  assert.ok(nodeSdk, '@larksuiteoapi/node-sdk must be installed')
+  assert.equal(typeof nodeSdk.registerApp, 'function')
+})
+
+test('package.json pins @larksuiteoapi/node-sdk to the lockfile version 1.77.0', () => {
+  // `registerApp` is only in the dependency tree because @larksuite/channel
+  // pulls it in; pin it exactly so a compatible-range bump cannot change the
+  // bundled flow silently (the CI bundle diff would then hide the change).
+  const pkg = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+  ) as { dependencies?: Record<string, string> }
+  assert.equal(pkg.dependencies?.['@larksuiteoapi/node-sdk'], '1.77.0')
+})
 
 test('SDK: a normal text user message fills senderType and rawContentType', { skip }, async () => {
   // policy fails closed on a missing sender_type/message_type; the SDK must

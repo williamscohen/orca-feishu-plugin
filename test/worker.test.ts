@@ -5,13 +5,44 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mockHost, mountWorker } from 'orca/testing'
+import type { ActionResult } from '../src/protocol'
+import type { QrRegisterOptions, QrRegisterResult } from '../src/qr'
+
+/** The QR flow's side effects, replaced so tests never open a browser or a connection. */
+interface QrOverrides {
+  register?: (options: QrRegisterOptions) => Promise<QrRegisterResult>
+  renderQr?: (url: string) => Promise<string>
+  connect?: () => Promise<ActionResult>
+}
 
 // A variable keeps TypeScript from statically resolving the untyped bundle.
 const bundlePath = '../dist/main.mjs'
-const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0]
+const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
+  setQrRuntimeOverrides: (overrides: QrOverrides) => void
+  resetQrRuntimeOverrides: () => void
+}
+
+function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    const tick = (): void => {
+      if (predicate()) {
+        resolve()
+        return
+      }
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error('timed out waiting for a condition'))
+        return
+      }
+      setTimeout(tick, 5)
+    }
+    tick()
+  })
+}
 
 const EMPTY_CONFIG = {
   appId: '',
+  domain: 'feishu',
   botName: '',
   dmAllowlist: [],
   groupsEnabled: false,
@@ -169,6 +200,95 @@ test('disconnect is safe when nothing is connected', async () => {
   const worker = await mountWorker(main, { host })
   try {
     assert.deepEqual(await worker.request('bridge.disconnect'), { ok: true })
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('qr.start saves the secret, config and DM allowlist, then connects', async () => {
+  let connects = 0
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'data:image/png;base64,ZmFrZS1xcg==',
+    register: async (options) => {
+      options.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/1', expireIn: 300 })
+      return {
+        client_id: 'cli_qr',
+        client_secret: 'credential-under-test',
+        user_info: { open_id: 'ou_scan', tenant_brand: 'feishu' }
+      }
+    },
+    connect: async () => {
+      connects += 1
+      return { ok: true }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const start = (await worker.request('qr.start', { domain: 'feishu' })) as {
+      ok: boolean
+      sessionId?: string
+      authUrl?: string
+      qrDataUri?: string
+    }
+    assert.equal(start.ok, true)
+    assert.ok(start.sessionId)
+    assert.ok(start.authUrl)
+    assert.equal(start.qrDataUri, 'data:image/png;base64,ZmFrZS1xcg==')
+
+    await waitFor(() => host.data().secrets?.appSecret === 'credential-under-test')
+    await waitFor(() => connects === 1)
+
+    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    assert.equal(view.appId, 'cli_qr')
+    assert.equal(view.domain, 'feishu')
+    assert.deepEqual(view.dmAllowlist, ['ou_scan'])
+    assert.equal(view.hasSecret, true)
+
+    const updates = worker.posts.filter((post) => post.event === 'qr.update')
+    assert.ok(updates.some((post) => (post.payload as { status?: string }).status === 'success'))
+    // The secret travels only to secrets.set, never to a panel event.
+    assert.equal(JSON.stringify(worker.posts).includes('credential-under-test'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('a failed qr.start writes no secret and leaves the config unchanged', async () => {
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async () => {
+      throw { code: 'access_denied', description: 'user denied' }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const start = (await worker.request('qr.start', { domain: 'feishu' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(start.ok, false)
+    assert.match(start.error ?? '', /取消授权/)
+    assert.equal(host.data().secrets?.appSecret, undefined)
+    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    assert.equal(view.appId, '')
+    assert.equal(view.hasSecret, false)
+    assert.deepEqual(view.dmAllowlist, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('qr.cancel is safe for a session that is not open', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    assert.deepEqual(await worker.request('qr.cancel', { sessionId: 'missing' }), { ok: true })
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

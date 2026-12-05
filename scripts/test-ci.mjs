@@ -16,7 +16,7 @@ const testDir = join(root, 'test')
 // These mount the Orca test host, which only exists where the Orca CLI is
 // installed. Any *other* test that imports `orca/testing` is a mistake: it
 // would fail in CI, so fail here with a clear message instead.
-const ORCA_HOST_TESTS = new Set(['panel.test.tsx', 'worker.test.ts'])
+const ORCA_HOST_TESTS = new Set(['worker.test.ts'])
 
 const names = readdirSync(testDir)
   .filter((name) => /\.test\.tsx?$/.test(name) && !ORCA_HOST_TESTS.has(name))

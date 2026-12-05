@@ -15,8 +15,12 @@ export interface LastRefused {
   at: number
 }
 
+/** Feishu (China) or Lark (international). Feishu is the default. */
+export type QrDomain = 'feishu' | 'lark'
+
 export interface ConfigView {
   appId: string
+  domain: QrDomain
   botName: string
   dmAllowlist: string[]
   groupsEnabled: boolean
@@ -29,6 +33,8 @@ export interface ConfigView {
 
 export interface ConfigInput {
   appId: string
+  /** Absent keeps the stored domain. Both setup views may set it. */
+  domain?: QrDomain
   botName: string
   dmAllowlist: string[]
   groupsEnabled: boolean
@@ -62,6 +68,38 @@ export interface ActionResult {
   hasSecret?: boolean
 }
 
+/**
+ * The one-time app authorization flow. `authUrl` opens Feishu's confirm page;
+ * `qrDataUri` is a PNG rendering of that URL (absent when rendering failed).
+ *
+ * The QR data URI is not a secret, but it still encodes the short-lived
+ * authorization URL: do not log it. The app secret is deliberately absent; it
+ * travels only from the QR module to the worker's `secrets.set` call. No
+ * panel-visible type may carry it.
+ */
+export interface QrStartResult {
+  ok: boolean
+  sessionId?: string
+  authUrl?: string
+  /** `data:image/png;base64,...`, shown directly by the HTML panel. */
+  qrDataUri?: string
+  /** Seconds the authorization link stays valid. */
+  expireIn?: number
+  error?: string
+}
+
+export type QrSessionStatus = 'polling' | 'success' | 'error' | 'cancelled'
+
+/** Panel-visible progress of one authorization session. Never contains the secret. */
+export interface QrUpdateEvent {
+  sessionId: string
+  status: QrSessionStatus
+  appId?: string
+  userOpenId?: string
+  domain?: QrDomain
+  error?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'config.get': { output: ConfigView }
@@ -72,9 +110,12 @@ declare module 'orca' {
     'status.get': { output: StatusView }
     'bridge.connect': { output: ActionResult }
     'bridge.disconnect': { output: ActionResult }
+    'qr.start': { input: { domain: QrDomain }; output: QrStartResult }
+    'qr.cancel': { input: { sessionId: string }; output: { ok: boolean } }
   }
   interface PluginPanelEvents {
     'status.changed': StatusView
     'config.changed': ConfigView
+    'qr.update': QrUpdateEvent
   }
 }
