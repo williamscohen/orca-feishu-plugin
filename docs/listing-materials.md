@@ -1,4 +1,4 @@
-# Community listing materials — 0.3.0
+# Community listing materials — 0.3.1
 
 Status of the visual assets the community listing needs. The icon and cover are
 original works committed in `assets/`; screenshots remain pending because they
@@ -8,8 +8,8 @@ must come from a real, de-identified Orca + Feishu run.
 
 | Asset | Requirement | Status |
 | --- | --- | --- |
-| Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 25 KB, full-bleed background |
-| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 53 KB |
+| Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 82 KB, full-bleed background |
+| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB |
 | Screenshot 1 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 2 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 3 | at least 1280 × 800 | **Pending** — must be captured from a running app |
@@ -20,7 +20,7 @@ must come from a real, de-identified Orca + Feishu run.
 `assets/icon.png` and `assets/cover.webp` are wired into `orca-plugin.json`
 (`icon`, `cover`, the custom editor and new-file icons). Both are static
 raster images: no SVG, no animation, no Feishu/Lark trademark or Orca trust
-badge. The icon is an original "two chat bubbles + bot" mark; the cover states
+badge. The icon is an original orca mascot with chat bubbles; the cover states
 the zero-config / minimal-permission / enterprise-TLS advantages and the
 unofficial disclaimer.
 
