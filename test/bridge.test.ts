@@ -2320,10 +2320,9 @@ test('owner-dm sends a group turn privately with an AppLink and nothing to the g
     assert.ok(dmSend, 'the private reply goes to the sender open_id')
     const text = 'markdown' in dmSend.input ? dmSend.input.markdown : ''
     assert.match(text, /group answer/)
-    assert.match(
-      text,
-      new RegExp(groupAppLink('oc_group', 'feishu').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    )
+    // Compare literally: building a RegExp from the link trips CodeQL's
+    // hostname heuristic even when every metacharacter is escaped.
+    assert.ok(text.includes(groupAppLink('oc_group', 'feishu')), 'the AppLink is appended')
   } finally {
     ctx.stateFile.cleanup()
   }
