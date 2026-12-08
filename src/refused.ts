@@ -27,7 +27,7 @@ export interface RefusedRecorderOptions {
 
 /** Trims, de-formats and bounds a refusal; null when it has no usable id. */
 export function normalizeRefusedValue(input: LastRefused, at: number): LastRefused | null {
-  if (input.kind !== 'dm' && input.kind !== 'group') return null
+  if (input.kind !== 'dm' && input.kind !== 'group' && input.kind !== 'group-sender') return null
   const id =
     typeof input.id === 'string'
       ? collapseInlineUnrenderable(input.id).trim().slice(0, REFUSED_ID_MAX_LENGTH)

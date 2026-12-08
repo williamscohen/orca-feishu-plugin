@@ -50,11 +50,60 @@ test('the primary bot can also be prefixed explicitly', () => {
   })
 })
 
-test('/new resets the mapping, optionally with a request that follows', () => {
-  assert.deepEqual(resolveRoute('/NEW', 'Primary', ROUTABLE), { kind: 'new', text: '' })
+test('/new resets the primary mapping, optionally with a request that follows', () => {
+  assert.deepEqual(resolveRoute('/NEW', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: null,
+    text: ''
+  })
   assert.deepEqual(resolveRoute('/new  start over', 'Primary', ROUTABLE), {
     kind: 'new',
+    bot: null,
     text: 'start over'
+  })
+})
+
+test('/new <RoutableBot> resets that bot, with or without a new request', () => {
+  assert.deepEqual(resolveRoute('/new Claude', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: 'Claude',
+    text: ''
+  })
+  assert.deepEqual(resolveRoute('/NEW codex-review tidy up', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: 'codex-review',
+    text: 'tidy up'
+  })
+  // A name outside the routing allowlist is not a bot target, so `/new` keeps
+  // its primary meaning and the rest is an ordinary request.
+  assert.deepEqual(resolveRoute('/new NotWhitelisted', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: null,
+    text: 'NotWhitelisted'
+  })
+})
+
+test('/<RoutableBot> /new resets that bot without reaching its turn', () => {
+  assert.deepEqual(resolveRoute('/Claude /new', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: 'Claude',
+    text: ''
+  })
+  assert.deepEqual(resolveRoute('/codex-REVIEW /NEW  fresh start', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: 'codex-review',
+    text: 'fresh start'
+  })
+  // An unknown bot's `/new` stays ordinary text and cannot reset anything.
+  assert.deepEqual(resolveRoute('/Other /new', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: '/Other /new'
+  })
+  // A different slash command is still routed as normal text.
+  assert.deepEqual(resolveRoute('/Claude /status', 'Primary', ROUTABLE), {
+    kind: 'route',
+    bot: 'Claude',
+    text: '/status'
   })
 })
 

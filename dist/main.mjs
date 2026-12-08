@@ -137891,7 +137891,12 @@ async function discoverNewChat(options) {
 }
 
 // src/policy.ts
-var ALLOWLIST_REASONS = /* @__PURE__ */ new Set(["group_disabled", "group_not_allowed", "dm_not_allowed"]);
+var ALLOWLIST_REASONS = /* @__PURE__ */ new Set([
+  "group_disabled",
+  "group_not_allowed",
+  "group_sender_not_allowed",
+  "dm_not_allowed"
+]);
 function isAllowlistRefusal(reason) {
   return ALLOWLIST_REASONS.has(reason);
 }
@@ -138398,7 +138403,7 @@ var REFUSED_WINDOW_MS = 6e4;
 var REFUSED_ID_MAX_LENGTH = 128;
 var MAX_TRACKED_CONVERSATIONS = 500;
 function normalizeRefusedValue(input, at) {
-  if (input.kind !== "dm" && input.kind !== "group") return null;
+  if (input.kind !== "dm" && input.kind !== "group" && input.kind !== "group-sender") return null;
   const id = typeof input.id === "string" ? collapseInlineUnrenderable(input.id).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
   if (!id) return null;
   return { kind: input.kind, id, at: Number.isFinite(at) ? at : 0 };
@@ -138549,7 +138554,7 @@ function normalizeRefused(raw) {
   const kind = value.kind;
   const id = typeof value.id === "string" ? collapseInlineUnrenderable(value.id).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
   const at = typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0;
-  if (kind !== "dm" && kind !== "group" || !id) return null;
+  if (kind !== "dm" && kind !== "group" && kind !== "group-sender" || !id) return null;
   return { kind, id, at };
 }
 
@@ -138569,6 +138574,9 @@ function matchBot(token, names) {
   }
   return null;
 }
+function knownBot(token, primary, routableBots) {
+  return matchBot(token, routableBots) ?? (primary && sameName(token, primary) ? primary : null);
+}
 function resolveRoute(content, primaryBot, routableBots) {
   const primary = primaryBot.trim();
   const text = content.trim();
@@ -138576,15 +138584,26 @@ function resolveRoute(content, primaryBot, routableBots) {
   const { token, rest } = splitToken(text);
   if (!token.startsWith("/") || token.length < 2) return { kind: "message", text };
   const name = token.slice(1);
-  if (sameName(name, "new")) return { kind: "new", text: rest };
+  if (sameName(name, "new")) {
+    const nested = rest ? splitToken(rest) : { token: "", rest: "" };
+    const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null;
+    if (routed) return { kind: "new", bot: routed, text: nested.rest };
+    return { kind: "new", bot: null, text: rest };
+  }
   if (sameName(name, "status")) {
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? "", routableBots) : null;
     return { kind: "status", bot: requested };
   }
-  const routable = matchBot(name, routableBots);
-  if (routable) return { kind: "route", bot: routable, text: rest };
-  if (primary && sameName(name, primary)) return { kind: "route", bot: primary, text: rest };
-  return { kind: "message", text };
+  const bot = knownBot(name, primary, routableBots);
+  if (!bot) return { kind: "message", text };
+  if (rest.startsWith("/")) {
+    const nested = splitToken(rest);
+    const nestedName = nested.token.slice(1);
+    if (nested.token.startsWith("/") && sameName(nestedName, "new")) {
+      return { kind: "new", bot, text: nested.rest };
+    }
+  }
+  return { kind: "route", bot, text: rest };
 }
 function mappingKey(chatId, bot, primaryBot) {
   const primary = primaryBot.trim();
@@ -138632,6 +138651,9 @@ function placeholderFor(type) {
   const safe = type.replace(/[^\p{L}\p{N}_-]/gu, "").slice(0, 40);
   return safe ? `[\u4E0D\u652F\u6301\u7684\u6D88\u606F\u7C7B\u578B\uFF1A${safe}]` : "[\u4E0D\u652F\u6301\u7684\u6D88\u606F\u7C7B\u578B]";
 }
+function neutralizeReferenceBoundary(text) {
+  return text.replace(/<<<REFERENCE_CONTEXT/gi, "[REFERENCE_CONTEXT_OPEN]").replace(/REFERENCE_CONTEXT>>>/gi, "[REFERENCE_CONTEXT_CLOSE]");
+}
 function referenceItemText(msgType, rawContent, maxLength) {
   const type = msgType.trim().toLowerCase();
   let text = "";
@@ -138642,7 +138664,9 @@ function referenceItemText(msgType, rawContent, maxLength) {
   } else {
     text = placeholderFor(type);
   }
-  const cleaned = sanitizeHandoffText(text).replace(/\r\n?/g, "\n").trim();
+  const cleaned = neutralizeReferenceBoundary(
+    sanitizeHandoffText(text).replace(/\r\n?/g, "\n")
+  ).trim();
   if (!cleaned) return placeholderFor(type);
   return truncateUtf16(cleaned, maxLength);
 }
@@ -138668,7 +138692,8 @@ var SenderLabels = class {
   labels = /* @__PURE__ */ new Map();
   seq = 0;
   label(item) {
-    if (item.sender?.sender_type === "bot") return "Bot";
+    const senderType = item.sender?.sender_type;
+    if (senderType === "bot" || senderType === "app") return "Bot";
     const id = typeof item.sender?.id === "string" ? item.sender.id : "";
     if (!id) return "\u672A\u77E5\u7528\u6237";
     if (this.ownerId && id === this.ownerId) return "Owner";
@@ -138687,7 +138712,7 @@ function appendItem(state, label, content, depth) {
     return;
   }
   const indent = "  ".repeat(Math.max(0, depth - 1));
-  const line = `${indent}- ${label}: ${content}`;
+  const line = neutralizeReferenceBoundary(`${indent}- ${label}: ${content}`);
   const budget = state.limits.maxTotalChars - state.totalChars;
   if (budget <= 0) {
     state.truncated = true;
@@ -138717,6 +138742,10 @@ function renderChildren(state, items, parentId, depth) {
       if (state.visited.has(id)) continue;
       state.visited.add(id);
     }
+    if (item.deleted === true) {
+      appendItem(state, state.labels.label(item), "[\u6D88\u606F\u5DF2\u64A4\u56DE]", depth);
+      continue;
+    }
     const type = typeof item.msg_type === "string" ? item.msg_type : "";
     if (type === "merge_forward" && id) {
       renderChildren(state, items, id, depth + 1);
@@ -138731,9 +138760,17 @@ function renderChildren(state, items, parentId, depth) {
   }
 }
 function renderSingle(state, item) {
-  const type = typeof item.msg_type === "string" ? item.msg_type : "";
-  if (type === "merge_forward") return;
   const id = typeof item.message_id === "string" ? item.message_id : "";
+  const type = typeof item.msg_type === "string" ? item.msg_type : "";
+  if (item.deleted === true) {
+    if (id) {
+      if (state.visited.has(id)) return;
+      state.visited.add(id);
+    }
+    appendItem(state, state.labels.label(item), "[\u6D88\u606F\u5DF2\u64A4\u56DE]", 1);
+    return;
+  }
+  if (type === "merge_forward") return;
   if (id) {
     if (state.visited.has(id)) return;
     state.visited.add(id);
@@ -139574,9 +139611,10 @@ var Bridge = class {
     });
     if (!decision.allowed) {
       if (isAllowlistRefusal(decision.reason)) {
+        const groupSenderRefused = decision.reason === "group_sender_not_allowed";
         const refused = {
-          kind: message.chatType === "p2p" ? "dm" : "group",
-          id: message.chatType === "p2p" ? message.senderId : message.chatId,
+          kind: message.chatType === "p2p" ? "dm" : groupSenderRefused ? "group-sender" : "group",
+          id: message.chatType === "p2p" || groupSenderRefused ? message.senderId : message.chatId,
           at: this.now()
         };
         try {
@@ -139721,11 +139759,12 @@ var Bridge = class {
     let bot = primaryBot;
     let requestText = route.kind === "message" ? route.text : "";
     if (route.kind === "new") {
-      if (!primaryBot) {
+      bot = route.bot ?? primaryBot;
+      if (!bot) {
         await this.notify(item, NOTIFY.noBot, false);
         return;
       }
-      await this.resetMapping(item.chatId, primaryBot, primaryBot);
+      await this.resetMapping(item.chatId, bot, primaryBot);
       if (!route.text) {
         await this.notify(item, NOTIFY.newChatStarted, false);
         return;
@@ -139901,6 +139940,10 @@ var Bridge = class {
    * Adds the "processing" reaction. The tenant may not accept OnIt, so the
    * documented fallbacks are tried in order; each failure is silent and the
    * turn continues either way.
+   *
+   * The SDK returns the reaction id. Keeping it lets `endReaction` call the
+   * delete API directly, which is covered by `im:message.reactions:write_only`
+   * and cannot remove a same-emoji reaction added by another app.
    */
   async beginReaction(item, config) {
     if (!config.onItReaction) return null;
@@ -139909,8 +139952,11 @@ var Bridge = class {
     if (typeof add !== "function") return null;
     for (const emoji of REACTION_FALLBACKS) {
       try {
-        await add.call(this.channel, item.messageId, emoji);
-        return emoji;
+        const added = await add.call(this.channel, item.messageId, emoji);
+        const reactionId = typeof added === "string" ? added.trim() : "";
+        if (reactionId) return { emoji, reactionId };
+        this.log("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u672A\u8FD4\u56DE reaction id\uFF0C\u8DF3\u8FC7\u79FB\u9664\u3002");
+        return null;
       } catch {
       }
     }
@@ -139918,12 +139964,12 @@ var Bridge = class {
     return null;
   }
   /** Best-effort removal after the turn, whether it succeeded or timed out. */
-  async endReaction(item, emoji) {
-    if (!emoji) return;
-    const remove = this.channel.removeReactionByEmoji;
+  async endReaction(item, reaction) {
+    if (!reaction) return;
+    const remove = this.channel.removeReaction;
     if (typeof remove !== "function") return;
     try {
-      await remove.call(this.channel, item.messageId, emoji);
+      await remove.call(this.channel, item.messageId, reaction.reactionId);
     } catch {
       this.log("\u79FB\u9664\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u5FFD\u7565\u3002");
     }
@@ -140747,9 +140793,14 @@ var FeishuBridgeRuntime = class {
     });
     orca.commands.register("feishu.reconnect", async () => {
       const result = await this.connect();
+      await this.applyStatusBar();
       return result.ok ? "Feishu\uFF1A\u5DF2\u53D1\u8D77\u91CD\u65B0\u8FDE\u63A5\u3002" : `Feishu\uFF1A${result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002"}`;
     });
-    orca.commands.register("feishu.status", async () => this.commandStatus());
+    orca.commands.register("feishu.status", async () => {
+      await this.applyStatusBar();
+      this.log(`\u5DF2\u5237\u65B0\u72B6\u6001\u680F\uFF1A${CONNECTION_LABEL[this.state]}`);
+      return this.commandStatus();
+    });
   }
   /** Resolved lazily: a missing CLI should not stop the worker or the panel from opening. */
   get cli() {
@@ -140949,6 +141000,7 @@ var FeishuBridgeRuntime = class {
       let secret = "";
       try {
         secret = await this.orca.secrets.get(SECRET_KEY) ?? "";
+        if (secret) this.redactedSecrets.add(secret);
       } catch (error) {
         this.log(`\u8BFB\u53D6\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
         return this.connectFailed("\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 App Secret\u3002");
@@ -141007,7 +141059,12 @@ var FeishuBridgeRuntime = class {
         updateCard: (messageId, card) => channel.updateCard(messageId, card),
         recallMessage: (messageId) => channel.recallMessage(messageId),
         addReaction: (messageId, emoji) => channel.addReaction(messageId, emoji),
-        removeReactionByEmoji: (messageId, emoji) => channel.removeReactionByEmoji(messageId, emoji)
+        // Remove by the exact reaction id returned from addReaction. The
+        // `removeReactionByEmoji` helper lists reactions first, which needs a
+        // read scope the QR flow deliberately does not request.
+        removeReaction: async (messageId, reactionId) => {
+          await channel.removeReaction(messageId, reactionId);
+        }
       };
       this.bridge = new Bridge({
         gateway: cli,
@@ -141051,7 +141108,7 @@ var FeishuBridgeRuntime = class {
     }
   }
   connectFailed(error) {
-    const message = sanitizeCliText(error) || "\u8FDE\u63A5\u5931\u8D25\u3002";
+    const message = this.redactSecrets(sanitizeCliText(error)) || "\u8FDE\u63A5\u5931\u8D25\u3002";
     this.setState("error", message);
     return { ok: false, error: message };
   }
@@ -141150,9 +141207,18 @@ var FeishuBridgeRuntime = class {
     this.loggedDrop += 1;
     this.log(`\u4E22\u5F03\u6D88\u606F\uFF1A${reason}`);
   }
+  /** Removes every secret seen this run from text shown in UI/log surfaces. */
+  redactSecrets(text) {
+    if (!text) return text;
+    let redacted = text;
+    for (const secret of this.redactedSecrets) {
+      if (secret.length >= 4) redacted = redacted.split(secret).join("[\u5DF2\u9690\u85CF]");
+    }
+    return redacted;
+  }
   setState(state, error = null) {
     this.state = state;
-    this.lastError = error;
+    this.lastError = error === null ? null : this.redactSecrets(error);
     this.postStatus();
     void this.applyStatusBar();
   }
@@ -141162,6 +141228,19 @@ var FeishuBridgeRuntime = class {
     } catch {
     }
   }
+  /**
+   * A live, single-line summary for the status-bar tooltip. It names the
+   * connection state, the selected bot and the last sanitized error, and never
+   * includes the App Secret or a raw allowlist id.
+   */
+  statusBarTooltip() {
+    const bot = sanitizeCliText(this.config.botName).trim() || "\u672A\u9009\u62E9 Bot";
+    const error = this.lastError ? ` \xB7 \u9519\u8BEF\uFF1A${truncateUtf16(sanitizeCliText(this.lastError), 100)}` : "";
+    return truncateUtf16(
+      `Feishu Bridge \xB7 ${CONNECTION_LABEL[this.state]} \xB7 Bot\uFF1A${bot}${error}`,
+      180
+    );
+  }
   async applyStatusBar() {
     const entry = STATUS_BAR[this.state];
     try {
@@ -141170,7 +141249,7 @@ var FeishuBridgeRuntime = class {
         text: entry.text,
         icon: STATUS_BAR_ICON,
         tone: entry.tone,
-        tooltip: "Feishu Bridge"
+        tooltip: this.statusBarTooltip()
       });
     } catch {
     }

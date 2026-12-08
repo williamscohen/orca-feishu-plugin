@@ -9,8 +9,12 @@ export interface BotView {
 }
 
 export interface LastRefused {
-  /** `dm` names a Feishu open_id; `group` names a Feishu chat_id. */
-  kind: 'dm' | 'group'
+  /**
+   * `dm` names a Feishu open_id; `group` names a Feishu chat_id;
+   * `group-sender` names the open_id of a sender refused by the strict group
+   * sender allowlist, so the panel can offer to add that person there.
+   */
+  kind: 'dm' | 'group' | 'group-sender'
   id: string
   at: number
 }

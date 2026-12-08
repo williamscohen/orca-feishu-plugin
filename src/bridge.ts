@@ -64,8 +64,8 @@ export interface ChannelPort {
   recallMessage?(messageId: string): Promise<void>
   /** Adds an emoji reaction; returns the reaction id the platform assigned. */
   addReaction?(messageId: string, emojiType: string): Promise<string>
-  /** Removes the bot's own reaction of that emoji, without needing its id. */
-  removeReactionByEmoji?(messageId: string, emojiType: string): Promise<boolean>
+  /** Removes exactly the bot reaction we added, by its reaction id. */
+  removeReaction?(messageId: string, reactionId: string): Promise<void>
 }
 
 export interface IncomingMessage extends PolicyMessage {
@@ -81,6 +81,12 @@ export interface ReferencePort {
 
 /** A reaction fallback the tenant may accept; the first working one wins. */
 export const REACTION_FALLBACKS = ['OnIt', 'EYES', 'THUMBSUP'] as const
+
+/** The exact bot reaction added for one turn, so removal never needs a read. */
+export interface ReactionHandle {
+  emoji: string
+  reactionId: string
+}
 
 /** Where a turn's replies, cards and notices go, and an optional AppLink back. */
 export interface ReplyTarget {
@@ -331,9 +337,20 @@ export class Bridge {
     })
     if (!decision.allowed) {
       if (isAllowlistRefusal(decision.reason)) {
+        // A sender blocked by the strict group sender list is the one worth
+        // adding there; a blocked group names its chat id instead.
+        const groupSenderRefused = decision.reason === 'group_sender_not_allowed'
         const refused: LastRefused = {
-          kind: message.chatType === 'p2p' ? 'dm' : 'group',
-          id: message.chatType === 'p2p' ? message.senderId : message.chatId,
+          kind:
+            message.chatType === 'p2p'
+              ? 'dm'
+              : groupSenderRefused
+                ? 'group-sender'
+                : 'group',
+          id:
+            message.chatType === 'p2p' || groupSenderRefused
+              ? message.senderId
+              : message.chatId,
           at: this.now()
         }
         try {
@@ -496,11 +513,14 @@ export class Bridge {
     let bot = primaryBot
     let requestText = route.kind === 'message' ? route.text : ''
     if (route.kind === 'new') {
-      if (!primaryBot) {
+      // `/new` targets the primary by default, or the routable bot it names.
+      // The reset is scoped to that bot's own mapping key.
+      bot = route.bot ?? primaryBot
+      if (!bot) {
         await this.notify(item, NOTIFY.noBot, false)
         return
       }
-      await this.resetMapping(item.chatId, primaryBot, primaryBot)
+      await this.resetMapping(item.chatId, bot, primaryBot)
       if (!route.text) {
         await this.notify(item, NOTIFY.newChatStarted, false)
         return
@@ -728,11 +748,15 @@ export class Bridge {
    * Adds the "processing" reaction. The tenant may not accept OnIt, so the
    * documented fallbacks are tried in order; each failure is silent and the
    * turn continues either way.
+   *
+   * The SDK returns the reaction id. Keeping it lets `endReaction` call the
+   * delete API directly, which is covered by `im:message.reactions:write_only`
+   * and cannot remove a same-emoji reaction added by another app.
    */
   private async beginReaction(
     item: IncomingMessage,
     config: BridgeConfig
-  ): Promise<string | null> {
+  ): Promise<ReactionHandle | null> {
     if (!config.onItReaction) return null
     // `owner-dm` promises the group sees no reaction; respect it.
     if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') return null
@@ -740,8 +764,11 @@ export class Bridge {
     if (typeof add !== 'function') return null
     for (const emoji of REACTION_FALLBACKS) {
       try {
-        await add.call(this.channel, item.messageId, emoji)
-        return emoji
+        const added = await add.call(this.channel, item.messageId, emoji)
+        const reactionId = typeof added === 'string' ? added.trim() : ''
+        if (reactionId) return { emoji, reactionId }
+        this.log('添加处理中表情未返回 reaction id，跳过移除。')
+        return null
       } catch {
         // Try the next fallback; the message is still processed.
       }
@@ -751,12 +778,15 @@ export class Bridge {
   }
 
   /** Best-effort removal after the turn, whether it succeeded or timed out. */
-  private async endReaction(item: IncomingMessage, emoji: string | null): Promise<void> {
-    if (!emoji) return
-    const remove = this.channel.removeReactionByEmoji
+  private async endReaction(
+    item: IncomingMessage,
+    reaction: ReactionHandle | null
+  ): Promise<void> {
+    if (!reaction) return
+    const remove = this.channel.removeReaction
     if (typeof remove !== 'function') return
     try {
-      await remove.call(this.channel, item.messageId, emoji)
+      await remove.call(this.channel, item.messageId, reaction.reactionId)
     } catch {
       this.log('移除处理中表情失败，忽略。')
     }

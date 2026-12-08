@@ -38,7 +38,12 @@ export type RefusalReason =
  * `unknown_sender_type`/`unknown_message_type` describe a malformed event, not
  * an allowlist decision, so they are deliberately not recorded there.
  */
-const ALLOWLIST_REASONS = new Set<RefusalReason>(['group_disabled', 'group_not_allowed', 'dm_not_allowed'])
+const ALLOWLIST_REASONS = new Set<RefusalReason>([
+  'group_disabled',
+  'group_not_allowed',
+  'group_sender_not_allowed',
+  'dm_not_allowed'
+])
 
 export interface PolicyMessage {
   chatType: 'p2p' | 'group'

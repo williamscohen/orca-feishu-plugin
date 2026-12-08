@@ -183,9 +183,9 @@ test('a configured group sender allowlist rejects senders not in it', () => {
     OPTIONS
   )
   assert.deepEqual(decision, { allowed: false, reason: 'group_sender_not_allowed' })
-  // The panel helper cannot offer a meaningful id for this refusal, so it is
-  // not recorded as an allowlist denial.
-  assert.equal(isAllowlistRefusal('group_sender_not_allowed'), false)
+  // The panel offers the refused sender's open_id for the strict group sender
+  // allowlist, so this is an actionable allowlist denial.
+  assert.equal(isAllowlistRefusal('group_sender_not_allowed'), true)
 })
 
 test('the group sender allowlist does not affect DMs', () => {

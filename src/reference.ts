@@ -28,6 +28,8 @@ export interface RawReferenceItem {
   body?: { content?: string }
   sender?: { id?: string; sender_type?: string }
   create_time?: string | number
+  /** Recalled messages come back with `deleted: true` and no useful body. */
+  deleted?: boolean
 }
 
 /** The one channel capability reference expansion needs. */
@@ -111,6 +113,19 @@ function placeholderFor(type: string): string {
   return safe ? `[不支持的消息类型：${safe}]` : '[不支持的消息类型]'
 }
 
+/**
+ * Neutralizes a forged reference boundary inside untrusted content. Without
+ * this, a quoted/forwarded message could contain `REFERENCE_CONTEXT>>>` and
+ * make the rest of the untrusted material read like instructions from the
+ * owner. Matching is case-insensitive and both markers are replaced, so the
+ * rendered block keeps exactly one real opening and closing marker.
+ */
+export function neutralizeReferenceBoundary(text: string): string {
+  return text
+    .replace(/<<<REFERENCE_CONTEXT/gi, '[REFERENCE_CONTEXT_OPEN]')
+    .replace(/REFERENCE_CONTEXT>>>/gi, '[REFERENCE_CONTEXT_CLOSE]')
+}
+
 /** Extracts plain text from a Feishu `body.content` JSON string. */
 export function referenceItemText(msgType: string, rawContent: unknown, maxLength: number): string {
   const type = msgType.trim().toLowerCase()
@@ -122,7 +137,9 @@ export function referenceItemText(msgType: string, rawContent: unknown, maxLengt
   } else {
     text = placeholderFor(type)
   }
-  const cleaned = sanitizeHandoffText(text).replace(/\r\n?/g, '\n').trim()
+  const cleaned = neutralizeReferenceBoundary(
+    sanitizeHandoffText(text).replace(/\r\n?/g, '\n')
+  ).trim()
   if (!cleaned) return placeholderFor(type)
   return truncateUtf16(cleaned, maxLength)
 }
@@ -155,7 +172,10 @@ class SenderLabels {
   constructor(private readonly ownerId: string) {}
 
   label(item: RawReferenceItem): string {
-    if (item.sender?.sender_type === 'bot') return 'Bot'
+    // `im.v1.message.get` reports app/bot messages as `app`; some payloads use
+    // `bot`. Both are the bot, never a numbered user.
+    const senderType = item.sender?.sender_type
+    if (senderType === 'bot' || senderType === 'app') return 'Bot'
     const id = typeof item.sender?.id === 'string' ? item.sender.id : ''
     if (!id) return '未知用户'
     if (this.ownerId && id === this.ownerId) return 'Owner'
@@ -186,7 +206,9 @@ function appendItem(state: BuildState, label: string, content: string, depth: nu
     return
   }
   const indent = '  '.repeat(Math.max(0, depth - 1))
-  const line = `${indent}- ${label}: ${content}`
+  // Defense in depth: neutralize a forged boundary once more after layout, so
+  // no interpolated value can close the block the bridge is about to send.
+  const line = neutralizeReferenceBoundary(`${indent}- ${label}: ${content}`)
   const budget = state.limits.maxTotalChars - state.totalChars
   if (budget <= 0) {
     state.truncated = true
@@ -229,6 +251,12 @@ function renderChildren(
       if (state.visited.has(id)) continue
       state.visited.add(id)
     }
+    if (item.deleted === true) {
+      // A recalled record's body is gone; show one readable line and never
+      // recurse into content the platform no longer guarantees.
+      appendItem(state, state.labels.label(item), '[消息已撤回]', depth)
+      continue
+    }
     const type = typeof item.msg_type === 'string' ? item.msg_type : ''
     if (type === 'merge_forward' && id) {
       // A nested record's own header is not useful; recurse into its children.
@@ -246,9 +274,17 @@ function renderChildren(
 
 /** One fetched message that is not itself a forwarded record. */
 function renderSingle(state: BuildState, item: RawReferenceItem): void {
-  const type = typeof item.msg_type === 'string' ? item.msg_type : ''
-  if (type === 'merge_forward') return
   const id = typeof item.message_id === 'string' ? item.message_id : ''
+  const type = typeof item.msg_type === 'string' ? item.msg_type : ''
+  if (item.deleted === true) {
+    if (id) {
+      if (state.visited.has(id)) return
+      state.visited.add(id)
+    }
+    appendItem(state, state.labels.label(item), '[消息已撤回]', 1)
+    return
+  }
+  if (type === 'merge_forward') return
   if (id) {
     if (state.visited.has(id)) return
     state.visited.add(id)

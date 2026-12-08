@@ -69,7 +69,12 @@ test('each conversation keeps its own throttle window', async () => {
   assert.equal(await recorder.record({ kind: 'dm', id: 'ou_a', at: time.now() }), false)
   assert.equal(await recorder.record({ kind: 'dm', id: 'ou_b', at: time.now() }), true)
   assert.equal(await recorder.record({ kind: 'group', id: 'oc_a', at: time.now() }), true)
-  assert.equal(writes.length, 3)
+  // The strict group sender list has its own actionable refusal kind.
+  assert.equal(
+    await recorder.record({ kind: 'group-sender', id: 'ou_group_a', at: time.now() }),
+    true
+  )
+  assert.equal(writes.length, 4)
 })
 
 test('a backwards clock does not keep a conversation suppressed', async () => {

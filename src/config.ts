@@ -190,6 +190,6 @@ export function normalizeRefused(raw: unknown): LastRefused | null {
       ? collapseInlineUnrenderable(value.id).trim().slice(0, REFUSED_ID_MAX_LENGTH)
       : ''
   const at = typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : 0
-  if ((kind !== 'dm' && kind !== 'group') || !id) return null
+  if ((kind !== 'dm' && kind !== 'group' && kind !== 'group-sender') || !id) return null
   return { kind, id, at }
 }

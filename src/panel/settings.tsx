@@ -316,6 +316,25 @@ function ConnectionTab({
 function AccessTab(props: SettingsProps): JSX.Element {
   const { draft, onDraftChange, status, onAllowRefused, busy } = props
   const refused = status?.lastRefused ?? null
+  const refusedList =
+    refused?.kind === 'dm'
+      ? draft.dmAllowlist
+      : refused?.kind === 'group-sender'
+        ? draft.groupSenderAllowlist
+        : draft.groupAllowlist
+  const refusedPresent = refused ? parseIdLines(refusedList).includes(refused.id) : false
+  const refusedBadge =
+    refused?.kind === 'dm' ? 'badge-accent' : refused?.kind === 'group-sender' ? 'badge-warn' : 'badge-neutral'
+  const refusedKind =
+    refused?.kind === 'dm' ? '发送者 open_id' : refused?.kind === 'group-sender' ? '群发送者 open_id' : '群 chat_id'
+  const refusedTitle =
+    refused?.kind === 'dm' ? 'DM' : refused?.kind === 'group-sender' ? '群发送者' : '群聊'
+  const refusedAddLabel =
+    refused?.kind === 'dm'
+      ? '加入 DM 名单'
+      : refused?.kind === 'group-sender'
+        ? '加入群发送者名单'
+        : '加入群列表'
   return (
     <>
       <Card
@@ -406,12 +425,8 @@ function AccessTab(props: SettingsProps): JSX.Element {
         {refused ? (
           <div class="refused">
             <div class="refused-head">
-              <span class={`badge ${refused.kind === 'dm' ? 'badge-accent' : 'badge-neutral'}`}>
-                {refused.kind === 'dm' ? 'DM' : '群聊'}
-              </span>
-              <span class="refused-kind">
-                {refused.kind === 'dm' ? '发送者 open_id' : '群 chat_id'}
-              </span>
+              <span class={`badge ${refusedBadge}`}>{refusedTitle}</span>
+              <span class="refused-kind">{refusedKind}</span>
               <span class="refused-time">{formatRelativeTime(refused.at)}</span>
             </div>
             <code class="refused-id">{refused.id}</code>
@@ -419,25 +434,17 @@ function AccessTab(props: SettingsProps): JSX.Element {
               <button
                 type="button"
                 class="btn btn-sm"
-                disabled={
-                  refused.kind === 'dm'
-                    ? parseIdLines(draft.dmAllowlist).includes(refused.id)
-                    : parseIdLines(draft.groupAllowlist).includes(refused.id)
-                }
+                disabled={refusedPresent}
                 onClick={() => onAllowRefused(refused)}
               >
-                {refused.kind === 'dm'
-                  ? parseIdLines(draft.dmAllowlist).includes(refused.id)
-                    ? '已在 DM 列表'
-                    : '加入白名单'
-                  : parseIdLines(draft.groupAllowlist).includes(refused.id)
-                    ? '已在群列表'
-                    : '加入白名单'}
+                {refusedPresent ? `已在列表` : refusedAddLabel}
               </button>
               <span class="field-hint">
                 {refused.kind === 'group' && !draft.groupsEnabled
                   ? '加入群列表后还需打开「允许群聊」。'
-                  : '只修改草稿；点右上角「保存」后生效。'}
+                  : refused.kind === 'group-sender' && !draft.groupsEnabled
+                    ? '加入发送者名单后还需打开「允许群聊」。'
+                    : '只修改草稿；点右上角「保存」后生效。'}
               </span>
             </div>
           </div>

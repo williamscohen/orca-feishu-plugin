@@ -8,8 +8,8 @@ must come from a real, de-identified Orca + Feishu run.
 
 | Asset | Requirement | Status |
 | --- | --- | --- |
-| Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 29 KB |
-| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 55 KB |
+| Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 25 KB, full-bleed background |
+| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 53 KB |
 | Screenshot 1 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 2 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 3 | at least 1280 × 800 | **Pending** — must be captured from a running app |

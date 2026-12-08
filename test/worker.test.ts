@@ -290,6 +290,35 @@ test('a failed qr.start writes no secret and leaves the config unchanged', async
   }
 })
 
+test('the status bar tooltip follows the live summary and feishu.status refreshes it', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: '',
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    const answer = await worker.command('feishu.status')
+    assert.match(String(answer), /Bot：TestBot/)
+    const updates = host.callsOf('statusBar.update') as Array<{ tooltip?: string }>
+    const tooltip = updates.at(-1)?.tooltip ?? ''
+    assert.match(tooltip, /Feishu Bridge/)
+    assert.match(tooltip, /Bot：TestBot/)
+    assert.match(tooltip, /未连接/)
+    // The tooltip never carries the App Secret.
+    assert.equal(JSON.stringify(updates).includes('super-secret'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('qr.cancel is safe for a session that is not open', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })

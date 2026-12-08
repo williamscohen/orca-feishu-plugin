@@ -27,6 +27,7 @@ import {
   STORAGE_KEYS,
   type BridgeConfig
 } from './config'
+import { truncateUtf16 } from './chunk'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
@@ -142,13 +143,22 @@ class FeishuBridgeRuntime {
       return { ok: true }
     })
 
-    // The two palette commands behind `contributes.commands`; the status bar
-    // item runs `feishu.status`. Both return plain strings Orca shows as-is.
+    // The two palette commands behind `contributes.commands`. The status bar
+    // item runs `feishu.reconnect`, so clicking it acts immediately. Orca
+    // discards a command's return string in that path; the visible feedback is
+    // the status-bar text and tooltip, which `setState` refreshes.
     orca.commands.register('feishu.reconnect', async () => {
       const result = await this.connect()
+      await this.applyStatusBar()
       return result.ok ? 'Feishu：已发起重新连接。' : `Feishu：${result.error ?? '连接失败。'}`
     })
-    orca.commands.register('feishu.status', async () => this.commandStatus())
+    orca.commands.register('feishu.status', async () => {
+      // Refresh the visible tooltip as well as returning text for the command
+      // palette / CLI. The log line carries no secret.
+      await this.applyStatusBar()
+      this.log(`已刷新状态栏：${CONNECTION_LABEL[this.state]}`)
+      return this.commandStatus()
+    })
   }
 
   /** Resolved lazily: a missing CLI should not stop the worker or the panel from opening. */
@@ -382,6 +392,7 @@ class FeishuBridgeRuntime {
       let secret = ''
       try {
         secret = (await this.orca.secrets.get(SECRET_KEY)) ?? ''
+        if (secret) this.redactedSecrets.add(secret)
       } catch (error) {
         this.log(`读取密钥失败：${describeError(error)}`)
         return this.connectFailed('无法读取已保存的 App Secret。')
@@ -444,8 +455,12 @@ class FeishuBridgeRuntime {
         updateCard: (messageId, card) => channel!.updateCard(messageId, card),
         recallMessage: (messageId) => channel!.recallMessage(messageId),
         addReaction: (messageId, emoji) => channel!.addReaction(messageId, emoji),
-        removeReactionByEmoji: (messageId, emoji) =>
-          channel!.removeReactionByEmoji(messageId, emoji)
+        // Remove by the exact reaction id returned from addReaction. The
+        // `removeReactionByEmoji` helper lists reactions first, which needs a
+        // read scope the QR flow deliberately does not request.
+        removeReaction: async (messageId, reactionId) => {
+          await channel!.removeReaction(messageId, reactionId)
+        }
       }
       this.bridge = new Bridge({
         gateway: cli,
@@ -493,7 +508,7 @@ class FeishuBridgeRuntime {
   }
 
   private connectFailed(error: string): ActionResult {
-    const message = sanitizeCliText(error) || '连接失败。'
+    const message = this.redactSecrets(sanitizeCliText(error)) || '连接失败。'
     this.setState('error', message)
     return { ok: false, error: message }
   }
@@ -611,9 +626,19 @@ class FeishuBridgeRuntime {
     this.log(`丢弃消息：${reason}`)
   }
 
+  /** Removes every secret seen this run from text shown in UI/log surfaces. */
+  private redactSecrets(text: string): string {
+    if (!text) return text
+    let redacted = text
+    for (const secret of this.redactedSecrets) {
+      if (secret.length >= 4) redacted = redacted.split(secret).join('[已隐藏]')
+    }
+    return redacted
+  }
+
   private setState(state: ConnectionState, error: string | null = null): void {
     this.state = state
-    this.lastError = error
+    this.lastError = error === null ? null : this.redactSecrets(error)
     this.postStatus()
     void this.applyStatusBar()
   }
@@ -626,6 +651,22 @@ class FeishuBridgeRuntime {
     }
   }
 
+  /**
+   * A live, single-line summary for the status-bar tooltip. It names the
+   * connection state, the selected bot and the last sanitized error, and never
+   * includes the App Secret or a raw allowlist id.
+   */
+  private statusBarTooltip(): string {
+    const bot = sanitizeCliText(this.config.botName).trim() || '未选择 Bot'
+    const error = this.lastError
+      ? ` · 错误：${truncateUtf16(sanitizeCliText(this.lastError), 100)}`
+      : ''
+    return truncateUtf16(
+      `Feishu Bridge · ${CONNECTION_LABEL[this.state]} · Bot：${bot}${error}`,
+      180
+    )
+  }
+
   private async applyStatusBar(): Promise<void> {
     const entry = STATUS_BAR[this.state]
     try {
@@ -634,7 +675,7 @@ class FeishuBridgeRuntime {
         text: entry.text,
         icon: STATUS_BAR_ICON,
         tone: entry.tone,
-        tooltip: 'Feishu Bridge'
+        tooltip: this.statusBarTooltip()
       })
     } catch {
       // The desktop app may not be presenting a status bar yet; not fatal.

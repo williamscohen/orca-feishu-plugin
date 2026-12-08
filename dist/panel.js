@@ -1033,6 +1033,12 @@
   function AccessTab(props) {
     const { draft, onDraftChange, status, onAllowRefused, busy } = props;
     const refused = status?.lastRefused ?? null;
+    const refusedList = refused?.kind === "dm" ? draft.dmAllowlist : refused?.kind === "group-sender" ? draft.groupSenderAllowlist : draft.groupAllowlist;
+    const refusedPresent = refused ? parseIdLines(refusedList).includes(refused.id) : false;
+    const refusedBadge = refused?.kind === "dm" ? "badge-accent" : refused?.kind === "group-sender" ? "badge-warn" : "badge-neutral";
+    const refusedKind = refused?.kind === "dm" ? "\u53D1\u9001\u8005 open_id" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005 open_id" : "\u7FA4 chat_id";
+    const refusedTitle = refused?.kind === "dm" ? "DM" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005" : "\u7FA4\u804A";
+    const refusedAddLabel = refused?.kind === "dm" ? "\u52A0\u5165 DM \u540D\u5355" : refused?.kind === "group-sender" ? "\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u540D\u5355" : "\u52A0\u5165\u7FA4\u5217\u8868";
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3(
         Card,
@@ -1132,8 +1138,8 @@
           description: "\u9ED8\u8BA4\u62D2\u7EDD\u65F6\u53EA\u8BB0\u5F55 open_id / chat_id\uFF0C\u4E0D\u8BB0\u5F55\u6D88\u606F\u5185\u5BB9\u3002",
           children: refused ? /* @__PURE__ */ u3("div", { class: "refused", children: [
             /* @__PURE__ */ u3("div", { class: "refused-head", children: [
-              /* @__PURE__ */ u3("span", { class: `badge ${refused.kind === "dm" ? "badge-accent" : "badge-neutral"}`, children: refused.kind === "dm" ? "DM" : "\u7FA4\u804A" }),
-              /* @__PURE__ */ u3("span", { class: "refused-kind", children: refused.kind === "dm" ? "\u53D1\u9001\u8005 open_id" : "\u7FA4 chat_id" }),
+              /* @__PURE__ */ u3("span", { class: `badge ${refusedBadge}`, children: refusedTitle }),
+              /* @__PURE__ */ u3("span", { class: "refused-kind", children: refusedKind }),
               /* @__PURE__ */ u3("span", { class: "refused-time", children: formatRelativeTime(refused.at) })
             ] }),
             /* @__PURE__ */ u3("code", { class: "refused-id", children: refused.id }),
@@ -1143,12 +1149,12 @@
                 {
                   type: "button",
                   class: "btn btn-sm",
-                  disabled: refused.kind === "dm" ? parseIdLines(draft.dmAllowlist).includes(refused.id) : parseIdLines(draft.groupAllowlist).includes(refused.id),
+                  disabled: refusedPresent,
                   onClick: () => onAllowRefused(refused),
-                  children: refused.kind === "dm" ? parseIdLines(draft.dmAllowlist).includes(refused.id) ? "\u5DF2\u5728 DM \u5217\u8868" : "\u52A0\u5165\u767D\u540D\u5355" : parseIdLines(draft.groupAllowlist).includes(refused.id) ? "\u5DF2\u5728\u7FA4\u5217\u8868" : "\u52A0\u5165\u767D\u540D\u5355"
+                  children: refusedPresent ? `\u5DF2\u5728\u5217\u8868` : refusedAddLabel
                 }
               ),
-              /* @__PURE__ */ u3("span", { class: "field-hint", children: refused.kind === "group" && !draft.groupsEnabled ? "\u52A0\u5165\u7FA4\u5217\u8868\u540E\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : "\u53EA\u4FEE\u6539\u8349\u7A3F\uFF1B\u70B9\u53F3\u4E0A\u89D2\u300C\u4FDD\u5B58\u300D\u540E\u751F\u6548\u3002" })
+              /* @__PURE__ */ u3("span", { class: "field-hint", children: refused.kind === "group" && !draft.groupsEnabled ? "\u52A0\u5165\u7FA4\u5217\u8868\u540E\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : refused.kind === "group-sender" && !draft.groupsEnabled ? "\u52A0\u5165\u53D1\u9001\u8005\u540D\u5355\u540E\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : "\u53EA\u4FEE\u6539\u8349\u7A3F\uFF1B\u70B9\u53F3\u4E0A\u89D2\u300C\u4FDD\u5B58\u300D\u540E\u751F\u6548\u3002" })
             ] })
           ] }) : /* @__PURE__ */ u3(
             EmptyState,
@@ -1813,11 +1819,22 @@
     const allowRefused = q2(
       (refused) => {
         patchDraft(
-          refused.kind === "dm" ? { dmAllowlist: appendAllowedId(draft.dmAllowlist, refused.id) } : { groupAllowlist: appendAllowedId(draft.groupAllowlist, refused.id) }
+          refused.kind === "dm" ? { dmAllowlist: appendAllowedId(draft.dmAllowlist, refused.id) } : refused.kind === "group-sender" ? {
+            groupSenderAllowlist: appendAllowedId(
+              draft.groupSenderAllowlist,
+              refused.id
+            )
+          } : { groupAllowlist: appendAllowedId(draft.groupAllowlist, refused.id) }
         );
         showToast("\u5DF2\u52A0\u5165\u8349\u7A3F\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002", "info");
       },
-      [draft.dmAllowlist, draft.groupAllowlist, patchDraft, showToast]
+      [
+        draft.dmAllowlist,
+        draft.groupAllowlist,
+        draft.groupSenderAllowlist,
+        patchDraft,
+        showToast
+      ]
     );
     const state = status?.state ?? "disconnected";
     const topbarState = /* @__PURE__ */ u3(StatusPill, { tone: CONNECTION_TONE[state], dot: true, children: CONNECTION_LABEL[state] });
@@ -1946,6 +1963,10 @@
     showFatal(NO_FRAME_MESSAGE);
   } else {
     try {
+      if (frame.document?.get) {
+        void frame.document.get().catch(() => {
+        });
+      }
       frame.on("theme", ({ colorScheme }) => applyTheme(colorScheme));
       root.replaceChildren();
       R(/* @__PURE__ */ u3(App, {}), root);

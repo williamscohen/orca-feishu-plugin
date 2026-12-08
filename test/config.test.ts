@@ -154,6 +154,11 @@ test('the last-refused helper accepts only a source id', () => {
     id: 'oc_1',
     at: 0
   })
+  assert.deepEqual(normalizeRefused({ kind: 'group-sender', id: 'ou_member' }), {
+    kind: 'group-sender',
+    id: 'ou_member',
+    at: 0
+  })
   assert.equal(normalizeRefused({ kind: 'other', id: 'x' }), null)
   assert.equal(normalizeRefused({ kind: 'dm', id: '  ' }), null)
   assert.equal(normalizeRefused(null), null)

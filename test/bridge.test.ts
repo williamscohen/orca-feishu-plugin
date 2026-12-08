@@ -85,7 +85,8 @@ interface SetupOverrides {
 
 interface ReactionRecord {
   messageId: string
-  emoji: string
+  emoji?: string
+  reactionId?: string
 }
 
 function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
@@ -100,6 +101,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   const refused: LastRefused[] = []
   const reactionAdds: ReactionRecord[] = []
   const reactionRemoves: ReactionRecord[] = []
+  let reactionSeq = 0
   let cardSeq = 0
   const channel: ChannelPort = {
     async send(chatId, input, options) {
@@ -134,13 +136,13 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   }
   if (overrides.reactions) {
     channel.addReaction = async (messageId, emoji) => {
+      reactionSeq += 1
       if (overrides.failReactions?.includes(emoji)) throw new Error('reaction rejected')
       reactionAdds.push({ messageId, emoji })
-      return `reaction-${reactionAdds.length}`
+      return `reaction-${reactionSeq}`
     }
-    channel.removeReactionByEmoji = async (messageId, emoji) => {
-      reactionRemoves.push({ messageId, emoji })
-      return true
+    channel.removeReaction = async (messageId, reactionId) => {
+      reactionRemoves.push({ messageId, reactionId })
     }
   }
   const config: BridgeConfig = {
@@ -2256,7 +2258,9 @@ test('OnIt marks a processing turn and is removed after the reply', async () => 
     assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
     await settle(ctx.bridge)
     assert.deepEqual(ctx.reactionAdds, [{ messageId: 'm1', emoji: 'OnIt' }])
-    assert.deepEqual(ctx.reactionRemoves, [{ messageId: 'm1', emoji: 'OnIt' }])
+    // Removal uses the exact reaction id returned by addReaction, never an
+    // emoji lookup (which would need a read scope and could hit another app).
+    assert.deepEqual(ctx.reactionRemoves, [{ messageId: 'm1', reactionId: 'reaction-1' }])
   } finally {
     ctx.stateFile.cleanup()
   }
@@ -2271,7 +2275,8 @@ test('the reaction falls back to EYES and THUMBSUP when the tenant rejects earli
     assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
     await settle(ctx.bridge)
     assert.deepEqual(ctx.reactionAdds, [{ messageId: 'm1', emoji: 'THUMBSUP' }])
-    assert.deepEqual(ctx.reactionRemoves, [{ messageId: 'm1', emoji: 'THUMBSUP' }])
+    // The successful add was the third attempt, so its id is reaction-3.
+    assert.deepEqual(ctx.reactionRemoves, [{ messageId: 'm1', reactionId: 'reaction-3' }])
     // All failures are non-blocking.
     assert.deepEqual(ctx.sent[0].input, { markdown: 'ok' })
   } finally {
@@ -2401,6 +2406,27 @@ test('/BotName routes to that bot with its own mapping', async () => {
   }
 })
 
+test('/new can reset a routed bot without touching the primary mapping', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { config: { routableBots: ['OtherBot'] } }
+  )
+  try {
+    await ctx.mappings.set('oc_dm_1', 'chat-primary')
+    await ctx.mappings.set('oc_dm_1\u0000OtherBot', 'chat-routed')
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/OtherBot /new')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    assert.equal(await ctx.mappings.get('oc_dm_1\u0000OtherBot'), null)
+    assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-primary')
+    assert.equal(ctx.sent.length, 1)
+    assert.match(textOf(ctx.sent[0]) ?? '', /已重置当前会话映射/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('a non-routable /Name is ordinary text for the primary bot', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { config: { routableBots: [] } })
   try {
@@ -2476,6 +2502,10 @@ test('a group whose sender is not in the strict allowlist is dropped', async () 
     })
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 0)
+    // The panel offers this sender's open_id for the group sender allowlist.
+    assert.equal(ctx.refused.length, 1)
+    assert.equal(ctx.refused[0].kind, 'group-sender')
+    assert.equal(ctx.refused[0].id, 'ou_stranger')
   } finally {
     ctx.stateFile.cleanup()
   }

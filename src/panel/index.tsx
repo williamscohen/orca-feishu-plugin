@@ -40,6 +40,13 @@ if (!root) {
   showFatal(NO_FRAME_MESSAGE)
 } else {
   try {
+    // Custom editors must answer Orca's document-ready handshake or the host
+    // times out and refuses to open the tab. This panel is not an editor and
+    // never reads the document, but calling get() once is enough; the right
+    // sidebar has no document API, so the optional call is skipped there.
+    if (frame.document?.get) {
+      void frame.document.get().catch(() => {})
+    }
     frame.on('theme', ({ colorScheme }) => applyTheme(colorScheme))
     // Preact appends to #root instead of replacing its children, so the
     // first-paint boot text in index.html would survive as a trailing <p>,
