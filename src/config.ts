@@ -4,6 +4,8 @@ import type { LastRefused, QrDomain } from './protocol'
 import { REFUSED_ID_MAX_LENGTH } from './refused'
 import { collapseInlineUnrenderable } from './text'
 
+export type GroupReplyMode = 'in-place' | 'owner-dm'
+
 export interface BridgeConfig {
   appId: string
   /**
@@ -16,11 +18,31 @@ export interface BridgeConfig {
   groupsEnabled: boolean
   groupAllowlist: string[]
   /**
-   * Optional second-level allowlist of sender open_ids for group chats. Empty
-   * means every member of an allowed group may drive the bot; when non-empty,
-   * only these senders may drive it in any allowed group.
+   * Strict second-level allowlist of sender open_ids for group chats. Unlike
+   * earlier versions an empty list allows nobody in a group: every group
+   * message needs its sender's open_id here. QR onboarding adds the owner who
+   * scanned, so a freshly authorized app works for that person out of the box.
    */
   groupSenderAllowlist: string[]
+  /**
+   * Where a group-triggered turn answers. `in-place` replies in the group; the
+   * `owner-dm` mode sends nothing to the group (no reaction, no reply) and
+   * delivers progress, result, failure and timeout privately to the triggering
+   * sender, with an AppLink back to the original group.
+   */
+  groupReplyMode: GroupReplyMode
+  /**
+   * Other local Orca bots a Feishu message may route to with `/<BotName>`.
+   * Empty disables routing; the primary `botName` always works without a
+   * prefix. Names are matched case-insensitively and exactly.
+   */
+  routableBots: string[]
+  /**
+   * Add the OnIt reaction to the triggering message while it is processed
+   * (falling back to EYES / THUMBSUP when the tenant rejects it). On by default;
+   * failures are logged and never block the turn.
+   */
+  onItReaction: boolean
   /**
    * Post and update a progress card while the bot works. Off by default: the
    * card can expose thinking, tool arguments and output, so owners opt in.
@@ -69,6 +91,9 @@ export function shouldReconnectOnSave(input: ReconnectOnSaveInput): boolean {
 
 export const REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 } as const
 
+/** Bounds the routing allowlist; the panel only offers local bots anyway. */
+export const MAX_ROUTABLE_BOTS = 20
+
 /**
  * Minutes one message may wait for a reply. A finite number (or a numeric
  * string) is truncated and clamped to 1–60; anything else falls back to 2.
@@ -95,6 +120,9 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   groupsEnabled: false,
   groupAllowlist: [],
   groupSenderAllowlist: [],
+  groupReplyMode: 'in-place',
+  routableBots: [],
+  onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
 }
@@ -134,9 +162,16 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     dmAllowlist: normalizeStringList(value.dmAllowlist),
     groupsEnabled: value.groupsEnabled === true,
     groupAllowlist: normalizeStringList(value.groupAllowlist),
-    // Absent or damaged means "no second-level gate", preserving the old
-    // whole-group behaviour for existing configs.
+    // An absent or empty list is strict: groups then accept nobody. Keeping
+    // the value (rather than inserting the owner implicitly here) preserves
+    // what the panel shows; QR onboarding adds the scanning owner explicitly.
     groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
+    // Only the explicit private mode is distinct; anything else replies in place.
+    groupReplyMode: value.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
+    routableBots: normalizeStringList(value.routableBots).slice(0, MAX_ROUTABLE_BOTS),
+    // On by default. Only an explicit `false` turns the reaction off; an older
+    // config (field absent) gets the new default, and a damaged value stays on.
+    onItReaction: value.onItReaction !== false,
     // Opt-in only: an older config without the field, or a damaged value,
     // stays off rather than silently enabling rich progress cards.
     showProgress: value.showProgress === true,

@@ -10,7 +10,10 @@ const config: BridgeConfig = {
   ...DEFAULT_CONFIG,
   dmAllowlist: ['ou_allowed'],
   groupsEnabled: true,
-  groupAllowlist: ['oc_allowed']
+  groupAllowlist: ['oc_allowed'],
+  // Group senders are strict now: the default fixture allows the ids the
+  // helper uses so unrelated tests keep exercising the mention rules.
+  groupSenderAllowlist: ['ou_stranger', 'ou_anyone', 'ou_trusted', 'ou_allowed']
 }
 
 function message(overrides: Record<string, unknown> = {}) {
@@ -139,18 +142,18 @@ test('group and sender allowlists are checked before mention_all_only', () => {
   )
 })
 
-test('an empty group sender allowlist keeps the whole group allowed', () => {
+test('an empty group sender allowlist accepts nobody in a group', () => {
   assert.deepEqual(
     evaluatePolicy(
       message({ chatType: 'group', chatId: 'oc_allowed', senderId: 'ou_anyone', mentionedBot: true }),
-      config,
+      { ...config, groupSenderAllowlist: [] },
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: false, reason: 'group_sender_not_allowed' }
   )
 })
 
-test('a group sender in the configured allowlist is allowed', () => {
+test('a group sender in the configured allowlist is allowed with a direct mention', () => {
   const withSenders = { ...config, groupSenderAllowlist: ['ou_trusted', 'ou_other'] }
   assert.deepEqual(
     evaluatePolicy(
@@ -159,6 +162,16 @@ test('a group sender in the configured allowlist is allowed', () => {
       OPTIONS
     ),
     { allowed: true }
+  )
+  // The sender gate comes before the mention gate, so a trusted sender still
+  // needs a direct @bot.
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ chatType: 'group', chatId: 'oc_allowed', senderId: 'ou_trusted', mentionedBot: false }),
+      withSenders,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'no_mention' }
   )
 })
 
@@ -234,6 +247,34 @@ test('a missing or empty message_type fails closed; known non-text keeps unsuppo
   assert.deepEqual(evaluatePolicy(message({ rawContentType: 'post' }), config, OPTIONS), {
     allowed: false,
     reason: 'unsupported_type'
+  })
+})
+
+test('a forwarded chat record is admitted even without its own text', () => {
+  // A merged forward carries the record itself, not a text body; the bridge
+  // turns it into a read-only summary request.
+  assert.deepEqual(
+    evaluatePolicy(
+      message({
+        chatType: 'group',
+        chatId: 'oc_allowed',
+        rawContentType: 'merge_forward',
+        content: '',
+        mentionedBot: true
+      }),
+      config,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+  assert.deepEqual(
+    evaluatePolicy(message({ rawContentType: 'merge_forward', content: '' }), config, OPTIONS),
+    { allowed: true }
+  )
+  // Empty text is still refused: only a record may be empty.
+  assert.deepEqual(evaluatePolicy(message({ content: '' }), config, OPTIONS), {
+    allowed: false,
+    reason: 'empty_text'
   })
 })
 

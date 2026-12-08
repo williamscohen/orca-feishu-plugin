@@ -1,12 +1,15 @@
 // Who may drive the Orca Bot. Default deny:
 // - a DM needs its sender open_id in the DM allowlist;
-// - a group needs groups enabled, its chat_id in the group allowlist, and a
-//   direct @-mention of the bot; if a group sender allowlist is configured,
-//   the sender open_id must also be in it.
+// - a group needs groups enabled, its chat_id in the group allowlist, its
+//   sender open_id in the group sender allowlist, and a direct @-mention of
+//   the bot. The sender allowlist is strict: an empty list accepts nobody.
 // `@all` is a broadcast, not a mention of the bot: an @all-only message is
 // refused (`mention_all_only`), while an @all that also mentions the bot is
 // treated like any other direct mention.
-// Bot/self messages and non-text messages are dropped before this point.
+// Bot/self messages and unsupported message types are dropped before this
+// point. `text` and `merge_forward` are the supported types; a forwarded chat
+// record may carry no text of its own, so it is admitted with empty content
+// (the bridge then treats it as read-only reference material).
 // A missing or unexpected `sender_type`/`message_type` fails closed instead of
 // being treated as a normal text message from a user.
 import type { BridgeConfig } from './config'
@@ -46,9 +49,11 @@ export interface PolicyMessage {
   /** Raw `sender.sender_type`; only `user` is an expected message source. */
   senderType?: string
   senderIsBot?: boolean
-  /** Raw `message.message_type`; only `text` is supported. */
+  /** Raw `message.message_type`; only `text` and `merge_forward` are supported. */
   rawContentType?: string
   content?: string
+  /** `parent_id` of a quoted reply; expanded as untrusted reference context. */
+  parentId?: string
   createTime?: number
 }
 
@@ -76,15 +81,22 @@ export function evaluatePolicy(
   if (message.senderType !== 'user') {
     return { allowed: false, reason: 'unknown_sender_type' }
   }
-  // Fail closed on a missing message_type, and keep refusing every non-text
-  // type (`image`, `post`, …) with its own reason.
+  // Fail closed on a missing message_type, and keep refusing every type not
+  // listed here (`image`, `post`, …) with its own reason.
   if (typeof message.rawContentType !== 'string' || message.rawContentType.trim() === '') {
     return { allowed: false, reason: 'unknown_message_type' }
   }
-  if (message.rawContentType !== 'text') {
+  if (message.rawContentType !== 'text' && message.rawContentType !== 'merge_forward') {
     return { allowed: false, reason: 'unsupported_type' }
   }
-  if (!message.content || !message.content.trim()) return { allowed: false, reason: 'empty_text' }
+  // A forwarded chat record legitimately has no text of its own; the bridge
+  // expands it as reference data and asks the bot for a read-only summary.
+  if (
+    message.rawContentType === 'text' &&
+    (!message.content || !message.content.trim())
+  ) {
+    return { allowed: false, reason: 'empty_text' }
+  }
   if (isStale(message.createTime, options.now, options.staleMs)) {
     return { allowed: false, reason: 'stale' }
   }
@@ -100,12 +112,9 @@ export function evaluatePolicy(
   if (!config.groupAllowlist.includes(message.chatId)) {
     return { allowed: false, reason: 'group_not_allowed' }
   }
-  // An empty sender allowlist keeps the original whole-group behaviour; only
-  // when the owner opts in does the sender open_id become a second gate.
-  if (
-    config.groupSenderAllowlist.length > 0 &&
-    !config.groupSenderAllowlist.includes(message.senderId)
-  ) {
+  // Strict sender gate: an empty list accepts nobody. A group allowlist alone
+  // no longer grants every member; the owner must list each trusted sender.
+  if (!config.groupSenderAllowlist.includes(message.senderId)) {
     return { allowed: false, reason: 'group_sender_not_allowed' }
   }
   // @all broadcasts to the group, not to the bot. Only a direct @bot authorizes

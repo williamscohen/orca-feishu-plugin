@@ -45,6 +45,10 @@ export interface DraftConfig {
   groupsEnabled: boolean
   groupAllowlist: string
   groupSenderAllowlist: string
+  groupReplyMode: 'in-place' | 'owner-dm'
+  /** Names ticked in the routing allowlist. */
+  routableBots: string[]
+  onItReaction: boolean
   showProgress: boolean
   replyTimeoutMinutes: number
 }
@@ -58,6 +62,9 @@ export function draftFromConfig(config: ConfigView): DraftConfig {
     groupsEnabled: config.groupsEnabled,
     groupAllowlist: idsToText(config.groupAllowlist),
     groupSenderAllowlist: idsToText(config.groupSenderAllowlist),
+    groupReplyMode: config.groupReplyMode,
+    routableBots: [...config.routableBots],
+    onItReaction: config.onItReaction,
     showProgress: config.showProgress,
     replyTimeoutMinutes: config.replyTimeoutMinutes
   }
@@ -103,6 +110,9 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     groupsEnabled: draft.groupsEnabled,
     groupAllowlist: parseIdLines(draft.groupAllowlist),
     groupSenderAllowlist: parseIdLines(draft.groupSenderAllowlist),
+    groupReplyMode: draft.groupReplyMode,
+    routableBots: draft.routableBots,
+    onItReaction: draft.onItReaction,
     showProgress: draft.showProgress,
     replyTimeoutMinutes: draft.replyTimeoutMinutes
   }
@@ -118,6 +128,9 @@ export function isConfigDirty(draft: DraftConfig, saved: ConfigView): boolean {
     draft.groupsEnabled !== saved.groupsEnabled ||
     !sameList(parseIdLines(draft.groupAllowlist), saved.groupAllowlist) ||
     !sameList(parseIdLines(draft.groupSenderAllowlist), saved.groupSenderAllowlist) ||
+    draft.groupReplyMode !== saved.groupReplyMode ||
+    !sameList(draft.routableBots, saved.routableBots) ||
+    draft.onItReaction !== saved.onItReaction ||
     draft.showProgress !== saved.showProgress ||
     draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes
   )

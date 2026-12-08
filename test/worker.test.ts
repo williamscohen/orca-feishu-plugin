@@ -48,6 +48,9 @@ const EMPTY_CONFIG = {
   groupsEnabled: false,
   groupAllowlist: [],
   groupSenderAllowlist: [],
+  groupReplyMode: 'in-place',
+  routableBots: [],
+  onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
   hasSecret: false
@@ -244,6 +247,9 @@ test('qr.start saves the secret, config and DM allowlist, then connects', async 
     assert.equal(view.appId, 'cli_qr')
     assert.equal(view.domain, 'feishu')
     assert.deepEqual(view.dmAllowlist, ['ou_scan'])
+    // Group senders are strict: the scanning owner is also added there so a
+    // freshly created app works for them in an allowlisted group.
+    assert.deepEqual(view.groupSenderAllowlist, ['ou_scan'])
     assert.equal(view.hasSecret, true)
 
     const updates = worker.posts.filter((post) => post.event === 'qr.update')

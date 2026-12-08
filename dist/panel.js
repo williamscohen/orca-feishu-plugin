@@ -625,6 +625,9 @@
     groupsEnabled: false,
     groupAllowlist: [],
     groupSenderAllowlist: [],
+    groupReplyMode: "in-place",
+    routableBots: [],
+    onItReaction: true,
     showProgress: false,
     replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
   };
@@ -658,6 +661,9 @@
       groupsEnabled: config.groupsEnabled,
       groupAllowlist: idsToText(config.groupAllowlist),
       groupSenderAllowlist: idsToText(config.groupSenderAllowlist),
+      groupReplyMode: config.groupReplyMode,
+      routableBots: [...config.routableBots],
+      onItReaction: config.onItReaction,
       showProgress: config.showProgress,
       replyTimeoutMinutes: config.replyTimeoutMinutes
     };
@@ -693,12 +699,15 @@
       groupsEnabled: draft.groupsEnabled,
       groupAllowlist: parseIdLines(draft.groupAllowlist),
       groupSenderAllowlist: parseIdLines(draft.groupSenderAllowlist),
+      groupReplyMode: draft.groupReplyMode,
+      routableBots: draft.routableBots,
+      onItReaction: draft.onItReaction,
       showProgress: draft.showProgress,
       replyTimeoutMinutes: draft.replyTimeoutMinutes
     };
   }
   function isConfigDirty(draft, saved) {
-    return draft.appId.trim() !== saved.appId.trim() || draft.domain !== saved.domain || draft.botName.trim() !== saved.botName.trim() || !sameList(parseIdLines(draft.dmAllowlist), saved.dmAllowlist) || draft.groupsEnabled !== saved.groupsEnabled || !sameList(parseIdLines(draft.groupAllowlist), saved.groupAllowlist) || !sameList(parseIdLines(draft.groupSenderAllowlist), saved.groupSenderAllowlist) || draft.showProgress !== saved.showProgress || draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes;
+    return draft.appId.trim() !== saved.appId.trim() || draft.domain !== saved.domain || draft.botName.trim() !== saved.botName.trim() || !sameList(parseIdLines(draft.dmAllowlist), saved.dmAllowlist) || draft.groupsEnabled !== saved.groupsEnabled || !sameList(parseIdLines(draft.groupAllowlist), saved.groupAllowlist) || !sameList(parseIdLines(draft.groupSenderAllowlist), saved.groupSenderAllowlist) || draft.groupReplyMode !== saved.groupReplyMode || !sameList(draft.routableBots, saved.routableBots) || draft.onItReaction !== saved.onItReaction || draft.showProgress !== saved.showProgress || draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes;
   }
   function sameList(left, right) {
     return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -788,6 +797,7 @@
     const missingCredentials = !config.appId.trim() || !config.hasSecret;
     const dmCount = parseIdLines(draft.dmAllowlist).length;
     const groupCount = parseIdLines(draft.groupAllowlist).length;
+    const groupSenderCount = parseIdLines(draft.groupSenderAllowlist).length;
     return /* @__PURE__ */ u3("div", { class: "stack", children: [
       /* @__PURE__ */ u3("section", { class: "card hero-card", children: [
         /* @__PURE__ */ u3("div", { class: "hero-head", children: [
@@ -843,7 +853,7 @@
               "DM ",
               dmCount,
               " \u4E2A \xB7 ",
-              draft.groupsEnabled ? `\u7FA4\u804A ${groupCount} \u4E2A` : "\u7FA4\u804A\u5173\u95ED"
+              draft.groupsEnabled ? `\u7FA4\u804A ${groupCount} \u4E2A \xB7 \u7FA4\u53D1\u9001\u8005 ${groupSenderCount} \u4E2A` : "\u7FA4\u804A\u5173\u95ED"
             ] })
           ] })
         ] }),
@@ -876,7 +886,7 @@
       props.tab === "connect" ? /* @__PURE__ */ u3(ConnectionTab, { ...props }) : null,
       props.tab === "access" ? /* @__PURE__ */ u3(AccessTab, { ...props }) : null,
       props.tab === "app" ? /* @__PURE__ */ u3(AppTab, { ...props }) : null,
-      /* @__PURE__ */ u3("p", { class: "footnote", children: "\u53EA\u5904\u7406\u6587\u672C\u6D88\u606F\uFF1B\u957F\u56DE\u590D\u6309 4000 \u5B57\u7B26\u5206\u6BB5\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002" })
+      /* @__PURE__ */ u3("p", { class: "footnote", children: "\u652F\u6301\u6587\u672C\u3001\u5F15\u7528\u56DE\u590D\u4E0E\u5408\u5E76\u8F6C\u53D1\uFF1B\u56FE\u7247/\u6587\u4EF6\u53EA\u663E\u793A\u5360\u4F4D\u8BF4\u660E\uFF0C\u4E0D\u4E0B\u8F7D\u5185\u5BB9\u3002\u957F\u56DE\u590D\u6309 4000 \u5B57\u7B26\u5206\u6BB5\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002" })
     ] });
   }
   function ConnectionTab({
@@ -958,6 +968,57 @@
           ]
         }
       ),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u591A Bot \u8DEF\u7531",
+          description: "\u9ED8\u8BA4\u6240\u6709\u6D88\u606F\u90FD\u53D1\u7ED9\u4E0A\u9762\u7684\u4E3B Bot\u3002\u52FE\u9009\u540E\uFF0C\u5728\u6D88\u606F\u5F00\u5934\u5199 /BotName \u5373\u53EF\u628A\u8FD9\u4E00\u6761\u8F6C\u7ED9\u8BE5 Bot\uFF1B\u6BCF\u4E2A\uFF08\u98DE\u4E66\u4F1A\u8BDD, Bot\uFF09\u7EF4\u62A4\u81EA\u5DF1\u7684 Orca \u804A\u5929\u3002\u672A\u52FE\u9009\u7684 Bot \u4E0D\u80FD\u88AB\u98DE\u4E66\u9A71\u52A8\u3002",
+          actions: /* @__PURE__ */ u3("span", { class: "value-chip", children: [
+            draft.routableBots.length,
+            " \u4E2A\u53EF\u8DEF\u7531"
+          ] }),
+          children: [
+            bots.length === 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u5148\u5237\u65B0 Bot \u5217\u8868\u3002\u5217\u8868\u4E3A\u7A7A\u65F6\u65E0\u6CD5\u52FE\u9009\uFF1B\u5DF2\u4FDD\u5B58\u7684\u8DEF\u7531\u540D\u5355\u4F1A\u4FDD\u7559\u3002" }) : /* @__PURE__ */ u3("div", { class: "check-list", children: bots.map((bot) => {
+              const checked = draft.routableBots.some(
+                (name) => name.toLowerCase() === bot.name.toLowerCase()
+              );
+              return /* @__PURE__ */ u3("label", { class: "check-row", children: [
+                /* @__PURE__ */ u3(
+                  "input",
+                  {
+                    type: "checkbox",
+                    checked,
+                    disabled: busy,
+                    onChange: (event) => {
+                      const next = event.currentTarget.checked ? [...draft.routableBots, bot.name] : draft.routableBots.filter(
+                        (name) => name.toLowerCase() !== bot.name.toLowerCase()
+                      );
+                      const unique = next.filter(
+                        (name, index) => next.findIndex(
+                          (other) => other.toLowerCase() === name.toLowerCase()
+                        ) === index
+                      );
+                      onDraftChange({ routableBots: unique });
+                    }
+                  }
+                ),
+                /* @__PURE__ */ u3("span", { class: "check-label", children: bot.name }),
+                /* @__PURE__ */ u3("span", { class: "field-hint", children: bot.agent || "Orca Bot" })
+              ] }, bot.id || bot.name);
+            }) }),
+            draft.routableBots.length > 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u5185\u7F6E\u547D\u4EE4\uFF1A/new \u91CD\u7F6E\u5F53\u524D\u4F1A\u8BDD\u6620\u5C04\uFF0C/status \u67E5\u770B\u7ED1\u5B9A\u72B6\u6001\u3002Bot \u540D\u79F0\u6309\u5927\u5C0F\u5199\u4E0D\u654F\u611F\u7CBE\u786E\u5339\u914D\u3002" }) : null
+          ]
+        }
+      ),
+      /* @__PURE__ */ u3(Card, { title: "\u5904\u7406\u72B6\u6001\u8868\u60C5", description: "\u6536\u5230\u6D88\u606F\u5E76\u5F00\u59CB\u5904\u7406\u65F6\uFF0C\u5728\u539F\u6D88\u606F\u4E0A\u52A0\u4E00\u4E2A\u8868\u60C5\uFF1B\u5B8C\u6210\u3001\u5931\u8D25\u6216\u8D85\u65F6\u540E\u79FB\u9664\u3002", children: /* @__PURE__ */ u3(
+        Switch,
+        {
+          checked: draft.onItReaction,
+          onChange: (checked) => onDraftChange({ onItReaction: checked }),
+          label: "\u5904\u7406\u65F6\u6DFB\u52A0 OnIt \u8868\u60C5",
+          hint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u79DF\u6237\u4E0D\u652F\u6301 OnIt \u65F6\u4F9D\u6B21\u5C1D\u8BD5 EYES\u3001THUMBSUP\uFF1B\u5168\u90E8\u5931\u8D25\u53EA\u8BB0\u65E5\u5FD7\uFF0C\u4E0D\u5F71\u54CD\u56DE\u590D\u3002\u7FA4\u804A\u8BBE\u4E3A\u300C\u79C1\u804A\u89E6\u53D1\u8005\u300D\u65F6\u4E0D\u52A0\u8868\u60C5\uFF0C\u907F\u514D\u5728\u7FA4\u91CC\u66B4\u9732\u5904\u7406\u72B6\u6001\u3002"
+        }
+      ) }),
       /* @__PURE__ */ u3(Card, { title: "\u5904\u7406\u8FC7\u7A0B", description: "\u9ED8\u8BA4\u5173\u95ED\u3002\u5F00\u542F\u540E\uFF0CBot \u5904\u7406\u65F6\u5728\u98DE\u4E66\u91CC\u53D1\u4E00\u5F20\u4F1A\u539F\u5730\u66F4\u65B0\u7684\u5361\u7247\u3002", children: /* @__PURE__ */ u3(
         Switch,
         {
@@ -970,14 +1031,14 @@
     ] });
   }
   function AccessTab(props) {
-    const { draft, onDraftChange, status, onAllowRefused } = props;
+    const { draft, onDraftChange, status, onAllowRefused, busy } = props;
     const refused = status?.lastRefused ?? null;
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3(
         Card,
         {
           title: "\u6765\u6E90",
-          description: "\u9ED8\u8BA4\u62D2\u7EDD\u3002DM \u4EC5\u9650\u767D\u540D\u5355 open_id\uFF1B\u7FA4\u767D\u540D\u5355\u6388\u6743\u6574\u7FA4\uFF0C\u914D\u7F6E\u53D1\u9001\u8005\u767D\u540D\u5355\u540E\u4EC5\u540D\u5355\u5185\u6210\u5458\u53EF\u9A71\u52A8\u3002",
+          description: "\u9ED8\u8BA4\u62D2\u7EDD\u3002DM \u4EC5\u9650\u767D\u540D\u5355 open_id\uFF1B\u7FA4\u804A\u5FC5\u987B\u540C\u65F6\u547D\u4E2D\u7FA4 chat_id \u767D\u540D\u5355\u548C\u7FA4\u5185\u53D1\u9001\u8005 open_id \u767D\u540D\u5355\uFF0C\u5355\u9760\u7FA4\u767D\u540D\u5355\u4E0D\u4F1A\u6388\u6743\u6574\u7FA4\u3002",
           children: [
             /* @__PURE__ */ u3(
               Field,
@@ -1020,8 +1081,8 @@
             /* @__PURE__ */ u3(
               Field,
               {
-                label: "\u7FA4\u5185\u53D1\u9001\u8005 open_id \u767D\u540D\u5355\uFF08\u53EF\u9009\uFF09",
-                hint: "\u7559\u7A7A\u8868\u793A\u7FA4\u5185\u6240\u6709\u6210\u5458\u90FD\u53EF\u9A71\u52A8\uFF1B\u586B\u5199\u540E\u53EA\u6709\u540D\u5355\u5185\u7684 open_id \u53EF\u4EE5\u9A71\u52A8 Bot\u3002",
+                label: "\u7FA4\u5185\u53D1\u9001\u8005 open_id \u767D\u540D\u5355\uFF08\u5FC5\u586B\uFF09",
+                hint: "\u4E25\u683C\u6A21\u5F0F\uFF1A\u7559\u7A7A\u8868\u793A\u7FA4\u5185\u6CA1\u6709\u4EBA\u53EF\u4EE5\u9A71\u52A8 Bot\u3002\u53EA\u6709\u8FD9\u91CC\u7684 open_id \u80FD\u5728\u5DF2\u5141\u8BB8\u7684\u7FA4\u91CC @ \u673A\u5668\u4EBA\u3002\u626B\u7801\u6388\u6743\u4F1A\u81EA\u52A8\u52A0\u5165\u626B\u7801\u4EBA\u7684 open_id\u3002",
                 children: /* @__PURE__ */ u3(
                   "textarea",
                   {
@@ -1035,7 +1096,32 @@
                 )
               }
             ),
-            /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u7FA4\u767D\u540D\u5355 = \u7FA4\u5185\u6240\u6709\u6210\u5458\u90FD\u53EF\u9A71\u52A8\uFF0C\u9664\u975E\u586B\u5199\u4E86\u53D1\u9001\u8005\u767D\u540D\u5355\u3002@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u3002" })
+            /* @__PURE__ */ u3(
+              Field,
+              {
+                label: "\u7FA4\u89E6\u53D1\u540E\u7684\u56DE\u590D\u4F4D\u7F6E",
+                hint: "\u300C\u79C1\u804A\u89E6\u53D1\u8005\u300D\u4E0B\uFF0C\u7FA4\u5185\u4E0D\u52A0\u8868\u60C5\u3001\u4E0D\u53D1\u8FDB\u5EA6\u5361\u3001\u4E0D\u56DE\u590D\uFF1B\u5904\u7406\u8FC7\u7A0B\u3001\u7ED3\u679C\u3001\u5931\u8D25\u548C\u8D85\u65F6\u90FD\u79C1\u804A\u53D1\u7ED9\u89E6\u53D1\u8005\uFF0C\u5E76\u9644\u4E00\u952E\u56DE\u5230\u539F\u7FA4\u7684 AppLink\u3002",
+                children: /* @__PURE__ */ u3("div", { class: "select-wrap", children: [
+                  /* @__PURE__ */ u3(
+                    "select",
+                    {
+                      class: "select",
+                      value: draft.groupReplyMode,
+                      disabled: !draft.groupsEnabled || busy,
+                      onChange: (event) => onDraftChange({
+                        groupReplyMode: event.currentTarget.value === "owner-dm" ? "owner-dm" : "in-place"
+                      }),
+                      children: [
+                        /* @__PURE__ */ u3("option", { value: "in-place", children: "\u7FA4\u5185\u56DE\u590D\uFF08\u9ED8\u8BA4\uFF09" }),
+                        /* @__PURE__ */ u3("option", { value: "owner-dm", children: "\u79C1\u804A\u89E6\u53D1\u8005\uFF08\u7FA4\u5185\u4E0D\u56DE\u590D\uFF09" })
+                      ]
+                    }
+                  ),
+                  /* @__PURE__ */ u3(Chevron, {})
+                ] })
+              }
+            ),
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u7FA4\u804A\u81F3\u5C11\u9700\u8981\u4E24\u5C42\u767D\u540D\u5355\uFF08\u7FA4 chat_id + \u53D1\u9001\u8005 open_id\uFF09\uFF0C\u5E76\u76F4\u63A5 @\u673A\u5668\u4EBA\uFF1B@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u4E0E\u53EF\u4FE1\u6210\u5458\u3002" })
           ]
         }
       ),
@@ -1122,15 +1208,27 @@
       ),
       /* @__PURE__ */ u3(Card, { title: "\u6743\u9650\u8BF4\u660E", children: [
         /* @__PURE__ */ u3("p", { class: "body-text", children: [
-          "\u4E00\u952E\u6388\u6743\u521B\u5EFA\u7684\u5E94\u7528\u4F1A\u9884\u586B scopes\uFF1A",
+          "\u4E00\u952E\u6388\u6743\u4F7F\u7528 ",
+          /* @__PURE__ */ u3("code", { children: "preset: false" }),
+          " \u7684\u6700\u5C0F\u6743\u9650\u6A21\u677F\uFF0C\u53EA\u58F0\u660E\uFF1A",
           /* @__PURE__ */ u3("code", { children: "im:message" }),
+          "\u3001",
+          /* @__PURE__ */ u3("code", { children: "im:message:send_as_bot" }),
+          "\u3001",
+          /* @__PURE__ */ u3("code", { children: "im:message.p2p_msg:readonly" }),
+          "\u3001",
+          /* @__PURE__ */ u3("code", { children: "im:message.group_at_msg:readonly" }),
+          "\u3001",
+          /* @__PURE__ */ u3("code", { children: "im:message.reactions:write_only" }),
           "\u3001",
           /* @__PURE__ */ u3("code", { children: "im:chat:readonly" }),
           "\u3001",
           /* @__PURE__ */ u3("code", { children: "im:chat.members:read" }),
-          "\uFF0C\u4E8B\u4EF6 ",
+          "\uFF1B\u4E8B\u4EF6 ",
           /* @__PURE__ */ u3("code", { children: "im.message.receive_v1" }),
-          "\u3002"
+          "\u3002 \u4E0D\u7533\u8BF7 ",
+          /* @__PURE__ */ u3("code", { children: "im:resource" }),
+          "\uFF0C\u4E0D\u4E0B\u8F7D\u56FE\u7247\u6216\u6587\u4EF6\u3002"
         ] }),
         /* @__PURE__ */ u3(Alert, { tone: "warning", children: "\u9884\u586B\u7684 addons \u4F9D\u8D56\u5E73\u53F0\u7070\u5EA6\uFF1B\u672A\u5F00\u542F\u65F6\u4F1A\u88AB\u9759\u9ED8\u5FFD\u7565\u3002\u521B\u5EFA\u540E\u8BF7\u5728\u5F00\u653E\u5E73\u53F0\u6838\u5BF9\u6743\u9650\u3001\u4E8B\u4EF6\u8BA2\u9605\u65B9\u5F0F\uFF08\u9009\u62E9\u300C\u4F7F\u7528\u957F\u8FDE\u63A5\u63A5\u6536\u4E8B\u4EF6\u300D\uFF09\u7B49\u914D\u7F6E\u3002" })
       ] })
@@ -1387,6 +1485,9 @@
     groupsEnabled: false,
     groupAllowlist: [],
     groupSenderAllowlist: [],
+    groupReplyMode: "in-place",
+    routableBots: [],
+    onItReaction: true,
     showProgress: false,
     replyTimeoutMinutes: 2,
     hasSecret: false

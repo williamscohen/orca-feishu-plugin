@@ -7,12 +7,14 @@ import { join } from 'node:path'
 import {
   Bridge,
   buildSubject,
+  groupAppLink,
   sanitizeLabel,
   SUBJECT_LABEL_MAX,
   type BridgeGateway,
   type BridgeOptions,
   type ChannelPort,
-  type IncomingMessage
+  type IncomingMessage,
+  type ReferencePort
 } from '../src/bridge'
 import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
@@ -73,6 +75,17 @@ interface SetupOverrides {
   /** Virtual clock seams for the reply-timeout tests. */
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** Provides reaction methods; its calls are recorded. */
+  reactions?: boolean
+  /** Emoji types the fake channel rejects, to exercise the fallback chain. */
+  failReactions?: string[]
+  /** Provides quoted/forwarded reference expansion. */
+  references?: ReferencePort
+}
+
+interface ReactionRecord {
+  messageId: string
+  emoji: string
 }
 
 function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
@@ -85,6 +98,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   const recalls: string[] = []
   const logs: string[] = []
   const refused: LastRefused[] = []
+  const reactionAdds: ReactionRecord[] = []
+  const reactionRemoves: ReactionRecord[] = []
   let cardSeq = 0
   const channel: ChannelPort = {
     async send(chatId, input, options) {
@@ -117,12 +132,27 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
       recalls.push(messageId)
     }
   }
+  if (overrides.reactions) {
+    channel.addReaction = async (messageId, emoji) => {
+      if (overrides.failReactions?.includes(emoji)) throw new Error('reaction rejected')
+      reactionAdds.push({ messageId, emoji })
+      return `reaction-${reactionAdds.length}`
+    }
+    channel.removeReactionByEmoji = async (messageId, emoji) => {
+      reactionRemoves.push({ messageId, emoji })
+      return true
+    }
+  }
   const config: BridgeConfig = {
     ...DEFAULT_CONFIG,
     botName: 'TestBot',
     dmAllowlist: ['ou_user'],
     groupsEnabled: true,
     groupAllowlist: ['oc_group'],
+    // The group sender gate is strict; this fixture allows the senders the
+    // group tests use so those tests still exercise the mention and card
+    // rules. Strict-mode behaviour has its own policy tests.
+    groupSenderAllowlist: ['ou_user', 'ou_stranger', 'ou_trusted', 'u_group_user'],
     // Progress is off by default now; tests that provide updateCard opt in
     // unless they explicitly pass showProgress.
     ...(overrides.progress ? { showProgress: true } : {}),
@@ -161,10 +191,24 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     },
     options: { ...FAST, ...overrides.options },
     journal,
+    references: overrides.references,
     now,
     sleep
   })
-  return { bridge, sent, refused, stateFile, storage, mappings, updates, recalls, logs, config }
+  return {
+    bridge,
+    sent,
+    refused,
+    stateFile,
+    storage,
+    mappings,
+    updates,
+    recalls,
+    logs,
+    config,
+    reactionAdds,
+    reactionRemoves
+  }
 }
 
 function cardHeader(card: object): { template: string; title: { content: string } } {
@@ -2201,6 +2245,238 @@ test('allowed messages never record a refusal', async () => {
     assert.equal(ctx.refused.length, 0)
     assert.equal(ctx.sent.length, 1)
     assert.deepEqual(ctx.sent[0].input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('OnIt marks a processing turn and is removed after the reply', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { reactions: true })
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(ctx.reactionAdds, [{ messageId: 'm1', emoji: 'OnIt' }])
+    assert.deepEqual(ctx.reactionRemoves, [{ messageId: 'm1', emoji: 'OnIt' }])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('the reaction falls back to EYES and THUMBSUP when the tenant rejects earlier ones', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { reactions: true, failReactions: ['OnIt', 'EYES'] }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(ctx.reactionAdds, [{ messageId: 'm1', emoji: 'THUMBSUP' }])
+    assert.deepEqual(ctx.reactionRemoves, [{ messageId: 'm1', emoji: 'THUMBSUP' }])
+    // All failures are non-blocking.
+    assert.deepEqual(ctx.sent[0].input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('onItReaction:false adds no reaction, and commands never add one', async () => {
+  const off = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { reactions: true, config: { onItReaction: false } }
+  )
+  try {
+    await off.bridge.handleMessage(dm('m1'))
+    await settle(off.bridge)
+    assert.deepEqual(off.reactionAdds, [])
+  } finally {
+    off.stateFile.cleanup()
+  }
+
+  const commands = setup({ bots: [], chats: [] }, { reactions: true })
+  try {
+    await commands.bridge.handleMessage(dm('m1', '/status'))
+    await settle(commands.bridge)
+    assert.deepEqual(commands.reactionAdds, [])
+  } finally {
+    commands.stateFile.cleanup()
+  }
+})
+
+test('owner-dm sends a group turn privately with an AppLink and nothing to the group', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'group answer' },
+    {
+      reactions: true,
+      config: { groupReplyMode: 'owner-dm' }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true })
+    await settle(ctx.bridge)
+    // No reaction and no reply in the group.
+    assert.deepEqual(ctx.reactionAdds, [])
+    assert.equal(ctx.sent.some((record) => record.chatId === 'oc_group'), false)
+    const dmSend = ctx.sent.find((record) => record.chatId === 'ou_stranger')
+    assert.ok(dmSend, 'the private reply goes to the sender open_id')
+    const text = 'markdown' in dmSend.input ? dmSend.input.markdown : ''
+    assert.match(text, /group answer/)
+    assert.match(
+      text,
+      new RegExp(groupAppLink('oc_group', 'feishu').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('owner-dm falls back to the lark AppLink host', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'x' },
+    { config: { groupReplyMode: 'owner-dm', domain: 'lark' } }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    const text = ctx.sent.length > 0 && 'markdown' in ctx.sent[0].input ? ctx.sent[0].input.markdown : ''
+    assert.match(text, /applink\.larksuite\.com/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/status answers in place without sending a handoff', async () => {
+  const ctx = setup({ bots: [], chats: [] })
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/status')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 1)
+    const text = textOf(ctx.sent[0]) ?? ''
+    assert.match(text, /Feishu Bridge 状态/)
+    assert.match(text, /Bot：TestBot/)
+    assert.match(text, /已连接/)
+    assert.equal(text.includes('appSecret'), false)
+    const after = ctx.stateFile.read<{ sent?: unknown[] }>()
+    assert.equal(after.sent?.length, undefined)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/new clears the chat mapping and confirms before the next message', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-old', updatedAt: 1 } } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/new')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(await ctx.mappings.get('oc_dm_1'), null)
+    assert.equal(ctx.sent.length, 1)
+    assert.match(textOf(ctx.sent[0]) ?? '', /已重置当前会话映射/)
+    const after = ctx.stateFile.read<{ sent?: unknown[] }>()
+    assert.equal(after.sent?.length, undefined)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/BotName routes to that bot with its own mapping', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'routed answer' },
+    { config: { routableBots: ['OtherBot'] } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/OtherBot summarize')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    // The slash prefix is removed from the request the bot sees.
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent[0].bot, 'OtherBot')
+    assert.equal(after.sent[0].body, '[Feishu DM] user-1: summarize\n[ref: m1]')
+    // The routed bot's mapping lives in its own namespace.
+    assert.ok(await ctx.mappings.get('oc_dm_1\u0000OtherBot'))
+    assert.equal(await ctx.mappings.get('oc_dm_1'), null)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a non-routable /Name is ordinary text for the primary bot', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { config: { routableBots: [] } })
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/OtherBot summarize'))
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent[0].bot, 'TestBot')
+    assert.equal(after.sent[0].body, '[Feishu DM] user-1: /OtherBot summarize\n[ref: m1]')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('quoted and forwarded references are appended inside the untrusted boundary', async () => {
+  const reference = {
+    text: '<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>',
+    itemCount: 1,
+    truncated: false,
+    timedOut: false,
+    failed: false
+  }
+  const references: ReferencePort = { expand: async () => reference }
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { references })
+  try {
+    await ctx.bridge.handleMessage({ ...dm('m1'), parentId: 'om_parent' })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(
+      after.sent[0].body,
+      '[Feishu DM] user-1: hello\n\n<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>\n[ref: m1]'
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a record-only turn tells the bot to summarize read-only and ask the owner', async () => {
+  const reference = {
+    text: '<<<REFERENCE_CONTEXT\n- User 1: record\nREFERENCE_CONTEXT>>>',
+    itemCount: 1,
+    truncated: false,
+    timedOut: false,
+    failed: false
+  }
+  const references: ReferencePort = { expand: async () => reference }
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { references })
+  try {
+    const mergeMessage: IncomingMessage = {
+      ...dm('m1', ''),
+      content: '',
+      rawContentType: 'merge_forward'
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.match(after.sent[0].body, /只做只读摘要/)
+    assert.match(after.sent[0].body, /询问 Owner 下一步/)
+    assert.match(after.sent[0].body, /<<<REFERENCE_CONTEXT/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a group whose sender is not in the strict allowlist is dropped', async () => {
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { config: { groupSenderAllowlist: [] } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), {
+      allowed: false,
+      reason: 'group_sender_not_allowed'
+    })
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 0)
   } finally {
     ctx.stateFile.cleanup()
   }

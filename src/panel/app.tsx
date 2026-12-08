@@ -29,6 +29,9 @@ const EMPTY_CONFIG: ConfigView = {
   groupsEnabled: false,
   groupAllowlist: [],
   groupSenderAllowlist: [],
+  groupReplyMode: 'in-place',
+  routableBots: [],
+  onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
   hasSecret: false

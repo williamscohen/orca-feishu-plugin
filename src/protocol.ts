@@ -26,6 +26,9 @@ export interface ConfigView {
   groupsEnabled: boolean
   groupAllowlist: string[]
   groupSenderAllowlist: string[]
+  groupReplyMode: 'in-place' | 'owner-dm'
+  routableBots: string[]
+  onItReaction: boolean
   showProgress: boolean
   replyTimeoutMinutes: number
   hasSecret: boolean
@@ -40,6 +43,9 @@ export interface ConfigInput {
   groupsEnabled: boolean
   groupAllowlist: string[]
   groupSenderAllowlist: string[]
+  groupReplyMode?: 'in-place' | 'owner-dm'
+  routableBots?: string[]
+  onItReaction?: boolean
   showProgress: boolean
   replyTimeoutMinutes: number
   /**

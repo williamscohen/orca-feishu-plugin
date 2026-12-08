@@ -33,6 +33,11 @@ export interface QrRegisterOptions {
   }) => void
   appPreset?: { name?: string; desc?: string }
   addons?: {
+    /**
+     * `false` drops the platform's default template and asks only for the
+     * scopes/events declared here (the minimal base keeps the bot capability).
+     */
+    preset?: boolean
     scopes?: { tenant?: string[] }
     events?: { items?: { tenant?: string[] } }
   }
@@ -92,9 +97,20 @@ const APP_PRESET = {
   name: 'Feishu Bridge',
   desc: 'Connect Feishu / Lark messages to an Orca Bot chat'
 } as const
-// No callbacks: the bridge does not use card actions. im:resource and cardkit
-// are intentionally absent, as is the speech scope.
-const TENANT_SCOPES = ['im:message', 'im:chat:readonly', 'im:chat.members:read'] as const
+// `preset: false` keeps the created app on the minimal base: only the scopes
+// and event below, never the platform's default template. No callbacks: the
+// bridge does not use card actions. im:resource and cardkit are intentionally
+// absent, as is the speech scope: images/files are never downloaded, and
+// non-text references degrade to placeholders.
+const TENANT_SCOPES = [
+  'im:message',
+  'im:message:send_as_bot',
+  'im:message.p2p_msg:readonly',
+  'im:message.group_at_msg:readonly',
+  'im:message.reactions:write_only',
+  'im:chat:readonly',
+  'im:chat.members:read'
+] as const
 const TENANT_EVENTS = ['im.message.receive_v1'] as const
 
 const CANCELLED_MESSAGE = '授权已取消。'
@@ -243,6 +259,7 @@ export class QrAuthManager {
       source: 'feishu-bridge',
       appPreset: { ...APP_PRESET },
       addons: {
+        preset: false,
         scopes: { tenant: [...TENANT_SCOPES] },
         events: { items: { tenant: [...TENANT_EVENTS] } }
       },
