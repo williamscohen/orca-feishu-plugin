@@ -3,9 +3,19 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "Feishu Bridge",
-  "version": "0.2.0",
-  "description": "Unofficial bridge: forwards Feishu direct messages and group @-mentions to an Orca Bot chat, and posts the bot's reply back to Feishu. Not affiliated with Feishu or Lark.",
+  "version": "0.3.0",
+  "description": "把飞书 / Lark 消息桥接到 Orca Bot：扫码即可创建应用并选择 Orca Bot，无需手写 Webhook 或挂载 MCP；默认拒绝、最小权限（仅 secrets:own + storage:own）、凭据脱敏且零遥测；启动时合并系统根证书，企业内网 TLS 拦截可用而不关闭校验；支持 OnIt 处理表情、主标签页宽屏与右侧栏双入口、/BotName 多 Bot 路由、引用与合并转发的安全隔离展开，群聊可仅私聊回复触发者。非官方插件，与飞书 / Lark 无隶属关系。",
   "license": "MIT",
+  "repository": "https://github.com/williamscohen/orca-feishu-plugin",
+  "author": {
+    "name": "williamscohen",
+    "url": "https://github.com/williamscohen"
+  },
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.webp",
+    "alt": "飞书消息与 Orca Bot 零配置安全桥接：扫码建应用、选择 Orca Bot、最小权限、企业内网 TLS 兼容，并提供处理状态表情与多 Bot 路由。非官方插件。"
+  },
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -28,7 +38,37 @@
         "text": "Feishu",
         "icon": "bot",
         "tone": "neutral",
-        "tooltip": "Feishu Bridge"
+        "tooltip": "Feishu Bridge",
+        "command": "feishu.reconnect"
+      }
+    ],
+    "commands": [
+      {
+        "id": "feishu.reconnect",
+        "title": "重新连接 Feishu"
+      },
+      {
+        "id": "feishu.status",
+        "title": "查看 Feishu 连接状态"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "feishu-panel-editor",
+        "title": "Feishu Bridge",
+        "icon": "assets/icon.png",
+        "extensions": [".feishu-bridge"],
+        "entry": "dist/panel.html",
+        "priority": "default",
+        "contentKind": "text"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "feishu-bridge-file",
+        "title": "新建 Feishu Bridge 面板",
+        "extension": ".feishu-bridge",
+        "icon": "assets/icon.png"
       }
     ]
   },

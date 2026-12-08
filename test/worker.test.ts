@@ -48,6 +48,9 @@ const EMPTY_CONFIG = {
   groupsEnabled: false,
   groupAllowlist: [],
   groupSenderAllowlist: [],
+  groupReplyMode: 'in-place',
+  routableBots: [],
+  onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
   hasSecret: false
@@ -244,6 +247,9 @@ test('qr.start saves the secret, config and DM allowlist, then connects', async 
     assert.equal(view.appId, 'cli_qr')
     assert.equal(view.domain, 'feishu')
     assert.deepEqual(view.dmAllowlist, ['ou_scan'])
+    // Group senders are strict: the scanning owner is also added there so a
+    // freshly created app works for them in an allowlisted group.
+    assert.deepEqual(view.groupSenderAllowlist, ['ou_scan'])
     assert.equal(view.hasSecret, true)
 
     const updates = worker.posts.filter((post) => post.event === 'qr.update')
@@ -281,6 +287,35 @@ test('a failed qr.start writes no secret and leaves the config unchanged', async
   } finally {
     await worker.deactivate()
     main.resetQrRuntimeOverrides()
+  }
+})
+
+test('the status bar tooltip follows the live summary and feishu.status refreshes it', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: '',
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    const answer = await worker.command('feishu.status')
+    assert.match(String(answer), /Bot：TestBot/)
+    const updates = host.callsOf('statusBar.update') as Array<{ tooltip?: string }>
+    const tooltip = updates.at(-1)?.tooltip ?? ''
+    assert.match(tooltip, /Feishu Bridge/)
+    assert.match(tooltip, /Bot：TestBot/)
+    assert.match(tooltip, /未连接/)
+    // The tooltip never carries the App Secret.
+    assert.equal(JSON.stringify(updates).includes('super-secret'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
   }
 })
 

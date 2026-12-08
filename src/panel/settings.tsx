@@ -68,6 +68,7 @@ export function Settings(props: SettingsProps): JSX.Element {
   const missingCredentials = !config.appId.trim() || !config.hasSecret
   const dmCount = parseIdLines(draft.dmAllowlist).length
   const groupCount = parseIdLines(draft.groupAllowlist).length
+  const groupSenderCount = parseIdLines(draft.groupSenderAllowlist).length
 
   return (
     <div class="stack">
@@ -123,7 +124,7 @@ export function Settings(props: SettingsProps): JSX.Element {
           <span class="summary-item">
             <span class="summary-key">访问策略</span>
             <span class="summary-value">
-              DM {dmCount} 个 · {draft.groupsEnabled ? `群聊 ${groupCount} 个` : '群聊关闭'}
+              DM {dmCount} 个 · {draft.groupsEnabled ? `群聊 ${groupCount} 个 · 群发送者 ${groupSenderCount} 个` : '群聊关闭'}
             </span>
           </span>
         </div>
@@ -162,7 +163,9 @@ export function Settings(props: SettingsProps): JSX.Element {
       {props.tab === 'access' ? <AccessTab {...props} /> : null}
       {props.tab === 'app' ? <AppTab {...props} /> : null}
 
-      <p class="footnote">只处理文本消息；长回复按 4000 字符分段；卸载插件会删除保存的密钥与映射。</p>
+      <p class="footnote">
+        支持文本、引用回复与合并转发；图片/文件只显示占位说明，不下载内容。长回复按 4000 字符分段；卸载插件会删除保存的密钥与映射。
+      </p>
     </div>
   )
 }
@@ -239,6 +242,65 @@ function ConnectionTab({
         </p>
       </Card>
 
+      <Card
+        title="多 Bot 路由"
+        description="默认所有消息都发给上面的主 Bot。勾选后，在消息开头写 /BotName 即可把这一条转给该 Bot；每个（飞书会话, Bot）维护自己的 Orca 聊天。未勾选的 Bot 不能被飞书驱动。"
+        actions={<span class="value-chip">{draft.routableBots.length} 个可路由</span>}
+      >
+        {bots.length === 0 ? (
+          <p class="field-hint">
+            先刷新 Bot 列表。列表为空时无法勾选；已保存的路由名单会保留。
+          </p>
+        ) : (
+          <div class="check-list">
+            {bots.map((bot) => {
+              const checked = draft.routableBots.some(
+                (name) => name.toLowerCase() === bot.name.toLowerCase()
+              )
+              return (
+                <label class="check-row" key={bot.id || bot.name}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const next = event.currentTarget.checked
+                        ? [...draft.routableBots, bot.name]
+                        : draft.routableBots.filter(
+                            (name) => name.toLowerCase() !== bot.name.toLowerCase()
+                          )
+                      const unique = next.filter(
+                        (name, index) =>
+                          next.findIndex(
+                            (other) => other.toLowerCase() === name.toLowerCase()
+                          ) === index
+                      )
+                      onDraftChange({ routableBots: unique })
+                    }}
+                  />
+                  <span class="check-label">{bot.name}</span>
+                  <span class="field-hint">{bot.agent || 'Orca Bot'}</span>
+                </label>
+              )
+            })}
+          </div>
+        )}
+        {draft.routableBots.length > 0 ? (
+          <p class="field-hint">
+            内置命令：/new 重置当前会话映射，/status 查看绑定状态。Bot 名称按大小写不敏感精确匹配。
+          </p>
+        ) : null}
+      </Card>
+
+      <Card title="处理状态表情" description="收到消息并开始处理时，在原消息上加一个表情；完成、失败或超时后移除。">
+        <Switch
+          checked={draft.onItReaction}
+          onChange={(checked) => onDraftChange({ onItReaction: checked })}
+          label="处理时添加 OnIt 表情"
+          hint="默认开启。租户不支持 OnIt 时依次尝试 EYES、THUMBSUP；全部失败只记日志，不影响回复。群聊设为「私聊触发者」时不加表情，避免在群里暴露处理状态。"
+        />
+      </Card>
+
       <Card title="处理过程" description="默认关闭。开启后，Bot 处理时在飞书里发一张会原地更新的卡片。">
         <Switch
           checked={draft.showProgress}
@@ -252,13 +314,32 @@ function ConnectionTab({
 }
 
 function AccessTab(props: SettingsProps): JSX.Element {
-  const { draft, onDraftChange, status, onAllowRefused } = props
+  const { draft, onDraftChange, status, onAllowRefused, busy } = props
   const refused = status?.lastRefused ?? null
+  const refusedList =
+    refused?.kind === 'dm'
+      ? draft.dmAllowlist
+      : refused?.kind === 'group-sender'
+        ? draft.groupSenderAllowlist
+        : draft.groupAllowlist
+  const refusedPresent = refused ? parseIdLines(refusedList).includes(refused.id) : false
+  const refusedBadge =
+    refused?.kind === 'dm' ? 'badge-accent' : refused?.kind === 'group-sender' ? 'badge-warn' : 'badge-neutral'
+  const refusedKind =
+    refused?.kind === 'dm' ? '发送者 open_id' : refused?.kind === 'group-sender' ? '群发送者 open_id' : '群 chat_id'
+  const refusedTitle =
+    refused?.kind === 'dm' ? 'DM' : refused?.kind === 'group-sender' ? '群发送者' : '群聊'
+  const refusedAddLabel =
+    refused?.kind === 'dm'
+      ? '加入 DM 名单'
+      : refused?.kind === 'group-sender'
+        ? '加入群发送者名单'
+        : '加入群列表'
   return (
     <>
       <Card
         title="来源"
-        description="默认拒绝。DM 仅限白名单 open_id；群白名单授权整群，配置发送者白名单后仅名单内成员可驱动。"
+        description="默认拒绝。DM 仅限白名单 open_id；群聊必须同时命中群 chat_id 白名单和群内发送者 open_id 白名单，单靠群白名单不会授权整群。"
       >
         <Field
           label="DM 允许的 open_id"
@@ -294,8 +375,8 @@ function AccessTab(props: SettingsProps): JSX.Element {
         </Field>
 
         <Field
-          label="群内发送者 open_id 白名单（可选）"
-          hint="留空表示群内所有成员都可驱动；填写后只有名单内的 open_id 可以驱动 Bot。"
+          label="群内发送者 open_id 白名单（必填）"
+          hint="严格模式：留空表示群内没有人可以驱动 Bot。只有这里的 open_id 能在已允许的群里 @ 机器人。扫码授权会自动加入扫码人的 open_id。"
         >
           <textarea
             class="textarea"
@@ -309,8 +390,31 @@ function AccessTab(props: SettingsProps): JSX.Element {
           />
         </Field>
 
+        <Field
+          label="群触发后的回复位置"
+          hint="「私聊触发者」下，群内不加表情、不发进度卡、不回复；处理过程、结果、失败和超时都私聊发给触发者，并附一键回到原群的 AppLink。"
+        >
+          <div class="select-wrap">
+            <select
+              class="select"
+              value={draft.groupReplyMode}
+              disabled={!draft.groupsEnabled || busy}
+              onChange={(event) =>
+                onDraftChange({
+                  groupReplyMode:
+                    event.currentTarget.value === 'owner-dm' ? 'owner-dm' : 'in-place'
+                })
+              }
+            >
+              <option value="in-place">群内回复（默认）</option>
+              <option value="owner-dm">私聊触发者（群内不回复）</option>
+            </select>
+            <Chevron />
+          </div>
+        </Field>
+
         <p class="field-hint">
-          群白名单 = 群内所有成员都可驱动，除非填写了发送者白名单。@所有人 不算直接提及。建议只加小范围可信群。
+          群聊至少需要两层白名单（群 chat_id + 发送者 open_id），并直接 @机器人；@所有人 不算直接提及。建议只加小范围可信群与可信成员。
         </p>
       </Card>
 
@@ -321,12 +425,8 @@ function AccessTab(props: SettingsProps): JSX.Element {
         {refused ? (
           <div class="refused">
             <div class="refused-head">
-              <span class={`badge ${refused.kind === 'dm' ? 'badge-accent' : 'badge-neutral'}`}>
-                {refused.kind === 'dm' ? 'DM' : '群聊'}
-              </span>
-              <span class="refused-kind">
-                {refused.kind === 'dm' ? '发送者 open_id' : '群 chat_id'}
-              </span>
+              <span class={`badge ${refusedBadge}`}>{refusedTitle}</span>
+              <span class="refused-kind">{refusedKind}</span>
               <span class="refused-time">{formatRelativeTime(refused.at)}</span>
             </div>
             <code class="refused-id">{refused.id}</code>
@@ -334,25 +434,17 @@ function AccessTab(props: SettingsProps): JSX.Element {
               <button
                 type="button"
                 class="btn btn-sm"
-                disabled={
-                  refused.kind === 'dm'
-                    ? parseIdLines(draft.dmAllowlist).includes(refused.id)
-                    : parseIdLines(draft.groupAllowlist).includes(refused.id)
-                }
+                disabled={refusedPresent}
                 onClick={() => onAllowRefused(refused)}
               >
-                {refused.kind === 'dm'
-                  ? parseIdLines(draft.dmAllowlist).includes(refused.id)
-                    ? '已在 DM 列表'
-                    : '加入白名单'
-                  : parseIdLines(draft.groupAllowlist).includes(refused.id)
-                    ? '已在群列表'
-                    : '加入白名单'}
+                {refusedPresent ? `已在列表` : refusedAddLabel}
               </button>
               <span class="field-hint">
                 {refused.kind === 'group' && !draft.groupsEnabled
                   ? '加入群列表后还需打开「允许群聊」。'
-                  : '只修改草稿；点右上角「保存」后生效。'}
+                  : refused.kind === 'group-sender' && !draft.groupsEnabled
+                    ? '加入发送者名单后还需打开「允许群聊」。'
+                    : '只修改草稿；点右上角「保存」后生效。'}
               </span>
             </div>
           </div>
@@ -419,8 +511,12 @@ function AppTab(props: SettingsProps): JSX.Element {
 
       <Card title="权限说明">
         <p class="body-text">
-          一键授权创建的应用会预填 scopes：<code>im:message</code>、<code>im:chat:readonly</code>、
-          <code>im:chat.members:read</code>，事件 <code>im.message.receive_v1</code>。
+          一键授权使用 <code>preset: false</code> 的最小权限模板，只声明：
+          <code>im:message</code>、<code>im:message:send_as_bot</code>、
+          <code>im:message.p2p_msg:readonly</code>、<code>im:message.group_at_msg:readonly</code>、
+          <code>im:message.reactions:write_only</code>、<code>im:chat:readonly</code>、
+          <code>im:chat.members:read</code>；事件 <code>im.message.receive_v1</code>。
+          不申请 <code>im:resource</code>，不下载图片或文件。
         </p>
         <Alert tone="warning">
           预填的 addons 依赖平台灰度；未开启时会被静默忽略。创建后请在开放平台核对权限、事件订阅方式（选择「使用长连接接收事件」）等配置。

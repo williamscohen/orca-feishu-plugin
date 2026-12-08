@@ -40,6 +40,9 @@ test('a valid config is normalised, including string textareas', () => {
       groupsEnabled: true,
       groupAllowlist: ['oc_1'],
       groupSenderAllowlist: ['ou_trusted'],
+      groupReplyMode: 'in-place',
+      routableBots: [],
+      onItReaction: true,
       showProgress: false,
       replyTimeoutMinutes: 2
     }
@@ -80,6 +83,31 @@ test('the group sender allowlist defaults empty and only accepts strings', () =>
   assert.deepEqual(
     normalizeConfig({ groupSenderAllowlist: ['ou_a', 42, 'ou_a'] }).groupSenderAllowlist,
     ['ou_a']
+  )
+})
+
+test('the group reply mode defaults in place and only accepts owner-dm explicitly', () => {
+  assert.equal(DEFAULT_CONFIG.groupReplyMode, 'in-place')
+  assert.equal(normalizeConfig({}).groupReplyMode, 'in-place')
+  assert.equal(normalizeConfig({ groupReplyMode: 'owner-dm' }).groupReplyMode, 'owner-dm')
+  assert.equal(normalizeConfig({ groupReplyMode: 'OWNER-DM' }).groupReplyMode, 'in-place')
+  assert.equal(normalizeConfig({ groupReplyMode: 42 }).groupReplyMode, 'in-place')
+})
+
+test('onItReaction defaults on and only an explicit false turns it off', () => {
+  assert.equal(DEFAULT_CONFIG.onItReaction, true)
+  assert.equal(normalizeConfig({}).onItReaction, true)
+  assert.equal(normalizeConfig({ onItReaction: false }).onItReaction, false)
+  assert.equal(normalizeConfig({ onItReaction: 'no' }).onItReaction, true)
+  assert.equal(normalizeConfig({ onItReaction: 0 }).onItReaction, true)
+})
+
+test('routableBots is a bounded, de-duplicated name list', () => {
+  assert.deepEqual(DEFAULT_CONFIG.routableBots, [])
+  assert.deepEqual(normalizeConfig({}).routableBots, [])
+  assert.deepEqual(
+    normalizeConfig({ routableBots: ['Bot B', ' bot b ', 'Bot A', 42] }).routableBots,
+    ['Bot B', 'bot b', 'Bot A']
   )
 })
 
@@ -124,6 +152,11 @@ test('the last-refused helper accepts only a source id', () => {
   assert.deepEqual(normalizeRefused({ kind: 'group', id: 'oc_1' }), {
     kind: 'group',
     id: 'oc_1',
+    at: 0
+  })
+  assert.deepEqual(normalizeRefused({ kind: 'group-sender', id: 'ou_member' }), {
+    kind: 'group-sender',
+    id: 'ou_member',
     at: 0
   })
   assert.equal(normalizeRefused({ kind: 'other', id: 'x' }), null)

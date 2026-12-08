@@ -22,7 +22,10 @@ const CONFIG: ConfigView = {
   dmAllowlist: ['ou_a', 'ou_b'],
   groupsEnabled: true,
   groupAllowlist: ['oc_a'],
-  groupSenderAllowlist: [],
+  groupSenderAllowlist: ['ou_group'],
+  groupReplyMode: 'in-place',
+  routableBots: [],
+  onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
   hasSecret: true
@@ -62,7 +65,10 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     dmAllowlist: ['ou_a', 'ou_b'],
     groupsEnabled: true,
     groupAllowlist: ['oc_a'],
-    groupSenderAllowlist: [],
+    groupSenderAllowlist: ['ou_group'],
+    groupReplyMode: 'in-place',
+    routableBots: [],
+    onItReaction: true,
     showProgress: false,
     replyTimeoutMinutes: 2
   })
@@ -82,6 +88,9 @@ test('isConfigDirty compares trimmed ids and normalizes list text', () => {
   assert.equal(isConfigDirty({ ...draft, botName: 'Other' }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, domain: 'lark' }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, groupsEnabled: false }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, groupReplyMode: 'owner-dm' }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, routableBots: ['Other'] }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, onItReaction: false }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, showProgress: true }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, replyTimeoutMinutes: 5 }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, dmAllowlist: 'ou_a' }, CONFIG), true)

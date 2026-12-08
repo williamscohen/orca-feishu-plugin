@@ -1,0 +1,121 @@
+// In-message routing for one Feishu app with several local Orca bots.
+//
+// The primary `botName` is the default target. A request may instead start
+// with `/<BotName>` (case-insensitive, exact on the whole first token), but
+// only for a bot the owner ticked in the panel's routing allowlist. A name
+// outside that list is never looked up or driven: an unrecognized `/token`
+// is ordinary text for the primary bot, so slash commands aimed at the bot
+// (`/help`, …) keep working.
+//
+// Built-ins take precedence over bot names:
+//   /new                 forget the primary bot's mapping for this chat
+//   /new <Bot>           forget that routable bot's mapping
+//   /new <text>          forget the primary mapping, then send <text>
+//   /<Bot> /new          forget that routed bot's mapping
+//   /status              report the primary bot and connection state
+//   /status <Bot>        report that routable bot instead
+//
+// Parsing is pure and never touches config or state.
+
+export type RouteCommand =
+  | { kind: 'new'; bot: string | null; text: string }
+  | { kind: 'status'; bot: string | null }
+  | { kind: 'route'; bot: string; text: string }
+  | { kind: 'message'; text: string }
+
+/** The first whitespace-delimited token, and the remainder with one space removed. */
+function splitToken(content: string): { token: string; rest: string } {
+  const trimmed = content.trimStart()
+  const match = /^(\S+)(?:\s+([\s\S]*))?/.exec(trimmed)
+  if (!match) return { token: '', rest: '' }
+  return { token: match[1], rest: (match[2] ?? '').trim() }
+}
+
+function sameName(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase()
+}
+
+/** Finds the configured name whose case-insensitive spelling matches `token`. */
+function matchBot(token: string, names: readonly string[]): string | null {
+  for (const name of names) {
+    if (name.trim() && sameName(token, name.trim())) return name.trim()
+  }
+  return null
+}
+
+/**
+ * The bot a token names: a routed bot first, then the primary. Only configured
+ * names are ever returned, and the configured spelling is preserved.
+ */
+function knownBot(
+  token: string,
+  primary: string,
+  routableBots: readonly string[]
+): string | null {
+  return matchBot(token, routableBots) ?? (primary && sameName(token, primary) ? primary : null)
+}
+
+/**
+ * Resolves one message's target. `primaryBot` may be empty (the bridge then
+ * only answers built-ins and reports that no bot is configured).
+ */
+export function resolveRoute(
+  content: string,
+  primaryBot: string,
+  routableBots: readonly string[]
+): RouteCommand {
+  const primary = primaryBot.trim()
+  const text = content.trim()
+  if (!text.startsWith('/')) return { kind: 'message', text }
+
+  const { token, rest } = splitToken(text)
+  if (!token.startsWith('/') || token.length < 2) return { kind: 'message', text }
+
+  const name = token.slice(1)
+  if (sameName(name, 'new')) {
+    // `/new <RoutableBot> [text]` resets that bot; anything else is the
+    // primary's mapping plus an optional request that follows the reset.
+    const nested = rest ? splitToken(rest) : { token: '', rest: '' }
+    const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null
+    if (routed) return { kind: 'new', bot: routed, text: nested.rest }
+    return { kind: 'new', bot: null, text: rest }
+  }
+  if (sameName(name, 'status')) {
+    const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? '', routableBots) : null
+    return { kind: 'status', bot: requested }
+  }
+
+  // A routable bot wins over the primary so an owner can also prefix the
+  // primary explicitly; only configured names are ever matched.
+  const bot = knownBot(name, primary, routableBots)
+  if (!bot) return { kind: 'message', text }
+  // `/<Bot> /new [text]` resets that bot instead of sending the literal
+  // command to it. A non-built-in slash text still reaches the bot.
+  if (rest.startsWith('/')) {
+    const nested = splitToken(rest)
+    const nestedName = nested.token.slice(1)
+    if (nested.token.startsWith('/') && sameName(nestedName, 'new')) {
+      return { kind: 'new', bot, text: nested.rest }
+    }
+  }
+  return { kind: 'route', bot, text: rest }
+}
+
+/**
+ * The per-(Feishu chat, bot) mapping key. The primary bot keeps the plain
+ * chat id so existing installations keep their mapped Orca chats; other bots
+ * get their own namespace.
+ */
+export function mappingKey(chatId: string, bot: string, primaryBot: string): string {
+  const primary = primaryBot.trim()
+  if (!primary || bot.trim().toLowerCase() === primary.toLowerCase()) return chatId
+  return `${chatId}\u0000${bot.trim()}`
+}
+
+/** `true` when the text is exactly one of the built-ins (no bot prefix). */
+export function isBuiltInCommand(content: string): boolean {
+  const { token, rest } = splitToken(content)
+  const name = token.startsWith('/') ? token.slice(1) : ''
+  if (rest) return false
+  return sameName(name, 'new') || sameName(name, 'status')
+}

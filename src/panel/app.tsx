@@ -29,6 +29,9 @@ const EMPTY_CONFIG: ConfigView = {
   groupsEnabled: false,
   groupAllowlist: [],
   groupSenderAllowlist: [],
+  groupReplyMode: 'in-place',
+  routableBots: [],
+  onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
   hasSecret: false
@@ -393,11 +396,24 @@ export function App(): JSX.Element {
       patchDraft(
         refused.kind === 'dm'
           ? { dmAllowlist: appendAllowedId(draft.dmAllowlist, refused.id) }
-          : { groupAllowlist: appendAllowedId(draft.groupAllowlist, refused.id) }
+          : refused.kind === 'group-sender'
+            ? {
+                groupSenderAllowlist: appendAllowedId(
+                  draft.groupSenderAllowlist,
+                  refused.id
+                )
+              }
+            : { groupAllowlist: appendAllowedId(draft.groupAllowlist, refused.id) }
       )
       showToast('已加入草稿，保存后生效。', 'info')
     },
-    [draft.dmAllowlist, draft.groupAllowlist, patchDraft, showToast]
+    [
+      draft.dmAllowlist,
+      draft.groupAllowlist,
+      draft.groupSenderAllowlist,
+      patchDraft,
+      showToast
+    ]
   )
 
   const state = status?.state ?? 'disconnected'

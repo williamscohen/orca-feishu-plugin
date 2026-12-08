@@ -127,7 +127,15 @@ export function resolveOrcaCommand(options: ResolveOptions = {}): ResolvedComman
     if (bundled) return { command: bundled, kind: 'exe' }
   }
 
-  const names = platform === 'win32' ? ['orca.exe', 'orca.cmd', 'orca'] : ['orca']
+  // On Linux, `orca` can be the GNOME screen reader, not the Orca CLI. The
+  // desktop CLI is installed as `orca-ide`, so try that first and only fall
+  // back to the bare name.
+  const names =
+    platform === 'win32'
+      ? ['orca.exe', 'orca.cmd', 'orca']
+      : platform === 'linux'
+        ? ['orca-ide', 'orca']
+        : ['orca']
   for (const name of names) {
     const found = which(name)
     if (found) {

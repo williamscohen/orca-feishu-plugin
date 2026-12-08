@@ -89,8 +89,15 @@ test('a successful scan hands the secret to the caller but never to a panel even
   assert.equal(options?.larkDomain, 'accounts.larksuite.com')
   assert.equal(options?.source, 'feishu-bridge')
   assert.equal(options?.appPreset?.name, 'Feishu Bridge')
+  // `preset: false` drops the platform's default scopes; only this minimal,
+  // explicit list is requested.
+  assert.equal(options?.addons?.preset, false)
   assert.deepEqual(options?.addons?.scopes?.tenant, [
     'im:message',
+    'im:message:send_as_bot',
+    'im:message.p2p_msg:readonly',
+    'im:message.group_at_msg:readonly',
+    'im:message.reactions:write_only',
     'im:chat:readonly',
     'im:chat.members:read'
   ])

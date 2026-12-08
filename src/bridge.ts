@@ -31,6 +31,8 @@ import {
 import { normalizeReplyTimeoutMinutes, type BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type ReadReplyResult } from './cli'
+import { mappingKey, resolveRoute } from './route'
+import { READ_ONLY_SUMMARY_INSTRUCTION, type ReferenceContext, type ReferenceRequest } from './reference'
 import {
   ProgressCard,
   ProgressCards,
@@ -60,12 +62,41 @@ export interface ChannelPort {
   /** In-place card update; must exist before the bridge posts a progress card. */
   updateCard?(messageId: string, card: object): Promise<void>
   recallMessage?(messageId: string): Promise<void>
+  /** Adds an emoji reaction; returns the reaction id the platform assigned. */
+  addReaction?(messageId: string, emojiType: string): Promise<string>
+  /** Removes exactly the bot reaction we added, by its reaction id. */
+  removeReaction?(messageId: string, reactionId: string): Promise<void>
 }
 
 export interface IncomingMessage extends PolicyMessage {
   messageId: string
   senderName?: string
   chatName?: string
+}
+
+/** The reference expander seam; `ReferenceExpander` implements it. */
+export interface ReferencePort {
+  expand(request: ReferenceRequest): Promise<ReferenceContext>
+}
+
+/** A reaction fallback the tenant may accept; the first working one wins. */
+export const REACTION_FALLBACKS = ['OnIt', 'EYES', 'THUMBSUP'] as const
+
+/** The exact bot reaction added for one turn, so removal never needs a read. */
+export interface ReactionHandle {
+  emoji: string
+  reactionId: string
+}
+
+/** Where a turn's replies, cards and notices go, and an optional AppLink back. */
+export interface ReplyTarget {
+  /** Empty when a private reply cannot be addressed (no `ou_` open_id). */
+  chatId: string
+  replyTo?: string
+  /** Appended to text replies; one-click jump back to the original group. */
+  appendLink: string
+  /** The group-triggered turn answers only in the sender's DM. */
+  privateMode: boolean
 }
 
 export interface BridgeOptions {
@@ -105,8 +136,18 @@ export const NOTIFY = {
   timedOut: '⏱ 等待机器人回复超时。请稍后在 Orca 中查看结果。',
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
-  senderRateLimited: '发送过于频繁，请稍后再试。'
+  senderRateLimited: '发送过于频繁，请稍后再试。',
+  newChatStarted: '已重置当前会话映射。下一条消息会新建一个 Orca 聊天。',
+  emptyRoutedRequest: '请在 /Bot 名称后写明需求，例如 /BotName 帮我总结这段内容。',
+  privateUnavailable: '无法私聊原消息发送者（缺少 ou_ open_id），本次群聊触发不回复。',
+  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
 } as const
+
+/** One-click jump back to the group a private reply came from. */
+export function groupAppLink(chatId: string, domain: 'feishu' | 'lark'): string {
+  const host = domain === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn'
+  return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`
+}
 
 /**
  * A short, single-line title built only from names, never from message text.
@@ -156,14 +197,25 @@ export function isTrustedDetailSender(message: IncomingMessage, config: BridgeCo
   return config.dmAllowlist.includes(senderId)
 }
 
-export function buildBody(message: IncomingMessage): string {
+export function buildBody(
+  message: IncomingMessage,
+  requestText: string | undefined = message.content,
+  reference: ReferenceContext | null = null
+): string {
   const sender = sanitizeLabel(message.senderName, '用户')
   // Keep Markdown structure (`\n`, `\t`) but drop C1/bidi/format controls and
   // NUL so an untrusted message cannot disguise the handoff body in Orca.
-  const text = sanitizeHandoffText(message.content ?? '').trim()
-  if (message.chatType === 'p2p') return `[Feishu DM] ${sender}: ${text}`
-  const group = sanitizeLabel(message.chatName, '群聊')
-  return `[Feishu group] ${group} / ${sender}: ${text}`
+  const text = sanitizeHandoffText(requestText ?? '').trim()
+  const headline =
+    message.chatType === 'p2p'
+      ? `[Feishu DM] ${sender}: ${text}`
+      : `[Feishu group] ${sanitizeLabel(message.chatName, '群聊')} / ${sender}: ${text}`
+  // A record-only turn must only be summarized, never executed. The marker is
+  // part of the body so it is visible to the bot before the reference block.
+  const readOnly =
+    message.rawContentType === 'merge_forward' && text === '' ? `\n\n${NOTIFY.mergeForwardSummary}` : ''
+  const references = reference && reference.text ? `\n\n${reference.text}` : ''
+  return `${headline}${readOnly}${references}`
 }
 
 /**
@@ -205,6 +257,8 @@ export interface BridgeDeps {
   sleep?: (ms: number) => Promise<void>
   /** Rich progress from the local Orca chat log; tests inject this. */
   journal?: JournalProgressReader
+  /** Quoted/forwarded reference expansion; absent disables it. */
+  references?: ReferencePort
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -231,6 +285,7 @@ export class Bridge {
   private readonly senderRateWindowMs: number
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
+  private readonly references: ReferencePort | null
   private journal: JournalProgressReader | null
   private journalResolved: boolean
 
@@ -264,6 +319,7 @@ export class Bridge {
       deps.options?.senderRateWindowMs ?? DEFAULTS.senderRateWindowMs
     this.now = deps.now ?? Date.now
     this.sleep = deps.sleep ?? defaultSleep
+    this.references = deps.references ?? null
     this.journal = deps.journal ?? null
     this.journalResolved = deps.journal !== undefined
   }
@@ -281,9 +337,20 @@ export class Bridge {
     })
     if (!decision.allowed) {
       if (isAllowlistRefusal(decision.reason)) {
+        // A sender blocked by the strict group sender list is the one worth
+        // adding there; a blocked group names its chat id instead.
+        const groupSenderRefused = decision.reason === 'group_sender_not_allowed'
         const refused: LastRefused = {
-          kind: message.chatType === 'p2p' ? 'dm' : 'group',
-          id: message.chatType === 'p2p' ? message.senderId : message.chatId,
+          kind:
+            message.chatType === 'p2p'
+              ? 'dm'
+              : groupSenderRefused
+                ? 'group-sender'
+                : 'group',
+          id:
+            message.chatType === 'p2p' || groupSenderRefused
+              ? message.senderId
+              : message.chatId,
           at: this.now()
         }
         try {
@@ -433,13 +500,74 @@ export class Bridge {
   }
 
   private async process(item: IncomingMessage): Promise<void> {
-    const bot = this.getConfig().botName.trim()
+    const config = this.getConfig()
+    const primaryBot = config.botName.trim()
+    const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
+
+    // Commands are answered directly and never reach a bot turn.
+    if (route.kind === 'status') {
+      await this.reportStatus(item, route.bot ?? primaryBot, config)
+      return
+    }
+
+    let bot = primaryBot
+    let requestText = route.kind === 'message' ? route.text : ''
+    if (route.kind === 'new') {
+      // `/new` targets the primary by default, or the routable bot it names.
+      // The reset is scoped to that bot's own mapping key.
+      bot = route.bot ?? primaryBot
+      if (!bot) {
+        await this.notify(item, NOTIFY.noBot, false)
+        return
+      }
+      await this.resetMapping(item.chatId, bot, primaryBot)
+      if (!route.text) {
+        await this.notify(item, NOTIFY.newChatStarted, false)
+        return
+      }
+      requestText = route.text
+    } else if (route.kind === 'route') {
+      bot = route.bot
+      requestText = route.text
+    }
+
     if (!bot) {
       await this.notify(item, NOTIFY.noBot, false)
       return
     }
 
-    const mapping = await this.mappings.get(item.chatId)
+    // A forwarded chat record has no text of its own by design; it becomes a
+    // read-only summary request. Any other empty request is refused plainly.
+    const mergeForward = item.rawContentType === 'merge_forward'
+    if (!requestText.trim() && !mergeForward) {
+      await this.notify(
+        item,
+        route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
+        false
+      )
+      return
+    }
+
+    // The reaction marks only a real turn, not commands or refusals. It is
+    // best-effort: a tenant that rejects the emoji never blocks the turn.
+    const reaction = await this.beginReaction(item, config)
+    try {
+      await this.runTurn(item, bot, primaryBot, requestText, config)
+    } finally {
+      await this.endReaction(item, reaction)
+    }
+  }
+
+  /** One handoff turn: mapping, reference expansion, handoff, wait, forward. */
+  private async runTurn(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    requestText: string,
+    config: BridgeConfig
+  ): Promise<void> {
+    const key = mappingKey(item.chatId, bot, primaryBot)
+    const mapping = await this.mappings.get(key)
     // A handoff may only proceed after a successful read of the pre-send chat
     // list. Without it there is no trustworthy `beforeIds` baseline, so a
     // later title match could bind an older same-title chat. A read failure
@@ -460,7 +588,7 @@ export class Bridge {
       // Only a successful list that omits the mapped chat confirms it is gone
       // or closed; read that as a dead end and start over.
       try {
-        await this.mappings.remove(item.chatId)
+        await this.mappings.remove(key)
       } catch (error) {
         this.log(`删除失效会话映射失败：${describeError(error)}`)
       }
@@ -472,9 +600,27 @@ export class Bridge {
     // is idempotent; discovery must search for this same value.
     const rawSubject = buildSubject(item)
     const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject
+
+    // Quoted replies and forwarded records are expanded only as untrusted
+    // reference data, with anonymized senders and hard budgets.
+    let reference: ReferenceContext | null = null
+    if (this.references) {
+      try {
+        reference = await this.references.expand({
+          messageId: item.messageId,
+          parentId: item.parentId,
+          mergeForward: item.rawContentType === 'merge_forward',
+          senderId: item.senderId
+        })
+      } catch (error) {
+        this.log(`引用内容展开失败，已降级：${describeError(error)}`)
+      }
+      if (reference?.timedOut) this.log('引用内容展开超时，已降级。')
+      if (reference?.failed) this.log('引用内容读取失败，已降级。')
+    }
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
-    const body = appendHandoffRef(buildBody(item), handoffRefFor(item))
+    const body = appendHandoffRef(buildBody(item, requestText, reference), handoffRefFor(item))
     // Snapshot the transcript before sending: a reply is only forwarded when
     // the transcript changes after this point, so an older reply still in the
     // window can never be mistaken for the current turn's answer.
@@ -501,14 +647,14 @@ export class Bridge {
         return
       }
       orcaChatId = discovered.id
-      await this.mappings.set(item.chatId, orcaChatId, this.now())
+      await this.mappings.set(key, orcaChatId, this.now())
     } else {
       baseline = await this.readSnapshot(orcaChatId)
       sentAt = this.now()
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
-    const progress = await this.startProgressCard(item, bot, sentAt)
+    const progress = await this.startProgressCard(item, bot, sentAt, config)
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
     const reply = await this.waitForReply(
@@ -528,7 +674,7 @@ export class Bridge {
     )
 
     if (reply) {
-      const forwarded = await this.forward(item, reply.text)
+      const forwarded = await this.forward(item, reply.text, config)
       if (progress) {
         const finished = await progress.finish(
           forwarded ? 'done' : 'failed',
@@ -551,6 +697,101 @@ export class Bridge {
     }
   }
 
+  /** Forgets one (Feishu chat, bot) session mapping. */
+  private async resetMapping(chatId: string, bot: string, primaryBot: string): Promise<void> {
+    try {
+      await this.mappings.remove(mappingKey(chatId, bot, primaryBot))
+    } catch (error) {
+      this.log(`重置会话映射失败：${describeError(error)}`)
+    }
+  }
+
+  /**
+   * `/status`: the bound bot, the connection and the mapping state. Never
+   * includes the App Secret or an allowlist id.
+   */
+  private async reportStatus(
+    item: IncomingMessage,
+    bot: string,
+    config: BridgeConfig
+  ): Promise<void> {
+    if (!bot) {
+      await this.notify(item, NOTIFY.noBot, false)
+      return
+    }
+    let mapped = false
+    try {
+      mapped = (await this.mappings.get(mappingKey(item.chatId, bot, config.botName))) !== null
+    } catch {
+      mapped = false
+    }
+    const target = this.replyTarget(item, config)
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable)
+      return
+    }
+    const routable = config.routableBots.length
+      ? config.routableBots.map((name) => `/${name}`).join('、')
+      : '未启用'
+    const text = [
+      'Feishu Bridge 状态',
+      `Bot：${bot}`,
+      '连接：已连接',
+      `会话：${mapped ? '已绑定，继续现有 Orca 聊天' : '未绑定，下一条消息会新建聊天'}`,
+      `群聊回复：${config.groupReplyMode === 'owner-dm' ? '私聊发送者' : '群内回复'}`,
+      `可路由 Bot：${routable}`
+    ].join('\n')
+    await this.sendToTarget(target, { text })
+  }
+
+  /**
+   * Adds the "processing" reaction. The tenant may not accept OnIt, so the
+   * documented fallbacks are tried in order; each failure is silent and the
+   * turn continues either way.
+   *
+   * The SDK returns the reaction id. Keeping it lets `endReaction` call the
+   * delete API directly, which is covered by `im:message.reactions:write_only`
+   * and cannot remove a same-emoji reaction added by another app.
+   */
+  private async beginReaction(
+    item: IncomingMessage,
+    config: BridgeConfig
+  ): Promise<ReactionHandle | null> {
+    if (!config.onItReaction) return null
+    // `owner-dm` promises the group sees no reaction; respect it.
+    if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') return null
+    const add = this.channel.addReaction
+    if (typeof add !== 'function') return null
+    for (const emoji of REACTION_FALLBACKS) {
+      try {
+        const added = await add.call(this.channel, item.messageId, emoji)
+        const reactionId = typeof added === 'string' ? added.trim() : ''
+        if (reactionId) return { emoji, reactionId }
+        this.log('添加处理中表情未返回 reaction id，跳过移除。')
+        return null
+      } catch {
+        // Try the next fallback; the message is still processed.
+      }
+    }
+    this.log('添加处理中表情失败，继续处理消息。')
+    return null
+  }
+
+  /** Best-effort removal after the turn, whether it succeeded or timed out. */
+  private async endReaction(
+    item: IncomingMessage,
+    reaction: ReactionHandle | null
+  ): Promise<void> {
+    if (!reaction) return
+    const remove = this.channel.removeReaction
+    if (typeof remove !== 'function') return
+    try {
+      await remove.call(this.channel, item.messageId, reaction.reactionId)
+    } catch {
+      this.log('移除处理中表情失败，忽略。')
+    }
+  }
+
   /**
    * Posts the "processing" card(s) once. Returns null when progress is disabled,
    * the channel cannot update cards, or every send failed — callers then fall
@@ -564,13 +805,31 @@ export class Bridge {
   private async startProgressCard(
     item: IncomingMessage,
     bot: string,
-    startedAt: number
+    startedAt: number,
+    config: BridgeConfig
   ): Promise<ProgressCards | null> {
-    if (!this.getConfig().showProgress) return null
+    if (!config.showProgress) return null
     // Without updateCard the card could never leave "processing"; don't post it.
     if (typeof this.channel.updateCard !== 'function') return null
 
     const bindings: ProgressCardBinding[] = []
+    const target = this.replyTarget(item, config)
+    if (target.privateMode) {
+      // owner-dm: the group sees neither a card nor a reply; the detail card
+      // goes privately to the triggering sender. No card is addressed by id.
+      if (!target.chatId) {
+        this.log(NOTIFY.privateUnavailable)
+        return null
+      }
+      const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
+        detail: true,
+        context: detailContext(item),
+        label: '私聊细节卡'
+      })
+      if (detail) bindings.push({ card: detail, level: 'detail', primary: true })
+      return bindings.length > 0 ? new ProgressCards(bindings) : null
+    }
+
     if (item.chatType === 'p2p') {
       const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
         detail: true,
@@ -587,7 +846,7 @@ export class Bridge {
     })
     if (base) bindings.push({ card: base, level: 'basic', primary: true })
 
-    if (isTrustedDetailSender(item, this.getConfig())) {
+    if (isTrustedDetailSender(item, config)) {
       // Private detail card addressed by open_id; `channel.send` maps `ou_…` to
       // Feishu's open_id receive type with the existing send scope.
       const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
@@ -788,12 +1047,27 @@ export class Bridge {
     return this.journal
   }
 
-  /** Forwards the reply in chunks; the caller posts the failure notice. */
-  private async forward(item: IncomingMessage, reply: string): Promise<boolean> {
+  /** Forwards the reply in chunks to the turn's reply target. */
+  private async forward(
+    item: IncomingMessage,
+    reply: string,
+    config: BridgeConfig
+  ): Promise<boolean> {
+    const target = this.replyTarget(item, config)
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable)
+      return false
+    }
     const chunks = chunkText(stripAnsi(reply), this.chunkLimit)
     if (chunks.length === 0) return false
-    for (const chunk of chunks) {
-      if (!(await this.sendWithFallback(item.chatId, chunk, item.messageId))) return false
+    for (let index = 0; index < chunks.length; index += 1) {
+      const suffix =
+        target.appendLink && index === chunks.length - 1
+          ? `\n\n回到原群：${target.appendLink}`
+          : ''
+      if (!(await this.sendWithFallback(target.chatId, chunks[index] + suffix, target.replyTo))) {
+        return false
+      }
     }
     return true
   }
@@ -801,16 +1075,16 @@ export class Bridge {
   private async sendWithFallback(
     chatId: string,
     text: string,
-    replyTo: string
+    replyTo?: string
   ): Promise<boolean> {
     try {
-      await this.channel.send(chatId, { markdown: text }, { replyTo })
+      await this.channel.send(chatId, { markdown: text }, replyTo ? { replyTo } : undefined)
       return true
     } catch (error) {
       this.log(`markdown 发送失败，改用纯文本：${describeError(error)}`)
     }
     try {
-      await this.channel.send(chatId, { text }, { replyTo })
+      await this.channel.send(chatId, { text }, replyTo ? { replyTo } : undefined)
       return true
     } catch (error) {
       this.log(`纯文本发送失败：${describeError(error)}`)
@@ -818,15 +1092,73 @@ export class Bridge {
     }
   }
 
-  private async notify(item: IncomingMessage, text: string, replyTo: boolean): Promise<void> {
+  /** Sends one already-built message to an explicit target (status replies). */
+  private async sendToTarget(
+    target: ReplyTarget,
+    input: { markdown: string } | { text: string }
+  ): Promise<boolean> {
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable)
+      return false
+    }
+    const withLink =
+      target.appendLink && 'text' in input
+        ? { text: `${input.text}\n\n回到原群：${target.appendLink}` }
+        : input
     try {
       await this.channel.send(
-        item.chatId,
-        { text },
-        replyTo ? { replyTo: item.messageId } : undefined
+        target.chatId,
+        withLink,
+        target.replyTo ? { replyTo: target.replyTo } : undefined
+      )
+      return true
+    } catch (error) {
+      this.log(`提示发送失败：${describeError(error)}`)
+      return false
+    }
+  }
+
+  private async notify(item: IncomingMessage, text: string, replyTo: boolean): Promise<void> {
+    const target = this.replyTarget(item, this.getConfig())
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable)
+      return
+    }
+    const body = target.appendLink ? `${text}\n\n回到原群：${target.appendLink}` : text
+    try {
+      await this.channel.send(
+        target.chatId,
+        { text: body },
+        replyTo && target.replyTo ? { replyTo: target.replyTo } : undefined
       )
     } catch (error) {
       this.log(`提示发送失败：${describeError(error)}`)
+    }
+  }
+
+  /**
+   * `owner-dm` group mode sends every part of the turn privately to the
+   * triggering sender, with an AppLink back to the group. The private chat is
+   * addressed by the sender's `ou_` open_id; when the event did not include
+   * one, nothing is sent to the group (fail closed for privacy).
+   */
+  private replyTarget(item: IncomingMessage, config: BridgeConfig): ReplyTarget {
+    if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') {
+      const sender = typeof item.senderId === 'string' ? item.senderId.trim() : ''
+      if (!sender.startsWith('ou_')) {
+        return { chatId: '', appendLink: '', privateMode: true }
+      }
+      return {
+        chatId: sender,
+        appendLink: groupAppLink(item.chatId, config.domain),
+        privateMode: true
+      }
+    }
+    return {
+      chatId: item.chatId,
+      replyTo: item.messageId,
+      appendLink: '',
+      privateMode: false
     }
   }
 
