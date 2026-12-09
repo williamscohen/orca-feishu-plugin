@@ -158,13 +158,16 @@ export function Alert({
 
 export function Toast({
   text,
-  tone
+  tone,
+  lifted
 }: {
   text: string
   tone: 'success' | 'danger' | 'info'
+  /** Sit above the floating save bar when it is visible. */
+  lifted?: boolean
 }): JSX.Element {
   return (
-    <div class={`toast toast-${tone}`} role="status" aria-live="polite">
+    <div class={`toast toast-${tone} ${lifted ? 'toast-lifted' : ''}`} role="status" aria-live="polite">
       {text}
     </div>
   )
@@ -174,17 +177,22 @@ export function Modal({
   title,
   children,
   confirmLabel,
+  secondaryLabel,
   danger,
   busy,
   onConfirm,
+  onSecondary,
   onCancel
 }: {
   title: ComponentChildren
   children: ComponentChildren
   confirmLabel: ComponentChildren
+  /** An optional middle choice, such as discarding a draft. */
+  secondaryLabel?: ComponentChildren
   danger?: boolean
   busy?: boolean
   onConfirm: () => void
+  onSecondary?: () => void
   onCancel: () => void
 }): JSX.Element {
   return (
@@ -196,6 +204,11 @@ export function Modal({
           <button type="button" class="btn" onClick={onCancel} disabled={busy}>
             取消
           </button>
+          {secondaryLabel !== undefined ? (
+            <button type="button" class="btn" onClick={onSecondary} disabled={busy}>
+              {secondaryLabel}
+            </button>
+          ) : null}
           <button
             type="button"
             class={danger ? 'btn btn-danger' : 'btn btn-primary'}

@@ -138607,7 +138607,7 @@ function resolveRoute(content, primaryBot, routableBots) {
 }
 function mappingKey(chatId, bot, primaryBot) {
   const primary = primaryBot.trim();
-  if (!primary || bot.trim().toLowerCase() === primary.toLowerCase()) return chatId;
+  if (primary && bot.trim().toLowerCase() === primary.toLowerCase()) return chatId;
   return `${chatId}\0${bot.trim()}`;
 }
 
@@ -140892,6 +140892,7 @@ var FeishuBridgeRuntime = class {
     } catch {
     }
     this.postStatus();
+    void this.applyStatusBar();
     if (shouldReconnectOnSave({
       hasChannel: this.channel !== null,
       previousAppId,
@@ -141256,7 +141257,7 @@ var FeishuBridgeRuntime = class {
   }
   log(message) {
     try {
-      this.orca.log(sanitizeCliText(message, 500));
+      this.orca.log(sanitizeCliText(this.redactSecrets(message), 500));
     } catch {
     }
   }

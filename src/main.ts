@@ -260,6 +260,9 @@ class FeishuBridgeRuntime {
       // No open panel.
     }
     this.postStatus()
+    // A save changes the bot name and other tooltip fields; refresh the bar now
+    // instead of waiting for the next connection-state transition.
+    void this.applyStatusBar()
     if (
       shouldReconnectOnSave({
         hasChannel: this.channel !== null,
@@ -684,7 +687,7 @@ class FeishuBridgeRuntime {
 
   private log(message: string): void {
     try {
-      this.orca.log(sanitizeCliText(message, 500))
+      this.orca.log(sanitizeCliText(this.redactSecrets(message), 500))
     } catch {
       // Logging must never break the bridge.
     }

@@ -1,4 +1,4 @@
-# Community listing materials — 0.3.1
+# Community listing materials — 0.3.2
 
 Status of the visual assets the community listing needs. The icon and cover are
 original works committed in `assets/`; screenshots remain pending because they

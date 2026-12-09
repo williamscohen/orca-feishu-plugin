@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'preact/hooks'
 import type { JSX } from 'preact'
-import type { BotView, ConfigView, LastRefused, QrDomain, StatusView } from '../protocol'
+import type { BotView, ConfigInput, ConfigView, LastRefused, QrDomain, StatusView } from '../protocol'
 import { describeError, frameApi, openExternal, request } from './api'
 import { Alert, BrandMark, Modal, Skeleton, StatusPill, Toast } from './components'
 import { Settings, type SettingsTab } from './settings'
@@ -9,13 +9,23 @@ import { Setup, type SetupTab } from './setup'
 import {
   CONNECTION_LABEL,
   CONNECTION_TONE,
-  appendAllowedId,
+  appendRefusedToDraft,
+  buildDiscreteSaveInput,
+  buildRefusedSaveInput,
+  buildTextSaveInput,
+  countDirtyTextKeys,
   decideView,
   draftFromConfig,
   draftToInput,
   INITIAL_QR_STATE,
-  isConfigDirty,
+  isDiscreteDraftKey,
+  mergeConfigIntoDraft,
   qrReducer,
+  revertTextDraft,
+  rollbackDiscreteDraft,
+  textKeyForRefused,
+  withTextDraft,
+  type DiscreteDraftKey,
   type DraftConfig,
   type PanelView,
   type QrState
@@ -44,6 +54,9 @@ interface ToastState {
   tone: ToastTone
 }
 
+/** An action that leaves the settings form while a whitelist draft is dirty. */
+type LeaveIntent = 'connect' | 'disconnect' | 'reauthorize' | 'manual'
+
 export function App(): JSX.Element {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -69,10 +82,20 @@ export function App(): JSX.Element {
   const [botsLoading, setBotsLoading] = useState(false)
 
   const [confirmClear, setConfirmClear] = useState(false)
+  const [pendingLeave, setPendingLeave] = useState<LeaveIntent | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const qrRef = useRef<QrState>(qr)
   qrRef.current = qr
+  const configRef = useRef<ConfigView>(config)
+  const draftRef = useRef<DraftConfig>(draft)
+  /** Saves run one at a time so rapid toggles cannot overwrite each other. */
+  const saveChain = useRef<Promise<void>>(Promise.resolve())
+  const hotkeyState = useRef({
+    textDirty: false,
+    busy: false,
+    saveText: (): Promise<boolean> => Promise.resolve(false)
+  })
 
   const showToast = useCallback((text: string, tone: ToastTone = 'info'): void => {
     if (toastTimer.current) clearTimeout(toastTimer.current)
@@ -108,11 +131,39 @@ export function App(): JSX.Element {
     [showToast]
   )
 
-  const applyConfig = useCallback((next: ConfigView): void => {
+  const commitConfig = useCallback((next: ConfigView): void => {
+    configRef.current = next
     setConfig(next)
-    setDraft(draftFromConfig(next))
-    setQrDomain(next.domain)
   }, [])
+
+  const commitDraft = useCallback((next: DraftConfig): void => {
+    draftRef.current = next
+    setDraft(next)
+  }, [])
+
+  /** First load: both the saved snapshot and the form start from the server. */
+  const resetFromServer = useCallback(
+    (next: ConfigView): void => {
+      commitConfig(next)
+      commitDraft(draftFromConfig(next))
+      setQrDomain(next.domain)
+    },
+    [commitConfig, commitDraft]
+  )
+
+  /**
+   * Every later server update (config.changed, refreshConfig, QR success) keeps
+   * dirty textarea drafts and in-flight optimistic controls intact.
+   */
+  const mergeFromServer = useCallback(
+    (next: ConfigView): void => {
+      const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current)
+      commitConfig(next)
+      commitDraft(merged)
+      setQrDomain(next.domain)
+    },
+    [commitConfig, commitDraft]
+  )
 
   useEffect(() => {
     let mounted = true
@@ -123,7 +174,7 @@ export function App(): JSX.Element {
           request('status.get')
         ])
         if (!mounted) return
-        applyConfig(configView)
+        resetFromServer(configView)
         setStatus(statusView)
         setView(decideView(configView))
         setAuthMethod(configView.appId.trim() ? '已配置' : '未配置')
@@ -138,14 +189,14 @@ export function App(): JSX.Element {
     return () => {
       mounted = false
     }
-  }, [applyConfig, refreshBots])
+  }, [resetFromServer, refreshBots])
 
   useEffect(() => {
     const frame = frameApi()
     if (!frame) return
     const subscriptions = [
       frame.plugin.on('status.changed', (next) => setStatus(next)),
-      frame.plugin.on('config.changed', (next) => applyConfig(next)),
+      frame.plugin.on('config.changed', (next) => mergeFromServer(next)),
       frame.plugin.on('qr.update', (event) => {
         dispatchQr({ type: 'update', event })
         if (event.status !== 'success') return
@@ -158,7 +209,7 @@ export function App(): JSX.Element {
               request('config.get'),
               request('status.get')
             ])
-            applyConfig(nextConfig)
+            mergeFromServer(nextConfig)
             setStatus(nextStatus)
             setView(decideView(nextConfig))
           } catch (error) {
@@ -170,7 +221,7 @@ export function App(): JSX.Element {
     return () => {
       for (const subscription of subscriptions) subscription.dispose()
     }
-  }, [applyConfig, showToast])
+  }, [mergeFromServer, showToast])
 
   // Closing the panel mid-scan stops the SDK session; fire-and-forget.
   useEffect(() => {
@@ -180,19 +231,26 @@ export function App(): JSX.Element {
     }
   }, [])
 
-  const patchDraft = useCallback((patch: Partial<DraftConfig>): void => {
-    setDraft((previous) => ({ ...previous, ...patch }))
-  }, [])
+  const patchDraft = useCallback(
+    (patch: Partial<DraftConfig>): void => {
+      commitDraft({ ...draftRef.current, ...patch })
+    },
+    [commitDraft]
+  )
 
-  const dirty = useMemo(() => isConfigDirty(draft, config), [draft, config])
+  const textDirtyGroups = useMemo(
+    () => countDirtyTextKeys(draft, config),
+    [draft, config]
+  )
+  const textDirty = textDirtyGroups > 0
   const configured = config.appId.trim() !== '' && config.hasSecret
   const canOpenExternal = Boolean(frameApi()?.shell)
 
   const refreshConfig = useCallback(async (): Promise<ConfigView> => {
     const next = await request('config.get')
-    applyConfig(next)
+    mergeFromServer(next)
     return next
-  }, [applyConfig])
+  }, [mergeFromServer])
 
   const refreshStatus = useCallback(async (): Promise<void> => {
     try {
@@ -201,6 +259,107 @@ export function App(): JSX.Element {
       // Keep the last status.
     }
   }, [])
+
+  /**
+   * Queues one config.save after every earlier save. Inputs may be built when
+   * the request actually runs, so they always merge onto the newest saved
+   * allowlists rather than a stale snapshot.
+   */
+  const enqueueSave = useCallback(
+    (
+      input: ConfigInput | (() => ConfigInput),
+      options: {
+        successToast?: string
+        onSuccess?: () => void
+        onFailure?: (message: string) => void
+      } = {}
+    ): Promise<boolean> => {
+      const run = async (): Promise<boolean> => {
+        try {
+          const saved = await request('config.save', typeof input === 'function' ? input() : input)
+          if (!saved.ok) {
+            const message = saved.error ?? '保存配置失败。'
+            options.onFailure?.(message)
+            return false
+          }
+          await refreshConfig()
+          await refreshStatus()
+          if (options.successToast) showToast(options.successToast, 'success')
+          options.onSuccess?.()
+          return true
+        } catch (error) {
+          options.onFailure?.(describeError(error))
+          return false
+        }
+      }
+      const next = saveChain.current.then(run, run)
+      saveChain.current = next.then(
+        () => undefined,
+        () => undefined
+      )
+      return next
+    },
+    [refreshConfig, refreshStatus, showToast]
+  )
+
+  /** Optimistically applies a discrete control, then saves it in the queue. */
+  const autoSave = useCallback(
+    (patch: Partial<DraftConfig>): void => {
+      const keys = Object.keys(patch).filter(isDiscreteDraftKey) as DiscreteDraftKey[]
+      const optimistic: DraftConfig = { ...draftRef.current, ...patch }
+      commitDraft(optimistic)
+      setSettingsError(null)
+      void enqueueSave(() => buildDiscreteSaveInput(configRef.current, optimistic), {
+        successToast: '已自动保存',
+        onFailure: (message) => {
+          commitDraft(rollbackDiscreteDraft(draftRef.current, patch, configRef.current, keys))
+          setSettingsError(message)
+          showToast(message, 'danger')
+        }
+      })
+    },
+    [commitDraft, enqueueSave, showToast]
+  )
+
+  /** Saves both discrete controls and the current whitelist text. */
+  const saveText = useCallback((): Promise<boolean> => {
+    setSettingsError(null)
+    return enqueueSave(() => buildTextSaveInput(configRef.current, draftRef.current), {
+      successToast: '已保存',
+      onFailure: (message) => setSettingsError(message)
+    })
+  }, [enqueueSave])
+
+  const revertText = useCallback((): void => {
+    commitDraft(revertTextDraft(draftRef.current, configRef.current))
+  }, [commitDraft])
+
+  /**
+   * "Add to allowlist" persists immediately, but the saved request only adds
+   * the id to the last saved lists. The textarea draft receives the same id
+   * without committing anything else the user has typed.
+   */
+  const allowRefused = useCallback(
+    (refused: LastRefused): void => {
+      const field = textKeyForRefused(refused.kind)
+      const before = draftRef.current[field]
+      const nextDraft = appendRefusedToDraft(draftRef.current, refused.kind, refused.id)
+      const appended = nextDraft[field]
+      commitDraft(nextDraft)
+      setSettingsError(null)
+      void enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
+        successToast: '已加入白名单并立即生效',
+        onFailure: (message) => {
+          if (draftRef.current[field] === appended) {
+            commitDraft(withTextDraft(draftRef.current, field, before))
+          }
+          setSettingsError(message)
+          showToast(message, 'danger')
+        }
+      })
+    },
+    [commitDraft, enqueueSave, showToast]
+  )
 
   const startQr = useCallback(async (): Promise<void> => {
     dispatchQr({ type: 'start' })
@@ -264,7 +423,7 @@ export function App(): JSX.Element {
         setSetupError(result.error ?? '保存密钥失败。')
         return
       }
-      setConfig((previous) => ({ ...previous, hasSecret: true }))
+      commitConfig({ ...configRef.current, hasSecret: true })
       setSecretInput('')
       showToast('App Secret 已保存到系统密钥库。', 'success')
       await refreshStatus()
@@ -273,7 +432,7 @@ export function App(): JSX.Element {
     } finally {
       setSecretBusy(false)
     }
-  }, [refreshStatus, secretInput, showToast])
+  }, [commitConfig, refreshStatus, secretInput, showToast])
 
   const clearSecret = useCallback(async (): Promise<void> => {
     setBusy(true)
@@ -287,7 +446,7 @@ export function App(): JSX.Element {
         else setSettingsError(message)
         return
       }
-      setConfig((previous) => ({ ...previous, hasSecret: false }))
+      commitConfig({ ...configRef.current, hasSecret: false })
       setConfirmClear(false)
       showToast('App Secret 已清除。', 'success')
       await refreshStatus()
@@ -298,14 +457,17 @@ export function App(): JSX.Element {
     } finally {
       setBusy(false)
     }
-  }, [refreshStatus, showToast, view])
+  }, [commitConfig, refreshStatus, showToast, view])
 
   const saveAndEnter = useCallback(async (): Promise<void> => {
-    if (!draft.appId.trim()) return
+    if (!draftRef.current.appId.trim()) return
     setBusy(true)
     setSetupError(null)
     try {
-      const saved = await request('config.save', { ...draftToInput(draft), skipReconnect: true })
+      const saved = await request('config.save', {
+        ...draftToInput(draftRef.current),
+        skipReconnect: true
+      })
       if (!saved.ok) {
         setSetupError(saved.error ?? '保存配置失败。')
         return
@@ -320,26 +482,7 @@ export function App(): JSX.Element {
     } finally {
       setBusy(false)
     }
-  }, [draft, refreshConfig, showToast])
-
-  const save = useCallback(async (): Promise<void> => {
-    setBusy(true)
-    setSettingsError(null)
-    try {
-      const saved = await request('config.save', draftToInput(draft))
-      if (!saved.ok) {
-        setSettingsError(saved.error ?? '保存配置失败。')
-        return
-      }
-      await refreshConfig()
-      await refreshStatus()
-      showToast('配置已保存。', 'success')
-    } catch (error) {
-      setSettingsError(describeError(error))
-    } finally {
-      setBusy(false)
-    }
-  }, [draft, refreshConfig, refreshStatus, showToast])
+  }, [refreshConfig, showToast])
 
   const connect = useCallback(async (): Promise<void> => {
     setBusy(true)
@@ -347,7 +490,10 @@ export function App(): JSX.Element {
     try {
       // Save first so the connection uses what is on screen. skipReconnect
       // keeps the save from opening a second connection.
-      const saved = await request('config.save', { ...draftToInput(draft), skipReconnect: true })
+      const saved = await request('config.save', {
+        ...draftToInput(draftRef.current),
+        skipReconnect: true
+      })
       if (!saved.ok) {
         setSettingsError(saved.error ?? '保存配置失败。')
         return
@@ -368,7 +514,7 @@ export function App(): JSX.Element {
     } finally {
       setBusy(false)
     }
-  }, [draft, refreshConfig, refreshStatus, showToast])
+  }, [refreshConfig, refreshStatus, showToast])
 
   const disconnect = useCallback(async (): Promise<void> => {
     setBusy(true)
@@ -391,32 +537,66 @@ export function App(): JSX.Element {
     }
   }, [refreshStatus, showToast])
 
-  const allowRefused = useCallback(
-    (refused: LastRefused): void => {
-      patchDraft(
-        refused.kind === 'dm'
-          ? { dmAllowlist: appendAllowedId(draft.dmAllowlist, refused.id) }
-          : refused.kind === 'group-sender'
-            ? {
-                groupSenderAllowlist: appendAllowedId(
-                  draft.groupSenderAllowlist,
-                  refused.id
-                )
-              }
-            : { groupAllowlist: appendAllowedId(draft.groupAllowlist, refused.id) }
-      )
-      showToast('已加入草稿，保存后生效。', 'info')
+  const performLeave = useCallback(
+    (intent: LeaveIntent): void => {
+      if (intent === 'connect') {
+        void connect()
+      } else if (intent === 'disconnect') {
+        void disconnect()
+      } else if (intent === 'reauthorize') {
+        setSetupTab('qr')
+        setSetupError(null)
+        setView('setup')
+      } else {
+        setSetupTab('manual')
+        setSetupError(null)
+        setView('setup')
+      }
     },
-    [
-      draft.dmAllowlist,
-      draft.groupAllowlist,
-      draft.groupSenderAllowlist,
-      patchDraft,
-      showToast
-    ]
+    [connect, disconnect]
   )
 
+  /** Actions that leave the form ask first when a whitelist draft is dirty. */
+  const guardLeave = useCallback(
+    (intent: LeaveIntent): void => {
+      if (textDirty) setPendingLeave(intent)
+      else performLeave(intent)
+    },
+    [performLeave, textDirty]
+  )
+
+  const confirmLeaveSaving = useCallback(async (): Promise<void> => {
+    const intent = pendingLeave
+    if (!intent) return
+    setPendingLeave(null)
+    if (await saveText()) performLeave(intent)
+  }, [pendingLeave, performLeave, saveText])
+
+  const confirmLeaveDiscarding = useCallback((): void => {
+    const intent = pendingLeave
+    if (!intent) return
+    setPendingLeave(null)
+    commitDraft(revertTextDraft(draftRef.current, configRef.current))
+    performLeave(intent)
+  }, [commitDraft, pendingLeave, performLeave])
+
+  // Ctrl/Cmd+S saves only the whitelist text, and only while it has edits.
+  hotkeyState.current = { textDirty, busy, saveText }
+  useEffect(() => {
+    if (view !== 'settings') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+      if (event.key.toLowerCase() !== 's') return
+      event.preventDefault()
+      const latest = hotkeyState.current
+      if (latest.textDirty && !latest.busy) void latest.saveText()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [view])
+
   const state = status?.state ?? 'disconnected'
+  const connected = state === 'connected' || state === 'connecting'
   const topbarState = (
     <StatusPill tone={CONNECTION_TONE[state]} dot>
       {CONNECTION_LABEL[state]}
@@ -442,7 +622,7 @@ export function App(): JSX.Element {
         </div>
       </header>
 
-      <main class="content">
+      <main class={`content ${view === 'settings' && textDirty ? 'has-save-bar' : ''}`}>
         {loading ? (
           <div class="stack">
             <Skeleton width="46%" height="26px" />
@@ -485,7 +665,11 @@ export function App(): JSX.Element {
             status={status}
             draft={draft}
             onDraftChange={patchDraft}
-            dirty={dirty}
+            onAutoSave={autoSave}
+            textDirty={textDirty}
+            textDirtyGroups={textDirtyGroups}
+            onSaveText={() => void saveText()}
+            onRevertText={revertText}
             bots={bots}
             botsError={botsError}
             botsLoading={botsLoading}
@@ -494,25 +678,55 @@ export function App(): JSX.Element {
             busy={busy}
             authMethod={authMethod}
             error={settingsError}
-            onSave={() => void save()}
-            onConnect={() => void connect()}
-            onDisconnect={() => void disconnect()}
+            onConnect={() => guardLeave('connect')}
+            onDisconnect={() => guardLeave('disconnect')}
             onRefreshBots={() => void refreshBots(true)}
-            onReauthorize={() => {
-              setSetupTab('qr')
-              setSetupError(null)
-              setView('setup')
-            }}
-            onManualSetup={() => {
-              setSetupTab('manual')
-              setSetupError(null)
-              setView('setup')
-            }}
+            onReauthorize={() => guardLeave('reauthorize')}
+            onManualSetup={() => guardLeave('manual')}
             onClearSecret={() => setConfirmClear(true)}
             onAllowRefused={allowRefused}
           />
         )}
       </main>
+
+      {view === 'settings' && textDirty ? (
+        <div class="save-bar" role="region" aria-label="未保存的白名单更改">
+          <div class="save-bar-inner">
+            <span class="save-bar-text">
+              白名单有 {textDirtyGroups} 项未保存更改
+            </span>
+            <div class="save-bar-actions">
+              <button type="button" class="btn btn-sm" disabled={busy} onClick={revertText}>
+                撤销
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={busy}
+                onClick={() => void saveText()}
+              >
+                保存更改
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {pendingLeave ? (
+        <Modal
+          title="白名单有未保存的更改"
+          confirmLabel={
+            pendingLeave === 'connect' && connected ? '保存并重连' : '保存并继续'
+          }
+          secondaryLabel="放弃更改并继续"
+          busy={busy}
+          onCancel={() => setPendingLeave(null)}
+          onSecondary={confirmLeaveDiscarding}
+          onConfirm={() => void confirmLeaveSaving()}
+        >
+          有 {textDirtyGroups} 项白名单修改尚未保存。先保存这些更改，还是放弃它们继续？
+        </Modal>
+      ) : null}
 
       {confirmClear ? (
         <Modal
@@ -527,7 +741,9 @@ export function App(): JSX.Element {
         </Modal>
       ) : null}
 
-      {toast ? <Toast text={toast.text} tone={toast.tone} /> : null}
+      {toast ? (
+        <Toast text={toast.text} tone={toast.tone} lifted={view === 'settings' && textDirty} />
+      ) : null}
     </div>
   )
 }

@@ -555,17 +555,20 @@
   }
   function Toast({
     text,
-    tone
+    tone,
+    lifted
   }) {
-    return /* @__PURE__ */ u3("div", { class: `toast toast-${tone}`, role: "status", "aria-live": "polite", children: text });
+    return /* @__PURE__ */ u3("div", { class: `toast toast-${tone} ${lifted ? "toast-lifted" : ""}`, role: "status", "aria-live": "polite", children: text });
   }
   function Modal({
     title,
     children,
     confirmLabel,
+    secondaryLabel,
     danger,
     busy,
     onConfirm,
+    onSecondary,
     onCancel
   }) {
     return /* @__PURE__ */ u3("div", { class: "modal-backdrop", role: "dialog", "aria-modal": "true", "aria-label": String(title), children: /* @__PURE__ */ u3("div", { class: "modal", children: [
@@ -573,6 +576,7 @@
       /* @__PURE__ */ u3("div", { class: "modal-body", children }),
       /* @__PURE__ */ u3("div", { class: "modal-actions", children: [
         /* @__PURE__ */ u3("button", { type: "button", class: "btn", onClick: onCancel, disabled: busy, children: "\u53D6\u6D88" }),
+        secondaryLabel !== void 0 ? /* @__PURE__ */ u3("button", { type: "button", class: "btn", onClick: onSecondary, disabled: busy, children: secondaryLabel }) : null,
         /* @__PURE__ */ u3(
           "button",
           {
@@ -652,6 +656,23 @@
     feishu: "\u98DE\u4E66\uFF08\u4E2D\u56FD\uFF09",
     lark: "Lark\uFF08\u56FD\u9645\u7248\uFF09"
   };
+  var TEXT_DRAFT_KEYS = [
+    "dmAllowlist",
+    "groupAllowlist",
+    "groupSenderAllowlist"
+  ];
+  var DISCRETE_DRAFT_KEYS = [
+    "botName",
+    "groupsEnabled",
+    "groupReplyMode",
+    "routableBots",
+    "onItReaction",
+    "showProgress",
+    "replyTimeoutMinutes"
+  ];
+  function isDiscreteDraftKey(key) {
+    return DISCRETE_DRAFT_KEYS.includes(key);
+  }
   function draftFromConfig(config) {
     return {
       appId: config.appId,
@@ -688,7 +709,9 @@
     if (!value) return text;
     const ids = parseIdLines(text);
     if (ids.includes(value)) return text;
-    return idsToText([...ids, value]);
+    const kept = text.replace(/\s+$/, "");
+    return kept ? `${kept}
+${value}` : value;
   }
   function draftToInput(draft) {
     return {
@@ -706,11 +729,140 @@
       replyTimeoutMinutes: draft.replyTimeoutMinutes
     };
   }
-  function isConfigDirty(draft, saved) {
-    return draft.appId.trim() !== saved.appId.trim() || draft.domain !== saved.domain || draft.botName.trim() !== saved.botName.trim() || !sameList(parseIdLines(draft.dmAllowlist), saved.dmAllowlist) || draft.groupsEnabled !== saved.groupsEnabled || !sameList(parseIdLines(draft.groupAllowlist), saved.groupAllowlist) || !sameList(parseIdLines(draft.groupSenderAllowlist), saved.groupSenderAllowlist) || draft.groupReplyMode !== saved.groupReplyMode || !sameList(draft.routableBots, saved.routableBots) || draft.onItReaction !== saved.onItReaction || draft.showProgress !== saved.showProgress || draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes;
-  }
   function sameList(left, right) {
     return left.length === right.length && left.every((value, index) => value === right[index]);
+  }
+  function dirtyTextKeys(draft, saved) {
+    return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]));
+  }
+  function countDirtyTextKeys(draft, saved) {
+    return dirtyTextKeys(draft, saved).length;
+  }
+  function textKeyForRefused(kind) {
+    if (kind === "dm") return "dmAllowlist";
+    if (kind === "group-sender") return "groupSenderAllowlist";
+    return "groupAllowlist";
+  }
+  function withTextDraft(draft, key, text) {
+    switch (key) {
+      case "dmAllowlist":
+        return { ...draft, dmAllowlist: text };
+      case "groupAllowlist":
+        return { ...draft, groupAllowlist: text };
+      case "groupSenderAllowlist":
+        return { ...draft, groupSenderAllowlist: text };
+    }
+  }
+  function buildDiscreteSaveInput(saved, draft) {
+    return {
+      appId: saved.appId,
+      domain: saved.domain,
+      botName: draft.botName.trim(),
+      dmAllowlist: [...saved.dmAllowlist],
+      groupsEnabled: draft.groupsEnabled,
+      groupAllowlist: [...saved.groupAllowlist],
+      groupSenderAllowlist: [...saved.groupSenderAllowlist],
+      groupReplyMode: draft.groupReplyMode,
+      routableBots: [...draft.routableBots],
+      onItReaction: draft.onItReaction,
+      showProgress: draft.showProgress,
+      replyTimeoutMinutes: draft.replyTimeoutMinutes
+    };
+  }
+  function buildTextSaveInput(saved, draft) {
+    return { ...draftToInput(draft), appId: saved.appId, domain: saved.domain };
+  }
+  function addToList(list, id) {
+    const value = id.trim();
+    if (!value || list.includes(value)) return [...list];
+    return [...list, value];
+  }
+  function buildRefusedSaveInput(saved, kind, id) {
+    const input = draftToInput(draftFromConfig(saved));
+    if (kind === "dm") input.dmAllowlist = addToList(input.dmAllowlist, id);
+    else if (kind === "group-sender") input.groupSenderAllowlist = addToList(input.groupSenderAllowlist, id);
+    else input.groupAllowlist = addToList(input.groupAllowlist, id);
+    return input;
+  }
+  function appendRefusedToDraft(draft, kind, id) {
+    const key = textKeyForRefused(kind);
+    return withTextDraft(draft, key, appendAllowedId(draft[key], id));
+  }
+  function revertTextDraft(draft, saved) {
+    return {
+      ...draft,
+      dmAllowlist: idsToText(saved.dmAllowlist),
+      groupAllowlist: idsToText(saved.groupAllowlist),
+      groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
+    };
+  }
+  function mergeConfigIntoDraft(next, draft, previous) {
+    const merged = draftFromConfig(next);
+    for (const key of TEXT_DRAFT_KEYS) {
+      if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key];
+    }
+    if (draft.botName.trim() !== previous.botName.trim()) merged.botName = draft.botName;
+    if (draft.groupsEnabled !== previous.groupsEnabled) merged.groupsEnabled = draft.groupsEnabled;
+    if (draft.groupReplyMode !== previous.groupReplyMode) {
+      merged.groupReplyMode = draft.groupReplyMode;
+    }
+    if (!sameList(draft.routableBots, previous.routableBots)) {
+      merged.routableBots = [...draft.routableBots];
+    }
+    if (draft.onItReaction !== previous.onItReaction) merged.onItReaction = draft.onItReaction;
+    if (draft.showProgress !== previous.showProgress) merged.showProgress = draft.showProgress;
+    if (draft.replyTimeoutMinutes !== previous.replyTimeoutMinutes) {
+      merged.replyTimeoutMinutes = draft.replyTimeoutMinutes;
+    }
+    return merged;
+  }
+  function discreteValueMatches(draft, values, key) {
+    switch (key) {
+      case "botName":
+        return draft.botName === values.botName;
+      case "groupsEnabled":
+        return draft.groupsEnabled === values.groupsEnabled;
+      case "groupReplyMode":
+        return draft.groupReplyMode === values.groupReplyMode;
+      case "routableBots":
+        return sameList(draft.routableBots, values.routableBots ?? []);
+      case "onItReaction":
+        return draft.onItReaction === values.onItReaction;
+      case "showProgress":
+        return draft.showProgress === values.showProgress;
+      case "replyTimeoutMinutes":
+        return draft.replyTimeoutMinutes === values.replyTimeoutMinutes;
+    }
+  }
+  function rollbackDiscreteDraft(draft, attempted, saved, keys) {
+    let next = draft;
+    for (const key of keys) {
+      if (!discreteValueMatches(draft, attempted, key)) continue;
+      switch (key) {
+        case "botName":
+          next = { ...next, botName: saved.botName };
+          break;
+        case "groupsEnabled":
+          next = { ...next, groupsEnabled: saved.groupsEnabled };
+          break;
+        case "groupReplyMode":
+          next = { ...next, groupReplyMode: saved.groupReplyMode };
+          break;
+        case "routableBots":
+          next = { ...next, routableBots: [...saved.routableBots] };
+          break;
+        case "onItReaction":
+          next = { ...next, onItReaction: saved.onItReaction };
+          break;
+        case "showProgress":
+          next = { ...next, showProgress: saved.showProgress };
+          break;
+        case "replyTimeoutMinutes":
+          next = { ...next, replyTimeoutMinutes: saved.replyTimeoutMinutes };
+          break;
+      }
+    }
+    return next;
   }
   var INITIAL_QR_STATE = {
     status: "idle",
@@ -791,7 +943,7 @@
     return new Date(at).toLocaleDateString();
   }
   function Settings(props) {
-    const { config, status, draft, dirty, busy } = props;
+    const { config, status, draft, textDirty, busy } = props;
     const state = status?.state ?? "disconnected";
     const connected = state === "connected" || state === "connecting";
     const missingCredentials = !config.appId.trim() || !config.hasSecret;
@@ -805,7 +957,7 @@
             /* @__PURE__ */ u3("div", { class: "hero-title-row", children: [
               /* @__PURE__ */ u3("h1", { class: "hero-title", children: "Feishu Bridge" }),
               /* @__PURE__ */ u3(StatusPill, { tone: CONNECTION_TONE[state], dot: true, children: CONNECTION_LABEL[state] }),
-              dirty ? /* @__PURE__ */ u3("span", { class: "badge badge-warn", children: "\u672A\u4FDD\u5B58" }) : null
+              textDirty ? /* @__PURE__ */ u3("span", { class: "badge badge-warn", children: "\u672A\u4FDD\u5B58" }) : null
             ] }),
             /* @__PURE__ */ u3("p", { class: "hero-sub", children: "Feishu / Lark \u6D88\u606F\u63A5\u5165 Orca Bot\u3002\u51ED\u636E\u53EA\u4FDD\u5B58\u5728\u672C\u673A\u3002" })
           ] }),
@@ -830,8 +982,7 @@
                 onClick: props.onDisconnect,
                 children: "\u65AD\u5F00"
               }
-            ),
-            /* @__PURE__ */ u3("button", { type: "button", class: "btn", disabled: busy || !dirty, onClick: props.onSave, children: "\u4FDD\u5B58" })
+            )
           ] })
         ] }),
         /* @__PURE__ */ u3("div", { class: "summary", children: [
@@ -892,6 +1043,7 @@
   function ConnectionTab({
     draft,
     onDraftChange,
+    onAutoSave,
     bots,
     botsError,
     botsLoading,
@@ -914,7 +1066,7 @@
                   class: "select",
                   value: draft.botName,
                   disabled: busy,
-                  onChange: (event) => onDraftChange({ botName: event.currentTarget.value }),
+                  onChange: (event) => onAutoSave({ botName: event.currentTarget.value }),
                   children: [
                     draft.botName === "" ? /* @__PURE__ */ u3("option", { value: "", disabled: true, children: "\u9009\u62E9\u4E00\u4E2A Orca Bot" }) : null,
                     options.map((option) => /* @__PURE__ */ u3("option", { value: option.value, children: option.label }, option.value))
@@ -947,7 +1099,8 @@
                 step: 1,
                 value: draft.replyTimeoutMinutes,
                 "aria-label": "\u6700\u957F\u7B49\u5F85\u5206\u949F\u6570",
-                onInput: (event) => onDraftChange({ replyTimeoutMinutes: Number(event.currentTarget.value) })
+                onInput: (event) => onDraftChange({ replyTimeoutMinutes: Number(event.currentTarget.value) }),
+                onChange: (event) => onAutoSave({ replyTimeoutMinutes: Number(event.currentTarget.value) })
               }
             ),
             /* @__PURE__ */ u3("div", { class: "range-scale", children: [
@@ -998,7 +1151,7 @@
                           (other) => other.toLowerCase() === name.toLowerCase()
                         ) === index
                       );
-                      onDraftChange({ routableBots: unique });
+                      onAutoSave({ routableBots: unique });
                     }
                   }
                 ),
@@ -1014,7 +1167,7 @@
         Switch,
         {
           checked: draft.onItReaction,
-          onChange: (checked) => onDraftChange({ onItReaction: checked }),
+          onChange: (checked) => onAutoSave({ onItReaction: checked }),
           label: "\u5904\u7406\u65F6\u6DFB\u52A0 OnIt \u8868\u60C5",
           hint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u79DF\u6237\u4E0D\u652F\u6301 OnIt \u65F6\u4F9D\u6B21\u5C1D\u8BD5 EYES\u3001THUMBSUP\uFF1B\u5168\u90E8\u5931\u8D25\u53EA\u8BB0\u65E5\u5FD7\uFF0C\u4E0D\u5F71\u54CD\u56DE\u590D\u3002\u7FA4\u804A\u8BBE\u4E3A\u300C\u79C1\u804A\u89E6\u53D1\u8005\u300D\u65F6\u4E0D\u52A0\u8868\u60C5\uFF0C\u907F\u514D\u5728\u7FA4\u91CC\u66B4\u9732\u5904\u7406\u72B6\u6001\u3002"
         }
@@ -1023,7 +1176,7 @@
         Switch,
         {
           checked: draft.showProgress,
-          onChange: (checked) => onDraftChange({ showProgress: checked }),
+          onChange: (checked) => onAutoSave({ showProgress: checked }),
           label: "\u540C\u6B65\u5904\u7406\u8FC7\u7A0B\uFF08\u8FDB\u5EA6\u5361\u7247\uFF09",
           hint: "\u7FA4\u804A\u53EA\u53D1\u57FA\u7840\u5361\uFF08\u72B6\u6001\u3001\u5DE5\u5177\u540D\u4E0E\u8017\u65F6\uFF09\uFF1B\u601D\u8003\u6458\u8981\u3001\u547D\u4EE4\u53C2\u6570\u4E0E\u8F93\u51FA\u53EA\u79C1\u804A\u53D1\u7ED9 DM \u767D\u540D\u5355\u91CC\u7684\u53D1\u9001\u8005\uFF0C\u5E76\u5728\u6E32\u67D3\u524D\u8131\u654F\u3002\u8BFB\u4E0D\u5230 Orca \u804A\u5929\u65E5\u5FD7\u65F6\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002"
         }
@@ -1031,14 +1184,14 @@
     ] });
   }
   function AccessTab(props) {
-    const { draft, onDraftChange, status, onAllowRefused, busy } = props;
+    const { draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props;
     const refused = status?.lastRefused ?? null;
     const refusedList = refused?.kind === "dm" ? draft.dmAllowlist : refused?.kind === "group-sender" ? draft.groupSenderAllowlist : draft.groupAllowlist;
     const refusedPresent = refused ? parseIdLines(refusedList).includes(refused.id) : false;
     const refusedBadge = refused?.kind === "dm" ? "badge-accent" : refused?.kind === "group-sender" ? "badge-warn" : "badge-neutral";
     const refusedKind = refused?.kind === "dm" ? "\u53D1\u9001\u8005 open_id" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005 open_id" : "\u7FA4 chat_id";
     const refusedTitle = refused?.kind === "dm" ? "DM" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005" : "\u7FA4\u804A";
-    const refusedAddLabel = refused?.kind === "dm" ? "\u52A0\u5165 DM \u540D\u5355" : refused?.kind === "group-sender" ? "\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u540D\u5355" : "\u52A0\u5165\u7FA4\u5217\u8868";
+    const refusedAddLabel = refused?.kind === "dm" ? "\u7ACB\u5373\u52A0\u5165 DM \u540D\u5355" : refused?.kind === "group-sender" ? "\u7ACB\u5373\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u540D\u5355" : "\u7ACB\u5373\u52A0\u5165\u7FA4\u5217\u8868";
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3(
         Card,
@@ -1068,7 +1221,7 @@
               Switch,
               {
                 checked: draft.groupsEnabled,
-                onChange: (checked) => onDraftChange({ groupsEnabled: checked }),
+                onChange: (checked) => onAutoSave({ groupsEnabled: checked }),
                 label: "\u5141\u8BB8\u7FA4\u804A",
                 hint: "\u5173\u95ED\u540E\u7FA4\u6D88\u606F\u4E00\u5F8B\u62D2\u7EDD\uFF1B\u5F00\u542F\u540E\u4ECD\u8981\u6C42 chat_id \u5728\u767D\u540D\u5355\u5185\u4E14\u6D88\u606F\u76F4\u63A5 @\u673A\u5668\u4EBA\u3002"
               }
@@ -1114,7 +1267,7 @@
                       class: "select",
                       value: draft.groupReplyMode,
                       disabled: !draft.groupsEnabled || busy,
-                      onChange: (event) => onDraftChange({
+                      onChange: (event) => onAutoSave({
                         groupReplyMode: event.currentTarget.value === "owner-dm" ? "owner-dm" : "in-place"
                       }),
                       children: [
@@ -1154,7 +1307,7 @@
                   children: refusedPresent ? `\u5DF2\u5728\u5217\u8868` : refusedAddLabel
                 }
               ),
-              /* @__PURE__ */ u3("span", { class: "field-hint", children: refused.kind === "group" && !draft.groupsEnabled ? "\u52A0\u5165\u7FA4\u5217\u8868\u540E\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : refused.kind === "group-sender" && !draft.groupsEnabled ? "\u52A0\u5165\u53D1\u9001\u8005\u540D\u5355\u540E\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : "\u53EA\u4FEE\u6539\u8349\u7A3F\uFF1B\u70B9\u53F3\u4E0A\u89D2\u300C\u4FDD\u5B58\u300D\u540E\u751F\u6548\u3002" })
+              /* @__PURE__ */ u3("span", { class: "field-hint", children: refused.kind === "group" && !draft.groupsEnabled ? "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\uFF1B\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : refused.kind === "group-sender" && !draft.groupsEnabled ? "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\uFF1B\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\u3002" })
             ] })
           ] }) : /* @__PURE__ */ u3(
             EmptyState,
@@ -1519,10 +1672,19 @@
     const [botsError, setBotsError] = d2(null);
     const [botsLoading, setBotsLoading] = d2(false);
     const [confirmClear, setConfirmClear] = d2(false);
+    const [pendingLeave, setPendingLeave] = d2(null);
     const [toast, setToast] = d2(null);
     const toastTimer = A2(null);
     const qrRef = A2(qr);
     qrRef.current = qr;
+    const configRef = A2(config);
+    const draftRef = A2(draft);
+    const saveChain = A2(Promise.resolve());
+    const hotkeyState = A2({
+      textDirty: false,
+      busy: false,
+      saveText: () => Promise.resolve(false)
+    });
     const showToast = q2((text, tone = "info") => {
       if (toastTimer.current) clearTimeout(toastTimer.current);
       setToast({ id: Date.now(), text, tone });
@@ -1554,11 +1716,31 @@
       },
       [showToast]
     );
-    const applyConfig = q2((next) => {
+    const commitConfig = q2((next) => {
+      configRef.current = next;
       setConfig(next);
-      setDraft(draftFromConfig(next));
-      setQrDomain(next.domain);
     }, []);
+    const commitDraft = q2((next) => {
+      draftRef.current = next;
+      setDraft(next);
+    }, []);
+    const resetFromServer = q2(
+      (next) => {
+        commitConfig(next);
+        commitDraft(draftFromConfig(next));
+        setQrDomain(next.domain);
+      },
+      [commitConfig, commitDraft]
+    );
+    const mergeFromServer = q2(
+      (next) => {
+        const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current);
+        commitConfig(next);
+        commitDraft(merged);
+        setQrDomain(next.domain);
+      },
+      [commitConfig, commitDraft]
+    );
     h2(() => {
       let mounted = true;
       void (async () => {
@@ -1568,7 +1750,7 @@
             request("status.get")
           ]);
           if (!mounted) return;
-          applyConfig(configView);
+          resetFromServer(configView);
           setStatus(statusView);
           setView(decideView(configView));
           setAuthMethod(configView.appId.trim() ? "\u5DF2\u914D\u7F6E" : "\u672A\u914D\u7F6E");
@@ -1583,13 +1765,13 @@
       return () => {
         mounted = false;
       };
-    }, [applyConfig, refreshBots]);
+    }, [resetFromServer, refreshBots]);
     h2(() => {
       const frame2 = frameApi();
       if (!frame2) return;
       const subscriptions = [
         frame2.plugin.on("status.changed", (next) => setStatus(next)),
-        frame2.plugin.on("config.changed", (next) => applyConfig(next)),
+        frame2.plugin.on("config.changed", (next) => mergeFromServer(next)),
         frame2.plugin.on("qr.update", (event) => {
           dispatchQr({ type: "update", event });
           if (event.status !== "success") return;
@@ -1602,7 +1784,7 @@
                 request("config.get"),
                 request("status.get")
               ]);
-              applyConfig(nextConfig);
+              mergeFromServer(nextConfig);
               setStatus(nextStatus);
               setView(decideView(nextConfig));
             } catch (error) {
@@ -1614,30 +1796,114 @@
       return () => {
         for (const subscription of subscriptions) subscription.dispose();
       };
-    }, [applyConfig, showToast]);
+    }, [mergeFromServer, showToast]);
     h2(() => {
       return () => {
         const session = qrRef.current.session;
         if (session) void request("qr.cancel", { sessionId: session.sessionId }).catch(() => void 0);
       };
     }, []);
-    const patchDraft = q2((patch) => {
-      setDraft((previous) => ({ ...previous, ...patch }));
-    }, []);
-    const dirty = T2(() => isConfigDirty(draft, config), [draft, config]);
+    const patchDraft = q2(
+      (patch) => {
+        commitDraft({ ...draftRef.current, ...patch });
+      },
+      [commitDraft]
+    );
+    const textDirtyGroups = T2(
+      () => countDirtyTextKeys(draft, config),
+      [draft, config]
+    );
+    const textDirty = textDirtyGroups > 0;
     const configured = config.appId.trim() !== "" && config.hasSecret;
     const canOpenExternal = Boolean(frameApi()?.shell);
     const refreshConfig = q2(async () => {
       const next = await request("config.get");
-      applyConfig(next);
+      mergeFromServer(next);
       return next;
-    }, [applyConfig]);
+    }, [mergeFromServer]);
     const refreshStatus = q2(async () => {
       try {
         setStatus(await request("status.get"));
       } catch {
       }
     }, []);
+    const enqueueSave = q2(
+      (input, options = {}) => {
+        const run = async () => {
+          try {
+            const saved = await request("config.save", typeof input === "function" ? input() : input);
+            if (!saved.ok) {
+              const message = saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002";
+              options.onFailure?.(message);
+              return false;
+            }
+            await refreshConfig();
+            await refreshStatus();
+            if (options.successToast) showToast(options.successToast, "success");
+            options.onSuccess?.();
+            return true;
+          } catch (error) {
+            options.onFailure?.(describeError(error));
+            return false;
+          }
+        };
+        const next = saveChain.current.then(run, run);
+        saveChain.current = next.then(
+          () => void 0,
+          () => void 0
+        );
+        return next;
+      },
+      [refreshConfig, refreshStatus, showToast]
+    );
+    const autoSave = q2(
+      (patch) => {
+        const keys = Object.keys(patch).filter(isDiscreteDraftKey);
+        const optimistic = { ...draftRef.current, ...patch };
+        commitDraft(optimistic);
+        setSettingsError(null);
+        void enqueueSave(() => buildDiscreteSaveInput(configRef.current, optimistic), {
+          successToast: "\u5DF2\u81EA\u52A8\u4FDD\u5B58",
+          onFailure: (message) => {
+            commitDraft(rollbackDiscreteDraft(draftRef.current, patch, configRef.current, keys));
+            setSettingsError(message);
+            showToast(message, "danger");
+          }
+        });
+      },
+      [commitDraft, enqueueSave, showToast]
+    );
+    const saveText = q2(() => {
+      setSettingsError(null);
+      return enqueueSave(() => buildTextSaveInput(configRef.current, draftRef.current), {
+        successToast: "\u5DF2\u4FDD\u5B58",
+        onFailure: (message) => setSettingsError(message)
+      });
+    }, [enqueueSave]);
+    const revertText = q2(() => {
+      commitDraft(revertTextDraft(draftRef.current, configRef.current));
+    }, [commitDraft]);
+    const allowRefused = q2(
+      (refused) => {
+        const field = textKeyForRefused(refused.kind);
+        const before = draftRef.current[field];
+        const nextDraft = appendRefusedToDraft(draftRef.current, refused.kind, refused.id);
+        const appended = nextDraft[field];
+        commitDraft(nextDraft);
+        setSettingsError(null);
+        void enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
+          successToast: "\u5DF2\u52A0\u5165\u767D\u540D\u5355\u5E76\u7ACB\u5373\u751F\u6548",
+          onFailure: (message) => {
+            if (draftRef.current[field] === appended) {
+              commitDraft(withTextDraft(draftRef.current, field, before));
+            }
+            setSettingsError(message);
+            showToast(message, "danger");
+          }
+        });
+      },
+      [commitDraft, enqueueSave, showToast]
+    );
     const startQr = q2(async () => {
       dispatchQr({ type: "start" });
       setSetupError(null);
@@ -1697,7 +1963,7 @@
           setSetupError(result.error ?? "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002");
           return;
         }
-        setConfig((previous) => ({ ...previous, hasSecret: true }));
+        commitConfig({ ...configRef.current, hasSecret: true });
         setSecretInput("");
         showToast("App Secret \u5DF2\u4FDD\u5B58\u5230\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u3002", "success");
         await refreshStatus();
@@ -1706,7 +1972,7 @@
       } finally {
         setSecretBusy(false);
       }
-    }, [refreshStatus, secretInput, showToast]);
+    }, [commitConfig, refreshStatus, secretInput, showToast]);
     const clearSecret = q2(async () => {
       setBusy(true);
       setSetupError(null);
@@ -1719,7 +1985,7 @@
           else setSettingsError(message);
           return;
         }
-        setConfig((previous) => ({ ...previous, hasSecret: false }));
+        commitConfig({ ...configRef.current, hasSecret: false });
         setConfirmClear(false);
         showToast("App Secret \u5DF2\u6E05\u9664\u3002", "success");
         await refreshStatus();
@@ -1730,13 +1996,16 @@
       } finally {
         setBusy(false);
       }
-    }, [refreshStatus, showToast, view]);
+    }, [commitConfig, refreshStatus, showToast, view]);
     const saveAndEnter = q2(async () => {
-      if (!draft.appId.trim()) return;
+      if (!draftRef.current.appId.trim()) return;
       setBusy(true);
       setSetupError(null);
       try {
-        const saved = await request("config.save", { ...draftToInput(draft), skipReconnect: true });
+        const saved = await request("config.save", {
+          ...draftToInput(draftRef.current),
+          skipReconnect: true
+        });
         if (!saved.ok) {
           setSetupError(saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002");
           return;
@@ -1751,30 +2020,15 @@
       } finally {
         setBusy(false);
       }
-    }, [draft, refreshConfig, showToast]);
-    const save = q2(async () => {
-      setBusy(true);
-      setSettingsError(null);
-      try {
-        const saved = await request("config.save", draftToInput(draft));
-        if (!saved.ok) {
-          setSettingsError(saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002");
-          return;
-        }
-        await refreshConfig();
-        await refreshStatus();
-        showToast("\u914D\u7F6E\u5DF2\u4FDD\u5B58\u3002", "success");
-      } catch (error) {
-        setSettingsError(describeError(error));
-      } finally {
-        setBusy(false);
-      }
-    }, [draft, refreshConfig, refreshStatus, showToast]);
+    }, [refreshConfig, showToast]);
     const connect = q2(async () => {
       setBusy(true);
       setSettingsError(null);
       try {
-        const saved = await request("config.save", { ...draftToInput(draft), skipReconnect: true });
+        const saved = await request("config.save", {
+          ...draftToInput(draftRef.current),
+          skipReconnect: true
+        });
         if (!saved.ok) {
           setSettingsError(saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002");
           return;
@@ -1795,7 +2049,7 @@
       } finally {
         setBusy(false);
       }
-    }, [draft, refreshConfig, refreshStatus, showToast]);
+    }, [refreshConfig, refreshStatus, showToast]);
     const disconnect = q2(async () => {
       setBusy(true);
       setSettingsError(null);
@@ -1816,27 +2070,59 @@
         setBusy(false);
       }
     }, [refreshStatus, showToast]);
-    const allowRefused = q2(
-      (refused) => {
-        patchDraft(
-          refused.kind === "dm" ? { dmAllowlist: appendAllowedId(draft.dmAllowlist, refused.id) } : refused.kind === "group-sender" ? {
-            groupSenderAllowlist: appendAllowedId(
-              draft.groupSenderAllowlist,
-              refused.id
-            )
-          } : { groupAllowlist: appendAllowedId(draft.groupAllowlist, refused.id) }
-        );
-        showToast("\u5DF2\u52A0\u5165\u8349\u7A3F\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002", "info");
+    const performLeave = q2(
+      (intent) => {
+        if (intent === "connect") {
+          void connect();
+        } else if (intent === "disconnect") {
+          void disconnect();
+        } else if (intent === "reauthorize") {
+          setSetupTab("qr");
+          setSetupError(null);
+          setView("setup");
+        } else {
+          setSetupTab("manual");
+          setSetupError(null);
+          setView("setup");
+        }
       },
-      [
-        draft.dmAllowlist,
-        draft.groupAllowlist,
-        draft.groupSenderAllowlist,
-        patchDraft,
-        showToast
-      ]
+      [connect, disconnect]
     );
+    const guardLeave = q2(
+      (intent) => {
+        if (textDirty) setPendingLeave(intent);
+        else performLeave(intent);
+      },
+      [performLeave, textDirty]
+    );
+    const confirmLeaveSaving = q2(async () => {
+      const intent = pendingLeave;
+      if (!intent) return;
+      setPendingLeave(null);
+      if (await saveText()) performLeave(intent);
+    }, [pendingLeave, performLeave, saveText]);
+    const confirmLeaveDiscarding = q2(() => {
+      const intent = pendingLeave;
+      if (!intent) return;
+      setPendingLeave(null);
+      commitDraft(revertTextDraft(draftRef.current, configRef.current));
+      performLeave(intent);
+    }, [commitDraft, pendingLeave, performLeave]);
+    hotkeyState.current = { textDirty, busy, saveText };
+    h2(() => {
+      if (view !== "settings") return;
+      const onKeyDown = (event) => {
+        if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+        if (event.key.toLowerCase() !== "s") return;
+        event.preventDefault();
+        const latest = hotkeyState.current;
+        if (latest.textDirty && !latest.busy) void latest.saveText();
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }, [view]);
     const state = status?.state ?? "disconnected";
+    const connected = state === "connected" || state === "connecting";
     const topbarState = /* @__PURE__ */ u3(StatusPill, { tone: CONNECTION_TONE[state], dot: true, children: CONNECTION_LABEL[state] });
     return /* @__PURE__ */ u3("div", { class: "app", children: [
       /* @__PURE__ */ u3("header", { class: "topbar", children: [
@@ -1849,7 +2135,7 @@
           topbarState
         ] })
       ] }),
-      /* @__PURE__ */ u3("main", { class: "content", children: loading ? /* @__PURE__ */ u3("div", { class: "stack", children: [
+      /* @__PURE__ */ u3("main", { class: `content ${view === "settings" && textDirty ? "has-save-bar" : ""}`, children: loading ? /* @__PURE__ */ u3("div", { class: "stack", children: [
         /* @__PURE__ */ u3(Skeleton, { width: "46%", height: "26px" }),
         /* @__PURE__ */ u3(Skeleton, { width: "100%", height: "92px" }),
         /* @__PURE__ */ u3(Skeleton, { width: "100%", height: "180px" }),
@@ -1889,7 +2175,11 @@
           status,
           draft,
           onDraftChange: patchDraft,
-          dirty,
+          onAutoSave: autoSave,
+          textDirty,
+          textDirtyGroups,
+          onSaveText: () => void saveText(),
+          onRevertText: revertText,
           bots,
           botsError,
           botsLoading,
@@ -1898,24 +2188,52 @@
           busy,
           authMethod,
           error: settingsError,
-          onSave: () => void save(),
-          onConnect: () => void connect(),
-          onDisconnect: () => void disconnect(),
+          onConnect: () => guardLeave("connect"),
+          onDisconnect: () => guardLeave("disconnect"),
           onRefreshBots: () => void refreshBots(true),
-          onReauthorize: () => {
-            setSetupTab("qr");
-            setSetupError(null);
-            setView("setup");
-          },
-          onManualSetup: () => {
-            setSetupTab("manual");
-            setSetupError(null);
-            setView("setup");
-          },
+          onReauthorize: () => guardLeave("reauthorize"),
+          onManualSetup: () => guardLeave("manual"),
           onClearSecret: () => setConfirmClear(true),
           onAllowRefused: allowRefused
         }
       ) }),
+      view === "settings" && textDirty ? /* @__PURE__ */ u3("div", { class: "save-bar", role: "region", "aria-label": "\u672A\u4FDD\u5B58\u7684\u767D\u540D\u5355\u66F4\u6539", children: /* @__PURE__ */ u3("div", { class: "save-bar-inner", children: [
+        /* @__PURE__ */ u3("span", { class: "save-bar-text", children: [
+          "\u767D\u540D\u5355\u6709 ",
+          textDirtyGroups,
+          " \u9879\u672A\u4FDD\u5B58\u66F4\u6539"
+        ] }),
+        /* @__PURE__ */ u3("div", { class: "save-bar-actions", children: [
+          /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: busy, onClick: revertText, children: "\u64A4\u9500" }),
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              disabled: busy,
+              onClick: () => void saveText(),
+              children: "\u4FDD\u5B58\u66F4\u6539"
+            }
+          )
+        ] })
+      ] }) }) : null,
+      pendingLeave ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539",
+          confirmLabel: pendingLeave === "connect" && connected ? "\u4FDD\u5B58\u5E76\u91CD\u8FDE" : "\u4FDD\u5B58\u5E76\u7EE7\u7EED",
+          secondaryLabel: "\u653E\u5F03\u66F4\u6539\u5E76\u7EE7\u7EED",
+          busy,
+          onCancel: () => setPendingLeave(null),
+          onSecondary: confirmLeaveDiscarding,
+          onConfirm: () => void confirmLeaveSaving(),
+          children: [
+            "\u6709 ",
+            textDirtyGroups,
+            " \u9879\u767D\u540D\u5355\u4FEE\u6539\u5C1A\u672A\u4FDD\u5B58\u3002\u5148\u4FDD\u5B58\u8FD9\u4E9B\u66F4\u6539\uFF0C\u8FD8\u662F\u653E\u5F03\u5B83\u4EEC\u7EE7\u7EED\uFF1F"
+          ]
+        }
+      ) : null,
       confirmClear ? /* @__PURE__ */ u3(
         Modal,
         {
@@ -1928,7 +2246,7 @@
           children: "\u5BC6\u94A5\u4F1A\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\uFF0CFeishu \u8FDE\u63A5\u5C06\u65E0\u6CD5\u7EE7\u7EED\u4F7F\u7528\u3002\u767D\u540D\u5355\u3001Bot \u9009\u62E9\u7B49\u5176\u4ED6\u914D\u7F6E\u4F1A\u4FDD\u7559\u3002"
         }
       ) : null,
-      toast ? /* @__PURE__ */ u3(Toast, { text: toast.text, tone: toast.tone }) : null
+      toast ? /* @__PURE__ */ u3(Toast, { text: toast.text, tone: toast.tone, lifted: view === "settings" && textDirty }) : null
     ] });
   }
 

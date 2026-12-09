@@ -138,6 +138,16 @@ test('mappingKey keeps the primary chat id and namespaces other bots', () => {
   assert.notEqual(mappingKey('oc_1', 'A', 'Primary'), mappingKey('oc_1', 'B', 'Primary'))
 })
 
+test('mappingKey namespaces every bot when no primary is configured', () => {
+  // Without a primary there is no bot that may claim the bare chat id.
+  assert.equal(mappingKey('oc_1', 'A', ''), 'oc_1\u0000A')
+  assert.equal(mappingKey('oc_1', 'A', '   '), 'oc_1\u0000A')
+  assert.equal(mappingKey('oc_1', ' B ', ''), 'oc_1\u0000B')
+  // Two routed bots never share one mapping key for the same chat.
+  assert.notEqual(mappingKey('oc_1', 'A', ''), mappingKey('oc_1', 'B', ''))
+  assert.notEqual(mappingKey('oc_1', 'A', ''), 'oc_1')
+})
+
 test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/new'), true)
   assert.equal(isBuiltInCommand('/STATUS'), true)

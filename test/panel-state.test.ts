@@ -4,14 +4,24 @@ import assert from 'node:assert/strict'
 import type { ConfigView, QrUpdateEvent } from '../src/protocol'
 import {
   appendAllowedId,
+  appendRefusedToDraft,
+  buildDiscreteSaveInput,
+  buildRefusedSaveInput,
+  buildTextSaveInput,
+  countDirtyTextKeys,
   decideView,
+  dirtyTextKeys,
   draftFromConfig,
   draftToInput,
   idsToText,
   INITIAL_QR_STATE,
   isConfigDirty,
+  mergeConfigIntoDraft,
   parseIdLines,
   qrReducer,
+  revertTextDraft,
+  rollbackDiscreteDraft,
+  withTextDraft,
   type QrState
 } from '../src/panel/state'
 
@@ -94,6 +104,170 @@ test('isConfigDirty compares trimmed ids and normalizes list text', () => {
   assert.equal(isConfigDirty({ ...draft, showProgress: true }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, replyTimeoutMinutes: 5 }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, dmAllowlist: 'ou_a' }, CONFIG), true)
+})
+
+test('dirty text keys split allowlist edits from discrete controls', () => {
+  const base = draftFromConfig(CONFIG)
+
+  // A comment is formatting, not a new id.
+  const commented = {
+    ...base,
+    dmAllowlist: 'ou_a\nou_b\n# keep this note',
+    groupAllowlist: 'oc_a'
+  }
+  assert.deepEqual(dirtyTextKeys(commented, CONFIG), [])
+
+  const twoDirty = {
+    ...base,
+    dmAllowlist: 'ou_a\nou_new',
+    groupAllowlist: 'oc_a\n# keep this note',
+    groupSenderAllowlist: 'ou_group\nou_extra'
+  }
+  assert.deepEqual(dirtyTextKeys(twoDirty, CONFIG), ['dmAllowlist', 'groupSenderAllowlist'])
+  assert.equal(countDirtyTextKeys(twoDirty, CONFIG), 2)
+
+  const allDirty = {
+    ...twoDirty,
+    groupAllowlist: 'oc_a\noc_new',
+    groupsEnabled: false,
+    showProgress: true
+  }
+  assert.equal(countDirtyTextKeys(allDirty, CONFIG), 3)
+
+  // Discrete edits alone never count as unsaved text.
+  const discreteOnly = { ...base, botName: 'Other', showProgress: true }
+  assert.equal(countDirtyTextKeys(discreteOnly, CONFIG), 0)
+})
+
+test('an auto-save request merges discrete fields onto the saved allowlists', () => {
+  const draft = {
+    ...draftFromConfig(CONFIG),
+    botName: 'Other Bot',
+    routableBots: ['Other Bot'],
+    replyTimeoutMinutes: 7,
+    // Half-typed textarea content must never reach the wire.
+    dmAllowlist: 'ou_a\nou_half',
+    groupAllowlist: 'oc_half',
+    groupSenderAllowlist: 'ou_half'
+  }
+
+  const input = buildDiscreteSaveInput(CONFIG, draft)
+  assert.deepEqual(input.dmAllowlist, ['ou_a', 'ou_b'])
+  assert.deepEqual(input.groupAllowlist, ['oc_a'])
+  assert.deepEqual(input.groupSenderAllowlist, ['ou_group'])
+  assert.equal(input.botName, 'Other Bot')
+  assert.deepEqual(input.routableBots, ['Other Bot'])
+  assert.equal(input.replyTimeoutMinutes, 7)
+  // The explicit text save is the only path that carries the text.
+  assert.deepEqual(buildTextSaveInput(CONFIG, draft).dmAllowlist, ['ou_a', 'ou_half'])
+})
+
+test('a server update keeps dirty text drafts and in-flight discrete edits', () => {
+  const dirtyDraft = {
+    ...draftFromConfig(CONFIG),
+    dmAllowlist: 'ou_a\nou_draft',
+    groupAllowlist: 'oc_a\noc_draft',
+    // This control changed after the previous saved snapshot.
+    showProgress: true
+  }
+  const next: ConfigView = {
+    ...CONFIG,
+    botName: 'ServerBot',
+    dmAllowlist: ['ou_a', 'ou_b', 'ou_server'],
+    groupAllowlist: ['oc_a', 'oc_server'],
+    groupSenderAllowlist: ['ou_group', 'ou_server'],
+    showProgress: false
+  }
+
+  const merged = mergeConfigIntoDraft(next, dirtyDraft, CONFIG)
+  // Dirty textareas stay exactly as the user typed them.
+  assert.equal(merged.dmAllowlist, 'ou_a\nou_draft')
+  assert.equal(merged.groupAllowlist, 'oc_a\noc_draft')
+  // A clean textarea follows the server.
+  assert.equal(merged.groupSenderAllowlist, idsToText(next.groupSenderAllowlist))
+  // The optimistic discrete value survives until its own save lands.
+  assert.equal(merged.showProgress, true)
+  // A discrete value that matched the previous snapshot follows the server.
+  assert.equal(merged.botName, 'ServerBot')
+})
+
+test('allowRefused saves only the id and keeps unsaved textarea text', () => {
+  const draft = {
+    ...draftFromConfig(CONFIG),
+    dmAllowlist: '# keep\nou_a\nou_b\nou_pending',
+    groupAllowlist: 'oc_unsaved',
+    botName: 'Other'
+  }
+
+  const nextDraft = appendRefusedToDraft(draft, 'dm', 'ou_new')
+  assert.equal(nextDraft.dmAllowlist, '# keep\nou_a\nou_b\nou_pending\nou_new')
+  // Other allowlists keep their unsaved text untouched.
+  assert.equal(nextDraft.groupAllowlist, 'oc_unsaved')
+  assert.equal(nextDraft.botName, 'Other')
+
+  const input = buildRefusedSaveInput(CONFIG, 'dm', 'ou_new')
+  // Persisted: the last saved lists plus the new id; never the half-typed text.
+  assert.deepEqual(input.dmAllowlist, ['ou_a', 'ou_b', 'ou_new'])
+  assert.deepEqual(input.groupAllowlist, ['oc_a'])
+  assert.deepEqual(input.groupSenderAllowlist, ['ou_group'])
+
+  const senderInput = buildRefusedSaveInput(CONFIG, 'group-sender', 'ou_extra')
+  assert.deepEqual(senderInput.groupSenderAllowlist, ['ou_group', 'ou_extra'])
+  const groupInput = buildRefusedSaveInput(CONFIG, 'group', 'oc_extra')
+  assert.deepEqual(groupInput.groupAllowlist, ['oc_a', 'oc_extra'])
+})
+
+test('revertTextDraft restores only the allowlist textareas', () => {
+  const draft = {
+    ...draftFromConfig(CONFIG),
+    dmAllowlist: 'changed',
+    groupAllowlist: 'changed',
+    groupSenderAllowlist: 'changed',
+    botName: 'Keep Me',
+    showProgress: true
+  }
+  const reverted = revertTextDraft(draft, CONFIG)
+  assert.equal(reverted.dmAllowlist, idsToText(CONFIG.dmAllowlist))
+  assert.equal(reverted.groupAllowlist, idsToText(CONFIG.groupAllowlist))
+  assert.equal(reverted.groupSenderAllowlist, idsToText(CONFIG.groupSenderAllowlist))
+  assert.equal(reverted.botName, 'Keep Me')
+  assert.equal(reverted.showProgress, true)
+  assert.equal(countDirtyTextKeys(reverted, CONFIG), 0)
+})
+
+test('rollback restores failed fields but never a newer edit', () => {
+  const attempted = { botName: 'Other', showProgress: true }
+  const failed = {
+    ...draftFromConfig(CONFIG),
+    botName: 'Other',
+    showProgress: true,
+    onItReaction: false
+  }
+  const rolledBack = rollbackDiscreteDraft(
+    failed,
+    attempted,
+    CONFIG,
+    ['botName', 'showProgress']
+  )
+  assert.equal(rolledBack.botName, CONFIG.botName)
+  assert.equal(rolledBack.showProgress, CONFIG.showProgress)
+  // A key outside the failed request is untouched.
+  assert.equal(rolledBack.onItReaction, false)
+
+  // The user changed botName again before the failure arrived: keep it.
+  const newer = { ...failed, botName: 'Newer' }
+  assert.equal(
+    rollbackDiscreteDraft(newer, attempted, CONFIG, ['botName']).botName,
+    'Newer'
+  )
+})
+
+test('withTextDraft replaces exactly one allowlist field', () => {
+  const draft = draftFromConfig(CONFIG)
+  const next = withTextDraft(draft, 'groupAllowlist', 'oc_x')
+  assert.equal(next.groupAllowlist, 'oc_x')
+  assert.equal(next.dmAllowlist, draft.dmAllowlist)
+  assert.equal(next.groupSenderAllowlist, draft.groupSenderAllowlist)
 })
 
 function update(status: QrUpdateEvent['status'], error?: string): QrUpdateEvent {

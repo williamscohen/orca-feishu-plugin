@@ -17,8 +17,15 @@ export interface SettingsProps {
   config: ConfigView
   status: StatusView | null
   draft: DraftConfig
+  /** Text-only edit: does not save until the user asks. */
   onDraftChange: (patch: Partial<DraftConfig>) => void
-  dirty: boolean
+  /** Discrete control edit: updates the UI and saves immediately. */
+  onAutoSave: (patch: Partial<DraftConfig>) => void
+  textDirty: boolean
+  /** How many of the three allowlist textareas have unsaved edits (1–3). */
+  textDirtyGroups: number
+  onSaveText: () => void
+  onRevertText: () => void
   bots: BotView[]
   botsError: string | null
   botsLoading: boolean
@@ -27,7 +34,6 @@ export interface SettingsProps {
   busy: boolean
   authMethod: string
   error: string | null
-  onSave: () => void
   onConnect: () => void
   onDisconnect: () => void
   onRefreshBots: () => void
@@ -62,7 +68,7 @@ function formatRelativeTime(at: number, now = Date.now()): string {
 }
 
 export function Settings(props: SettingsProps): JSX.Element {
-  const { config, status, draft, dirty, busy } = props
+  const { config, status, draft, textDirty, busy } = props
   const state = status?.state ?? 'disconnected'
   const connected = state === 'connected' || state === 'connecting'
   const missingCredentials = !config.appId.trim() || !config.hasSecret
@@ -80,7 +86,7 @@ export function Settings(props: SettingsProps): JSX.Element {
               <StatusPill tone={CONNECTION_TONE[state]} dot>
                 {CONNECTION_LABEL[state]}
               </StatusPill>
-              {dirty ? <span class="badge badge-warn">未保存</span> : null}
+              {textDirty ? <span class="badge badge-warn">未保存</span> : null}
             </div>
             <p class="hero-sub">Feishu / Lark 消息接入 Orca Bot。凭据只保存在本机。</p>
           </div>
@@ -101,9 +107,6 @@ export function Settings(props: SettingsProps): JSX.Element {
               onClick={props.onDisconnect}
             >
               断开
-            </button>
-            <button type="button" class="btn" disabled={busy || !dirty} onClick={props.onSave}>
-              保存
             </button>
           </div>
         </div>
@@ -173,6 +176,7 @@ export function Settings(props: SettingsProps): JSX.Element {
 function ConnectionTab({
   draft,
   onDraftChange,
+  onAutoSave,
   bots,
   botsError,
   botsLoading,
@@ -197,7 +201,7 @@ function ConnectionTab({
               class="select"
               value={draft.botName}
               disabled={busy}
-              onChange={(event) => onDraftChange({ botName: event.currentTarget.value })}
+              onChange={(event) => onAutoSave({ botName: event.currentTarget.value })}
             >
               {draft.botName === '' ? (
                 <option value="" disabled>
@@ -231,6 +235,9 @@ function ConnectionTab({
           aria-label="最长等待分钟数"
           onInput={(event) =>
             onDraftChange({ replyTimeoutMinutes: Number(event.currentTarget.value) })
+          }
+          onChange={(event) =>
+            onAutoSave({ replyTimeoutMinutes: Number(event.currentTarget.value) })
           }
         />
         <div class="range-scale">
@@ -275,7 +282,7 @@ function ConnectionTab({
                             (other) => other.toLowerCase() === name.toLowerCase()
                           ) === index
                       )
-                      onDraftChange({ routableBots: unique })
+                      onAutoSave({ routableBots: unique })
                     }}
                   />
                   <span class="check-label">{bot.name}</span>
@@ -295,7 +302,7 @@ function ConnectionTab({
       <Card title="处理状态表情" description="收到消息并开始处理时，在原消息上加一个表情；完成、失败或超时后移除。">
         <Switch
           checked={draft.onItReaction}
-          onChange={(checked) => onDraftChange({ onItReaction: checked })}
+          onChange={(checked) => onAutoSave({ onItReaction: checked })}
           label="处理时添加 OnIt 表情"
           hint="默认开启。租户不支持 OnIt 时依次尝试 EYES、THUMBSUP；全部失败只记日志，不影响回复。群聊设为「私聊触发者」时不加表情，避免在群里暴露处理状态。"
         />
@@ -304,7 +311,7 @@ function ConnectionTab({
       <Card title="处理过程" description="默认关闭。开启后，Bot 处理时在飞书里发一张会原地更新的卡片。">
         <Switch
           checked={draft.showProgress}
-          onChange={(checked) => onDraftChange({ showProgress: checked })}
+          onChange={(checked) => onAutoSave({ showProgress: checked })}
           label="同步处理过程（进度卡片）"
           hint="群聊只发基础卡（状态、工具名与耗时）；思考摘要、命令参数与输出只私聊发给 DM 白名单里的发送者，并在渲染前脱敏。读不到 Orca 聊天日志时退回工具名与状态。"
         />
@@ -314,7 +321,7 @@ function ConnectionTab({
 }
 
 function AccessTab(props: SettingsProps): JSX.Element {
-  const { draft, onDraftChange, status, onAllowRefused, busy } = props
+  const { draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props
   const refused = status?.lastRefused ?? null
   const refusedList =
     refused?.kind === 'dm'
@@ -331,10 +338,10 @@ function AccessTab(props: SettingsProps): JSX.Element {
     refused?.kind === 'dm' ? 'DM' : refused?.kind === 'group-sender' ? '群发送者' : '群聊'
   const refusedAddLabel =
     refused?.kind === 'dm'
-      ? '加入 DM 名单'
+      ? '立即加入 DM 名单'
       : refused?.kind === 'group-sender'
-        ? '加入群发送者名单'
-        : '加入群列表'
+        ? '立即加入群发送者名单'
+        : '立即加入群列表'
   return (
     <>
       <Card
@@ -358,7 +365,7 @@ function AccessTab(props: SettingsProps): JSX.Element {
 
         <Switch
           checked={draft.groupsEnabled}
-          onChange={(checked) => onDraftChange({ groupsEnabled: checked })}
+          onChange={(checked) => onAutoSave({ groupsEnabled: checked })}
           label="允许群聊"
           hint="关闭后群消息一律拒绝；开启后仍要求 chat_id 在白名单内且消息直接 @机器人。"
         />
@@ -400,7 +407,7 @@ function AccessTab(props: SettingsProps): JSX.Element {
               value={draft.groupReplyMode}
               disabled={!draft.groupsEnabled || busy}
               onChange={(event) =>
-                onDraftChange({
+                onAutoSave({
                   groupReplyMode:
                     event.currentTarget.value === 'owner-dm' ? 'owner-dm' : 'in-place'
                 })
@@ -441,10 +448,10 @@ function AccessTab(props: SettingsProps): JSX.Element {
               </button>
               <span class="field-hint">
                 {refused.kind === 'group' && !draft.groupsEnabled
-                  ? '加入群列表后还需打开「允许群聊」。'
+                  ? '点击立即生效；还需打开「允许群聊」。'
                   : refused.kind === 'group-sender' && !draft.groupsEnabled
-                    ? '加入发送者名单后还需打开「允许群聊」。'
-                    : '只修改草稿；点右上角「保存」后生效。'}
+                    ? '点击立即生效；还需打开「允许群聊」。'
+                    : '点击立即生效。'}
               </span>
             </div>
           </div>
