@@ -103,12 +103,13 @@ export function resolveRoute(
 
 /**
  * The per-(Feishu chat, bot) mapping key. The primary bot keeps the plain
- * chat id so existing installations keep their mapped Orca chats; other bots
- * get their own namespace.
+ * chat id so existing installations keep their mapped Orca chats; every other
+ * bot gets its own namespace. With no primary configured, the bot is always
+ * part of the key so two routed bots never share one chat id.
  */
 export function mappingKey(chatId: string, bot: string, primaryBot: string): string {
   const primary = primaryBot.trim()
-  if (!primary || bot.trim().toLowerCase() === primary.toLowerCase()) return chatId
+  if (primary && bot.trim().toLowerCase() === primary.toLowerCase()) return chatId
   return `${chatId}\u0000${bot.trim()}`
 }
 

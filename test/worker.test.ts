@@ -319,6 +319,67 @@ test('the status bar tooltip follows the live summary and feishu.status refreshe
   }
 })
 
+test('saving config refreshes the status bar tooltip immediately', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = (await worker.request('config.save', {
+      appId: '',
+      botName: 'StatusBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+
+    // No explicit feishu.status command: the save itself refreshes the bar.
+    await waitFor(() => {
+      const updates = host.callsOf('statusBar.update') as Array<{ tooltip?: string }>
+      return (updates.at(-1)?.tooltip ?? '').includes('Bot：StatusBot')
+    })
+    const updates = host.callsOf('statusBar.update') as Array<{ tooltip?: string }>
+    assert.match(updates.at(-1)?.tooltip ?? '', /Bot：StatusBot/)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker logs redact secrets before sanitizing', async () => {
+  // Overrides are captured when the worker activates, so install them first.
+  main.setQrRuntimeOverrides({
+    register: async () => {
+      throw { code: 'server_error', description: 'upstream echoed log-secret-value' }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = (await worker.request('secret.set', { value: 'log-secret-value' })) as {
+      ok: boolean
+    }
+    assert.equal(saved.ok, true)
+
+    // The QR failure log line carries the SDK's description, which echoes the
+    // secret that was just stored.
+    const started = (await worker.request('qr.start', { domain: 'feishu' })) as {
+      ok: boolean
+    }
+    assert.equal(started.ok, false)
+
+    const line = worker.logs.find((entry) => entry.includes('二维码授权失败'))
+    assert.ok(line, 'expected a QR failure log line')
+    assert.equal(line.includes('log-secret-value'), false)
+    assert.match(line, /\[已隐藏\]/)
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
 test('qr.cancel is safe for a session that is not open', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })

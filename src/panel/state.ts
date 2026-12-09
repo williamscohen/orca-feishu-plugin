@@ -4,6 +4,7 @@ import type {
   ConfigInput,
   ConfigView,
   ConnectionState,
+  LastRefused,
   QrDomain,
   QrUpdateEvent
 } from '../protocol'
@@ -53,6 +54,42 @@ export interface DraftConfig {
   replyTimeoutMinutes: number
 }
 
+/** Multi-line allowlist fields: edited as text, saved explicitly. */
+export type TextDraftKey = 'dmAllowlist' | 'groupAllowlist' | 'groupSenderAllowlist'
+
+/**
+ * Fields whose controls save on change. They never carry the raw allowlist
+ * textarea contents, so an auto-save cannot commit a half-typed id.
+ */
+export type DiscreteDraftKey =
+  | 'botName'
+  | 'groupsEnabled'
+  | 'groupReplyMode'
+  | 'routableBots'
+  | 'onItReaction'
+  | 'showProgress'
+  | 'replyTimeoutMinutes'
+
+export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
+  'dmAllowlist',
+  'groupAllowlist',
+  'groupSenderAllowlist'
+]
+
+export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
+  'botName',
+  'groupsEnabled',
+  'groupReplyMode',
+  'routableBots',
+  'onItReaction',
+  'showProgress',
+  'replyTimeoutMinutes'
+]
+
+export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
+  return (DISCRETE_DRAFT_KEYS as readonly string[]).includes(key)
+}
+
 export function draftFromConfig(config: ConfigView): DraftConfig {
   return {
     appId: config.appId,
@@ -89,15 +126,17 @@ export function idsToText(ids: readonly string[]): string {
 }
 
 /**
- * Appends an id to a textarea draft. Already-present ids leave the text
- * untouched (so comments and formatting survive); blank ids are ignored.
+ * Appends an id to a textarea draft without rewriting what is already there:
+ * comments, blank lines and spacing survive. Already-present ids leave the
+ * text untouched; blank ids are ignored.
  */
 export function appendAllowedId(text: string, id: string): string {
   const value = id.trim()
   if (!value) return text
   const ids = parseIdLines(text)
   if (ids.includes(value)) return text
-  return idsToText([...ids, value])
+  const kept = text.replace(/\s+$/, '')
+  return kept ? `${kept}\n${value}` : value
 }
 
 /** The draft from the settings view, in the shape `config.save` takes. */
@@ -138,6 +177,199 @@ export function isConfigDirty(draft: DraftConfig, saved: ConfigView): boolean {
 
 function sameList(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+/** The allowlist textareas whose current text differs from what was saved. */
+export function dirtyTextKeys(draft: DraftConfig, saved: ConfigView): TextDraftKey[] {
+  return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]))
+}
+
+export function countDirtyTextKeys(draft: DraftConfig, saved: ConfigView): number {
+  return dirtyTextKeys(draft, saved).length
+}
+
+export function isTextDraftDirty(draft: DraftConfig, saved: ConfigView): boolean {
+  return countDirtyTextKeys(draft, saved) > 0
+}
+
+export type DraftRefusedKind = LastRefused['kind']
+
+/** The textarea that owns a refused id, by the source kind. */
+export function textKeyForRefused(kind: DraftRefusedKind): TextDraftKey {
+  if (kind === 'dm') return 'dmAllowlist'
+  if (kind === 'group-sender') return 'groupSenderAllowlist'
+  return 'groupAllowlist'
+}
+
+/** Returns a copy of `draft` with one allowlist textarea replaced. */
+export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: string): DraftConfig {
+  switch (key) {
+    case 'dmAllowlist':
+      return { ...draft, dmAllowlist: text }
+    case 'groupAllowlist':
+      return { ...draft, groupAllowlist: text }
+    case 'groupSenderAllowlist':
+      return { ...draft, groupSenderAllowlist: text }
+  }
+}
+
+/**
+ * The request an auto-saved discrete control sends: its own fields from the
+ * draft, but every allowlist from the last saved config. A half-written
+ * textarea is deliberately never included.
+ */
+export function buildDiscreteSaveInput(saved: ConfigView, draft: DraftConfig): ConfigInput {
+  return {
+    appId: saved.appId,
+    domain: saved.domain,
+    botName: draft.botName.trim(),
+    dmAllowlist: [...saved.dmAllowlist],
+    groupsEnabled: draft.groupsEnabled,
+    groupAllowlist: [...saved.groupAllowlist],
+    groupSenderAllowlist: [...saved.groupSenderAllowlist],
+    groupReplyMode: draft.groupReplyMode,
+    routableBots: [...draft.routableBots],
+    onItReaction: draft.onItReaction,
+    showProgress: draft.showProgress,
+    replyTimeoutMinutes: draft.replyTimeoutMinutes
+  }
+}
+
+/** The explicit "save whitelist" request: everything the user sees, parsed. */
+export function buildTextSaveInput(saved: ConfigView, draft: DraftConfig): ConfigInput {
+  return { ...draftToInput(draft), appId: saved.appId, domain: saved.domain }
+}
+
+function addToList(list: readonly string[], id: string): string[] {
+  const value = id.trim()
+  if (!value || list.includes(value)) return [...list]
+  return [...list, value]
+}
+
+/** Persists a refused id on top of the saved lists only, never the draft text. */
+export function buildRefusedSaveInput(saved: ConfigView, kind: DraftRefusedKind, id: string): ConfigInput {
+  const input = draftToInput(draftFromConfig(saved))
+  if (kind === 'dm') input.dmAllowlist = addToList(input.dmAllowlist, id)
+  else if (kind === 'group-sender') input.groupSenderAllowlist = addToList(input.groupSenderAllowlist, id)
+  else input.groupAllowlist = addToList(input.groupAllowlist, id)
+  return input
+}
+
+/**
+ * Adds a refused id to the matching textarea draft, keeping every other
+ * unsaved line and comment exactly as typed.
+ */
+export function appendRefusedToDraft(
+  draft: DraftConfig,
+  kind: DraftRefusedKind,
+  id: string
+): DraftConfig {
+  const key = textKeyForRefused(kind)
+  return withTextDraft(draft, key, appendAllowedId(draft[key], id))
+}
+
+/** Restores every allowlist textarea from the last saved config. */
+export function revertTextDraft(draft: DraftConfig, saved: ConfigView): DraftConfig {
+  return {
+    ...draft,
+    dmAllowlist: idsToText(saved.dmAllowlist),
+    groupAllowlist: idsToText(saved.groupAllowlist),
+    groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
+  }
+}
+
+/**
+ * Applies a server config while keeping work the user has not saved yet:
+ * dirty allowlist textareas stay untouched, and discrete controls that differ
+ * from the previous snapshot (a save still in flight) keep their optimistic
+ * value. Everything else follows the server.
+ */
+export function mergeConfigIntoDraft(
+  next: ConfigView,
+  draft: DraftConfig,
+  previous: ConfigView
+): DraftConfig {
+  const merged = draftFromConfig(next)
+  for (const key of TEXT_DRAFT_KEYS) {
+    if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key]
+  }
+  if (draft.botName.trim() !== previous.botName.trim()) merged.botName = draft.botName
+  if (draft.groupsEnabled !== previous.groupsEnabled) merged.groupsEnabled = draft.groupsEnabled
+  if (draft.groupReplyMode !== previous.groupReplyMode) {
+    merged.groupReplyMode = draft.groupReplyMode
+  }
+  if (!sameList(draft.routableBots, previous.routableBots)) {
+    merged.routableBots = [...draft.routableBots]
+  }
+  if (draft.onItReaction !== previous.onItReaction) merged.onItReaction = draft.onItReaction
+  if (draft.showProgress !== previous.showProgress) merged.showProgress = draft.showProgress
+  if (draft.replyTimeoutMinutes !== previous.replyTimeoutMinutes) {
+    merged.replyTimeoutMinutes = draft.replyTimeoutMinutes
+  }
+  return merged
+}
+
+function discreteValueMatches(
+  draft: DraftConfig,
+  values: Partial<DraftConfig>,
+  key: DiscreteDraftKey
+): boolean {
+  switch (key) {
+    case 'botName':
+      return draft.botName === values.botName
+    case 'groupsEnabled':
+      return draft.groupsEnabled === values.groupsEnabled
+    case 'groupReplyMode':
+      return draft.groupReplyMode === values.groupReplyMode
+    case 'routableBots':
+      return sameList(draft.routableBots, values.routableBots ?? [])
+    case 'onItReaction':
+      return draft.onItReaction === values.onItReaction
+    case 'showProgress':
+      return draft.showProgress === values.showProgress
+    case 'replyTimeoutMinutes':
+      return draft.replyTimeoutMinutes === values.replyTimeoutMinutes
+  }
+}
+
+/**
+ * Rolls back a failed optimistic auto-save. A field is restored only if it
+ * still holds the value that failed to save; a newer edit is left alone.
+ */
+export function rollbackDiscreteDraft(
+  draft: DraftConfig,
+  attempted: Partial<DraftConfig>,
+  saved: ConfigView,
+  keys: readonly DiscreteDraftKey[]
+): DraftConfig {
+  let next = draft
+  for (const key of keys) {
+    if (!discreteValueMatches(draft, attempted, key)) continue
+    switch (key) {
+      case 'botName':
+        next = { ...next, botName: saved.botName }
+        break
+      case 'groupsEnabled':
+        next = { ...next, groupsEnabled: saved.groupsEnabled }
+        break
+      case 'groupReplyMode':
+        next = { ...next, groupReplyMode: saved.groupReplyMode }
+        break
+      case 'routableBots':
+        next = { ...next, routableBots: [...saved.routableBots] }
+        break
+      case 'onItReaction':
+        next = { ...next, onItReaction: saved.onItReaction }
+        break
+      case 'showProgress':
+        next = { ...next, showProgress: saved.showProgress }
+        break
+      case 'replyTimeoutMinutes':
+        next = { ...next, replyTimeoutMinutes: saved.replyTimeoutMinutes }
+        break
+    }
+  }
+  return next
 }
 
 export type QrViewStatus = 'idle' | 'polling' | 'success' | 'error' | 'cancelled'
