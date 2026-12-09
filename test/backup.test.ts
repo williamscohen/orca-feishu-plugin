@@ -1,0 +1,278 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  BACKUP_SCHEMA_VERSION,
+  exportBackup,
+  MAX_BACKUP_BYTES,
+  mergeBackupIntoProfiles,
+  parseBackup,
+  serializeBackup
+} from '../src/backup'
+import { emptyAppProfile, MAX_APPS, type AppProfileConfig } from '../src/config'
+
+function profile(id: string, appId: string, overrides: Partial<AppProfileConfig> = {}): AppProfileConfig {
+  return {
+    ...emptyAppProfile(id, `App ${id}`),
+    appId,
+    botName: `Bot ${id}`,
+    dmAllowlist: [`ou_${id}`],
+    ...overrides
+  }
+}
+
+function payload(apps: unknown[]): string {
+  return JSON.stringify({
+    schemaVersion: 1,
+    exportedAt: '2026-01-01T00:00:00.000Z',
+    apps
+  })
+}
+
+test('an export never contains secrets, secret flags, refused history or mappings', () => {
+  const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
+  // A hostile runtime object: export must still copy only the whitelist.
+  app.appSecret = 'must-not-leak'
+  app.hasSecret = true
+  app.refusedHistory = [{ kind: 'dm', id: 'ou_x' }]
+  app.mappings = { chat: { orcaChatId: 'x' } }
+
+  const result = exportBackup([app], Date.UTC(2026, 0, 1))
+  assert.equal(result.schemaVersion, BACKUP_SCHEMA_VERSION)
+  assert.equal(result.exportedAt, '2026-01-01T00:00:00.000Z')
+  const json = serializeBackup(result)
+  for (const forbidden of ['appSecret', 'hasSecret', 'refusedHistory', 'mappings', 'must-not-leak']) {
+    assert.equal(json.includes(forbidden), false, `export leaked ${forbidden}`)
+  }
+  assert.equal(result.apps[0].appId, 'cli_1')
+  assert.deepEqual(result.apps[0].dmAllowlist, ['ou_default'])
+})
+
+test('the parser rejects unknown and secret-looking fields instead of importing them', () => {
+  const unknown = parseBackup(payload([{ appId: 'cli_1', extra: true }]))
+  assert.equal(unknown.ok, false)
+  assert.match((unknown as { error: string }).error, /不支持的字段：extra/)
+
+  const secret = parseBackup(payload([{ appId: 'cli_1', appSecret: 'x' }]))
+  assert.equal(secret.ok, false)
+  assert.match((secret as { error: string }).error, /敏感字段 appSecret/)
+
+  const topLevel = parseBackup(
+    JSON.stringify({ schemaVersion: 1, exportedAt: 'x', apps: [], mappings: {} })
+  )
+  assert.equal(topLevel.ok, false)
+  assert.match((topLevel as { error: string }).error, /敏感字段 mappings/)
+})
+
+test('oversized backups are rejected before parsing', () => {
+  const huge = 'x'.repeat(MAX_BACKUP_BYTES + 1)
+  const result = parseBackup(huge)
+  assert.equal(result.ok, false)
+  assert.match((result as { error: string }).error, /256 KB/)
+  // A large but valid payload just under the limit still parses.
+  const padding = 'y'.repeat(MAX_BACKUP_BYTES - 512)
+  const valid = parseBackup(payload([{ appId: 'cli_1', name: padding }]))
+  assert.equal(valid.ok, true)
+})
+
+test('the schema version, shape and app count are validated strictly', () => {
+  assert.equal(parseBackup('').ok, false)
+  assert.equal(parseBackup('not json').ok, false)
+  assert.equal(parseBackup('[]').ok, false)
+
+  const wrongVersion = parseBackup(
+    JSON.stringify({ schemaVersion: 2, exportedAt: 'x', apps: [{ appId: 'cli_1' }] })
+  )
+  assert.equal(wrongVersion.ok, false)
+  assert.match((wrongVersion as { error: string }).error, /schemaVersion 1/)
+
+  const missingApps = parseBackup(
+    JSON.stringify({ schemaVersion: 1, exportedAt: 'x' })
+  )
+  assert.equal(missingApps.ok, false)
+
+  const empty = parseBackup(payload([]))
+  assert.equal(empty.ok, false)
+
+  const tooMany = parseBackup(
+    payload(Array.from({ length: MAX_APPS + 1 }, (_, index) => ({ appId: `cli_${index}` })))
+  )
+  assert.equal(tooMany.ok, false)
+  assert.match((tooMany as { error: string }).error, /超过上限/)
+
+  const badApp = parseBackup(payload([42]))
+  assert.equal(badApp.ok, false)
+  assert.match((badApp as { error: string }).error, /第 1 个应用配置无效/)
+})
+
+test('invalid ids and duplicate non-empty App IDs are rejected', () => {
+  const badId = parseBackup(payload([{ id: 'bad id', appId: 'cli_1' }]))
+  assert.equal(badId.ok, false)
+  assert.match((badId as { error: string }).error, /id 无效/)
+
+  const duplicate = parseBackup(
+    payload([
+      { appId: 'cli_same', name: 'A' },
+      { appId: 'cli_same', name: 'B' }
+    ])
+  )
+  assert.equal(duplicate.ok, false)
+  assert.match((duplicate as { error: string }).error, /重复的 App ID/)
+
+  const duplicateId = parseBackup(
+    payload([
+      { id: 'app_one', appId: 'cli_1' },
+      { id: 'app_one', appId: 'cli_2' }
+    ])
+  )
+  assert.equal(duplicateId.ok, false)
+  assert.match((duplicateId as { error: string }).error, /重复的应用 id/)
+})
+
+test('a valid backup parses into normalized config without a secret', () => {
+  const result = parseBackup(
+    payload([
+      {
+        appId: ' cli_1 ',
+        name: 'Named',
+        domain: 'lark',
+        dmAllowlist: ['ou_a', 'ou_a'],
+        groupsEnabled: true,
+        groupAllowlist: ['oc_a'],
+        groupSenderAllowlist: 'ou_member',
+        onItReaction: false,
+        showProgress: true,
+        replyTimeoutMinutes: 99
+      }
+    ])
+  )
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  const app = result.apps[0]
+  assert.equal(app.appId, 'cli_1')
+  assert.equal(app.name, 'Named')
+  assert.equal(app.domain, 'lark')
+  assert.deepEqual(app.dmAllowlist, ['ou_a'])
+  assert.deepEqual(app.groupSenderAllowlist, ['ou_member'])
+  assert.equal(app.onItReaction, false)
+  assert.equal(app.showProgress, true)
+  assert.equal(app.replyTimeoutMinutes, 60)
+  assert.equal(Object.hasOwn(app, 'appSecret'), false)
+  assert.equal(Object.hasOwn(app, 'hasSecret'), false)
+})
+
+test('merge keeps the local id so a matched profile keeps its keychain entry', () => {
+  const local = [profile('default', 'cli_1'), profile('app_two', 'cli_2')]
+  const parsed = parseBackup(
+    payload([
+      {
+        id: 'app_imported',
+        name: 'Renamed',
+        appId: 'cli_1',
+        dmAllowlist: ['ou_new']
+      },
+      { appId: 'cli_new', name: 'Brand New' }
+    ])
+  )
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.deepEqual(merged.updated, ['Renamed'])
+  assert.deepEqual(merged.added, ['Brand New'])
+  assert.equal(merged.apps.length, 3)
+
+  const updated = merged.apps.find((app) => app.appId === 'cli_1')!
+  // The id (and therefore the secret key) is unchanged, even though the
+  // backup carried a different one.
+  assert.equal(updated.id, 'default')
+  assert.equal(updated.name, 'Renamed')
+  assert.deepEqual(updated.dmAllowlist, ['ou_new'])
+  // The unmatched local profile survives untouched.
+  assert.equal(merged.apps.some((app) => app.id === 'app_two'), true)
+  // A new profile is disconnected by definition: no secret is in the config.
+  const added = merged.apps.find((app) => app.appId === 'cli_new')!
+  assert.equal(added.id, 'app_generated')
+})
+
+test('merge matches by id when the backup has no App ID and never erases one', () => {
+  const local = [profile('default', 'cli_1')]
+  const parsed = parseBackup(payload([{ id: 'default', name: 'By Id', appId: '' }]))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps.length, 1)
+  assert.equal(merged.apps[0].id, 'default')
+  assert.equal(merged.apps[0].appId, 'cli_1')
+  assert.equal(merged.apps[0].name, 'By Id')
+})
+
+test('merge keeps the local name when the imported record omits one', () => {
+  const local = [profile('default', 'cli_1', { name: 'Local Name' })]
+  const parsed = parseBackup(payload([{ appId: 'cli_1', dmAllowlist: ['ou_updated'] }]))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(Object.hasOwn(parsed.apps[0], 'name'), false)
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].name, 'Local Name')
+  assert.deepEqual(merged.updated, ['Local Name'])
+  assert.deepEqual(merged.apps[0].dmAllowlist, ['ou_updated'])
+})
+
+test('two imported records never rewrite the same local profile index', () => {
+  const local = [profile('default', 'cli_1')]
+  const parsed = parseBackup(
+    payload([
+      { appId: 'cli_1', name: 'By App ID' },
+      { id: 'default', appId: '', name: 'By Id' }
+    ])
+  )
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  // The first record updates the matched profile; the second cannot match the
+  // same index again, so it becomes its own profile instead of overwriting it.
+  assert.equal(merged.apps.length, 2)
+  const matched = merged.apps.find((app) => app.id === 'default')!
+  assert.equal(matched.appId, 'cli_1')
+  assert.equal(matched.name, 'By App ID')
+  const added = merged.apps.find((app) => app.id === 'app_generated')!
+  assert.equal(added.name, 'By Id')
+})
+
+test('merge rejects a result that would duplicate an App ID', () => {
+  // A record matched by id (empty App ID keeps the local one) followed by a
+  // record matched by App ID would otherwise produce two cli_1 profiles.
+  const local = [profile('default', 'cli_1')]
+  const parsed = parseBackup(
+    payload([
+      { id: 'default', appId: '', name: 'By Id' },
+      { appId: 'cli_1', name: 'By App ID' }
+    ])
+  )
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, false)
+  assert.match((merged as { error: string }).error, /重复的 App ID/)
+})
+
+test('merge refuses to exceed MAX_APPS', () => {
+  const local = Array.from({ length: MAX_APPS }, (_, index) => profile(`app_${index}`, `cli_${index}`))
+  const parsed = parseBackup(payload([{ appId: 'cli_extra' }]))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, false)
+  assert.match((merged as { error: string }).error, /超过上限/)
+})

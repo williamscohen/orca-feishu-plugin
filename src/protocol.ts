@@ -8,21 +8,39 @@ export interface BotView {
   paused: boolean
 }
 
+export type RefusedKind = 'dm' | 'group' | 'group-sender'
+
 export interface LastRefused {
   /**
    * `dm` names a Feishu open_id; `group` names a Feishu chat_id;
    * `group-sender` names the open_id of a sender refused by the strict group
    * sender allowlist, so the panel can offer to add that person there.
    */
-  kind: 'dm' | 'group' | 'group-sender'
+  kind: RefusedKind
   id: string
   at: number
+}
+
+/** One bounded history row for the access-control tab. Never carries message text. */
+export interface RefusedEntry {
+  kind: RefusedKind
+  id: string
+  /** How many refusals from this source were merged into the row. */
+  count: number
+  firstAt: number
+  lastAt: number
+  /** A group's display name, resolved best-effort; never required. */
+  name?: string
 }
 
 /** Feishu (China) or Lark (international). Feishu is the default. */
 export type QrDomain = 'feishu' | 'lark'
 
-export interface ConfigView {
+/** One app's non-secret configuration plus its display metadata. */
+export interface AppProfileView {
+  id: string
+  name: string
+  enabled: boolean
   appId: string
   domain: QrDomain
   botName: string
@@ -38,7 +56,20 @@ export interface ConfigView {
   hasSecret: boolean
 }
 
+/** Every profile, in display order. The panel keeps its own selection. */
+export interface ConfigView {
+  apps: AppProfileView[]
+  /** The first profile id; the panel may select another one locally. */
+  activeProfileId: string
+}
+
 export interface ConfigInput {
+  /** Target profile. Absent means the first profile (the migrated one). */
+  profileId?: string
+  /** Create a profile instead of updating one (the "add app" manual form). */
+  createProfile?: boolean
+  name?: string
+  enabled?: boolean
   appId: string
   /** Absent keeps the stored domain. Both setup views may set it. */
   domain?: QrDomain
@@ -61,14 +92,33 @@ export interface ConfigInput {
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
-export interface StatusView {
+/** One profile's live connection state and refused history. */
+export interface ProfileStatusView {
+  id: string
+  name: string
+  enabled: boolean
   state: ConnectionState
   /** Last sanitized connection error, or null. */
   error: string | null
+  appId: string
+  hasSecret: boolean
+  botName: string
+  refusedHistory: RefusedEntry[]
+}
+
+export interface StatusView {
+  /** Aggregate state: all connected, any connecting, any error, else disconnected. */
+  state: ConnectionState
+  /** First sanitized error among the profiles, or null. */
+  error: string | null
+  /** Newest refused source of the first profile, kept for older panel code. */
   lastRefused: LastRefused | null
   appId: string
   hasSecret: boolean
   botName: string
+  profiles: ProfileStatusView[]
+  connectedCount: number
+  totalCount: number
 }
 
 export interface ActionResult {
@@ -76,6 +126,15 @@ export interface ActionResult {
   /** A sanitized message when `ok` is false. */
   error?: string
   hasSecret?: boolean
+}
+
+export interface ProfileMutationResult extends ActionResult {
+  profile?: AppProfileView
+  config?: ConfigView
+}
+
+export interface RefusedListResult extends ActionResult {
+  entries: RefusedEntry[]
 }
 
 /**
@@ -95,6 +154,8 @@ export interface QrStartResult {
   qrDataUri?: string
   /** Seconds the authorization link stays valid. */
   expireIn?: number
+  /** Profile the scan targets, when the panel named one. */
+  profileId?: string
   error?: string
 }
 
@@ -107,21 +168,58 @@ export interface QrUpdateEvent {
   appId?: string
   userOpenId?: string
   domain?: QrDomain
+  /** The profile updated, or the one created after the scan. */
+  profileId?: string
   error?: string
+}
+
+/** A redacted, config-only backup. Secrets are never part of this shape. */
+export interface BackupExportResult extends ActionResult {
+  json?: string
+  filename?: string
+}
+
+export interface BackupPreview {
+  added: number
+  updated: number
+  addedNames: string[]
+  updatedNames: string[]
+}
+
+export interface BackupImportResult extends ActionResult {
+  dryRun?: boolean
+  preview?: BackupPreview
+  config?: ConfigView
 }
 
 declare module 'orca' {
   interface PluginRequests {
     'config.get': { output: ConfigView }
     'config.save': { input: ConfigInput; output: ActionResult }
-    'secret.set': { input: { value: string }; output: ActionResult }
-    'secret.clear': { output: ActionResult }
+    'profile.create': {
+      input: { name?: string; domain?: QrDomain } | undefined
+      output: ProfileMutationResult
+    }
+    'profile.delete': { input: { profileId: string }; output: ProfileMutationResult }
+    'secret.set': { input: { value: string; profileId?: string }; output: ActionResult }
+    'secret.clear': { input: { profileId?: string } | undefined; output: ActionResult }
     'bots.list': { output: { bots: BotView[]; error?: string } }
     'status.get': { output: StatusView }
-    'bridge.connect': { output: ActionResult }
-    'bridge.disconnect': { output: ActionResult }
-    'qr.start': { input: { domain: QrDomain }; output: QrStartResult }
+    'bridge.connect': { input: { profileId?: string } | undefined; output: ActionResult }
+    'bridge.disconnect': { input: { profileId?: string } | undefined; output: ActionResult }
+    'qr.start': { input: { domain: QrDomain; profileId?: string }; output: QrStartResult }
     'qr.cancel': { input: { sessionId: string }; output: { ok: boolean } }
+    'refused.list': { input: { profileId?: string } | undefined; output: RefusedListResult }
+    'refused.dismiss': {
+      input: { profileId?: string; kind: RefusedKind; id: string }
+      output: RefusedListResult
+    }
+    'refused.clear': { input: { profileId?: string } | undefined; output: RefusedListResult }
+    'backup.export': { output: BackupExportResult }
+    'backup.import': {
+      input: { json: string; dryRun?: boolean }
+      output: BackupImportResult
+    }
   }
   interface PluginPanelEvents {
     'status.changed': StatusView

@@ -1,7 +1,7 @@
 // Pure HTML-panel state: no Preact, no DOM, no Orca test host.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ConfigView, QrUpdateEvent } from '../src/protocol'
+import type { AppProfileView, QrUpdateEvent } from '../src/protocol'
 import {
   appendAllowedId,
   appendRefusedToDraft,
@@ -18,14 +18,26 @@ import {
   isConfigDirty,
   mergeConfigIntoDraft,
   parseIdLines,
+  PendingDiscreteTracker,
+  profileById,
+  profileLabel,
   qrReducer,
   revertTextDraft,
   rollbackDiscreteDraft,
+  saveTargetProfile,
+  SaveQueue,
+  statusForProfile,
   withTextDraft,
+  type DiscreteDraftKey,
   type QrState
 } from '../src/panel/state'
+import { redactSecrets } from '../src/redact'
+import type { ConfigView, StatusView } from '../src/protocol'
 
-const CONFIG: ConfigView = {
+const CONFIG: AppProfileView = {
+  id: 'default',
+  name: 'Test App',
+  enabled: true,
   appId: 'cli_example',
   domain: 'feishu',
   botName: 'TestBot',
@@ -69,6 +81,8 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
   const draft = draftFromConfig(CONFIG)
   assert.deepEqual(parseIdLines(draft.dmAllowlist), ['ou_a', 'ou_b'])
   assert.deepEqual(draftToInput(draft), {
+    name: 'Test App',
+    enabled: true,
     appId: 'cli_example',
     domain: 'feishu',
     botName: 'TestBot',
@@ -94,6 +108,8 @@ test('isConfigDirty compares trimmed ids and normalizes list text', () => {
     false
   )
 
+  assert.equal(isConfigDirty({ ...draft, name: 'Other name' }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, enabled: false }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, appId: ' cli_other ' }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, botName: 'Other' }, CONFIG), true)
   assert.equal(isConfigDirty({ ...draft, domain: 'lark' }, CONFIG), true)
@@ -178,7 +194,7 @@ test('a server update keeps dirty text drafts and only in-flight discrete edits'
     showProgress: true,
     botName: 'LocalOnly'
   }
-  const next: ConfigView = {
+  const next: AppProfileView = {
     ...CONFIG,
     botName: 'ServerBot',
     dmAllowlist: ['ou_a', 'ou_b', 'ou_server'],
@@ -199,12 +215,42 @@ test('a server update keeps dirty text drafts and only in-flight discrete edits'
   assert.equal(merged.botName, 'ServerBot')
 })
 
+test('a server push keeps a hand-typed, not-yet-saved App ID and domain', () => {
+  // The manual setup page: the user typed an App ID and picked Lark, but has
+  // not pressed "保存并进入设置" yet. Saving the secret triggers a config.get
+  // whose server value still has the old (empty) App ID and Feishu domain.
+  const draft = {
+    ...draftFromConfig(CONFIG),
+    appId: 'cli_typed_by_hand',
+    domain: 'lark' as const
+  }
+  const next: AppProfileView = {
+    ...CONFIG,
+    appId: '',
+    domain: 'feishu',
+    hasSecret: true
+  }
+
+  const merged = mergeConfigIntoDraft(next, draft, CONFIG)
+  assert.equal(merged.appId, 'cli_typed_by_hand')
+  assert.equal(merged.domain, 'lark')
+
+  // Once the draft matches what was saved, the server value wins as before.
+  const clean = mergeConfigIntoDraft(
+    { ...next, appId: 'cli_saved', domain: 'lark' },
+    { ...draft, appId: 'cli_saved', domain: 'lark' },
+    CONFIG
+  )
+  assert.equal(clean.appId, 'cli_saved')
+  assert.equal(clean.domain, 'lark')
+})
+
 test('server normalization wins over a stale draft when nothing is in flight', () => {
   const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
-  const previous: ConfigView = { ...CONFIG, routableBots: capped }
+  const previous: AppProfileView = { ...CONFIG, routableBots: capped }
   const draft = { ...draftFromConfig(previous), routableBots: [...capped, 'bot_extra'] }
   // The server clipped the list back to exactly what `previous` already had.
-  const next: ConfigView = { ...previous, routableBots: [...capped] }
+  const next: AppProfileView = { ...previous, routableBots: [...capped] }
 
   const merged = mergeConfigIntoDraft(next, draft, previous, new Set())
   assert.deepEqual(merged.routableBots, capped)
@@ -212,9 +258,9 @@ test('server normalization wins over a stale draft when nothing is in flight', (
 
 test('an in-flight discrete key keeps its optimistic value over the server', () => {
   const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
-  const previous: ConfigView = { ...CONFIG, routableBots: capped }
+  const previous: AppProfileView = { ...CONFIG, routableBots: capped }
   const draft = { ...draftFromConfig(previous), routableBots: [...capped, 'bot_extra'] }
-  const next: ConfigView = { ...previous, routableBots: [...capped] }
+  const next: AppProfileView = { ...previous, routableBots: [...capped] }
 
   const merged = mergeConfigIntoDraft(next, draft, previous, new Set(['routableBots']))
   assert.deepEqual(merged.routableBots, [...capped, 'bot_extra'])
@@ -283,6 +329,17 @@ test('rollback restores failed fields but never a newer edit', () => {
   // A key outside the failed request is untouched.
   assert.equal(rolledBack.onItReaction, false)
 
+  // App identity fields roll back the same way.
+  const identityFailed = { ...draftFromConfig(CONFIG), name: 'Other name', enabled: false }
+  const identityRolledBack = rollbackDiscreteDraft(
+    identityFailed,
+    { name: 'Other name', enabled: false },
+    CONFIG,
+    ['name', 'enabled']
+  )
+  assert.equal(identityRolledBack.name, CONFIG.name)
+  assert.equal(identityRolledBack.enabled, CONFIG.enabled)
+
   // The user changed botName again before the failure arrived: keep it.
   const newer = { ...failed, botName: 'Newer' }
   assert.equal(
@@ -326,6 +383,12 @@ test('the QR reducer tracks start, polling, success, error and cancel', () => {
   const success = qrReducer(polling, { type: 'update', event: update('success') })
   assert.deepEqual(success, { status: 'success', session: null, error: null, busy: false })
 
+  // Leaving the wizard (or switching apps) drops any QR session state.
+  assert.deepEqual(
+    qrReducer(ready, { type: 'reset' }),
+    INITIAL_QR_STATE
+  )
+
   const failed = qrReducer(
     ready,
     { type: 'update', event: update('error', '扫码被拒绝') }
@@ -360,4 +423,236 @@ test('the QR reducer reports start and cancel failures and defaults error text',
 
   const missingText = qrReducer(ready, { type: 'update', event: update('error') })
   assert.equal(missingText.error, '授权失败，请重试。')
+})
+
+const SECOND: AppProfileView = {
+  ...CONFIG,
+  id: 'app_second',
+  name: 'Second App',
+  appId: 'cli_second',
+  botName: 'SecondBot',
+  dmAllowlist: ['ou_second'],
+  groupAllowlist: ['oc_second'],
+  groupSenderAllowlist: ['ou_second_sender'],
+  hasSecret: false
+}
+
+function twoAppConfig(): ConfigView {
+  return { apps: [CONFIG, SECOND], activeProfileId: CONFIG.id }
+}
+
+test('the active profile is selected by id and never leaks another app\'s fields', () => {
+  const config = twoAppConfig()
+  assert.equal(profileById(config, SECOND.id)?.appId, 'cli_second')
+  assert.equal(profileById(config, 'missing')?.id, CONFIG.id)
+  assert.equal(profileById({ apps: [], activeProfileId: '' }, SECOND.id), null)
+
+  const secondDraft = draftFromConfig(SECOND)
+  assert.deepEqual(parseIdLines(secondDraft.dmAllowlist), ['ou_second'])
+  assert.equal(secondDraft.botName, 'SecondBot')
+
+  const first = profileById(config, CONFIG.id)!
+  const pending = new Set<DiscreteDraftKey>()
+  pending.add('showProgress')
+  const merged = mergeConfigIntoDraft(
+    { ...first, dmAllowlist: ['ou_server'], showProgress: false },
+    { ...draftFromConfig(first), dmAllowlist: 'ou_draft', showProgress: true },
+    first,
+    pending
+  )
+  assert.equal(merged.dmAllowlist, 'ou_draft')
+  assert.equal(merged.showProgress, true)
+  // The second app is never part of the first app's draft merge.
+  assert.equal(merged.botName, CONFIG.botName)
+})
+
+test('per-profile status rows drive the connection badge', () => {
+  const status: StatusView = {
+    state: 'connected',
+    error: null,
+    lastRefused: null,
+    appId: CONFIG.appId,
+    hasSecret: true,
+    botName: CONFIG.botName,
+    connectedCount: 1,
+    totalCount: 2,
+    profiles: [
+      {
+        id: CONFIG.id,
+        name: CONFIG.name,
+        enabled: true,
+        state: 'connected',
+        error: null,
+        appId: CONFIG.appId,
+        hasSecret: true,
+        botName: CONFIG.botName,
+        refusedHistory: []
+      },
+      {
+        id: SECOND.id,
+        name: SECOND.name,
+        enabled: true,
+        state: 'error',
+        error: '连接错误',
+        appId: SECOND.appId,
+        hasSecret: false,
+        botName: SECOND.botName,
+        refusedHistory: []
+      }
+    ]
+  }
+  assert.equal(statusForProfile(status, SECOND.id)?.state, 'error')
+  // An explicit id the worker did not report is unknown: never borrow app one's
+  // state or refused history while an app is being added or imported.
+  assert.equal(statusForProfile(status, 'missing'), null)
+  assert.equal(statusForProfile(status, 'app_just_added'), null)
+  // Only an empty id means "the default app".
+  assert.equal(statusForProfile(status, '')?.id, CONFIG.id)
+  assert.equal(statusForProfile(status, null)?.id, CONFIG.id)
+  assert.equal(statusForProfile(null, CONFIG.id), null)
+  assert.equal(profileLabel({ name: '', botName: 'Bot' }), 'Bot')
+  assert.equal(profileLabel({ name: '', botName: '' }), 'Feishu App')
+})
+
+test('SaveQueue runs saves strictly one after another and survives a failure', async () => {
+  const queue = new SaveQueue()
+  const events: string[] = []
+  const gate: { release?: () => void } = {}
+  const first = queue.run(async () => {
+    events.push('first:start')
+    await new Promise<void>((resolve) => {
+      gate.release = resolve
+    })
+    events.push('first:end')
+    return 1
+  })
+  const second = queue.run(async () => {
+    events.push('second:start')
+    throw new Error('failed save')
+  })
+  const third = queue.run(async () => {
+    events.push('third:start')
+    return 3
+  })
+
+  // Let the queue start its first task; it then blocks on the gate.
+  await Promise.resolve()
+  await Promise.resolve()
+  // The first save is still running: nothing else may start.
+  assert.deepEqual(events, ['first:start'])
+  gate.release?.()
+  assert.equal(await first, 1)
+  await assert.rejects(second, /failed save/)
+  assert.equal(await third, 3)
+  assert.deepEqual(events, ['first:start', 'first:end', 'second:start', 'third:start'])
+})
+
+test('saving one profile never rewrites another profile\'s patched fields', () => {
+  const config = twoAppConfig()
+  const firstDraft = { ...draftFromConfig(config.apps[0]), showProgress: true }
+  const secondDraft = { ...draftFromConfig(config.apps[1]), dmAllowlist: 'ou_typed' }
+
+  const firstInput = buildDiscreteSaveInput(config.apps[0], { showProgress: true })
+  const secondInput = buildTextSaveInput(config.apps[1], secondDraft)
+  assert.equal(firstInput.showProgress, true)
+  assert.deepEqual(firstInput.dmAllowlist, CONFIG.dmAllowlist)
+  assert.equal(firstDraft.showProgress, true)
+
+  assert.deepEqual(secondInput.appId, SECOND.appId)
+  assert.deepEqual(secondInput.dmAllowlist, ['ou_typed'])
+  assert.equal(secondInput.showProgress, SECOND.showProgress)
+})
+
+test('a queued save resolves its own profile by id and aborts once deleted', () => {
+  const config = twoAppConfig()
+  assert.equal(saveTargetProfile(config, CONFIG.id)?.appId, 'cli_example')
+  assert.equal(saveTargetProfile(config, SECOND.id)?.appId, 'cli_second')
+  // A captured profile that no longer exists must abort, never fall back to
+  // whichever app happens to be first now.
+  assert.equal(saveTargetProfile(config, 'app_deleted'), null)
+  // An empty id means the worker's own default (the first profile).
+  assert.equal(saveTargetProfile(config, '')?.id, CONFIG.id)
+  assert.equal(saveTargetProfile({ apps: [], activeProfileId: '' }, ''), null)
+})
+
+test('pending discrete keys are isolated per profile', () => {
+  const pending = new PendingDiscreteTracker()
+  pending.retain(CONFIG.id, ['showProgress', 'name'])
+  pending.retain(SECOND.id, ['botName'])
+
+  assert.deepEqual([...pending.keysFor(CONFIG.id)].sort(), ['name', 'showProgress'])
+  assert.deepEqual([...pending.keysFor(SECOND.id)], ['botName'])
+  assert.equal(pending.keysFor('app_other').size, 0)
+
+  // Two queued saves of the same key need two releases.
+  assert.equal(pending.countFor(CONFIG.id, 'showProgress'), 1)
+  pending.retain(CONFIG.id, ['showProgress'])
+  pending.release(CONFIG.id, ['showProgress'])
+  assert.equal(pending.keysFor(CONFIG.id).has('showProgress'), true)
+  pending.release(CONFIG.id, ['showProgress'])
+  assert.equal(pending.countFor(CONFIG.id, 'showProgress'), 0)
+
+  // Releasing app A's keys never drops app B's in-flight key.
+  pending.release(CONFIG.id, ['name'])
+  assert.deepEqual([...pending.keysFor(SECOND.id)], ['botName'])
+  pending.release(SECOND.id, ['botName'])
+  assert.equal(pending.empty, true)
+})
+
+test('a server update for one app ignores another app\'s in-flight keys', () => {
+  const config = twoAppConfig()
+  const pending = new PendingDiscreteTracker()
+  pending.retain(config.apps[0].id, ['showProgress'])
+
+  const second = config.apps[1]
+  const secondDraft = {
+    ...draftFromConfig(second),
+    showProgress: true,
+    botName: 'LocalSecond'
+  }
+  const mergedSecond = mergeConfigIntoDraft(
+    { ...second, showProgress: false, botName: 'ServerSecond' },
+    secondDraft,
+    second,
+    // App B has nothing queued, so app A's in-flight key must not hold it.
+    pending.keysFor(second.id)
+  )
+  assert.equal(mergedSecond.showProgress, false)
+  assert.equal(mergedSecond.botName, 'ServerSecond')
+})
+
+test('app name and enabled save discretely and never ride a whitelist save', () => {
+  const dirtyDraft = {
+    ...draftFromConfig(CONFIG),
+    name: 'Renamed',
+    enabled: false,
+    dmAllowlist: 'ou_half'
+  }
+  const discrete = buildDiscreteSaveInput(CONFIG, {
+    name: 'Renamed',
+    enabled: false,
+    dmAllowlist: 'ou_half'
+  })
+  assert.equal(discrete.name, 'Renamed')
+  assert.equal(discrete.enabled, false)
+  // The unsaved textarea never reaches a name/enabled auto-save.
+  assert.deepEqual(discrete.dmAllowlist, CONFIG.dmAllowlist)
+
+  // A whitelist save keeps the saved app identity, so a half-typed rename or
+  // an unsaved toggle is not persisted by the save bar.
+  const text = buildTextSaveInput(CONFIG, dirtyDraft)
+  assert.equal(text.name, CONFIG.name)
+  assert.equal(text.enabled, CONFIG.enabled)
+  assert.deepEqual(text.dmAllowlist, ['ou_half'])
+})
+
+test('worker/panel error text is redacted before it reaches a person', () => {
+  const secret = 'local-test-secret-value'
+  const text = '保存失败：request body {"app_secret":"local-test-secret-value"}'
+  const redacted = redactSecrets(text, [secret])
+  assert.equal(redacted.includes(secret), false)
+  assert.match(redacted, /\[已隐藏\]/)
+  // Short values are left alone so ordinary words are not mangled.
+  assert.equal(redactSecrets('a secret word', ['a']), 'a secret word')
+  assert.equal(redactSecrets('', [secret]), '')
 })

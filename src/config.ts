@@ -59,10 +59,30 @@ export const STORAGE_KEYS = {
   config: 'config',
   mappings: 'mappings',
   lastRefused: 'lastRefused',
+  refusedHistory: 'refusedHistory',
   lastStatus: 'lastStatus'
 } as const
 
+/**
+ * The legacy single-app secret key. A `default` profile keeps using it so an
+ * upgrade never asks the owner to paste the App Secret again. In Orca the
+ * plugin's own store is namespaced by plugin id, which is why this is
+ * conceptually `feishu.appSecret`.
+ */
 export const SECRET_KEY = 'appSecret'
+
+/** The profile migrated from `v0.3.x`; it keeps the legacy secret and mapping keys. */
+export const DEFAULT_PROFILE_ID = 'default'
+
+/** Bounded fan-out: one worker runs at most this many Feishu apps at once. */
+export const MAX_APPS = 10
+
+/** A profile id is display-free and safe to embed in a storage or secret key. */
+export const PROFILE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/
+
+export function isValidProfileId(value: unknown): value is string {
+  return typeof value === 'string' && PROFILE_ID_PATTERN.test(value)
+}
 
 export interface ReconnectOnSaveInput {
   /** A Feishu channel is already open. */
@@ -87,6 +107,33 @@ export function shouldReconnectOnSave(input: ReconnectOnSaveInput): boolean {
     input.previousAppId !== input.nextAppId &&
     input.skipReconnect !== true
   )
+}
+
+export interface ReconnectOnProfileChangeInput {
+  /** A Feishu channel is already open. */
+  hasChannel: boolean
+  /** The profile has a stored App Secret, so it can actually connect. */
+  hasSecret: boolean
+  /** Set by the panel's Connect button, which connects itself afterwards. */
+  skipReconnect?: boolean
+}
+
+/**
+ * Whether saving an existing profile's changes must refresh its connection:
+ * a live app whose App ID or domain changed, or an app turned back on after
+ * being disabled (its keychain entry is still there). A plain text or allowlist
+ * save keeps the current connection.
+ */
+export function shouldReconnectProfileChange(
+  previous: Pick<AppProfileConfig, 'appId' | 'domain' | 'enabled'>,
+  next: Pick<AppProfileConfig, 'appId' | 'domain' | 'enabled'>,
+  input: ReconnectOnProfileChangeInput
+): boolean {
+  if (input.skipReconnect === true) return false
+  if (input.hasChannel && (previous.appId !== next.appId || previous.domain !== next.domain)) {
+    return true
+  }
+  return previous.enabled === false && next.enabled === true && input.hasSecret
 }
 
 export const REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 } as const
@@ -178,6 +225,146 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // Missing or damaged means the 2-minute default, clamped to 1–60.
     replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes)
   }
+}
+
+/**
+ * One Feishu app plus the configuration that used to be the only app. `id` is
+ * a stable key (never shown); the panel edits `name`.
+ */
+export interface AppProfileConfig extends BridgeConfig {
+  id: string
+  name: string
+  enabled: boolean
+}
+
+export const DEFAULT_APP_NAME = 'Feishu App'
+
+/** A new profile with the given id and otherwise default configuration. */
+export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
+  return {
+    id,
+    name: name || DEFAULT_APP_NAME,
+    enabled: true,
+    ...DEFAULT_CONFIG
+  }
+}
+
+/**
+ * Reads one profile defensively. A missing or malformed id falls back to
+ * `fallbackId`; the legacy single-app config therefore becomes `default`.
+ */
+export function normalizeAppProfile(
+  raw: unknown,
+  fallbackId: string = DEFAULT_PROFILE_ID
+): AppProfileConfig {
+  const value =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {}
+  const config = normalizeConfig(value)
+  return {
+    ...config,
+    id: isValidProfileId(value.id) ? value.id : fallbackId,
+    name: asString(value.name) || config.botName || DEFAULT_APP_NAME,
+    // Only an explicit false disables a profile; a legacy config enables it.
+    enabled: value.enabled !== false
+  }
+}
+
+export interface NormalizedAppProfiles {
+  apps: AppProfileConfig[]
+  /** True when a `v0.3.x` single-app config was found and converted. */
+  migrated: boolean
+}
+
+/**
+ * Reads either the new `{ apps: [...] }` shape or a `v0.3.x` single-app config.
+ * Duplicate ids are repaired so two profiles never share a secret/mapping key.
+ */
+export function normalizeAppProfiles(raw: unknown): NormalizedAppProfiles {
+  let list: unknown[] = []
+  let migrated = false
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const value = raw as Record<string, unknown>
+    if (Array.isArray(value.apps)) {
+      list = value.apps
+    } else if (Object.keys(value).length > 0) {
+      // The pre-0.4.0 shape: one app's fields at the top level.
+      list = [value]
+      migrated = true
+    }
+  } else if (Array.isArray(raw)) {
+    // Be forgiving about an array written by an early build.
+    list = raw
+  }
+
+  const used = new Set<string>()
+  const apps: AppProfileConfig[] = []
+  for (const item of list.slice(0, MAX_APPS)) {
+    const fallback = apps.length === 0 ? DEFAULT_PROFILE_ID : nextProfileId(used)
+    const profile = normalizeAppProfile(item, fallback)
+    if (used.has(profile.id)) profile.id = nextProfileId(used)
+    used.add(profile.id)
+    apps.push(profile)
+  }
+  if (apps.length === 0) apps.push(emptyAppProfile(DEFAULT_PROFILE_ID))
+  return { apps, migrated }
+}
+
+/** A fresh `app_<8>` id that is not in `used`; ids stay within PROFILE_ID_PATTERN. */
+export function nextProfileId(used: Iterable<string> = []): string {
+  const taken = new Set(used)
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const source =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
+    const id = `app_${source.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)}`
+    if (!taken.has(id) && isValidProfileId(id)) return id
+  }
+  // Unreachable in practice; keeps the return type honest.
+  return `app_${Math.random().toString(36).slice(2, 10)}`
+}
+
+/**
+ * The first non-empty App ID configured twice, or null. Empty App IDs are
+ * drafts in progress and may repeat.
+ */
+export function findDuplicateAppId(
+  apps: readonly Pick<AppProfileConfig, 'appId'>[]
+): string | null {
+  const seen = new Set<string>()
+  for (const app of apps) {
+    const id = app.appId.trim()
+    if (!id) continue
+    if (seen.has(id)) return id
+    seen.add(id)
+  }
+  return null
+}
+
+/** Legacy key for `default`, an isolated key for every newly added profile. */
+export function secretKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID ? SECRET_KEY : `${SECRET_KEY}.${profileId}`
+}
+
+/** Legacy mapping key for `default`, a scoped key for every other profile. */
+export function mappingKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.mappings
+    : `${STORAGE_KEYS.mappings}.${profileId}`
+}
+
+/** Legacy-adjacent refused history key; the old single value is migrated on read. */
+export function refusedHistoryKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.refusedHistory
+    : `${STORAGE_KEYS.refusedHistory}.${profileId}`
+}
+
+/** Display name: the configured name, else the bound bot, else a generic label. */
+export function profileDisplayName(app: Pick<AppProfileConfig, 'name' | 'botName'>): string {
+  return asString(app.name) || asString(app.botName) || DEFAULT_APP_NAME
 }
 
 /** Stores only an allowlist denial's source, never its message text. */

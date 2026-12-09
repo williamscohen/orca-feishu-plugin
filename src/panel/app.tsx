@@ -1,7 +1,17 @@
 /** @jsxImportSource preact */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'preact/hooks'
 import type { JSX } from 'preact'
-import type { BotView, ConfigInput, ConfigView, LastRefused, QrDomain, StatusView } from '../protocol'
+import type {
+  AppProfileView,
+  BackupPreview,
+  BotView,
+  ConfigInput,
+  ConfigView,
+  LastRefused,
+  QrDomain,
+  RefusedEntry,
+  StatusView
+} from '../protocol'
 import { describeError, frameApi, openExternal, request } from './api'
 import { Alert, BrandMark, Modal, Skeleton, StatusPill, Toast } from './components'
 import { Settings, type SettingsTab } from './settings'
@@ -9,6 +19,7 @@ import { Setup, type SetupTab } from './setup'
 import {
   CONNECTION_LABEL,
   CONNECTION_TONE,
+  SaveQueue,
   appendRefusedToDraft,
   buildDiscreteSaveInput,
   buildRefusedSaveInput,
@@ -20,9 +31,14 @@ import {
   INITIAL_QR_STATE,
   isDiscreteDraftKey,
   mergeConfigIntoDraft,
+  PendingDiscreteTracker,
+  profileById,
+  profileLabel,
   qrReducer,
   revertTextDraft,
   rollbackDiscreteDraft,
+  saveTargetProfile,
+  statusForProfile,
   textKeyForRefused,
   withTextDraft,
   type DiscreteDraftKey,
@@ -31,7 +47,12 @@ import {
   type QrState
 } from './state'
 
-const EMPTY_CONFIG: ConfigView = {
+const EMPTY_CONFIG: ConfigView = { apps: [], activeProfileId: '' }
+
+const EMPTY_PROFILE: AppProfileView = {
+  id: '',
+  name: '',
+  enabled: true,
   appId: '',
   domain: 'feishu',
   botName: '',
@@ -57,15 +78,54 @@ interface ToastState {
 /** An action that leaves the settings form while a whitelist draft is dirty. */
 type LeaveIntent = 'connect' | 'disconnect' | 'reauthorize' | 'manual'
 
+type PendingLeave =
+  | { kind: 'action'; intent: LeaveIntent }
+  | { kind: 'switch'; profileId: string }
+  | { kind: 'remove'; profileId: string }
+  | { kind: 'add' }
+
+/** Downloads a file when the sandbox webview allows it; false lets the caller copy instead. */
+function downloadText(text: string, filename: string): boolean {
+  try {
+    if (typeof document === 'undefined' || typeof URL?.createObjectURL !== 'function') return false
+    const blob = new Blob([text], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    anchor.rel = 'noopener'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return false
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function App(): JSX.Element {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [view, setView] = useState<PanelView>('setup')
   const [config, setConfig] = useState<ConfigView>(EMPTY_CONFIG)
+  const [activeProfileId, setActiveProfileId] = useState('')
   const [status, setStatus] = useState<StatusView | null>(null)
-  const [draft, setDraft] = useState<DraftConfig>(() => draftFromConfig(EMPTY_CONFIG))
+  const [draft, setDraft] = useState<DraftConfig>(() => draftFromConfig(EMPTY_PROFILE))
   const [qrDomain, setQrDomain] = useState<QrDomain>('feishu')
   const [qr, dispatchQr] = useReducer(qrReducer, INITIAL_QR_STATE)
+  /** Adding a brand-new app: setup runs before a profile exists. */
+  const [addingApp, setAddingApp] = useState(false)
 
   const [setupTab, setSetupTab] = useState<SetupTab>('qr')
   const [secretInput, setSecretInput] = useState('')
@@ -83,23 +143,35 @@ export function App(): JSX.Element {
   const [botsLoading, setBotsLoading] = useState(false)
 
   const [confirmClear, setConfirmClear] = useState(false)
-  const [pendingLeave, setPendingLeave] = useState<LeaveIntent | null>(null)
+  const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<AppProfileView | null>(null)
+  const [pendingImport, setPendingImport] = useState<{
+    json: string
+    preview: BackupPreview
+  } | null>(null)
+  const [backupText, setBackupText] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const qrRef = useRef<QrState>(qr)
   qrRef.current = qr
   const configRef = useRef<ConfigView>(config)
   const draftRef = useRef<DraftConfig>(draft)
+  const activeIdRef = useRef('')
+  const profileRef = useRef<AppProfileView>(EMPTY_PROFILE)
+  const statusRef = useRef<StatusView | null>(status)
+  statusRef.current = status
   /** Saves run one at a time so rapid toggles cannot overwrite each other. */
-  const saveChain = useRef<Promise<void>>(Promise.resolve())
+  const saveQueue = useRef(new SaveQueue())
   /** Synchronous re-entry guard: state alone can lag behind a double click. */
   const savingTextRef = useRef(false)
+  /** Synchronous guard for the connection buttons (D3). */
+  const connectBusyRef = useRef(false)
   /**
-   * How many queued saves still carry each discrete key. Only these keep their
-   * optimistic value when a server config arrives; server normalization wins
-   * for every key that is not in flight.
+   * How many queued saves still carry each discrete key, isolated per profile.
+   * Only these keep their optimistic value when a server config arrives;
+   * server normalization wins for every key that is not in flight.
    */
-  const pendingDiscreteRef = useRef<Map<DiscreteDraftKey, number>>(new Map())
+  const pendingDiscreteRef = useRef(new PendingDiscreteTracker())
   const hotkeyState = useRef({
     textDirty: false,
     busy: false,
@@ -150,29 +222,51 @@ export function App(): JSX.Element {
     setDraft(next)
   }, [])
 
-  /** First load: both the saved snapshot and the form start from the server. */
-  const resetFromServer = useCallback(
-    (next: ConfigView): void => {
-      commitConfig(next)
-      commitDraft(draftFromConfig(next))
-      setQrDomain(next.domain)
+  const selectProfile = useCallback(
+    (profile: AppProfileView): void => {
+      activeIdRef.current = profile.id
+      profileRef.current = profile
+      setActiveProfileId(profile.id)
+      commitDraft(draftFromConfig(profile))
+      setQrDomain(profile.domain)
     },
-    [commitConfig, commitDraft]
+    [commitDraft]
+  )
+
+  /** First load or a profile deletion: everything starts from the server. */
+  const resetFromServer = useCallback(
+    (next: ConfigView, preferredId?: string | null): AppProfileView | null => {
+      const chosen = profileById(next, preferredId ?? activeIdRef.current)
+      commitConfig(next)
+      if (chosen) selectProfile(chosen)
+      return chosen
+    },
+    [commitConfig, selectProfile]
   )
 
   /**
    * Every later server update (config.changed, refreshConfig, QR success) keeps
-   * dirty textarea drafts and in-flight optimistic controls intact.
+   * dirty textarea drafts and in-flight optimistic controls intact, but only
+   * for the profile that is currently selected.
    */
   const mergeFromServer = useCallback(
     (next: ConfigView): void => {
-      const pending = new Set(pendingDiscreteRef.current.keys())
-      const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current, pending)
+      const previous = profileRef.current
+      const chosen = profileById(next, activeIdRef.current) ?? next.apps[0] ?? null
       commitConfig(next)
+      if (!chosen) return
+      if (chosen.id !== previous.id) {
+        selectProfile(chosen)
+        return
+      }
+      // Only the selected app's own in-flight keys may hold an optimistic value.
+      const pending = pendingDiscreteRef.current.keysFor(chosen.id)
+      const merged = mergeConfigIntoDraft(nextProfile(next, chosen.id), draftRef.current, previous, pending)
+      profileRef.current = chosen
       commitDraft(merged)
-      setQrDomain(next.domain)
+      setQrDomain(chosen.domain)
     },
-    [commitConfig, commitDraft]
+    [commitConfig, commitDraft, selectProfile]
   )
 
   useEffect(() => {
@@ -184,10 +278,10 @@ export function App(): JSX.Element {
           request('status.get')
         ])
         if (!mounted) return
-        resetFromServer(configView)
+        const chosen = resetFromServer(configView)
         setStatus(statusView)
-        setView(decideView(configView))
-        setAuthMethod(configView.appId.trim() ? '已配置' : '未配置')
+        setView(chosen ? decideView(chosen) : 'setup')
+        setAuthMethod(chosen?.appId.trim() ? '已配置' : '未配置')
         setLoading(false)
         await refreshBots(false)
       } catch (error) {
@@ -201,6 +295,28 @@ export function App(): JSX.Element {
     }
   }, [resetFromServer, refreshBots])
 
+  const applyQrSuccess = useCallback(
+    async (profileId?: string, appId?: string): Promise<void> => {
+      try {
+        const [nextConfig, nextStatus] = await Promise.all([
+          request('config.get'),
+          request('status.get')
+        ])
+        setStatus(nextStatus)
+        const preferred =
+          profileId ??
+          (appId ? nextConfig.apps.find((app) => app.appId === appId)?.id : undefined) ??
+          nextConfig.apps[nextConfig.apps.length - 1]?.id
+        const chosen = resetFromServer(nextConfig, preferred ?? null)
+        setAddingApp(false)
+        setView(chosen ? decideView(chosen) : 'setup')
+      } catch (error) {
+        showToast(describeError(error), 'danger')
+      }
+    },
+    [resetFromServer, showToast]
+  )
+
   useEffect(() => {
     const frame = frameApi()
     if (!frame) return
@@ -213,25 +329,13 @@ export function App(): JSX.Element {
         setAuthMethod('一键授权')
         setSetupError(null)
         showToast('授权成功，App Secret 已保存到系统密钥库', 'success')
-        void (async () => {
-          try {
-            const [nextConfig, nextStatus] = await Promise.all([
-              request('config.get'),
-              request('status.get')
-            ])
-            mergeFromServer(nextConfig)
-            setStatus(nextStatus)
-            setView(decideView(nextConfig))
-          } catch (error) {
-            showToast(describeError(error), 'danger')
-          }
-        })()
+        void applyQrSuccess(event.profileId, event.appId)
       })
     ]
     return () => {
       for (const subscription of subscriptions) subscription.dispose()
     }
-  }, [mergeFromServer, showToast])
+  }, [applyQrSuccess, mergeFromServer, showToast])
 
   // Closing the panel mid-scan stops the SDK session; fire-and-forget.
   useEffect(() => {
@@ -248,13 +352,20 @@ export function App(): JSX.Element {
     [commitDraft]
   )
 
+  const profile = useMemo(() => profileById(config, activeProfileId), [config, activeProfileId])
+  const profileStatus = useMemo(
+    () => statusForProfile(status, profile?.id ?? null),
+    [status, profile?.id]
+  )
   const textDirtyGroups = useMemo(
-    () => countDirtyTextKeys(draft, config),
-    [draft, config]
+    () => (profile ? countDirtyTextKeys(draft, profile) : 0),
+    [draft, profile]
   )
   const textDirty = textDirtyGroups > 0
-  const configured = config.appId.trim() !== '' && config.hasSecret
+  const configured = Boolean(profile && profile.appId.trim() !== '' && profile.hasSecret)
   const canOpenExternal = Boolean(frameApi()?.shell)
+  const busyAny = busy || savingText
+  const profiles = config.apps
 
   const refreshConfig = useCallback(async (): Promise<ConfigView> => {
     const next = await request('config.get')
@@ -272,31 +383,28 @@ export function App(): JSX.Element {
 
   /** Runs one task after every earlier queued task, never concurrently. */
   const runExclusive = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
-    const next = saveChain.current.then(task, task)
-    saveChain.current = next.then(
-      () => undefined,
-      () => undefined
-    )
-    return next
+    return saveQueue.current.run(task)
   }, [])
 
   /** Drops one reference for each discrete key the finished save carried. */
-  const releasePending = useCallback((keys: readonly DiscreteDraftKey[]): void => {
-    for (const key of keys) {
-      const count = pendingDiscreteRef.current.get(key) ?? 0
-      if (count <= 1) pendingDiscreteRef.current.delete(key)
-      else pendingDiscreteRef.current.set(key, count - 1)
-    }
-  }, [])
+  const releasePending = useCallback(
+    (profileId: string, keys: readonly DiscreteDraftKey[]): void => {
+      pendingDiscreteRef.current.release(profileId, keys)
+    },
+    []
+  )
 
   /**
-   * Queues one config.save after every earlier save. Inputs may be built when
-   * the request actually runs, so they always merge onto the newest saved
-   * snapshot rather than a stale one captured at click time.
+   * Queues one config.save after every earlier save. The profile is captured at
+   * call time, so a save started for one app always writes that app even if the
+   * server answers after the user selected another one. The builder receives
+   * the captured profile as read from the newest saved config; if that profile
+   * was deleted meanwhile the queued save aborts instead of writing app B's
+   * values into app A.
    */
   const enqueueSave = useCallback(
     (
-      input: ConfigInput | (() => ConfigInput),
+      build: (saved: AppProfileView) => ConfigInput | null,
       options: {
         successToast?: string
         onSuccess?: () => void
@@ -305,15 +413,30 @@ export function App(): JSX.Element {
         pendingKeys?: readonly DiscreteDraftKey[]
       } = {}
     ): Promise<boolean> => {
+      const profileId = activeIdRef.current
       return runExclusive(async (): Promise<boolean> => {
         let released = false
         const release = (): void => {
           if (released) return
           released = true
-          releasePending(options.pendingKeys ?? [])
+          releasePending(profileId, options.pendingKeys ?? [])
         }
         try {
-          const saved = await request('config.save', typeof input === 'function' ? input() : input)
+          const savedProfile = saveTargetProfile(configRef.current, profileId)
+          if (!savedProfile) {
+            release()
+            options.onFailure?.('目标应用已不存在。')
+            return false
+          }
+          const built = build(savedProfile)
+          if (!built) {
+            release()
+            return false
+          }
+          const saved = await request('config.save', {
+            ...built,
+            ...(profileId ? { profileId } : {})
+          })
           // The request is settled: later server reads must see the server's
           // value, so the optimistic hold is dropped before the refresh.
           release()
@@ -340,19 +463,26 @@ export function App(): JSX.Element {
   /** Optimistically applies a discrete control, then saves it in the queue. */
   const autoSave = useCallback(
     (patch: Partial<DraftConfig>): void => {
+      const profileId = activeIdRef.current
       const keys = Object.keys(patch).filter(isDiscreteDraftKey) as DiscreteDraftKey[]
-      for (const key of keys) {
-        pendingDiscreteRef.current.set(key, (pendingDiscreteRef.current.get(key) ?? 0) + 1)
-      }
+      pendingDiscreteRef.current.retain(profileId, keys)
       commitDraft({ ...draftRef.current, ...patch })
       setSettingsError(null)
-      // Only this patch is captured. The base config is read when the queued
-      // request runs, so an earlier failed field is never re-sent with it.
-      void enqueueSave(() => buildDiscreteSaveInput(configRef.current, patch), {
+      // Only this patch is captured. The base config is read from the captured
+      // profile when the queued request runs, so neither an earlier failed
+      // field nor another app's draft is ever re-sent with it.
+      void enqueueSave((saved) => buildDiscreteSaveInput(saved, patch), {
         successToast: '已自动保存',
         pendingKeys: keys,
         onFailure: (message) => {
-          commitDraft(rollbackDiscreteDraft(draftRef.current, patch, configRef.current, keys))
+          // Roll back only while that app is still on screen; a failure for app
+          // A must not rewrite the draft of app B the user has switched to.
+          if (activeIdRef.current === profileId) {
+            const target = saveTargetProfile(configRef.current, profileId)
+            if (target) {
+              commitDraft(rollbackDiscreteDraft(draftRef.current, patch, target, keys))
+            }
+          }
           setSettingsError(message)
           showToast(message, 'danger')
         }
@@ -375,7 +505,7 @@ export function App(): JSX.Element {
       groupSenderAllowlist: draftRef.current.groupSenderAllowlist
     }
     return enqueueSave(
-      () => buildTextSaveInput(configRef.current, { ...draftFromConfig(configRef.current), ...text }),
+      (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
       {
         successToast: '已保存',
         onFailure: (message) => setSettingsError(message)
@@ -387,7 +517,7 @@ export function App(): JSX.Element {
   }, [enqueueSave])
 
   const revertText = useCallback((): void => {
-    commitDraft(revertTextDraft(draftRef.current, configRef.current))
+    commitDraft(revertTextDraft(draftRef.current, profileRef.current))
   }, [commitDraft])
 
   /**
@@ -397,16 +527,17 @@ export function App(): JSX.Element {
    */
   const allowRefused = useCallback(
     (refused: LastRefused): Promise<boolean> => {
+      const profileId = activeIdRef.current
       const field = textKeyForRefused(refused.kind)
       const before = draftRef.current[field]
       const nextDraft = appendRefusedToDraft(draftRef.current, refused.kind, refused.id)
       const appended = nextDraft[field]
       commitDraft(nextDraft)
       setSettingsError(null)
-      return enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
+      return enqueueSave((saved) => buildRefusedSaveInput(saved, refused.kind, refused.id), {
         successToast: '已加入白名单并立即生效',
         onFailure: (message) => {
-          if (draftRef.current[field] === appended) {
+          if (activeIdRef.current === profileId && draftRef.current[field] === appended) {
             commitDraft(withTextDraft(draftRef.current, field, before))
           }
           setSettingsError(message)
@@ -417,11 +548,53 @@ export function App(): JSX.Element {
     [commitDraft, enqueueSave, showToast]
   )
 
+  const dismissRefused = useCallback(
+    async (entry: RefusedEntry): Promise<void> => {
+      try {
+        const result = await request('refused.dismiss', {
+          ...(activeIdRef.current ? { profileId: activeIdRef.current } : {}),
+          kind: entry.kind,
+          id: entry.id
+        })
+        if (!result.ok) {
+          showToast(result.error ?? '忽略失败。', 'danger')
+          return
+        }
+        await refreshStatus()
+        showToast('已忽略该来源。', 'success')
+      } catch (error) {
+        showToast(describeError(error), 'danger')
+      }
+    },
+    [refreshStatus, showToast]
+  )
+
+  const clearRefused = useCallback(async (): Promise<void> => {
+    try {
+      const result = await request(
+        'refused.clear',
+        activeIdRef.current ? { profileId: activeIdRef.current } : {}
+      )
+      if (!result.ok) {
+        showToast(result.error ?? '清空失败。', 'danger')
+        return
+      }
+      await refreshStatus()
+      showToast('已清空拒绝记录。', 'success')
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    }
+  }, [refreshStatus, showToast])
+
   const startQr = useCallback(async (): Promise<void> => {
     dispatchQr({ type: 'start' })
     setSetupError(null)
+    const target = activeIdRef.current
     try {
-      const result = await request('qr.start', { domain: qrDomain })
+      const result = await request('qr.start', {
+        domain: qrDomain,
+        ...(target ? { profileId: target } : {})
+      })
       if (result.ok && result.sessionId && result.authUrl) {
         dispatchQr({
           type: 'ready',
@@ -474,12 +647,16 @@ export function App(): JSX.Element {
     setSecretBusy(true)
     setSetupError(null)
     try {
-      const result = await request('secret.set', { value })
+      const result = await request('secret.set', {
+        value,
+        ...(activeIdRef.current ? { profileId: activeIdRef.current } : {})
+      })
       if (!result.ok) {
         setSetupError(result.error ?? '保存密钥失败。')
         return
       }
-      commitConfig({ ...configRef.current, hasSecret: true })
+      profileRef.current = { ...profileRef.current, hasSecret: true }
+      await refreshConfig()
       setSecretInput('')
       showToast('App Secret 已保存到系统密钥库。', 'success')
       await refreshStatus()
@@ -488,21 +665,25 @@ export function App(): JSX.Element {
     } finally {
       setSecretBusy(false)
     }
-  }, [commitConfig, refreshStatus, secretInput, showToast])
+  }, [refreshConfig, refreshStatus, secretInput, showToast])
 
   const clearSecret = useCallback(async (): Promise<void> => {
     setBusy(true)
     setSetupError(null)
     setSettingsError(null)
     try {
-      const result = await request('secret.clear')
+      const result = await request(
+        'secret.clear',
+        activeIdRef.current ? { profileId: activeIdRef.current } : {}
+      )
       if (!result.ok) {
         const message = result.error ?? '清除密钥失败。'
         if (view === 'setup') setSetupError(message)
         else setSettingsError(message)
         return
       }
-      commitConfig({ ...configRef.current, hasSecret: false })
+      profileRef.current = { ...profileRef.current, hasSecret: false }
+      await refreshConfig()
       setConfirmClear(false)
       showToast('App Secret 已清除。', 'success')
       await refreshStatus()
@@ -513,7 +694,7 @@ export function App(): JSX.Element {
     } finally {
       setBusy(false)
     }
-  }, [commitConfig, refreshStatus, showToast, view])
+  }, [refreshConfig, refreshStatus, showToast, view])
 
   const saveAndEnter = useCallback(async (): Promise<void> => {
     if (!draftRef.current.appId.trim()) return
@@ -522,6 +703,7 @@ export function App(): JSX.Element {
     try {
       const saved = await request('config.save', {
         ...draftToInput(draftRef.current),
+        ...(activeIdRef.current ? { profileId: activeIdRef.current } : {}),
         skipReconnect: true
       })
       if (!saved.ok) {
@@ -529,6 +711,7 @@ export function App(): JSX.Element {
         return
       }
       await refreshConfig()
+      setAddingApp(false)
       setAuthMethod('手动填写')
       setView('settings')
       setSettingsTab('connect')
@@ -541,15 +724,22 @@ export function App(): JSX.Element {
   }, [refreshConfig, showToast])
 
   const connect = useCallback(async (): Promise<boolean> => {
+    if (connectBusyRef.current) return false
+    connectBusyRef.current = true
     setBusy(true)
     setSettingsError(null)
+    const profileId = activeIdRef.current
+    // Snapshot what is on screen for this app now; by the time the queued save
+    // runs the user may have switched to another app's draft.
+    const input = draftToInput(draftRef.current)
     try {
       // Join the save queue so an in-flight auto-save cannot race this write.
       return await runExclusive(async (): Promise<boolean> => {
         // Save first so the connection uses what is on screen. skipReconnect
         // keeps the save from opening a second connection.
         const saved = await request('config.save', {
-          ...draftToInput(draftRef.current),
+          ...input,
+          ...(profileId ? { profileId } : {}),
           skipReconnect: true
         })
         if (!saved.ok) {
@@ -557,7 +747,7 @@ export function App(): JSX.Element {
           return false
         }
         await refreshConfig()
-        const result = await request('bridge.connect')
+        const result = await request('bridge.connect', profileId ? { profileId } : undefined)
         if (!result.ok) {
           setSettingsError(result.error ?? '连接失败。')
           showToast(result.error ?? '连接失败。', 'danger')
@@ -573,6 +763,7 @@ export function App(): JSX.Element {
       showToast(message, 'danger')
       return false
     } finally {
+      connectBusyRef.current = false
       setBusy(false)
     }
   }, [refreshConfig, refreshStatus, runExclusive, showToast])
@@ -580,8 +771,12 @@ export function App(): JSX.Element {
   const disconnect = useCallback(async (): Promise<void> => {
     setBusy(true)
     setSettingsError(null)
+    const profileId = activeIdRef.current
     try {
-      const result = await request('bridge.disconnect')
+      const result = await request(
+        'bridge.disconnect',
+        profileId ? { profileId } : undefined
+      )
       if (!result.ok) {
         setSettingsError(result.error ?? '断开失败。')
         showToast(result.error ?? '断开失败。', 'danger')
@@ -598,6 +793,29 @@ export function App(): JSX.Element {
     }
   }, [refreshStatus, showToast])
 
+  /**
+   * Selects another app from anywhere, including the "add app" wizard. It
+   * abandons the wizard state (and any QR session it started), so switching to
+   * an already configured app always lands on that app's real view instead of
+   * leaving the user stranded on the setup page.
+   */
+  const doSwitch = useCallback(
+    (profileId: string): void => {
+      const chosen = configRef.current.apps.find((app) => app.id === profileId)
+      if (!chosen) return
+      const session = qrRef.current.session
+      if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+      dispatchQr({ type: 'reset' })
+      setAddingApp(false)
+      setSecretInput('')
+      selectProfile(chosen)
+      setSettingsError(null)
+      setSetupError(null)
+      setView(decideView(chosen))
+    },
+    [selectProfile]
+  )
+
   const performLeave = useCallback(
     (intent: LeaveIntent): void => {
       if (intent === 'connect') {
@@ -605,10 +823,12 @@ export function App(): JSX.Element {
       } else if (intent === 'disconnect') {
         void disconnect()
       } else if (intent === 'reauthorize') {
+        setAddingApp(false)
         setSetupTab('qr')
         setSetupError(null)
         setView('setup')
       } else {
+        setAddingApp(false)
         setSetupTab('manual')
         setSetupError(null)
         setView('setup')
@@ -617,37 +837,264 @@ export function App(): JSX.Element {
     [connect, disconnect]
   )
 
+  const requestSwitch = useCallback(
+    (profileId: string): void => {
+      if (profileId === activeIdRef.current) return
+      if (textDirty) setPendingLeave({ kind: 'switch', profileId })
+      else doSwitch(profileId)
+    },
+    [doSwitch, textDirty]
+  )
+
+  const requestRemove = useCallback(
+    (target: AppProfileView): void => {
+      if (target.id === activeIdRef.current && textDirty) {
+        setPendingLeave({ kind: 'remove', profileId: target.id })
+      } else {
+        setPendingDelete(target)
+      }
+    },
+    [textDirty]
+  )
+
+  const addApp = useCallback(async (): Promise<void> => {
+    setBusy(true)
+    setSettingsError(null)
+    try {
+      // Join the save queue: creating a profile rewrites the whole config list,
+      // so it must not race an in-flight discrete auto-save.
+      await runExclusive(async () => {
+        const result = await request('profile.create', { domain: 'feishu' })
+        if (!result.ok || !result.profile) {
+          showToast(result.error ?? '添加应用失败。', 'danger')
+          return
+        }
+        const next = result.config ?? (await request('config.get'))
+        resetFromServer(next, result.profile.id)
+        const session = qrRef.current.session
+        if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+        dispatchQr({ type: 'reset' })
+        setSecretInput('')
+        setAddingApp(true)
+        setSetupTab('qr')
+        setSetupError(null)
+        setView('setup')
+      })
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [resetFromServer, runExclusive, showToast])
+
+  /**
+   * Leaves the "add app" wizard safely. A profile created by `+ 添加机器人`
+   * but never configured is removed again (when another app still exists);
+   * otherwise the panel selects another app and shows its real view.
+   */
+  const cancelAddApp = useCallback(async (): Promise<void> => {
+    const addedId = activeIdRef.current
+    const current = configRef.current.apps.find((app) => app.id === addedId)
+    if (!current) {
+      setAddingApp(false)
+      return
+    }
+    const session = qrRef.current.session
+    if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+    dispatchQr({ type: 'reset' })
+    setSecretInput('')
+    setAddingApp(false)
+    setSetupError(null)
+    // Join the save queue: deleting rewrites the whole config list and must not
+    // race an in-flight discrete auto-save of the app being removed.
+    setBusy(true)
+    try {
+      await runExclusive(async () => {
+        const unconfigured = current.appId.trim() === '' && !current.hasSecret
+        if (unconfigured && configRef.current.apps.length >= 2) {
+          try {
+            const result = await request('profile.delete', { profileId: addedId })
+            if (result.ok) {
+              const next = result.config ?? (await request('config.get'))
+              const chosen = resetFromServer(next, null)
+              setView(chosen ? decideView(chosen) : 'setup')
+              await refreshStatus()
+              return
+            }
+          } catch {
+            // Fall through to a plain, non-destructive return.
+          }
+        }
+        const fallback = configRef.current.apps.find((app) => app.id !== addedId) ?? null
+        if (fallback) {
+          selectProfile(fallback)
+          setView(decideView(fallback))
+        } else {
+          setView('setup')
+        }
+        await refreshStatus().catch(() => undefined)
+      })
+    } finally {
+      setBusy(false)
+    }
+  }, [refreshStatus, resetFromServer, runExclusive, selectProfile])
+
+  /**
+   * Adding another app leaves the current form. It uses the same three-way
+   * prompt as switching, so a dirty whitelist draft is never silently dropped.
+   */
+  const requestAdd = useCallback((): void => {
+    if (textDirty) setPendingLeave({ kind: 'add' })
+    else void addApp()
+  }, [addApp, textDirty])
+
   /** Actions that leave the form ask first when a whitelist draft is dirty. */
   const guardLeave = useCallback(
     (intent: LeaveIntent): void => {
-      if (textDirty) setPendingLeave(intent)
+      if (textDirty) setPendingLeave({ kind: 'action', intent })
       else performLeave(intent)
     },
     [performLeave, textDirty]
   )
 
   const confirmLeaveSaving = useCallback(async (): Promise<void> => {
-    const intent = pendingLeave
-    if (!intent) return
-    // The modal stays open (and busy) until the save, and for connect the
-    // connection it triggers, has finished. connect() saves the whole draft
-    // once with skipReconnect and then connects, so it needs no saveText().
-    const saved = intent === 'connect' ? await connect() : await saveText()
+    const pending = pendingLeave
+    if (!pending) return
+    if (pending.kind === 'action') {
+      // The modal stays open (and busy) until the save, and for connect the
+      // connection it triggers, has finished. connect() saves the whole draft
+      // once with skipReconnect and then connects, so it needs no saveText().
+      const saved = pending.intent === 'connect' ? await connect() : await saveText()
+      setPendingLeave(null)
+      if (saved && pending.intent !== 'connect') performLeave(pending.intent)
+      return
+    }
+    const saved = await saveText()
     setPendingLeave(null)
-    if (saved && intent !== 'connect') performLeave(intent)
-  }, [connect, pendingLeave, performLeave, saveText])
+    if (!saved) return
+    if (pending.kind === 'switch') {
+      doSwitch(pending.profileId)
+    } else if (pending.kind === 'add') {
+      void addApp()
+    } else {
+      const target = configRef.current.apps.find((app) => app.id === pending.profileId)
+      if (target) setPendingDelete(target)
+    }
+  }, [addApp, connect, doSwitch, pendingLeave, performLeave, saveText])
 
   const confirmLeaveDiscarding = useCallback((): void => {
-    const intent = pendingLeave
-    if (!intent) return
+    const pending = pendingLeave
+    if (!pending) return
     setPendingLeave(null)
-    commitDraft(revertTextDraft(draftRef.current, configRef.current))
-    performLeave(intent)
-  }, [commitDraft, pendingLeave, performLeave])
+    commitDraft(revertTextDraft(draftRef.current, profileRef.current))
+    if (pending.kind === 'action') {
+      performLeave(pending.intent)
+    } else if (pending.kind === 'switch') {
+      doSwitch(pending.profileId)
+    } else if (pending.kind === 'add') {
+      void addApp()
+    } else {
+      const target = configRef.current.apps.find((app) => app.id === pending.profileId)
+      if (target) setPendingDelete(target)
+    }
+  }, [addApp, commitDraft, doSwitch, pendingLeave, performLeave])
 
-  const busyAny = busy || savingText
+  const confirmDelete = useCallback(async (): Promise<void> => {
+    const target = pendingDelete
+    if (!target) return
+    setBusy(true)
+    try {
+      // Deletion must not interleave with an in-flight config.save.
+      await runExclusive(async () => {
+        const result = await request('profile.delete', { profileId: target.id })
+        if (!result.ok) {
+          showToast(result.error ?? '删除应用失败。', 'danger')
+          return
+        }
+        setPendingDelete(null)
+        const next = result.config ?? (await request('config.get'))
+        const chosen = resetFromServer(next, null)
+        if (chosen) setView(decideView(chosen))
+        await refreshStatus()
+        showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+      })
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast])
 
-  // Ctrl/Cmd+S saves only the whitelist text, and only while it has edits.
+  const exportBackup = useCallback(async (): Promise<void> => {
+    try {
+      const result = await request('backup.export')
+      if (!result.ok || !result.json) {
+        showToast(result.error ?? '导出配置失败。', 'danger')
+        return
+      }
+      const filename = result.filename ?? 'feishu-bridge-backup.json'
+      if (downloadText(result.json, filename)) {
+        showToast('已导出配置（不含密钥）。', 'success')
+        return
+      }
+      if (await copyText(result.json)) {
+        showToast('当前环境不支持下载，已复制 JSON 到剪贴板。', 'success')
+        return
+      }
+      setBackupText(result.json)
+      showToast('当前环境不支持下载或剪贴板，请手动复制。', 'info')
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    }
+  }, [showToast])
+
+  const previewImport = useCallback(
+    async (json: string): Promise<void> => {
+      try {
+        const result = await request('backup.import', { json, dryRun: true })
+        if (!result.ok || !result.preview) {
+          showToast(result.error ?? '导入预览失败。', 'danger')
+          return
+        }
+        setPendingImport({ json, preview: result.preview })
+      } catch (error) {
+        showToast(describeError(error), 'danger')
+      }
+    },
+    [showToast]
+  )
+
+  const confirmImport = useCallback(async (): Promise<void> => {
+    const pending = pendingImport
+    if (!pending) return
+    setBusy(true)
+    try {
+      // Import rewrites every profile, so it joins the same serial queue as
+      // config.save instead of racing an in-flight auto-save.
+      await runExclusive(async () => {
+        const result = await request('backup.import', { json: pending.json })
+        if (!result.ok) {
+          showToast(result.error ?? '导入配置失败。', 'danger')
+          return
+        }
+        setPendingImport(null)
+        const next = result.config ?? (await request('config.get'))
+        resetFromServer(next, activeIdRef.current)
+        await refreshStatus()
+        showToast(
+          `导入完成：更新 ${result.preview?.updated ?? 0} 个，新增 ${
+            result.preview?.added ?? 0
+          } 个。新应用需要填写密钥或扫码后才能连接。`,
+          'success'
+        )
+      })
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [pendingImport, refreshStatus, resetFromServer, runExclusive, showToast])
+
   hotkeyState.current = { textDirty, busy: busyAny, saveText }
   useEffect(() => {
     if (view !== 'settings') return
@@ -662,13 +1109,14 @@ export function App(): JSX.Element {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [view])
 
-  const state = status?.state ?? 'disconnected'
+  const state = profileStatus?.state ?? 'disconnected'
   const connected = state === 'connected' || state === 'connecting'
   const topbarState = (
     <StatusPill tone={CONNECTION_TONE[state]} dot>
       {CONNECTION_LABEL[state]}
     </StatusPill>
   )
+  const leaveLabels = leaveModalLabels(pendingLeave, connected, textDirtyGroups)
 
   return (
     <div class="app">
@@ -680,14 +1128,60 @@ export function App(): JSX.Element {
           <span class="brand-name">Feishu Bridge</span>
         </div>
         <div class="topbar-actions">
-          {view === 'setup' && configured ? (
-            <button type="button" class="btn btn-sm" onClick={() => setView('settings')}>
+          {view !== 'settings' && configured ? (
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyAny}
+              onClick={() => {
+                setAddingApp(false)
+                setView('settings')
+              }}
+            >
               返回设置
             </button>
           ) : null}
+          {addingApp ? (
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyAny}
+              onClick={() => void cancelAddApp()}
+            >
+              取消添加
+            </button>
+          ) : (
+            <button type="button" class="btn btn-sm" disabled={busyAny} onClick={requestAdd}>
+              + 添加机器人
+            </button>
+          )}
           {topbarState}
         </div>
       </header>
+
+      {profiles.length >= 2 && !loading && !loadError ? (
+        <nav class="app-switcher" aria-label="飞书应用">
+          <div class="app-switcher-list">
+            {profiles.map((app) => {
+              const appStatus = statusForProfile(status, app.id)
+              const appState = appStatus?.state ?? 'disconnected'
+              return (
+                <button
+                  key={app.id}
+                  type="button"
+                  class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''}`}
+                  disabled={busyAny}
+                  onClick={() => requestSwitch(app.id)}
+                >
+                  <span class={`app-dot app-dot-${appState}`} />
+                  <span class="app-chip-name">{profileLabel(app)}</span>
+                  <span class="app-chip-state">{CONNECTION_LABEL[appState]}</span>
+                </button>
+              )
+            })}
+          </div>
+        </nav>
+      ) : null}
 
       <main class={`content ${view === 'settings' && textDirty ? 'has-save-bar' : ''}`}>
         {loading ? (
@@ -701,10 +1195,11 @@ export function App(): JSX.Element {
           <Alert>{loadError}</Alert>
         ) : view === 'setup' ? (
           <Setup
-            config={config}
-            status={status}
+            config={profile ?? EMPTY_PROFILE}
+            profileStatus={profileStatus}
             draft={draft}
             onDraftChange={patchDraft}
+            adding={addingApp}
             tab={setupTab}
             onTab={(tab) => {
               setSetupTab(tab)
@@ -728,8 +1223,9 @@ export function App(): JSX.Element {
           />
         ) : (
           <Settings
-            config={config}
-            status={status}
+            config={profile ?? EMPTY_PROFILE}
+            profileStatus={profileStatus}
+            profiles={profiles}
             draft={draft}
             onDraftChange={patchDraft}
             onAutoSave={autoSave}
@@ -740,6 +1236,7 @@ export function App(): JSX.Element {
             tab={settingsTab}
             onTab={setSettingsTab}
             busy={busy}
+            busyAny={busyAny}
             authMethod={authMethod}
             error={settingsError}
             onConnect={() => guardLeave('connect')}
@@ -749,6 +1246,11 @@ export function App(): JSX.Element {
             onManualSetup={() => guardLeave('manual')}
             onClearSecret={() => setConfirmClear(true)}
             onAllowRefused={allowRefused}
+            onDismissRefused={(entry) => void dismissRefused(entry)}
+            onClearRefused={() => void clearRefused()}
+            onDeleteProfile={requestRemove}
+            onExportBackup={() => void exportBackup()}
+            onPreviewImport={(json) => void previewImport(json)}
           />
         )}
       </main>
@@ -756,9 +1258,7 @@ export function App(): JSX.Element {
       {view === 'settings' && textDirty ? (
         <div class="save-bar" role="region" aria-label="未保存的白名单更改">
           <div class="save-bar-inner">
-            <span class="save-bar-text">
-              白名单有 {textDirtyGroups} 项未保存更改
-            </span>
+            <span class="save-bar-text">白名单有 {textDirtyGroups} 项未保存更改</span>
             <div class="save-bar-actions">
               <button type="button" class="btn btn-sm" disabled={busyAny} onClick={revertText}>
                 撤销
@@ -778,17 +1278,51 @@ export function App(): JSX.Element {
 
       {pendingLeave ? (
         <Modal
-          title="白名单有未保存的更改"
-          confirmLabel={
-            pendingLeave === 'connect' && connected ? '保存并重连' : '保存并继续'
-          }
-          secondaryLabel="放弃更改并继续"
+          title={leaveLabels.title}
+          confirmLabel={leaveLabels.confirm}
+          secondaryLabel={leaveLabels.secondary}
           busy={busyAny}
           onCancel={() => setPendingLeave(null)}
           onSecondary={confirmLeaveDiscarding}
           onConfirm={() => void confirmLeaveSaving()}
         >
-          有 {textDirtyGroups} 项白名单修改尚未保存。先保存这些更改，还是放弃它们继续？
+          {leaveLabels.body}
+        </Modal>
+      ) : null}
+
+      {pendingDelete ? (
+        <Modal
+          title={`删除应用「${profileLabel(pendingDelete)}」？`}
+          confirmLabel={busy ? '正在删除…' : '删除'}
+          danger
+          busy={busy}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={() => void confirmDelete()}
+        >
+          会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。
+        </Modal>
+      ) : null}
+
+      {pendingImport ? (
+        <Modal
+          title="确认导入配置？"
+          confirmLabel={busy ? '正在导入…' : '导入'}
+          busy={busy}
+          onCancel={() => setPendingImport(null)}
+          onConfirm={() => void confirmImport()}
+        >
+          <p class="body-text">
+            将更新 {pendingImport.preview.updated} 个、新增 {pendingImport.preview.added}{' '}
+            个应用。已有应用的 App Secret 会保留；新增应用需要填写密钥或扫码后才能连接。
+          </p>
+          {pendingImport.preview.updatedNames.length > 0 ? (
+            <p class="field-hint">
+              更新：{pendingImport.preview.updatedNames.join('、')}
+            </p>
+          ) : null}
+          {pendingImport.preview.addedNames.length > 0 ? (
+            <p class="field-hint">新增：{pendingImport.preview.addedNames.join('、')}</p>
+          ) : null}
         </Modal>
       ) : null}
 
@@ -801,7 +1335,20 @@ export function App(): JSX.Element {
           onCancel={() => setConfirmClear(false)}
           onConfirm={() => void clearSecret()}
         >
-          密钥会从系统密钥库删除，Feishu 连接将无法继续使用。白名单、Bot 选择等其他配置会保留。
+          密钥会从系统密钥库删除，这个 Feishu 应用将无法继续连接。白名单、Bot
+          选择等其他配置会保留。
+        </Modal>
+      ) : null}
+
+      {backupText ? (
+        <Modal
+          title="复制配置 JSON"
+          confirmLabel="关闭"
+          busy={false}
+          onCancel={() => setBackupText(null)}
+          onConfirm={() => setBackupText(null)}
+        >
+          <textarea class="textarea url-box" readOnly rows={8} value={backupText} />
         </Modal>
       ) : null}
 
@@ -810,4 +1357,36 @@ export function App(): JSX.Element {
       ) : null}
     </div>
   )
+}
+
+function nextProfile(config: ConfigView, id: string): AppProfileView {
+  return config.apps.find((app) => app.id === id) ?? config.apps[0] ?? EMPTY_PROFILE
+}
+
+function leaveModalLabels(
+  pending: PendingLeave | null,
+  connected: boolean,
+  dirtyCount: number
+): { title: string; confirm: string; secondary: string; body: string } {
+  const body = `有 ${dirtyCount} 项白名单修改尚未保存。先保存这些更改，还是放弃它们继续？`
+  if (pending?.kind === 'switch') {
+    return { title: '白名单有未保存的更改', confirm: '保存并切换', secondary: '放弃更改并切换', body }
+  }
+  if (pending?.kind === 'remove') {
+    return { title: '白名单有未保存的更改', confirm: '保存并移除', secondary: '放弃更改并移除', body }
+  }
+  if (pending?.kind === 'add') {
+    return {
+      title: '白名单有未保存的更改',
+      confirm: '保存并新建',
+      secondary: '放弃更改并新建',
+      body
+    }
+  }
+  return {
+    title: '白名单有未保存的更改',
+    confirm: pending?.kind === 'action' && pending.intent === 'connect' && connected ? '保存并重连' : '保存并继续',
+    secondary: '放弃更改并继续',
+    body
+  }
 }

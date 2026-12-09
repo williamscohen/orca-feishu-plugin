@@ -9,6 +9,8 @@ export interface ChatMapping {
 export interface JsonStorage {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
+  /** Removes one key; used when a profile is deleted. */
+  delete?(key: string): Promise<void>
 }
 
 export const MAX_MAPPINGS = 200
@@ -30,7 +32,7 @@ function normalizeMappings(raw: unknown): Record<string, ChatMapping> {
 export class MappingStore {
   constructor(
     private readonly storage: JsonStorage,
-    private readonly key = STORAGE_KEYS.mappings
+    private readonly key: string = STORAGE_KEYS.mappings
   ) {}
 
   async load(): Promise<Record<string, ChatMapping>> {

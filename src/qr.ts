@@ -69,6 +69,8 @@ export interface QrAuthResult {
   appSecret: string
   userOpenId?: string
   domain: QrDomain
+  /** The profile the panel asked to re-authorize, or undefined for a new one. */
+  profileId?: string
 }
 
 export interface QrAuthManagerOptions {
@@ -132,6 +134,8 @@ const TLS_TRUST_MARKERS = [
 
 interface Session {
   id: string
+  /** The existing profile to re-authorize; absent means "create one on success". */
+  profileId?: string
   controller: AbortController
   timer: ReturnType<typeof setTimeout> | null
   /** Set once the session must ignore further SDK callbacks. */
@@ -234,14 +238,17 @@ export class QrAuthManager {
    * The credential result arrives later through `onSuccess`; awaiting this
    * promise never yields the secret.
    */
-  start(input: { domain: QrDomain }): Promise<QrStartResult> {
+  start(input: { domain: QrDomain; profileId?: string }): Promise<QrStartResult> {
     const domain: QrDomain = input?.domain === 'lark' ? 'lark' : 'feishu'
+    const profileId =
+      typeof input?.profileId === 'string' && input.profileId ? input.profileId : undefined
     let resolveStart: (result: QrStartResult) => void = () => {}
     const start = new Promise<QrStartResult>((resolve) => {
       resolveStart = resolve
     })
     const session: Session = {
       id: this.createSessionId(),
+      ...(profileId ? { profileId } : {}),
       controller: new AbortController(),
       timer: null,
       settled: false,
@@ -315,13 +322,18 @@ export class QrAuthManager {
       this.log(`二维码渲染失败，降级为授权链接：${session.id}`)
     }
     if (session.settled) return
-    this.emit({ sessionId: session.id, status: 'polling' })
+    this.emit({
+      sessionId: session.id,
+      status: 'polling',
+      ...(session.profileId ? { profileId: session.profileId } : {})
+    })
     this.settleStart(session, {
       ok: true,
       sessionId: session.id,
       authUrl: info.url,
       qrDataUri,
-      expireIn: Number.isFinite(info.expireIn) ? info.expireIn : undefined
+      expireIn: Number.isFinite(info.expireIn) ? info.expireIn : undefined,
+      ...(session.profileId ? { profileId: session.profileId } : {})
     })
   }
 
@@ -341,18 +353,32 @@ export class QrAuthManager {
     const userOpenId = typeof openId === 'string' && openId ? openId : undefined
     const domain = domainFromTenantBrand(readField(result.user_info, 'tenant_brand'))
     try {
-      await this.onSuccess?.({ appId, appSecret, userOpenId, domain })
+      await this.onSuccess?.({
+        appId,
+        appSecret,
+        userOpenId,
+        domain,
+        ...(session.profileId ? { profileId: session.profileId } : {})
+      })
     } catch (error) {
       // Never log the raw error: it is downstream of the secret and may echo it.
       this.log(`保存授权结果失败：${session.id}`)
       this.emit({
         sessionId: session.id,
         status: 'error',
+        ...(session.profileId ? { profileId: session.profileId } : {}),
         error: errorDescriptionOf(error) || '保存 App Secret 失败，请重试。'
       })
       return
     }
-    this.emit({ sessionId: session.id, status: 'success', appId, userOpenId, domain })
+    this.emit({
+      sessionId: session.id,
+      status: 'success',
+      appId,
+      userOpenId,
+      domain,
+      ...(session.profileId ? { profileId: session.profileId } : {})
+    })
   }
 
   private handleFailure(session: Session, error: unknown): void {
