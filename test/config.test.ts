@@ -58,7 +58,9 @@ test('a valid config is normalised, including string textareas', () => {
       routableBots: [],
       onItReaction: true,
       showProgress: false,
-      replyTimeoutMinutes: 2
+      replyTimeoutMinutes: 2,
+      asyncPushEnabled: true,
+      itemCardsEnabled: true
     }
   )
 })
@@ -310,3 +312,35 @@ test('the last-refused helper accepts only a source id', () => {
   assert.equal(normalizeRefused({ kind: 'dm', id: '  ' }), null)
   assert.equal(normalizeRefused(null), null)
 })
+
+test('async push and item cards default on; only an explicit false disables them', () => {
+  assert.equal(DEFAULT_CONFIG.asyncPushEnabled, true)
+  assert.equal(DEFAULT_CONFIG.itemCardsEnabled, true)
+  assert.equal(normalizeConfig({}).asyncPushEnabled, true)
+  assert.equal(normalizeConfig({ asyncPushEnabled: false }).asyncPushEnabled, false)
+  assert.equal(normalizeConfig({ asyncPushEnabled: 'no' }).asyncPushEnabled, true)
+  assert.equal(normalizeConfig({}).itemCardsEnabled, true)
+  assert.equal(normalizeConfig({ itemCardsEnabled: false }).itemCardsEnabled, false)
+  assert.equal(normalizeConfig({ itemCardsEnabled: 0 }).itemCardsEnabled, true)
+})
+
+test('an app display name drops control characters and is capped at 80 units', () => {
+  const cleaned = normalizeAppProfile(
+    { appId: 'cli_1', name: '  Hello\u0001\u202E World  ' },
+    'app_x'
+  )
+  assert.equal(cleaned.name, 'Hello World')
+  const long = normalizeAppProfile({ appId: 'cli_1', name: 'A'.repeat(200) }, 'app_x')
+  assert.equal(long.name.length, 80)
+  // A name made only of controls falls back to the bot name, then the default.
+  assert.equal(
+    normalizeAppProfile({ appId: 'cli_1', name: '\u0000\u0001', botName: 'MyBot' }, 'app_x').name,
+    'MyBot'
+  )
+  assert.equal(normalizeAppProfile({ appId: 'cli_1', name: '\u0000' }, 'app_x').name, 'Feishu App')
+  assert.equal(emptyAppProfileName(), 'Feishu App')
+})
+
+function emptyAppProfileName(): string {
+  return normalizeAppProfiles(null).apps[0].name
+}

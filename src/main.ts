@@ -4,6 +4,8 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLarkChannel,
+  type CardActionResponse,
+  type CardActionEvent,
   type LarkChannel,
   type NormalizedMessage
 } from '@larksuite/channel'
@@ -24,6 +26,23 @@ import {
 } from './bridge'
 import { createOrcaCli, sanitizeCliText, type BotInfo, type OrcaCli } from './cli'
 import {
+  buildDecisionCard,
+  DecisionCardRegistry,
+  type TrackedDecisionCard
+} from './decision-card'
+import {
+  ItemAnswerService,
+  PushedItemsTracker,
+  configuredBots,
+  explicitDmTargets,
+  isNeedsYou,
+  itemPushKey,
+  ITEM_POLL_INTERVAL_MS,
+  parseCardAnswerAction,
+  sendDecisionCard,
+  type OrcaItem
+} from './items'
+import {
   DEFAULT_APP_NAME,
   DEFAULT_PROFILE_ID,
   findDuplicateAppId,
@@ -32,6 +51,7 @@ import {
   MAX_APPS,
   nextProfileId,
   normalizeAppProfile,
+  pushedItemsKeyForProfile,
   normalizeAppProfiles,
   normalizeStringList,
   profileDisplayName,
@@ -129,6 +149,15 @@ interface AppInstance {
   mappings: MappingStore
   refusedRecorder: RefusedRecorder
   groupNames: GroupNameResolver
+  /** Decision cards sent to owner DMs, keyed by Feishu message id. */
+  decisionCards: DecisionCardRegistry
+  /**
+   * Long-lived answer service: card buttons, quoted cards and `/answer` share
+   * one `(itemNumber, askEventId)` idempotence gate per app.
+   */
+  itemAnswers: ItemAnswerService
+  /** Persistent dedupe of pushed `(itemNumber, askEventId)` rounds. */
+  pushedItems: PushedItemsTracker
 }
 
 function aggregateState(states: readonly ConnectionState[]): ConnectionState {
@@ -158,7 +187,8 @@ class FeishuBridgeRuntime {
   private readonly instances = new Map<string, AppInstance>()
   private disposed = false
   private loggedDrop = 0
-
+  private itemPollTimer: ReturnType<typeof setInterval> | null = null
+  private itemPolling = false
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
     this.storage = {
@@ -231,6 +261,7 @@ class FeishuBridgeRuntime {
 
   async init(): Promise<void> {
     await this.loadState()
+    this.startItemPolling()
     const eligible = this.apps.filter((app) => {
       const instance = this.instances.get(app.id)
       return app.enabled && app.appId.trim() !== '' && instance?.hasSecret === true
@@ -255,10 +286,12 @@ class FeishuBridgeRuntime {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.stopItemPolling()
     this.qrAuth.cancelAll()
     for (const instance of this.instances.values()) {
       instance.bridge?.stop()
       instance.bridge = null
+      instance.itemAnswers.dispose()
       await this.closeChannel(instance)
       instance.state = 'disconnected'
     }
@@ -325,6 +358,7 @@ class FeishuBridgeRuntime {
       rawHistory = null
     }
 
+    const decisionCards = new DecisionCardRegistry()
     const instance: AppInstance = {
       profile,
       hasSecret,
@@ -349,7 +383,24 @@ class FeishuBridgeRuntime {
       }),
       groupNames: new GroupNameResolver({
         fetchName: (chatId) => this.fetchChatName(instance, chatId)
-      })
+      }),
+      decisionCards,
+      // Built once per app; `allowedBots`/`updateCard` read the live profile
+      // and channel, so reconnects and config saves need no new instance.
+      itemAnswers: new ItemAnswerService({
+        showItem: (itemNumber) => this.cli.showItem(itemNumber),
+        sendHandoff: (options) => this.cli.sendHandoff(options),
+        updateCard: async (messageId, card) => {
+          const channel = instance.channel
+          if (!channel) throw new Error('应用未连接。')
+          await channel.updateCard(messageId, card)
+        },
+        registry: decisionCards,
+        profileId: profile.id,
+        allowedBots: () => configuredBots(instance.profile),
+        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
+      }),
+      pushedItems: new PushedItemsTracker(this.storage, profile.id)
     }
     this.instances.set(profile.id, instance)
     return instance
@@ -437,6 +488,168 @@ class FeishuBridgeRuntime {
     return profile ? this.instances.get(profile.id) : undefined
   }
 
+  /** Starts the 20 s item scan; the timer never keeps the worker alive. */
+  private startItemPolling(): void {
+    if (this.itemPollTimer) return
+    this.itemPollTimer = setInterval(() => {
+      void this.pollItems()
+    }, ITEM_POLL_INTERVAL_MS)
+    ;(this.itemPollTimer as { unref?: () => void }).unref?.()
+  }
+
+  private stopItemPolling(): void {
+    if (!this.itemPollTimer) return
+    clearInterval(this.itemPollTimer)
+    this.itemPollTimer = null
+  }
+
+  /** Polls every connected app, one at a time: no burst of CLI calls. */
+  private async pollItems(): Promise<void> {
+    if (this.disposed || this.itemPolling) return
+    this.itemPolling = true
+    try {
+      for (const instance of this.instances.values()) {
+        if (this.disposed) return
+        await this.pollInstanceItems(instance)
+      }
+    } finally {
+      this.itemPolling = false
+    }
+  }
+
+  /**
+   * Pushes new `Needs you` items to *explicitly allowlisted* owner DMs only.
+   * A wildcard or a non-`ou_` entry never receives card text, so a misconfigured
+   * DM allowlist cannot send item content to a stranger.
+   */
+  private async pollInstanceItems(instance: AppInstance): Promise<void> {
+    const config = instance.profile
+    if (!config.itemCardsEnabled) return
+    if (instance.state !== 'connected' || !instance.channel) return
+    const targets = explicitDmTargets(config.dmAllowlist)
+    if (targets.length === 0) return
+    const bots = configuredBots(config)
+    if (bots.length === 0) return
+    try {
+      await instance.pushedItems.load()
+    } catch {
+      return
+    }
+    const channel = instance.channel
+    for (const bot of bots) {
+      if (this.disposed) return
+      let items: OrcaItem[]
+      try {
+        items = await this.cli.listItems(bot, { status: 'needs-you', limit: 20 })
+      } catch (error) {
+        this.log(`读取 ${bot} 的待确认事项失败：${describeError(error)}`)
+        continue
+      }
+      for (const listed of items) {
+        if (!isNeedsYou(listed)) continue
+        let detail
+        try {
+          detail = await this.cli.showItem(listed.number)
+        } catch (error) {
+          this.log(`读取事项 #${listed.number} 失败：${describeError(error)}`)
+          continue
+        }
+        if (!detail?.ask) continue
+        const key = itemPushKey(detail.item.number, detail.ask.askEventId)
+        if (instance.pushedItems.has(key)) continue
+        const botName = detail.item.owner?.name || bot
+        const card = buildDecisionCard({
+          profileId: config.id,
+          itemNumber: detail.item.number,
+          botName,
+          title: detail.item.title,
+          context: detail.ask.context,
+          prompt: detail.ask.prompt,
+          options: detail.ask.options,
+          recommended: detail.ask.recommended,
+          askEventId: detail.ask.askEventId
+        })
+        const record: Omit<TrackedDecisionCard, 'createdAt'> = {
+          itemNumber: detail.item.number,
+          botName,
+          chatId: detail.item.chat?.id || '',
+          askEventId: detail.ask.askEventId,
+          options: detail.ask.options,
+          title: detail.item.title
+        }
+        const delivered = await sendDecisionCard(
+          targets,
+          (target) => channel.send(target, { card }),
+          (messageId) => {
+            instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
+          },
+          (message) => this.log(`发送决策卡失败：${describeError(message)}`)
+        )
+        // Remember only after a card actually went out: a transient send
+        // failure should retry on the next tick, not silently lose the item.
+        if (delivered) {
+          try {
+            await instance.pushedItems.remember([key])
+          } catch (error) {
+            this.log(`保存事项推送记录失败：${describeError(error)}`)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * WebSocket decision-card button. The operator must be an explicitly
+   * allowlisted owner DM, the callback must name this app's profile and one of
+   * its configured bots (case-insensitively), and the payload must be
+   * well-formed. The option text is never taken from the callback:
+   * `ItemAnswerService` re-reads it from `showItem` and enforces the
+   * `(itemNumber, askEventId)` idempotence gate before anything is sent.
+   *
+   * A restart empties `decisionCards`, but the card in the owner's DM is still
+   * valid: it is not rejected for that reason alone. A *tracked* card whose
+   * item/round no longer matches is stale, so it is refused.
+   */
+  private async onCardAction(
+    instance: AppInstance,
+    event: CardActionEvent
+  ): Promise<CardActionResponse | void> {
+    const config = instance.profile
+    const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
+      profileId: config.id,
+      dmAllowlist: config.dmAllowlist,
+      itemCardsEnabled: config.itemCardsEnabled,
+      allowedBots: configuredBots(config)
+    })
+    if (parsed.kind === 'ignore') return
+    if (parsed.kind === 'reject') {
+      if (parsed.log) this.log(parsed.log)
+      return { toast: { type: parsed.toast, content: parsed.message } }
+    }
+    const messageId = event?.messageId
+    if (!messageId) return { toast: { type: 'error', content: '卡片参数无效。' } }
+    const record = instance.decisionCards.get(messageId)
+    if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
+      return { toast: { type: 'info', content: '该事项已处理。' } }
+    }
+    try {
+      const result = await instance.itemAnswers.answerByOption({
+        itemNumber: parsed.itemNumber,
+        askEventId: parsed.askEventId,
+        optionIndex: parsed.optionIndex,
+        cardMessageId: messageId
+      })
+      if (!result.ok) {
+        this.log(`决策卡答复失败：${result.message}`)
+        return { toast: { type: 'error', content: result.message } }
+      }
+      return { toast: { type: 'success', content: result.message } }
+    } catch (error) {
+      this.log(`决策卡答复异常：${describeError(error)}`)
+      return { toast: { type: 'error', content: '答复失败，请稍后重试。' } }
+    }
+  }
+
   private async saveConfig(input: ConfigInput): Promise<ActionResult> {
     const payload = input ?? ({} as ConfigInput)
     const creating = payload.createProfile === true
@@ -468,7 +681,9 @@ class FeishuBridgeRuntime {
         routableBots: normalizeStringList(payload.routableBots),
         onItReaction: payload.onItReaction ?? target?.onItReaction,
         showProgress: payload.showProgress ?? target?.showProgress,
-        replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes
+        replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
+        asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
+        itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled
       },
       id
     )
@@ -579,7 +794,11 @@ class FeishuBridgeRuntime {
     }
     this.apps = candidate
     const instance = this.instances.get(target.id)
-    if (instance) await this.disconnectInstance(instance)
+    if (instance) {
+      await this.disconnectInstance(instance)
+      instance.itemAnswers.dispose()
+      instance.decisionCards.clear()
+    }
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
       if (typeof secret === 'string' && secret) this.redactedSecrets.delete(secret)
@@ -593,6 +812,9 @@ class FeishuBridgeRuntime {
       if (this.storage.delete) {
         await this.storage.delete(mappingKeyForProfile(target.id))
         await this.storage.delete(refusedHistoryKeyForProfile(target.id))
+        // Local runtime state: the next (possibly new) profile with this id
+        // must start with a clean item history.
+        await this.storage.delete(pushedItemsKeyForProfile(target.id))
         if (target.id === DEFAULT_PROFILE_ID) {
           await this.storage.delete(STORAGE_KEYS.lastRefused)
         }
@@ -943,7 +1165,14 @@ class FeishuBridgeRuntime {
         dedup: instance.dedup,
         references: new ReferenceExpander({
           fetchRawMessage: (messageId) => channel!.fetchRawMessage(messageId)
-        })
+        }),
+        items: {
+          listItems: (bot, options) => cli.listItems(bot, options),
+          showItem: (itemNumber) => cli.showItem(itemNumber),
+          cardFor: (messageId) => instance.decisionCards.get(messageId),
+          answerFromCard: (messageId, text) => instance.itemAnswers.answerFromCard(messageId, text),
+          answerByNumber: (itemNumber, text) => instance.itemAnswers.answerByNumber(itemNumber, text)
+        }
       })
       this.setInstanceState(instance, 'connected')
       return { ok: true }
@@ -1006,6 +1235,9 @@ class FeishuBridgeRuntime {
         sanitizeCliText(error.message) || 'Feishu 连接错误。'
       )
     })
+    // Card buttons are the WebSocket half of the decision loop. The handler
+    // returns a toast so Feishu gives the clicking owner immediate feedback.
+    channel.on('cardAction', (event) => this.onCardAction(instance, event))
     channel.on('reconnecting', () => {
       if (this.disposed) return
       // The SDK owns reconnection; never open a second channel here.

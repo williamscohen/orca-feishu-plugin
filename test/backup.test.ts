@@ -276,3 +276,60 @@ test('merge refuses to exceed MAX_APPS', () => {
   assert.equal(merged.ok, false)
   assert.match((merged as { error: string }).error, /超过上限/)
 })
+
+test('async push and item card switches are exported, imported and default on', () => {
+  const exported = exportBackup(
+    [profile('default', 'cli_1', { asyncPushEnabled: false, itemCardsEnabled: false })],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].asyncPushEnabled, false)
+  assert.equal(exported.apps[0].itemCardsEnabled, false)
+
+  const parsed = parseBackup(
+    payload([{ appId: 'cli_1', asyncPushEnabled: false, itemCardsEnabled: false }])
+  )
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].asyncPushEnabled, false)
+  assert.equal(parsed.apps[0].itemCardsEnabled, false)
+
+  // An older backup without the switches imports with both features enabled.
+  const legacy = parseBackup(payload([{ appId: 'cli_1' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].asyncPushEnabled, true)
+  assert.equal(legacy.apps[0].itemCardsEnabled, true)
+})
+
+test('local pushed-item history is never exported or accepted from a backup', () => {
+  const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
+  app.pushedItems = ['42:e9']
+  const json = serializeBackup(exportBackup([app], Date.UTC(2026, 0, 1)))
+  assert.equal(json.includes('pushedItems'), false)
+  assert.equal(json.includes('42:e9'), false)
+
+  const nested = parseBackup(payload([{ appId: 'cli_1', pushedItems: ['42:e9'] }]))
+  assert.equal(nested.ok, false)
+  assert.match((nested as { error: string }).error, /敏感字段 pushedItems/)
+
+  const topLevel = parseBackup(
+    JSON.stringify({ schemaVersion: 1, exportedAt: 'x', apps: [{ appId: 'cli_1' }], pushedItems: [] })
+  )
+  assert.equal(topLevel.ok, false)
+  assert.match((topLevel as { error: string }).error, /敏感字段 pushedItems/)
+})
+
+test('an imported display name is stripped of control characters and capped at 80', () => {
+  const result = parseBackup(
+    payload([
+      { appId: 'cli_1', name: `  Bad\u0000\u0007Name  ` },
+      { appId: 'cli_2', name: 'N'.repeat(200) }
+    ])
+  )
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.equal(result.apps[0].name, 'Bad Name')
+  const second = result.apps[1]!
+  assert.equal(second.name!.length, 80)
+  assert.equal(second.name, 'N'.repeat(80))
+})

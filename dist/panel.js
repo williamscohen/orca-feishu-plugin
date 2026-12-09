@@ -633,7 +633,9 @@
     routableBots: [],
     onItReaction: true,
     showProgress: false,
-    replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
+    replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
+    asyncPushEnabled: true,
+    itemCardsEnabled: true
   };
 
   // src/panel/state.ts
@@ -670,7 +672,9 @@
     "routableBots",
     "onItReaction",
     "showProgress",
-    "replyTimeoutMinutes"
+    "replyTimeoutMinutes",
+    "asyncPushEnabled",
+    "itemCardsEnabled"
   ];
   function isDiscreteDraftKey(key) {
     return DISCRETE_DRAFT_KEYS.includes(key);
@@ -690,7 +694,9 @@
       routableBots: [...config.routableBots],
       onItReaction: config.onItReaction,
       showProgress: config.showProgress,
-      replyTimeoutMinutes: config.replyTimeoutMinutes
+      replyTimeoutMinutes: config.replyTimeoutMinutes,
+      asyncPushEnabled: config.asyncPushEnabled,
+      itemCardsEnabled: config.itemCardsEnabled
     };
   }
   function parseIdLines(text) {
@@ -732,7 +738,9 @@ ${value}` : value;
       routableBots: draft.routableBots,
       onItReaction: draft.onItReaction,
       showProgress: draft.showProgress,
-      replyTimeoutMinutes: draft.replyTimeoutMinutes
+      replyTimeoutMinutes: draft.replyTimeoutMinutes,
+      asyncPushEnabled: draft.asyncPushEnabled,
+      itemCardsEnabled: draft.itemCardsEnabled
     };
   }
   function sameList(left, right) {
@@ -772,6 +780,8 @@ ${value}` : value;
     if (patch.replyTimeoutMinutes !== void 0) {
       merged.replyTimeoutMinutes = patch.replyTimeoutMinutes;
     }
+    if (patch.asyncPushEnabled !== void 0) merged.asyncPushEnabled = patch.asyncPushEnabled;
+    if (patch.itemCardsEnabled !== void 0) merged.itemCardsEnabled = patch.itemCardsEnabled;
     return draftToInput(merged);
   }
   function buildTextSaveInput(saved, draft) {
@@ -825,6 +835,12 @@ ${value}` : value;
     if (pendingDiscreteKeys.has("replyTimeoutMinutes")) {
       merged.replyTimeoutMinutes = draft.replyTimeoutMinutes;
     }
+    if (pendingDiscreteKeys.has("asyncPushEnabled")) {
+      merged.asyncPushEnabled = draft.asyncPushEnabled;
+    }
+    if (pendingDiscreteKeys.has("itemCardsEnabled")) {
+      merged.itemCardsEnabled = draft.itemCardsEnabled;
+    }
     return merged;
   }
   function discreteValueMatches(draft, values, key) {
@@ -847,6 +863,10 @@ ${value}` : value;
         return draft.showProgress === values.showProgress;
       case "replyTimeoutMinutes":
         return draft.replyTimeoutMinutes === values.replyTimeoutMinutes;
+      case "asyncPushEnabled":
+        return draft.asyncPushEnabled === values.asyncPushEnabled;
+      case "itemCardsEnabled":
+        return draft.itemCardsEnabled === values.itemCardsEnabled;
     }
   }
   function rollbackDiscreteDraft(draft, attempted, saved, keys) {
@@ -880,6 +900,12 @@ ${value}` : value;
           break;
         case "replyTimeoutMinutes":
           next = { ...next, replyTimeoutMinutes: saved.replyTimeoutMinutes };
+          break;
+        case "asyncPushEnabled":
+          next = { ...next, asyncPushEnabled: saved.asyncPushEnabled };
+          break;
+        case "itemCardsEnabled":
+          next = { ...next, itemCardsEnabled: saved.itemCardsEnabled };
           break;
       }
     }
@@ -1009,6 +1035,17 @@ ${value}` : value;
       return next;
     }
   };
+  function isUnconfiguredProfile(app) {
+    return Boolean(app) && app.appId.trim() === "" && app.hasSecret !== true;
+  }
+  function isSafeExternalUrl(url) {
+    if (typeof url !== "string" || !url.trim()) return false;
+    try {
+      return new URL(url).protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
 
   // src/panel/settings.tsx
   function botOptions(bots, current) {
@@ -1288,7 +1325,35 @@ ${value}` : value;
           label: "\u540C\u6B65\u5904\u7406\u8FC7\u7A0B\uFF08\u8FDB\u5EA6\u5361\u7247\uFF09",
           hint: "\u7FA4\u804A\u53EA\u53D1\u57FA\u7840\u5361\uFF08\u72B6\u6001\u3001\u5DE5\u5177\u540D\u4E0E\u8017\u65F6\uFF09\uFF1B\u601D\u8003\u6458\u8981\u3001\u547D\u4EE4\u53C2\u6570\u4E0E\u8F93\u51FA\u53EA\u79C1\u804A\u53D1\u7ED9 DM \u767D\u540D\u5355\u91CC\u7684\u53D1\u9001\u8005\uFF0C\u5E76\u5728\u6E32\u67D3\u524D\u8131\u654F\u3002\u8BFB\u4E0D\u5230 Orca \u804A\u5929\u65E5\u5FD7\u65F6\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002"
         }
-      ) })
+      ) }),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u957F\u4EFB\u52A1\u4E0E\u5F85\u786E\u8BA4\u4E8B\u9879",
+          description: "\u9ED8\u8BA4\u5F00\u542F\uFF1A\u8D85\u65F6\u540E\u7EE7\u7EED\u5728\u540E\u53F0\u7B49\u5F85\uFF0C\u5E76\u5728\u4E8B\u9879\u9700\u8981\u4F60\u51B3\u5B9A\u65F6\u4E3B\u52A8\u53D1\u5230\u79C1\u804A\u3002",
+          children: [
+            /* @__PURE__ */ u3(
+              Switch,
+              {
+                checked: draft.asyncPushEnabled,
+                onChange: (checked) => onAutoSave({ asyncPushEnabled: checked }),
+                label: "\u8D85\u65F6\u540E\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8",
+                hint: "\u7B49\u5F85\u8D85\u65F6\u540E\uFF0C\u4EFB\u52A1\u4ECD\u5728 Orca \u540E\u53F0\u8FD0\u884C\uFF1B\u5B8C\u6210\u540E\u81EA\u52A8\u628A\u6700\u7EC8\u56DE\u590D\u56DE\u63A8\u5230\u672C\u4F1A\u8BDD\uFF08\u6700\u591A\u8DDF\u8E2A 30 \u5206\u949F\u3001\u6BCF\u4E2A\u5E94\u7528\u6700\u591A 20 \u4E2A\u4F1A\u8BDD\uFF09\u3002\u4E4B\u540E\u7684\u65B0\u6D88\u606F\u6216 /new \u4F1A\u53D6\u6D88\u65E7\u76D1\u542C\u3002"
+              }
+            ),
+            /* @__PURE__ */ u3("div", { class: "divider" }),
+            /* @__PURE__ */ u3(
+              Switch,
+              {
+                checked: draft.itemCardsEnabled,
+                onChange: (checked) => onAutoSave({ itemCardsEnabled: checked }),
+                label: "\u540C\u6B65\u5F85\u786E\u8BA4\u4E8B\u9879\u5361\u7247\uFF08Needs you\uFF09",
+                hint: "\u53EA\u63A8\u9001\u7ED9 DM \u767D\u540D\u5355\u91CC\u663E\u5F0F\u914D\u7F6E\u7684 ou_ \u7528\u6237\uFF08\u6700\u591A 3 \u4E2A\uFF1B'*' \u4E0D\u4F1A\u6536\u5230\uFF09\u3002\u70B9\u51FB\u5361\u7247\u6309\u94AE\u3001\u5F15\u7528\u5361\u7247\u56DE\u590D\uFF0C\u6216\u79C1\u804A /answer \u90FD\u80FD\u7B54\u590D\uFF1B\u7FA4\u804A\u7EDD\u4E0D\u63A5\u6536\u4E8B\u9879\u5185\u5BB9\u3002"
+              }
+            )
+          ]
+        }
+      )
     ] });
   }
   function AccessTab(props) {
@@ -1582,7 +1647,7 @@ ${value}` : value;
               Field,
               {
                 label: "\u5BFC\u5165\u914D\u7F6E",
-                hint: "\u9009\u62E9 JSON \u6587\u4EF6\uFF0C\u6216\u628A\u5185\u5BB9\u7C98\u8D34\u5230\u4E0B\u9762\u7684\u6587\u672C\u6846\uFF1B\u5148\u9884\u89C8\u518D\u786E\u8BA4\u3002",
+                hint: "\u9009\u62E9 JSON \u6587\u4EF6\uFF0C\u6216\u628A\u5185\u5BB9\u7C98\u8D34\u5230\u4E0B\u9762\u7684\u6587\u672C\u6846\uFF1B\u5148\u9884\u89C8\u518D\u786E\u8BA4\u3002\u5BFC\u5165\u4F1A\u6309\u5E94\u7528\u8986\u76D6\u5BF9\u5E94\u914D\u7F6E\u5B57\u6BB5\uFF08\u672C\u5730 App Secret \u4FDD\u6301\u4E0D\u53D8\uFF09\u3002",
                 children: /* @__PURE__ */ u3(
                   "input",
                   {
@@ -1924,6 +1989,8 @@ ${value}` : value;
     onItReaction: true,
     showProgress: false,
     replyTimeoutMinutes: 2,
+    asyncPushEnabled: true,
+    itemCardsEnabled: true,
     hasSecret: false
   };
   function downloadText(text, filename) {
@@ -2374,6 +2441,10 @@ ${value}` : value;
     }, []);
     const openAuthUrl = q2(
       (url) => {
+        if (!isSafeExternalUrl(url)) {
+          showToast("\u6388\u6743\u94FE\u63A5\u4E0D\u662F HTTPS\uFF0C\u5DF2\u62D2\u7EDD\u6253\u5F00\u3002", "danger");
+          return;
+        }
         void (async () => {
           try {
             const opened = await openExternal(url);
@@ -2627,8 +2698,8 @@ ${value}` : value;
       setBusy(true);
       try {
         await runExclusive(async () => {
-          const unconfigured = current.appId.trim() === "" && !current.hasSecret;
-          if (unconfigured && configRef.current.apps.length >= 2) {
+          const latest = configRef.current.apps.find((app) => app.id === addedId);
+          if (isUnconfiguredProfile(latest) && configRef.current.apps.length >= 2) {
             try {
               const result = await request("profile.delete", { profileId: addedId });
               if (result.ok) {

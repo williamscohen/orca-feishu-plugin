@@ -1,8 +1,25 @@
-# Community listing materials — 0.3.2
+# Community listing materials — 0.4.0
 
 Status of the visual assets the community listing needs. The icon and cover are
 original works committed in `assets/`; screenshots remain pending because they
 must come from a real, de-identified Orca + Feishu run.
+
+## What's new in 0.4.0
+
+- **Async push after timeout**: a bounded in-memory watch (20 per app, 30-minute
+  TTL, 10-second polling) pushes the late answer back to the original chat with
+  a `📬 异步回推` prefix, after re-checking the current allowlists. Controlled by
+  the new default-on 「超时后自动异步回推」 switch.
+- **Needs you decision cards**: default-on 20-second item polling for this
+  app's configured bots, delivered only to explicit `ou_` DM allowlist entries
+  (max 3; `*` never pushes). Buttons, quoted card replies and `/answer` all
+  close the loop through the same server-side validation; answered cards turn
+  green in place.
+- **Zero-token built-ins**: bare `/help`, `/bots`, `/items [Bot]` and
+  `/answer <编号> <内容>` answer from local state without starting a bot turn;
+  `/items` and `/answer` are private-chat only.
+- **No permission change**: still exactly `secrets:own` + `storage:own`, no
+  Webhook / HTTP inbound / MCP, no TLS-verification relaxation, zero telemetry.
 
 ## Required assets
 
@@ -14,6 +31,8 @@ must come from a real, de-identified Orca + Feishu run.
 | Screenshot 2 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 3 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 4 | at least 1280 × 800 | **Pending** — must be captured from a running app |
+| Screenshot 5 | at least 1280 × 800 | **Pending** — async push after a long task |
+| Screenshot 6 | at least 1280 × 800 | **Pending** — Needs you decision card and answered state |
 
 ## What exists today
 
@@ -39,6 +58,8 @@ and a real Feishu tenant; do not render product screenshots from HTML strings.
 | 2 | Status bar | The Orca status bar item showing the plugin state (connected / disconnected) next to a normal workspace | Plugin installed and enabled |
 | 3 | Feishu DM exchange | A Feishu direct message to the bot and the bot's Markdown reply visible in the same conversation, with the OnIt reaction on the original message if the tenant supports it | A connected bot and a DM allowlisted sender |
 | 4 | Group @ mention | A group message that @-mentions the bot, plus the posted reply (and the basic progress card, if progress is enabled); optionally the owner-dm private reply with its AppLink | Group enabled and allowlisted, sender in the strict group sender allowlist, bot mentioned |
+| 5 | Async push | The timeout reassurance message followed by the `📬 异步回推（…，任务已完成）` reply in the same DM | A long-running task that outlives the reply timeout, async push enabled |
+| 6 | Needs you decision card | An orange `🙋 Needs you` card with up to six option buttons, and the same card updated to the green `✅ 已回复` state | A `Needs you` item on a configured bot, explicit `ou_` DM allowlist (never `*`) |
 
 Additional guidance:
 
@@ -54,6 +75,6 @@ Additional guidance:
 - [x] Add a 512 × 512 PNG icon.
 - [x] Add a 1600 × 1000 WEBP cover.
 - [x] Wire the icon/cover into the manifest.
-- [ ] Capture scenes 1–4 at 1280 × 800 or larger from a real Orca + Feishu setup.
+- [ ] Capture scenes 1–6 at 1280 × 800 or larger from a real Orca + Feishu setup.
 - [ ] Review redactions before publishing.
 - [ ] Add the screenshots to `orca-plugin.json` only after review.

@@ -356,6 +356,25 @@ function ConnectionTab({
           hint="群聊只发基础卡（状态、工具名与耗时）；思考摘要、命令参数与输出只私聊发给 DM 白名单里的发送者，并在渲染前脱敏。读不到 Orca 聊天日志时退回工具名与状态。"
         />
       </Card>
+
+      <Card
+        title="长任务与待确认事项"
+        description="默认开启：超时后继续在后台等待，并在事项需要你决定时主动发到私聊。"
+      >
+        <Switch
+          checked={draft.asyncPushEnabled}
+          onChange={(checked) => onAutoSave({ asyncPushEnabled: checked })}
+          label="超时后自动异步回推"
+          hint="等待超时后，任务仍在 Orca 后台运行；完成后自动把最终回复回推到本会话（最多跟踪 30 分钟、每个应用最多 20 个会话）。之后的新消息或 /new 会取消旧监听。"
+        />
+        <div class="divider" />
+        <Switch
+          checked={draft.itemCardsEnabled}
+          onChange={(checked) => onAutoSave({ itemCardsEnabled: checked })}
+          label="同步待确认事项卡片（Needs you）"
+          hint="只推送给 DM 白名单里显式配置的 ou_ 用户（最多 3 个；'*' 不会收到）。点击卡片按钮、引用卡片回复，或私聊 /answer 都能答复；群聊绝不接收事项内容。"
+        />
+      </Card>
     </>
   )
 }
@@ -641,7 +660,7 @@ function AppTab(props: SettingsProps): JSX.Element {
       >
         <Field
           label="导入配置"
-          hint="选择 JSON 文件，或把内容粘贴到下面的文本框；先预览再确认。"
+          hint="选择 JSON 文件，或把内容粘贴到下面的文本框；先预览再确认。导入会按应用覆盖对应配置字段（本地 App Secret 保持不变）。"
         >
           <input
             class="input"

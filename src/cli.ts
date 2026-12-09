@@ -24,6 +24,12 @@ import type { BotChatView, TranscriptEntry } from './replies'
 import { newestAssistantText } from './replies'
 import { stripAnsiSequences, truncateUtf16 } from './chunk'
 import { collapseInlineUnrenderable } from './text'
+import {
+  parseItemDetailResult,
+  parseItemListResult,
+  type OrcaItem,
+  type OrcaItemDetail
+} from './item-format'
 
 export interface BotInfo {
   id: string
@@ -198,7 +204,7 @@ export function sanitizeCmdSubject(value: string): string {
   for (let round = 0; round < 8; round += 1) {
     const next = cleaned
       .replace(/[\u0000-\u001F\u007F]/g, ' ')
-      .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#\/\[\]=~-]/gu, '')
+      .replace(/[^\p{L}\p{N}\p{M} _.,:;'+@#/[\]=~-]/gu, '')
       .replace(/\s+/g, ' ')
       .trim()
       .normalize('NFC')
@@ -384,6 +390,37 @@ export class OrcaCli {
       entries,
       limited: record.limited === true
     }
+  }
+
+  /**
+   * Lists a bot's items. `status` is passed through verbatim (`needs-you`,
+   * `in-progress`, or a comma list the CLI accepts); `limit` is bounded by the
+   * CLI itself. A malformed result is an empty list, never a partial one.
+   */
+  async listItems(
+    bot: string,
+    options: { status?: string; limit?: number } = {}
+  ): Promise<OrcaItem[]> {
+    if (!bot.trim()) return []
+    const args = ['bot', 'item', 'list', '--bot', bot]
+    const status = typeof options.status === 'string' ? options.status.trim() : ''
+    if (status) args.push('--status', status)
+    const limit =
+      typeof options.limit === 'number' && Number.isFinite(options.limit)
+        ? Math.min(100, Math.max(1, Math.trunc(options.limit)))
+        : 50
+    args.push('--limit', String(limit), '--json')
+    return parseItemListResult(await this.call(args))
+  }
+
+  /** One item plus its newest unanswered `ask`; null when it disappeared. */
+  async showItem(itemNumber: number): Promise<OrcaItemDetail | null> {
+    if (!Number.isInteger(itemNumber) || itemNumber <= 0) {
+      throw new OrcaCliError('invalid_item', '事项编号无效。')
+    }
+    return parseItemDetailResult(
+      await this.call(['bot', 'item', 'show', String(itemNumber), '--json'])
+    )
   }
 
   async sendHandoff(options: SendHandoffOptions): Promise<void> {

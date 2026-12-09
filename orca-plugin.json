@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "Feishu Bridge",
-  "version": "0.3.2",
-  "description": "飞书 / Lark 消息 ↔ Orca Bot：扫码建应用、选择 Orca Bot、直接聊天；无需 Webhook 或 MCP；默认拒绝、最小权限（仅 secrets:own + storage:own）、零遥测、凭据脱敏；企业内网 TLS 拦截开箱可用（合并系统根证书，不关闭校验）；支持 OnIt 处理表情、/BotName 多 Bot 路由、主标签页与右侧栏双入口、引用/合并转发在不可信边界内安全展开，群聊可仅私聊回复触发者。非官方插件，与飞书 / Lark 无隶属关系。",
+  "version": "0.4.0",
+  "description": "飞书 / Lark 消息 ↔ Orca Bot：扫码建应用、选择 Orca Bot、直接聊天；无需 Webhook 或 MCP；默认拒绝、最小权限（仅 secrets:own + storage:own）、零遥测、凭据脱敏；企业内网 TLS 拦截开箱可用（合并系统根证书，不关闭校验）；支持 OnIt 处理表情、/BotName 多 Bot 路由、主标签页与右侧栏双入口、引用/合并转发在不可信边界内安全展开，群聊可仅私聊回复触发者；等待超时后自动异步回推，Needs you 事项同步为决策卡（按钮/引用//answer 答复），内置零 token /help、/bots、/items、/answer 指令。非官方插件，与飞书 / Lark 无隶属关系。",
   "license": "MIT",
   "repository": "https://github.com/williamscohen/orca-feishu-plugin",
   "author": {
@@ -14,7 +14,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.webp",
-    "alt": "飞书消息 ↔ Orca Bot 零配置安全桥接：无需 Webhook/MCP；最小权限、零遥测、默认拒绝；企业内网 TLS 开箱可用；扫码建应用并选择 Orca Bot；支持 OnIt、多 Bot 路由、群聊私密回复与引用安全展开。非官方插件。"
+    "alt": "飞书消息 ↔ Orca Bot 零配置安全桥接：无需 Webhook/MCP；最小权限、零遥测、默认拒绝；企业内网 TLS 开箱可用；扫码建应用并选择 Orca Bot；支持 OnIt、多 Bot 路由、群聊私密回复与引用安全展开；超时异步回推与 Needs you 决策卡闭环。非官方插件。"
   },
   "engines": {
     "orca": ">=1.4.248"

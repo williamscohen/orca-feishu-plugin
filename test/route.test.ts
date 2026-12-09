@@ -148,11 +148,55 @@ test('mappingKey namespaces every bot when no primary is configured', () => {
   assert.notEqual(mappingKey('oc_1', 'A', ''), 'oc_1')
 })
 
+test('zero-token built-ins match only the bare command', () => {
+  assert.deepEqual(resolveRoute('/help', 'Primary', ROUTABLE), { kind: 'help' })
+  assert.deepEqual(resolveRoute('/HELP', 'Primary', ROUTABLE), { kind: 'help' })
+  assert.deepEqual(resolveRoute('/bots', 'Primary', ROUTABLE), { kind: 'bots' })
+  // Backward compatibility: `/help me` is ordinary text for the primary bot.
+  assert.deepEqual(resolveRoute('/help me', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: '/help me'
+  })
+  assert.deepEqual(resolveRoute('/bots now', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: '/bots now'
+  })
+})
+
+test('/items optionally names a configured bot and /answer keeps its text', () => {
+  assert.deepEqual(resolveRoute('/items', 'Primary', ROUTABLE), {
+    kind: 'items',
+    bot: null,
+    requested: null
+  })
+  assert.deepEqual(resolveRoute('/items claude', 'Primary', ROUTABLE), {
+    kind: 'items',
+    bot: 'Claude',
+    requested: 'claude'
+  })
+  // An unknown name is reported, never silently widened to every bot.
+  assert.deepEqual(resolveRoute('/items Nope', 'Primary', ROUTABLE), {
+    kind: 'items',
+    bot: null,
+    requested: 'Nope'
+  })
+  assert.deepEqual(resolveRoute('/answer 12 ship it', 'Primary', ROUTABLE), {
+    kind: 'answer',
+    text: '12 ship it'
+  })
+})
+
 test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/new'), true)
   assert.equal(isBuiltInCommand('/STATUS'), true)
+  assert.equal(isBuiltInCommand('/help'), true)
+  assert.equal(isBuiltInCommand('/bots'), true)
+  assert.equal(isBuiltInCommand('/items'), true)
+  assert.equal(isBuiltInCommand('/answer'), true)
   assert.equal(isBuiltInCommand('/new task'), false)
   assert.equal(isBuiltInCommand('/status Claude'), false)
+  assert.equal(isBuiltInCommand('/help me'), false)
+  assert.equal(isBuiltInCommand('/answer 1 yes'), false)
   assert.equal(isBuiltInCommand('/Claude hi'), false)
   assert.equal(isBuiltInCommand('hello'), false)
 })
