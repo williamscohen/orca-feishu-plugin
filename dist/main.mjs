@@ -139709,13 +139709,17 @@ function answerButton(input, askEventId, option, index) {
     // is re-read with `showItem` before anything is sent to the bot, so a
     // forged callback value can never become an answer.
     type: input.recommended === index ? "primary" : "default",
+    // Order matters: `@larksuite/channel` keys card-action dedupe on
+    // `JSON.stringify(value).slice(0, 128)`. `optionIndex`, `itemNumber` and
+    // `askEventId` are short and come first, so two buttons can never collapse
+    // onto one dedupe key even when `profileId` (48) and `botName` (60) are maxed.
     value: {
       kind: "orca_item_answer",
-      profileId: input.profileId,
-      botName: input.botName,
+      optionIndex: index,
       itemNumber: input.itemNumber,
       askEventId,
-      optionIndex: index
+      profileId: input.profileId,
+      botName: input.botName
     }
   };
 }
@@ -139806,6 +139810,7 @@ function buildAnsweredDecisionCard(input) {
 var PUSHED_ITEMS_MAX = 100;
 var MAX_ITEM_DM_TARGETS = 3;
 var ITEM_POLL_INTERVAL_MS = 2e4;
+var MAX_ANSWERED_ROUNDS = 200;
 function explicitDmTargets(dmAllowlist, max = MAX_ITEM_DM_TARGETS) {
   const out = [];
   const seen = /* @__PURE__ */ new Set();
@@ -139837,6 +139842,41 @@ function configuredBots(profile) {
 }
 function itemPushKey(itemNumber, askEventId) {
   return `${itemNumber}:${askEventId}`;
+}
+function matchesConfiguredBot(allowedBots, name) {
+  if (typeof name !== "string") return false;
+  const target = name.trim().toLowerCase();
+  if (!target) return false;
+  return allowedBots.some((bot) => bot.trim().toLowerCase() === target);
+}
+function parseCardAnswerAction(value, operatorOpenId, config) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "ignore" };
+  const payload = value;
+  if (payload.kind !== "orca_item_answer") return { kind: "ignore" };
+  if (!isExplicitDmTarget(config.dmAllowlist, operatorOpenId)) {
+    return {
+      kind: "reject",
+      toast: "error",
+      message: "\u65E0\u6743\u7B54\u590D\u6B64\u5361\u7247\u3002",
+      log: "\u5DF2\u62D2\u7EDD\u51B3\u7B56\u5361\u64CD\u4F5C\uFF1A\u64CD\u4F5C\u8005\u4E0D\u5728\u663E\u5F0F DM \u767D\u540D\u5355\u3002"
+    };
+  }
+  if (!config.itemCardsEnabled) {
+    return { kind: "reject", toast: "info", message: "\u8BE5\u5E94\u7528\u672A\u5F00\u542F\u4E8B\u9879\u5361\u7247\u3002" };
+  }
+  if (payload.profileId !== config.profileId) {
+    return { kind: "reject", toast: "error", message: "\u5E94\u7528\u4E0D\u5339\u914D\uFF0C\u5DF2\u62D2\u7EDD\u3002" };
+  }
+  if (!matchesConfiguredBot(config.allowedBots, payload.botName)) {
+    return { kind: "reject", toast: "error", message: "Bot \u672A\u5728\u672C\u5E94\u7528\u914D\u7F6E\u4E2D\u3002" };
+  }
+  const itemNumber = Number(payload.itemNumber);
+  const optionIndex = Number(payload.optionIndex);
+  const askEventId = typeof payload.askEventId === "string" ? payload.askEventId.trim() : "";
+  if (!Number.isInteger(itemNumber) || itemNumber <= 0 || !Number.isInteger(optionIndex) || optionIndex < 0 || !askEventId) {
+    return { kind: "reject", toast: "error", message: "\u5361\u7247\u53C2\u6570\u65E0\u6548\u3002" };
+  }
+  return { kind: "accept", itemNumber, askEventId, optionIndex };
 }
 function normalizePushedItems(raw) {
   if (!Array.isArray(raw)) return [];
@@ -139919,6 +139959,15 @@ var ItemAnswerService = class {
     this.deps = deps;
   }
   deps;
+  /** Question rounds with a handoff request currently being sent. */
+  inFlight = /* @__PURE__ */ new Set();
+  /** Question rounds answered by this app, oldest first. */
+  answered = /* @__PURE__ */ new Set();
+  /** Drops all idempotence state; called when the app is deleted or the worker stops. */
+  dispose() {
+    this.inFlight.clear();
+    this.answered.clear();
+  }
   /** `/answer <n> <text>` and the quoted-card fallback. `1..N` maps to options. */
   async answerByNumber(itemNumber, rawText) {
     return this.answer(itemNumber, { kind: "text", text: rawText });
@@ -139982,14 +140031,44 @@ var ItemAnswerService = class {
       const ordinal = /^[1-9]\d*$/.test(value) ? Number(value) : 0;
       label = ordinal > 0 && ordinal <= ask.options.length ? ask.options[ordinal - 1].label : value;
     }
-    return this.deliver(item, ask, label, bot, "cardMessageId" in input ? input.cardMessageId : void 0);
+    const key = itemPushKey(item.number, ask.askEventId);
+    if (this.answered.has(key)) {
+      return { ok: false, message: `\u4E8B\u9879 #${item.number} \u5DF2\u7B54\u590D\uFF0C\u65E0\u9700\u91CD\u590D\u63D0\u4EA4\u3002` };
+    }
+    if (this.inFlight.has(key)) {
+      return { ok: false, message: `\u4E8B\u9879 #${item.number} \u6B63\u5728\u7B54\u590D\u4E2D\uFF0C\u8BF7\u7A0D\u5019\u3002` };
+    }
+    this.inFlight.add(key);
+    try {
+      return await this.deliver(
+        item,
+        ask,
+        label,
+        bot,
+        "cardMessageId" in input ? input.cardMessageId : void 0
+      );
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+  /** Remembers one answered round, evicting the oldest beyond the cap. */
+  rememberAnswered(key) {
+    this.answered.delete(key);
+    this.answered.add(key);
+    while (this.answered.size > MAX_ANSWERED_ROUNDS) {
+      const oldest = this.answered.values().next();
+      if (oldest.done) break;
+      this.answered.delete(oldest.value);
+    }
   }
   async deliver(item, ask, label, bot, cardMessageId) {
     const title = clean(item.title, 120);
     const body = [
       `\u4E8B\u9879 #${item.number}${title ? `\u300C${title}\u300D` : ""}`,
       ask.prompt ? `\u95EE\u9898\uFF1A${clean(ask.prompt, 200)}` : "",
-      `\u7B54\u590D\uFF1A${clean(label, 500)}`
+      `\u7B54\u590D\uFF1A${clean(label, 500)}`,
+      `askEventId\uFF1A${clean(ask.askEventId, 80)}`,
+      `\u8FD9\u662F Owner \u4ECE\u98DE\u4E66\u56DE\u590D\u7684 Needs you \u4E8B\u9879\u7B54\u590D\uFF0C\u8BF7\u8BB0\u5F55\u5230\u4E8B\u9879 #${item.number} \u5E76\u7EE7\u7EED\u63A8\u8FDB\u3002`
     ].filter(Boolean).join("\n");
     try {
       await this.deps.sendHandoff({
@@ -140002,18 +140081,21 @@ var ItemAnswerService = class {
       this.deps.log(`\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       return { ok: false, message: "\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" };
     }
-    const records = cardMessageId ? (() => {
-      const record = this.deps.registry.get(cardMessageId);
-      return record ? [[cardMessageId, record]] : [];
-    })() : this.deps.registry.findByItem(item.number, ask.askEventId);
-    for (const [messageId, record] of records) {
+    this.rememberAnswered(itemPushKey(item.number, ask.askEventId));
+    const updates = new Map(
+      this.deps.registry.findByItem(item.number, ask.askEventId)
+    );
+    if (cardMessageId && !updates.has(cardMessageId)) {
+      updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
+    }
+    for (const [messageId, record] of updates) {
       try {
         await this.deps.updateCard(
           messageId,
           buildAnsweredDecisionCard({
             itemNumber: item.number,
             botName: bot,
-            title: record.title || title,
+            title: record?.title || title,
             answer: label
           })
         );
@@ -140023,9 +140105,26 @@ var ItemAnswerService = class {
         this.deps.registry.forget(messageId);
       }
     }
-    return { ok: true, message: `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(label, 200)}` };
+    return {
+      ok: true,
+      message: `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`
+    };
   }
 };
+async function sendDecisionCard(targets, send, remember, log) {
+  let delivered = false;
+  for (const target of targets) {
+    try {
+      const result = await send(target);
+      delivered = true;
+      const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
+      if (typeof messageId === "string" && messageId) remember(messageId);
+    } catch (error) {
+      log(error instanceof Error ? error.message : String(error));
+    }
+  }
+  return delivered;
+}
 
 // src/reference.ts
 var REFERENCE_LIMITS = {
@@ -141078,6 +141177,7 @@ var Bridge = class {
   /** Pushes a late reply after re-checking the *current* access policy. */
   async deliverAsyncReply(watch, reply) {
     const config = this.getConfig();
+    if (this.stopped || !config.asyncPushEnabled) return;
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       this.log("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002");
       return;
@@ -141192,7 +141292,7 @@ var Bridge = class {
     for (const { bot, item: entry } of collected) {
       const statusKey = normalizeItemStatus(entry.status);
       const list = groups.get(statusKey) ?? [];
-      const title = sanitizeCliText(entry.title, 60) || "\uFF08\u65E0\u6807\u9898\uFF09";
+      const title = sanitizeCliText(redactSecrets(entry.title), 60) || "\uFF08\u65E0\u6807\u9898\uFF09";
       const who = bots.length > 1 ? ` \xB7 ${sanitizeCliText(bot, 40)}` : "";
       list.push(`#${entry.number} ${title}${who}`);
       groups.set(statusKey, list);
@@ -142138,8 +142238,6 @@ var FeishuBridgeRuntime = class {
   loggedDrop = 0;
   itemPollTimer = null;
   itemPolling = false;
-  /** Synchronous guard against a double-clicked card button. */
-  answeringCards = /* @__PURE__ */ new Set();
   constructor(orca) {
     this.orca = orca;
     this.storage = {
@@ -142231,6 +142329,7 @@ var FeishuBridgeRuntime = class {
     for (const instance of this.instances.values()) {
       instance.bridge?.stop();
       instance.bridge = null;
+      instance.itemAnswers.dispose();
       await this.closeChannel(instance);
       instance.state = "disconnected";
     }
@@ -142287,6 +142386,7 @@ var FeishuBridgeRuntime = class {
     } catch {
       rawHistory = null;
     }
+    const decisionCards = new DecisionCardRegistry();
     const instance = {
       profile,
       hasSecret,
@@ -142312,7 +142412,22 @@ var FeishuBridgeRuntime = class {
       groupNames: new GroupNameResolver({
         fetchName: (chatId) => this.fetchChatName(instance, chatId)
       }),
-      decisionCards: new DecisionCardRegistry(),
+      decisionCards,
+      // Built once per app; `allowedBots`/`updateCard` read the live profile
+      // and channel, so reconnects and config saves need no new instance.
+      itemAnswers: new ItemAnswerService({
+        showItem: (itemNumber) => this.cli.showItem(itemNumber),
+        sendHandoff: (options) => this.cli.sendHandoff(options),
+        updateCard: async (messageId, card) => {
+          const channel = instance.channel;
+          if (!channel) throw new Error("\u5E94\u7528\u672A\u8FDE\u63A5\u3002");
+          await channel.updateCard(messageId, card);
+        },
+        registry: decisionCards,
+        profileId: profile.id,
+        allowedBots: () => configuredBots(instance.profile),
+        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
+      }),
       pushedItems: new PushedItemsTracker(this.storage, profile.id)
     };
     this.instances.set(profile.id, instance);
@@ -142475,19 +142590,14 @@ var FeishuBridgeRuntime = class {
           options: detail.ask.options,
           title: detail.item.title
         };
-        let delivered = false;
-        for (const target of targets) {
-          try {
-            const result = await channel.send(target, { card });
-            const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
-            if (typeof messageId === "string" && messageId) {
-              instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() });
-              delivered = true;
-            }
-          } catch (error) {
-            this.log(`\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError2(error)}`);
-          }
-        }
+        const delivered = await sendDecisionCard(
+          targets,
+          (target) => channel.send(target, { card }),
+          (messageId) => {
+            instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() });
+          },
+          (message) => this.log(`\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError2(message)}`)
+        );
         if (delivered) {
           try {
             await instance.pushedItems.remember([key]);
@@ -142498,69 +142608,43 @@ var FeishuBridgeRuntime = class {
       }
     }
   }
-  /** One answer service per call; it reads the live channel and profile. */
-  itemAnswerService(instance) {
-    return new ItemAnswerService({
-      showItem: (itemNumber) => this.cli.showItem(itemNumber),
-      sendHandoff: (options) => this.cli.sendHandoff(options),
-      updateCard: async (messageId, card) => {
-        const channel = instance.channel;
-        if (!channel) throw new Error("\u5E94\u7528\u672A\u8FDE\u63A5\u3002");
-        await channel.updateCard(messageId, card);
-      },
-      registry: instance.decisionCards,
-      profileId: instance.profile.id,
-      allowedBots: () => configuredBots(instance.profile),
-      log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
-    });
-  }
   /**
    * WebSocket decision-card button. The operator must be an explicitly
    * allowlisted owner DM, the callback must name this app's profile and one of
-   * its configured bots, and the card must still be tracked. The option text is
-   * never taken from the callback: `ItemAnswerService` re-reads it from
-   * `showItem` before anything is sent to the bot.
+   * its configured bots (case-insensitively), and the payload must be
+   * well-formed. The option text is never taken from the callback:
+   * `ItemAnswerService` re-reads it from `showItem` and enforces the
+   * `(itemNumber, askEventId)` idempotence gate before anything is sent.
+   *
+   * A restart empties `decisionCards`, but the card in the owner's DM is still
+   * valid: it is not rejected for that reason alone. A *tracked* card whose
+   * item/round no longer matches is stale, so it is refused.
    */
   async onCardAction(instance, event) {
-    const value = event?.action?.value;
-    if (!value || typeof value !== "object" || Array.isArray(value)) return;
-    const payload = value;
-    if (payload.kind !== "orca_item_answer") return;
     const config = instance.profile;
-    if (!isExplicitDmTarget(config.dmAllowlist, event.operator?.openId)) {
-      this.log("\u5DF2\u62D2\u7EDD\u51B3\u7B56\u5361\u64CD\u4F5C\uFF1A\u64CD\u4F5C\u8005\u4E0D\u5728\u663E\u5F0F DM \u767D\u540D\u5355\u3002");
-      return { toast: { type: "error", content: "\u65E0\u6743\u7B54\u590D\u6B64\u5361\u7247\u3002" } };
+    const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
+      profileId: config.id,
+      dmAllowlist: config.dmAllowlist,
+      itemCardsEnabled: config.itemCardsEnabled,
+      allowedBots: configuredBots(config)
+    });
+    if (parsed.kind === "ignore") return;
+    if (parsed.kind === "reject") {
+      if (parsed.log) this.log(parsed.log);
+      return { toast: { type: parsed.toast, content: parsed.message } };
     }
-    if (!config.itemCardsEnabled) {
-      return { toast: { type: "info", content: "\u8BE5\u5E94\u7528\u672A\u5F00\u542F\u4E8B\u9879\u5361\u7247\u3002" } };
-    }
-    if (payload.profileId !== config.id) {
-      return { toast: { type: "error", content: "\u5E94\u7528\u4E0D\u5339\u914D\uFF0C\u5DF2\u62D2\u7EDD\u3002" } };
-    }
-    const botName = typeof payload.botName === "string" ? payload.botName.trim() : "";
-    if (!configuredBots(config).includes(botName)) {
-      return { toast: { type: "error", content: "Bot \u672A\u5728\u672C\u5E94\u7528\u914D\u7F6E\u4E2D\u3002" } };
-    }
-    const itemNumber = Number(payload.itemNumber);
-    const optionIndex = Number(payload.optionIndex);
-    const askEventId = typeof payload.askEventId === "string" ? payload.askEventId : "";
-    if (!Number.isInteger(itemNumber) || itemNumber <= 0 || !Number.isInteger(optionIndex) || optionIndex < 0 || !askEventId) {
-      return { toast: { type: "error", content: "\u5361\u7247\u53C2\u6570\u65E0\u6548\u3002" } };
-    }
-    const record = instance.decisionCards.get(event.messageId);
-    if (!record || record.itemNumber !== itemNumber || record.askEventId !== askEventId) {
+    const messageId = event?.messageId;
+    if (!messageId) return { toast: { type: "error", content: "\u5361\u7247\u53C2\u6570\u65E0\u6548\u3002" } };
+    const record = instance.decisionCards.get(messageId);
+    if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
       return { toast: { type: "info", content: "\u8BE5\u4E8B\u9879\u5DF2\u5904\u7406\u3002" } };
     }
-    if (this.answeringCards.has(event.messageId)) {
-      return { toast: { type: "info", content: "\u6B63\u5728\u5904\u7406\uFF0C\u8BF7\u7A0D\u5019\u3002" } };
-    }
-    this.answeringCards.add(event.messageId);
     try {
-      const result = await this.itemAnswerService(instance).answerByOption({
-        itemNumber,
-        askEventId,
-        optionIndex,
-        cardMessageId: event.messageId
+      const result = await instance.itemAnswers.answerByOption({
+        itemNumber: parsed.itemNumber,
+        askEventId: parsed.askEventId,
+        optionIndex: parsed.optionIndex,
+        cardMessageId: messageId
       });
       if (!result.ok) {
         this.log(`\u51B3\u7B56\u5361\u7B54\u590D\u5931\u8D25\uFF1A${result.message}`);
@@ -142570,8 +142654,6 @@ var FeishuBridgeRuntime = class {
     } catch (error) {
       this.log(`\u51B3\u7B56\u5361\u7B54\u590D\u5F02\u5E38\uFF1A${describeError2(error)}`);
       return { toast: { type: "error", content: "\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" } };
-    } finally {
-      this.answeringCards.delete(event.messageId);
     }
   }
   async saveConfig(input) {
@@ -142698,7 +142780,11 @@ var FeishuBridgeRuntime = class {
     }
     this.apps = candidate;
     const instance = this.instances.get(target.id);
-    if (instance) await this.disconnectInstance(instance);
+    if (instance) {
+      await this.disconnectInstance(instance);
+      instance.itemAnswers.dispose();
+      instance.decisionCards.clear();
+    }
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(target.id));
       if (typeof secret === "string" && secret) this.redactedSecrets.delete(secret);
@@ -142999,8 +143085,8 @@ var FeishuBridgeRuntime = class {
           listItems: (bot, options) => cli.listItems(bot, options),
           showItem: (itemNumber) => cli.showItem(itemNumber),
           cardFor: (messageId) => instance.decisionCards.get(messageId),
-          answerFromCard: (messageId, text2) => this.itemAnswerService(instance).answerFromCard(messageId, text2),
-          answerByNumber: (itemNumber, text2) => this.itemAnswerService(instance).answerByNumber(itemNumber, text2)
+          answerFromCard: (messageId, text2) => instance.itemAnswers.answerFromCard(messageId, text2),
+          answerByNumber: (itemNumber, text2) => instance.itemAnswers.answerByNumber(itemNumber, text2)
         }
       });
       this.setInstanceState(instance, "connected");

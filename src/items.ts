@@ -14,6 +14,7 @@ import {
 import { isNeedsYou, type OrcaItem, type OrcaItemAsk, type OrcaItemDetail } from './item-format'
 import { collapseInlineUnrenderable } from './text'
 import { truncateUtf16 } from './chunk'
+import { redactSecrets } from './progress'
 
 export type {
   OrcaItem,
@@ -37,6 +38,12 @@ export const PUSHED_ITEMS_MAX = 100
 export const MAX_ITEM_DM_TARGETS = 3
 /** How often the worker looks for new `Needs you` items. */
 export const ITEM_POLL_INTERVAL_MS = 20_000
+/**
+ * Answered question rounds remembered in memory per app. It only has to cover
+ * the few seconds between an answer and the bot closing the item; 200 rounds
+ * is far more than a burst can produce, while staying trivially bounded.
+ */
+export const MAX_ANSWERED_ROUNDS = 200
 
 /**
  * The owner DMs a decision card may go to. Only *explicit* `ou_` entries count:
@@ -86,6 +93,77 @@ export function configuredBots(profile: {
 /** The dedupe key of one question round. */
 export function itemPushKey(itemNumber: number, askEventId: string): string {
   return `${itemNumber}:${askEventId}`
+}
+
+/**
+ * True when `name` is one of the app's configured bots. Matching ignores case,
+ * exactly like `configuredBots`/`owningConfiguredBot`: Orca items echo the
+ * bot's canonical spelling (`Nova`) while the panel may store `nova`, and a
+ * case-only difference must not reject a legitimate card click.
+ */
+export function matchesConfiguredBot(allowedBots: readonly string[], name: unknown): boolean {
+  if (typeof name !== 'string') return false
+  const target = name.trim().toLowerCase()
+  if (!target) return false
+  return allowedBots.some((bot) => bot.trim().toLowerCase() === target)
+}
+
+/** Everything a decision-card button payload is validated against. */
+export interface CardAnswerConfig {
+  profileId: string
+  dmAllowlist: readonly string[]
+  itemCardsEnabled: boolean
+  allowedBots: readonly string[]
+}
+
+export type CardAnswerParse =
+  | { kind: 'ignore' }
+  | { kind: 'reject'; toast: 'error' | 'info'; message: string; log?: string }
+  | { kind: 'accept'; itemNumber: number; askEventId: string; optionIndex: number }
+
+/**
+ * Validates a `cardAction` payload without touching the network. Returning
+ * `ignore` lets unrelated cards (other apps, other kinds) pass silently, which
+ * is what the channel expects for a card this app does not own.
+ */
+export function parseCardAnswerAction(
+  value: unknown,
+  operatorOpenId: unknown,
+  config: CardAnswerConfig
+): CardAnswerParse {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'ignore' }
+  const payload = value as Record<string, unknown>
+  if (payload.kind !== 'orca_item_answer') return { kind: 'ignore' }
+  if (!isExplicitDmTarget(config.dmAllowlist, operatorOpenId)) {
+    return {
+      kind: 'reject',
+      toast: 'error',
+      message: '无权答复此卡片。',
+      log: '已拒绝决策卡操作：操作者不在显式 DM 白名单。'
+    }
+  }
+  if (!config.itemCardsEnabled) {
+    return { kind: 'reject', toast: 'info', message: '该应用未开启事项卡片。' }
+  }
+  if (payload.profileId !== config.profileId) {
+    return { kind: 'reject', toast: 'error', message: '应用不匹配，已拒绝。' }
+  }
+  if (!matchesConfiguredBot(config.allowedBots, payload.botName)) {
+    return { kind: 'reject', toast: 'error', message: 'Bot 未在本应用配置中。' }
+  }
+  const itemNumber = Number(payload.itemNumber)
+  const optionIndex = Number(payload.optionIndex)
+  const askEventId = typeof payload.askEventId === 'string' ? payload.askEventId.trim() : ''
+  if (
+    !Number.isInteger(itemNumber) ||
+    itemNumber <= 0 ||
+    !Number.isInteger(optionIndex) ||
+    optionIndex < 0 ||
+    !askEventId
+  ) {
+    return { kind: 'reject', toast: 'error', message: '卡片参数无效。' }
+  }
+  return { kind: 'accept', itemNumber, askEventId, optionIndex }
 }
 
 /** Keeps only well-formed, unique keys and the newest `PUSHED_ITEMS_MAX`. */
@@ -201,9 +279,27 @@ export function owningConfiguredBot(
  * Answers one item's pending question. Every path re-reads the item with
  * `showItem`, so an answer can never target a closed item, another bot's item
  * or an option the item no longer offers.
+ *
+ * One long-lived instance per app shares a strict `(itemNumber, askEventId)`
+ * idempotence gate across all three entry points (card button, quoted card and
+ * `/answer`): the bot needs seconds to close the item, and during that window
+ * `showItem` still reports `needs_you`, so a second channel must not send a
+ * second handoff. `inFlight` rejects a concurrent attempt; `answered` rejects
+ * one that arrives after a successful handoff.
  */
 export class ItemAnswerService {
+  /** Question rounds with a handoff request currently being sent. */
+  private readonly inFlight = new Set<string>()
+  /** Question rounds answered by this app, oldest first. */
+  private readonly answered = new Set<string>()
+
   constructor(private readonly deps: ItemAnswerDeps) {}
+
+  /** Drops all idempotence state; called when the app is deleted or the worker stops. */
+  dispose(): void {
+    this.inFlight.clear()
+    this.answered.clear()
+  }
 
   /** `/answer <n> <text>` and the quoted-card fallback. `1..N` maps to options. */
   async answerByNumber(itemNumber: number, rawText: string): Promise<ItemAnswerResult> {
@@ -284,7 +380,38 @@ export class ItemAnswerService {
       label = ordinal > 0 && ordinal <= ask.options.length ? ask.options[ordinal - 1].label : value
     }
 
-    return this.deliver(item, ask, label, bot, 'cardMessageId' in input ? input.cardMessageId : undefined)
+    // The idempotence gate is checked and taken in the same synchronous step,
+    // after all `await`s above, so two entry points can never both pass it.
+    const key = itemPushKey(item.number, ask.askEventId)
+    if (this.answered.has(key)) {
+      return { ok: false, message: `事项 #${item.number} 已答复，无需重复提交。` }
+    }
+    if (this.inFlight.has(key)) {
+      return { ok: false, message: `事项 #${item.number} 正在答复中，请稍候。` }
+    }
+    this.inFlight.add(key)
+    try {
+      return await this.deliver(
+        item,
+        ask,
+        label,
+        bot,
+        'cardMessageId' in input ? input.cardMessageId : undefined
+      )
+    } finally {
+      this.inFlight.delete(key)
+    }
+  }
+
+  /** Remembers one answered round, evicting the oldest beyond the cap. */
+  private rememberAnswered(key: string): void {
+    this.answered.delete(key)
+    this.answered.add(key)
+    while (this.answered.size > MAX_ANSWERED_ROUNDS) {
+      const oldest = this.answered.values().next()
+      if (oldest.done) break
+      this.answered.delete(oldest.value)
+    }
   }
 
   private async deliver(
@@ -298,7 +425,9 @@ export class ItemAnswerService {
     const body = [
       `事项 #${item.number}${title ? `「${title}」` : ''}`,
       ask.prompt ? `问题：${clean(ask.prompt, 200)}` : '',
-      `答复：${clean(label, 500)}`
+      `答复：${clean(label, 500)}`,
+      `askEventId：${clean(ask.askEventId, 80)}`,
+      `这是 Owner 从飞书回复的 Needs you 事项答复，请记录到事项 #${item.number} 并继续推进。`
     ]
       .filter(Boolean)
       .join('\n')
@@ -313,21 +442,26 @@ export class ItemAnswerService {
       this.deps.log(`发送答复失败：${error instanceof Error ? error.message : String(error)}`)
       return { ok: false, message: '发送答复失败，请稍后重试。' }
     }
+    this.rememberAnswered(itemPushKey(item.number, ask.askEventId))
 
-    const records: Array<[string, TrackedDecisionCard]> = cardMessageId
-      ? (() => {
-          const record = this.deps.registry.get(cardMessageId)
-          return record ? [[cardMessageId, record] as [string, TrackedDecisionCard]] : []
-        })()
-      : this.deps.registry.findByItem(item.number, ask.askEventId)
-    for (const [messageId, record] of records) {
+    // Every card still showing this question turns green, not just the one the
+    // callback happened to name: two allowlisted owner DMs both got a card. A
+    // callback message id that is no longer tracked (e.g. the worker restarted
+    // since the card was sent) is still updated in place.
+    const updates = new Map<string, TrackedDecisionCard | null>(
+      this.deps.registry.findByItem(item.number, ask.askEventId)
+    )
+    if (cardMessageId && !updates.has(cardMessageId)) {
+      updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
+    }
+    for (const [messageId, record] of updates) {
       try {
         await this.deps.updateCard(
           messageId,
           buildAnsweredDecisionCard({
             itemNumber: item.number,
             botName: bot,
-            title: record.title || title,
+            title: record?.title || title,
             answer: label
           })
         )
@@ -337,6 +471,37 @@ export class ItemAnswerService {
         this.deps.registry.forget(messageId)
       }
     }
-    return { ok: true, message: `已回复事项 #${item.number}：${clean(label, 200)}` }
+    return {
+      ok: true,
+      message: `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
+    }
   }
+}
+
+/**
+ * Sends one decision card to every target. A send that resolves counts as
+ * delivered even when the SDK omits `messageId`, so the 20 s poll never resends
+ * the same card; only a returned id can be tracked for later updates.
+ */
+export async function sendDecisionCard(
+  targets: readonly string[],
+  send: (target: string) => Promise<unknown>,
+  remember: (messageId: string) => void,
+  log: (message: string) => void
+): Promise<boolean> {
+  let delivered = false
+  for (const target of targets) {
+    try {
+      const result = await send(target)
+      delivered = true
+      const messageId =
+        result && typeof result === 'object' && 'messageId' in result
+          ? (result as { messageId?: unknown }).messageId
+          : undefined
+      if (typeof messageId === 'string' && messageId) remember(messageId)
+    } catch (error) {
+      log(error instanceof Error ? error.message : String(error))
+    }
+  }
+  return delivered
 }

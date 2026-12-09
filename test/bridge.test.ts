@@ -2622,6 +2622,43 @@ test('/items groups open items in a DM; /answer forwards the reply', async () =>
   }
 })
 
+test('/items redacts credential-shaped item titles before rendering', async () => {
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      items: {
+        listItems: async () => [
+          {
+            uid: 'u1',
+            number: 7,
+            owner: { name: 'TestBot' },
+            title: 'deploy with sk-abcdef123456 now',
+            status: 'needs_you',
+            chat: { id: 'chat-1' },
+            question: null,
+            version: 1,
+            lastEventId: 'e1',
+            updatedAt: 1
+          }
+        ],
+        showItem: async () => null,
+        cardFor: () => null,
+        answerFromCard: async () => ({ ok: false, message: 'x' }),
+        answerByNumber: async () => ({ ok: false, message: 'x' })
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/items'))
+    await settle(ctx.bridge)
+    const listing = textOf(ctx.sent[0]) ?? ''
+    assert.equal(listing.includes('sk-abcdef123456'), false)
+    assert.match(listing, /\[已隐藏\]/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('a quoted decision card is answered as item text in a DM', async () => {
   const answered: Array<{ messageId: string; text: string }> = []
   const ctx = setup(

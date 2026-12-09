@@ -100,13 +100,17 @@ function answerButton(
     // is re-read with `showItem` before anything is sent to the bot, so a
     // forged callback value can never become an answer.
     type: input.recommended === index ? 'primary' : 'default',
+    // Order matters: `@larksuite/channel` keys card-action dedupe on
+    // `JSON.stringify(value).slice(0, 128)`. `optionIndex`, `itemNumber` and
+    // `askEventId` are short and come first, so two buttons can never collapse
+    // onto one dedupe key even when `profileId` (48) and `botName` (60) are maxed.
     value: {
       kind: 'orca_item_answer',
-      profileId: input.profileId,
-      botName: input.botName,
+      optionIndex: index,
       itemNumber: input.itemNumber,
       askEventId,
-      optionIndex: index
+      profileId: input.profileId,
+      botName: input.botName
     }
   }
 }

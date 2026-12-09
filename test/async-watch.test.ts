@@ -256,6 +256,29 @@ test('the background watch pushes a late answer with the async prefix', async ()
   }
 })
 
+test('turning async push off while a task runs drops the pending push', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+
+    // The operator turns "auto async push" off after the turn timed out.
+    ctx.config.asyncPushEnabled = false
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'must not arrive' }]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown.includes('must not arrive')),
+      false
+    )
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
 test('a policy change while waiting drops the async push silently', async () => {
   const ctx = setupBridge()
   try {

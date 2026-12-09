@@ -64,14 +64,45 @@ test('options render as at most six buttons with the recommended one primary', (
   assert.equal(action!.actions[2].type, 'primary')
   assert.deepEqual(action!.actions[0].value, {
     kind: 'orca_item_answer',
-    profileId: 'default',
-    botName: 'TestBot',
+    optionIndex: 0,
     itemNumber: 3,
     askEventId: 'e42',
-    optionIndex: 0
+    profileId: 'default',
+    botName: 'TestBot'
   })
   // The remaining options are mentioned, not silently dropped.
   assert.match(allText(card), /还有 3 个选项/)
+})
+
+test('button values stay unique inside the SDK 128-character dedupe prefix', () => {
+  // `@larksuite/channel` de-duplicates card actions with
+  // `JSON.stringify(value).slice(0, 128)`. With a max-length profile id and
+  // bot name, every option must still have its own key.
+  const profileId = 'p'.repeat(48)
+  const botName = 'B'.repeat(60)
+  const options = Array.from({ length: MAX_DECISION_OPTIONS }, (_, index) => ({
+    label: `Option ${index + 1}`
+  }))
+  const card = buildDecisionCard({
+    profileId,
+    itemNumber: 123456,
+    botName,
+    title: 'Title',
+    context: '',
+    prompt: 'Pick',
+    options,
+    recommended: null,
+    askEventId: 'evt-1234567890'
+  })
+  const buttons = cardElements(card).find((element) => element.tag === 'action')!.actions
+  assert.equal(buttons.length, MAX_DECISION_OPTIONS)
+  const keys: string[] = buttons.map((button: { value: unknown }) =>
+    JSON.stringify(button.value).slice(0, 128)
+  )
+  assert.equal(new Set(keys).size, keys.length, 'every option must survive the 128-char cut')
+  keys.forEach((key, index) => {
+    assert.match(key, new RegExp(`"kind":"orca_item_answer","optionIndex":${index},`))
+  })
 })
 
 test('long item text is truncated per field', () => {

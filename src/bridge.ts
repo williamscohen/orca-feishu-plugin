@@ -50,6 +50,7 @@ import {
   ProgressCard,
   ProgressCards,
   buildProgressCard,
+  redactSecrets,
   type ProgressCardBinding
 } from './progress'
 import { JournalProgressReader, type JournalProgress } from './journal'
@@ -815,6 +816,10 @@ export class Bridge {
   /** Pushes a late reply after re-checking the *current* access policy. */
   private async deliverAsyncReply(watch: AsyncWatch, reply: string): Promise<void> {
     const config = this.getConfig()
+    // Re-check the live switch: a user who turns "auto async push" off (or a
+    // bridge that is shutting down) must not receive a task result that was
+    // still in flight when the setting changed.
+    if (this.stopped || !config.asyncPushEnabled) return
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
       this.log('异步回推已取消：访问策略已变更。')
@@ -938,7 +943,8 @@ export class Bridge {
     for (const { bot, item: entry } of collected) {
       const statusKey = normalizeItemStatus(entry.status)
       const list = groups.get(statusKey) ?? []
-      const title = sanitizeCliText(entry.title, 60) || '（无标题）'
+      // Same order as `decision-card.ts`: redact credentials, then strip CLI noise.
+      const title = sanitizeCliText(redactSecrets(entry.title), 60) || '（无标题）'
       const who = bots.length > 1 ? ` · ${sanitizeCliText(bot, 40)}` : ''
       list.push(`#${entry.number} ${title}${who}`)
       groups.set(statusKey, list)

@@ -5,6 +5,7 @@ import { DEFAULT_CONFIG, pushedItemsKeyForProfile } from '../src/config'
 import { DecisionCardRegistry } from '../src/decision-card'
 import {
   ItemAnswerService,
+  MAX_ANSWERED_ROUNDS,
   PUSHED_ITEMS_MAX,
   PushedItemsTracker,
   configuredBots,
@@ -12,9 +13,12 @@ import {
   extractPendingAsk,
   isExplicitDmTarget,
   itemPushKey,
+  matchesConfiguredBot,
   normalizePushedItems,
+  parseCardAnswerAction,
   parseItemDetailResult,
   parseItemListResult,
+  sendDecisionCard,
   type OrcaItem,
   type OrcaItemDetail
 } from '../src/items'
@@ -153,7 +157,11 @@ test('pushed-item history is normalized, persisted, bounded and deletable', asyn
 
 function service(
   detailFor: (n: number) => Promise<OrcaItemDetail | null>,
-  options: { allowedBots?: string[]; registry?: DecisionCardRegistry } = {}
+  options: {
+    allowedBots?: string[]
+    registry?: DecisionCardRegistry
+    sendHandoff?: (value: { bot: string; chat: string; subject: string; body: string }) => Promise<void>
+  } = {}
 ) {
   const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
   const updates: Array<{ messageId: string; card: object }> = []
@@ -161,9 +169,11 @@ function service(
   const logs: string[] = []
   const svc = new ItemAnswerService({
     showItem: detailFor,
-    sendHandoff: async (value) => {
-      handoffs.push(value)
-    },
+    sendHandoff:
+      options.sendHandoff ??
+      (async (value) => {
+        handoffs.push(value)
+      }),
     updateCard: async (messageId, card) => {
       updates.push({ messageId, card })
     },
@@ -205,9 +215,12 @@ test('a numeric answer maps to the option label, other text is sent verbatim', a
   assert.equal(ctx.handoffs[0].subject, 'Owner answered item #42')
   assert.match(ctx.handoffs[0].body, /答复：Ship now/)
 
-  const verbatim = await ctx.svc.answerByNumber(42, '换个时间')
+  // A fresh app instance: one round is answered once per service, so the
+  // verbatim case needs its own gate.
+  const other = service(async () => detail())
+  const verbatim = await other.svc.answerByNumber(42, '换个时间')
   assert.equal(verbatim.ok, true)
-  assert.match(ctx.handoffs[1].body, /答复：换个时间/)
+  assert.match(other.handoffs[0].body, /答复：换个时间/)
 })
 
 test('a card button re-resolves the option, rejects out-of-range and updates in place', async () => {
@@ -305,4 +318,222 @@ test('listItems and showItem drive the real CLI shape through the fake binary', 
 test('configuredBots never leaks names the app did not configure', () => {
   const bots = configuredBots({ ...DEFAULT_CONFIG, botName: 'Primary', routableBots: ['Other'] })
   assert.deepEqual(bots, ['Primary', 'Other'])
+})
+
+test('card clicks accept a configured bot in any case', () => {
+  assert.equal(matchesConfiguredBot(['nova'], 'Nova'), true)
+  assert.equal(matchesConfiguredBot(['Nova'], 'nova'), true)
+  assert.equal(matchesConfiguredBot([' nova '], 'NOVA'), true)
+  assert.equal(matchesConfiguredBot(['Nova'], 'Other'), false)
+  assert.equal(matchesConfiguredBot(['Nova'], ''), false)
+  assert.equal(matchesConfiguredBot([], 'Nova'), false)
+
+  const config = {
+    profileId: 'default',
+    dmAllowlist: ['ou_owner'],
+    itemCardsEnabled: true,
+    allowedBots: ['nova']
+  }
+  const value = {
+    kind: 'orca_item_answer',
+    optionIndex: 1,
+    itemNumber: 42,
+    askEventId: 'e9',
+    profileId: 'default',
+    botName: 'Nova'
+  }
+  assert.deepEqual(parseCardAnswerAction(value, 'ou_owner', config), {
+    kind: 'accept',
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 1
+  })
+  // Every other gate is still enforced.
+  assert.equal(parseCardAnswerAction({ ...value, botName: 'Other' }, 'ou_owner', config).kind, 'reject')
+  assert.equal(parseCardAnswerAction(value, 'ou_stranger', config).kind, 'reject')
+  assert.equal(parseCardAnswerAction(value, 'ou_owner', { ...config, itemCardsEnabled: false }).kind, 'reject')
+  assert.equal(parseCardAnswerAction({ ...value, profileId: 'other' }, 'ou_owner', config).kind, 'reject')
+  assert.equal(parseCardAnswerAction({ ...value, optionIndex: 'x' }, 'ou_owner', config).kind, 'reject')
+  assert.equal(parseCardAnswerAction({ kind: 'other_card' }, 'ou_owner', config).kind, 'ignore')
+})
+
+test('button, /answer and a second DM card share one handoff per question round', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_a', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM A',
+    createdAt: 1
+  })
+  registry.remember('om_b', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-2',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM B',
+    createdAt: 2
+  })
+  const ctx = service(async () => detail(), { registry })
+
+  const first = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_a'
+  })
+  assert.equal(first.ok, true)
+  assert.equal(ctx.handoffs.length, 1)
+  // Both owner DMs' cards turn green, not only the one that was clicked.
+  assert.deepEqual(
+    ctx.updates.map((update) => update.messageId).sort(),
+    ['om_a', 'om_b']
+  )
+  for (const update of ctx.updates) {
+    assert.equal((update.card as { header: { template: string } }).header.template, 'green')
+  }
+  assert.equal(registry.size, 0)
+
+  // The bot needs seconds to close the item; /answer in that window must not
+  // send a second handoff.
+  const second = await ctx.svc.answerByNumber(42, '2')
+  assert.equal(second.ok, false)
+  assert.match(second.message, /已答复/)
+  assert.equal(ctx.handoffs.length, 1)
+  assert.equal(ctx.updates.length, 2)
+})
+
+test('a concurrent answer from another channel never sends a second handoff', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_a', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'T',
+    createdAt: 1
+  })
+  registry.remember('om_b', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-2',
+    askEventId: 'e9',
+    options: [],
+    title: 'T',
+    createdAt: 2
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const ctx = service(async () => detail(), {
+    registry,
+    sendHandoff: async (value) => {
+      handoffs.push(value)
+      await gate
+    }
+  })
+
+  const click = ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_a'
+  })
+  const text = ctx.svc.answerByNumber(42, '2')
+  const busy = await text
+  assert.equal(busy.ok, false)
+  assert.match(busy.message, /正在答复/)
+  release()
+  const clicked = await click
+  assert.equal(clicked.ok, true)
+  assert.equal(handoffs.length, 1)
+  assert.equal(ctx.updates.length, 2)
+})
+
+test('a card still answers after a restart with no in-memory card record', async () => {
+  const ctx = service(async () => detail())
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    // The worker restarted: this message id is unknown to the registry.
+    cardMessageId: 'om_after_restart'
+  })
+  assert.equal(result.ok, true)
+  assert.equal(ctx.handoffs.length, 1)
+  assert.equal(ctx.updates.length, 1)
+  assert.equal(ctx.updates[0].messageId, 'om_after_restart')
+  assert.equal((ctx.updates[0].card as { header: { template: string } }).header.template, 'green')
+  // The handoff says which round was answered and what the bot should do.
+  assert.match(ctx.handoffs[0].body, /askEventId：e9/)
+  assert.match(ctx.handoffs[0].body, /请记录到事项 #42 并继续推进/)
+})
+
+test('the answer confirmation redacts credential-shaped text', async () => {
+  const ctx = service(async () => detail())
+  const result = await ctx.svc.answerByNumber(42, 'rotate sk-abcdef123456 now')
+  assert.equal(result.ok, true)
+  assert.equal(result.message.includes('sk-abcdef123456'), false)
+  assert.match(result.message, /\[已隐藏\]/)
+})
+
+test('the answered-round memory is bounded to the newest rounds', async () => {
+  const ctx = service(async (itemNumber) => detail({ number: itemNumber }))
+  for (let round = 1; round <= MAX_ANSWERED_ROUNDS + 1; round += 1) {
+    const result = await ctx.svc.answerByNumber(round, '1')
+    assert.equal(result.ok, true)
+  }
+  // The oldest round has been evicted, so it is answerable again.
+  const reanswered = await ctx.svc.answerByNumber(1, '1')
+  assert.equal(reanswered.ok, true)
+  // A recent round is still remembered as answered.
+  const recent = await ctx.svc.answerByNumber(MAX_ANSWERED_ROUNDS + 1, '1')
+  assert.equal(recent.ok, false)
+  assert.match(recent.message, /已答复/)
+})
+
+test('a delivered card is remembered even when the SDK omits messageId', async () => {
+  const remembered: string[] = []
+  const logs: string[] = []
+
+  const delivered = await sendDecisionCard(
+    ['ou_a', 'ou_b'],
+    async () => ({}),
+    (messageId) => remembered.push(messageId),
+    (message) => logs.push(message)
+  )
+  assert.equal(delivered, true)
+  assert.equal(remembered.length, 0)
+  assert.equal(logs.length, 0)
+
+  const partial = await sendDecisionCard(
+    ['ou_a', 'ou_b'],
+    async (target) => {
+      if (target === 'ou_b') throw new Error('send failed')
+      return { messageId: 'om_1' }
+    },
+    (messageId) => remembered.push(messageId),
+    (message) => logs.push(message)
+  )
+  assert.equal(partial, true)
+  assert.deepEqual(remembered, ['om_1'])
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /send failed/)
+
+  const failed = await sendDecisionCard(
+    ['ou_a'],
+    async () => {
+      throw new Error('down')
+    },
+    (messageId) => remembered.push(messageId),
+    (message) => logs.push(message)
+  )
+  assert.equal(failed, false)
+  assert.deepEqual(remembered, ['om_1'])
 })

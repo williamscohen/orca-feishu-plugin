@@ -35,10 +35,11 @@ import {
   PushedItemsTracker,
   configuredBots,
   explicitDmTargets,
-  isExplicitDmTarget,
   isNeedsYou,
   itemPushKey,
   ITEM_POLL_INTERVAL_MS,
+  parseCardAnswerAction,
+  sendDecisionCard,
   type OrcaItem
 } from './items'
 import {
@@ -150,6 +151,11 @@ interface AppInstance {
   groupNames: GroupNameResolver
   /** Decision cards sent to owner DMs, keyed by Feishu message id. */
   decisionCards: DecisionCardRegistry
+  /**
+   * Long-lived answer service: card buttons, quoted cards and `/answer` share
+   * one `(itemNumber, askEventId)` idempotence gate per app.
+   */
+  itemAnswers: ItemAnswerService
   /** Persistent dedupe of pushed `(itemNumber, askEventId)` rounds. */
   pushedItems: PushedItemsTracker
 }
@@ -183,9 +189,6 @@ class FeishuBridgeRuntime {
   private loggedDrop = 0
   private itemPollTimer: ReturnType<typeof setInterval> | null = null
   private itemPolling = false
-  /** Synchronous guard against a double-clicked card button. */
-  private readonly answeringCards = new Set<string>()
-
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
     this.storage = {
@@ -288,6 +291,7 @@ class FeishuBridgeRuntime {
     for (const instance of this.instances.values()) {
       instance.bridge?.stop()
       instance.bridge = null
+      instance.itemAnswers.dispose()
       await this.closeChannel(instance)
       instance.state = 'disconnected'
     }
@@ -354,6 +358,7 @@ class FeishuBridgeRuntime {
       rawHistory = null
     }
 
+    const decisionCards = new DecisionCardRegistry()
     const instance: AppInstance = {
       profile,
       hasSecret,
@@ -379,7 +384,22 @@ class FeishuBridgeRuntime {
       groupNames: new GroupNameResolver({
         fetchName: (chatId) => this.fetchChatName(instance, chatId)
       }),
-      decisionCards: new DecisionCardRegistry(),
+      decisionCards,
+      // Built once per app; `allowedBots`/`updateCard` read the live profile
+      // and channel, so reconnects and config saves need no new instance.
+      itemAnswers: new ItemAnswerService({
+        showItem: (itemNumber) => this.cli.showItem(itemNumber),
+        sendHandoff: (options) => this.cli.sendHandoff(options),
+        updateCard: async (messageId, card) => {
+          const channel = instance.channel
+          if (!channel) throw new Error('应用未连接。')
+          await channel.updateCard(messageId, card)
+        },
+        registry: decisionCards,
+        profileId: profile.id,
+        allowedBots: () => configuredBots(instance.profile),
+        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
+      }),
       pushedItems: new PushedItemsTracker(this.storage, profile.id)
     }
     this.instances.set(profile.id, instance)
@@ -557,22 +577,14 @@ class FeishuBridgeRuntime {
           options: detail.ask.options,
           title: detail.item.title
         }
-        let delivered = false
-        for (const target of targets) {
-          try {
-            const result = await channel.send(target, { card })
-            const messageId =
-              result && typeof result === 'object' && 'messageId' in result
-                ? (result as { messageId?: unknown }).messageId
-                : undefined
-            if (typeof messageId === 'string' && messageId) {
-              instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
-              delivered = true
-            }
-          } catch (error) {
-            this.log(`发送决策卡失败：${describeError(error)}`)
-          }
-        }
+        const delivered = await sendDecisionCard(
+          targets,
+          (target) => channel.send(target, { card }),
+          (messageId) => {
+            instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
+          },
+          (message) => this.log(`发送决策卡失败：${describeError(message)}`)
+        )
         // Remember only after a card actually went out: a transient send
         // failure should retry on the next tick, not silently lose the item.
         if (delivered) {
@@ -586,73 +598,46 @@ class FeishuBridgeRuntime {
     }
   }
 
-  /** One answer service per call; it reads the live channel and profile. */
-  private itemAnswerService(instance: AppInstance): ItemAnswerService {
-    return new ItemAnswerService({
-      showItem: (itemNumber) => this.cli.showItem(itemNumber),
-      sendHandoff: (options) => this.cli.sendHandoff(options),
-      updateCard: async (messageId, card) => {
-        const channel = instance.channel
-        if (!channel) throw new Error('应用未连接。')
-        await channel.updateCard(messageId, card)
-      },
-      registry: instance.decisionCards,
-      profileId: instance.profile.id,
-      allowedBots: () => configuredBots(instance.profile),
-      log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
-    })
-  }
-
   /**
    * WebSocket decision-card button. The operator must be an explicitly
    * allowlisted owner DM, the callback must name this app's profile and one of
-   * its configured bots, and the card must still be tracked. The option text is
-   * never taken from the callback: `ItemAnswerService` re-reads it from
-   * `showItem` before anything is sent to the bot.
+   * its configured bots (case-insensitively), and the payload must be
+   * well-formed. The option text is never taken from the callback:
+   * `ItemAnswerService` re-reads it from `showItem` and enforces the
+   * `(itemNumber, askEventId)` idempotence gate before anything is sent.
+   *
+   * A restart empties `decisionCards`, but the card in the owner's DM is still
+   * valid: it is not rejected for that reason alone. A *tracked* card whose
+   * item/round no longer matches is stale, so it is refused.
    */
   private async onCardAction(
     instance: AppInstance,
     event: CardActionEvent
   ): Promise<CardActionResponse | void> {
-    const value = event?.action?.value
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return
-    const payload = value as Record<string, unknown>
-    if (payload.kind !== 'orca_item_answer') return
     const config = instance.profile
-    if (!isExplicitDmTarget(config.dmAllowlist, event.operator?.openId)) {
-      this.log('已拒绝决策卡操作：操作者不在显式 DM 白名单。')
-      return { toast: { type: 'error', content: '无权答复此卡片。' } }
+    const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
+      profileId: config.id,
+      dmAllowlist: config.dmAllowlist,
+      itemCardsEnabled: config.itemCardsEnabled,
+      allowedBots: configuredBots(config)
+    })
+    if (parsed.kind === 'ignore') return
+    if (parsed.kind === 'reject') {
+      if (parsed.log) this.log(parsed.log)
+      return { toast: { type: parsed.toast, content: parsed.message } }
     }
-    if (!config.itemCardsEnabled) {
-      return { toast: { type: 'info', content: '该应用未开启事项卡片。' } }
-    }
-    if (payload.profileId !== config.id) {
-      return { toast: { type: 'error', content: '应用不匹配，已拒绝。' } }
-    }
-    const botName = typeof payload.botName === 'string' ? payload.botName.trim() : ''
-    if (!configuredBots(config).includes(botName)) {
-      return { toast: { type: 'error', content: 'Bot 未在本应用配置中。' } }
-    }
-    const itemNumber = Number(payload.itemNumber)
-    const optionIndex = Number(payload.optionIndex)
-    const askEventId = typeof payload.askEventId === 'string' ? payload.askEventId : ''
-    if (!Number.isInteger(itemNumber) || itemNumber <= 0 || !Number.isInteger(optionIndex) || optionIndex < 0 || !askEventId) {
-      return { toast: { type: 'error', content: '卡片参数无效。' } }
-    }
-    const record = instance.decisionCards.get(event.messageId)
-    if (!record || record.itemNumber !== itemNumber || record.askEventId !== askEventId) {
+    const messageId = event?.messageId
+    if (!messageId) return { toast: { type: 'error', content: '卡片参数无效。' } }
+    const record = instance.decisionCards.get(messageId)
+    if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
       return { toast: { type: 'info', content: '该事项已处理。' } }
     }
-    if (this.answeringCards.has(event.messageId)) {
-      return { toast: { type: 'info', content: '正在处理，请稍候。' } }
-    }
-    this.answeringCards.add(event.messageId)
     try {
-      const result = await this.itemAnswerService(instance).answerByOption({
-        itemNumber,
-        askEventId,
-        optionIndex,
-        cardMessageId: event.messageId
+      const result = await instance.itemAnswers.answerByOption({
+        itemNumber: parsed.itemNumber,
+        askEventId: parsed.askEventId,
+        optionIndex: parsed.optionIndex,
+        cardMessageId: messageId
       })
       if (!result.ok) {
         this.log(`决策卡答复失败：${result.message}`)
@@ -662,8 +647,6 @@ class FeishuBridgeRuntime {
     } catch (error) {
       this.log(`决策卡答复异常：${describeError(error)}`)
       return { toast: { type: 'error', content: '答复失败，请稍后重试。' } }
-    } finally {
-      this.answeringCards.delete(event.messageId)
     }
   }
 
@@ -811,7 +794,11 @@ class FeishuBridgeRuntime {
     }
     this.apps = candidate
     const instance = this.instances.get(target.id)
-    if (instance) await this.disconnectInstance(instance)
+    if (instance) {
+      await this.disconnectInstance(instance)
+      instance.itemAnswers.dispose()
+      instance.decisionCards.clear()
+    }
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
       if (typeof secret === 'string' && secret) this.redactedSecrets.delete(secret)
@@ -1183,8 +1170,8 @@ class FeishuBridgeRuntime {
           listItems: (bot, options) => cli.listItems(bot, options),
           showItem: (itemNumber) => cli.showItem(itemNumber),
           cardFor: (messageId) => instance.decisionCards.get(messageId),
-          answerFromCard: (messageId, text) => this.itemAnswerService(instance).answerFromCard(messageId, text),
-          answerByNumber: (itemNumber, text) => this.itemAnswerService(instance).answerByNumber(itemNumber, text)
+          answerFromCard: (messageId, text) => instance.itemAnswers.answerFromCard(messageId, text),
+          answerByNumber: (itemNumber, text) => instance.itemAnswers.answerByNumber(itemNumber, text)
         }
       })
       this.setInstanceState(instance, 'connected')
