@@ -210,6 +210,63 @@ test('merge matches by id when the backup has no App ID and never erases one', (
   assert.equal(merged.apps[0].name, 'By Id')
 })
 
+test('merge keeps the local name when the imported record omits one', () => {
+  const local = [profile('default', 'cli_1', { name: 'Local Name' })]
+  const parsed = parseBackup(payload([{ appId: 'cli_1', dmAllowlist: ['ou_updated'] }]))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(Object.hasOwn(parsed.apps[0], 'name'), false)
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].name, 'Local Name')
+  assert.deepEqual(merged.updated, ['Local Name'])
+  assert.deepEqual(merged.apps[0].dmAllowlist, ['ou_updated'])
+})
+
+test('two imported records never rewrite the same local profile index', () => {
+  const local = [profile('default', 'cli_1')]
+  const parsed = parseBackup(
+    payload([
+      { appId: 'cli_1', name: 'By App ID' },
+      { id: 'default', appId: '', name: 'By Id' }
+    ])
+  )
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  // The first record updates the matched profile; the second cannot match the
+  // same index again, so it becomes its own profile instead of overwriting it.
+  assert.equal(merged.apps.length, 2)
+  const matched = merged.apps.find((app) => app.id === 'default')!
+  assert.equal(matched.appId, 'cli_1')
+  assert.equal(matched.name, 'By App ID')
+  const added = merged.apps.find((app) => app.id === 'app_generated')!
+  assert.equal(added.name, 'By Id')
+})
+
+test('merge rejects a result that would duplicate an App ID', () => {
+  // A record matched by id (empty App ID keeps the local one) followed by a
+  // record matched by App ID would otherwise produce two cli_1 profiles.
+  const local = [profile('default', 'cli_1')]
+  const parsed = parseBackup(
+    payload([
+      { id: 'default', appId: '', name: 'By Id' },
+      { appId: 'cli_1', name: 'By App ID' }
+    ])
+  )
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+
+  const merged = mergeBackupIntoProfiles(local, parsed.apps, () => 'app_generated')
+  assert.equal(merged.ok, false)
+  assert.match((merged as { error: string }).error, /重复的 App ID/)
+})
+
 test('merge refuses to exceed MAX_APPS', () => {
   const local = Array.from({ length: MAX_APPS }, (_, index) => profile(`app_${index}`, `cli_${index}`))
   const parsed = parseBackup(payload([{ appId: 'cli_extra' }]))

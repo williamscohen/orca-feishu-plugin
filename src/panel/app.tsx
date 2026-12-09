@@ -31,11 +31,13 @@ import {
   INITIAL_QR_STATE,
   isDiscreteDraftKey,
   mergeConfigIntoDraft,
+  PendingDiscreteTracker,
   profileById,
   profileLabel,
   qrReducer,
   revertTextDraft,
   rollbackDiscreteDraft,
+  saveTargetProfile,
   statusForProfile,
   textKeyForRefused,
   withTextDraft,
@@ -80,6 +82,7 @@ type PendingLeave =
   | { kind: 'action'; intent: LeaveIntent }
   | { kind: 'switch'; profileId: string }
   | { kind: 'remove'; profileId: string }
+  | { kind: 'add' }
 
 /** Downloads a file when the sandbox webview allows it; false lets the caller copy instead. */
 function downloadText(text: string, filename: string): boolean {
@@ -164,11 +167,11 @@ export function App(): JSX.Element {
   /** Synchronous guard for the connection buttons (D3). */
   const connectBusyRef = useRef(false)
   /**
-   * How many queued saves still carry each discrete key. Only these keep their
-   * optimistic value when a server config arrives; server normalization wins
-   * for every key that is not in flight.
+   * How many queued saves still carry each discrete key, isolated per profile.
+   * Only these keep their optimistic value when a server config arrives;
+   * server normalization wins for every key that is not in flight.
    */
-  const pendingDiscreteRef = useRef<Map<DiscreteDraftKey, number>>(new Map())
+  const pendingDiscreteRef = useRef(new PendingDiscreteTracker())
   const hotkeyState = useRef({
     textDirty: false,
     busy: false,
@@ -256,7 +259,8 @@ export function App(): JSX.Element {
         selectProfile(chosen)
         return
       }
-      const pending = new Set(pendingDiscreteRef.current.keys())
+      // Only the selected app's own in-flight keys may hold an optimistic value.
+      const pending = pendingDiscreteRef.current.keysFor(chosen.id)
       const merged = mergeConfigIntoDraft(nextProfile(next, chosen.id), draftRef.current, previous, pending)
       profileRef.current = chosen
       commitDraft(merged)
@@ -383,23 +387,24 @@ export function App(): JSX.Element {
   }, [])
 
   /** Drops one reference for each discrete key the finished save carried. */
-  const releasePending = useCallback((keys: readonly DiscreteDraftKey[]): void => {
-    for (const key of keys) {
-      const count = pendingDiscreteRef.current.get(key) ?? 0
-      if (count <= 1) pendingDiscreteRef.current.delete(key)
-      else pendingDiscreteRef.current.set(key, count - 1)
-    }
-  }, [])
+  const releasePending = useCallback(
+    (profileId: string, keys: readonly DiscreteDraftKey[]): void => {
+      pendingDiscreteRef.current.release(profileId, keys)
+    },
+    []
+  )
 
   /**
    * Queues one config.save after every earlier save. The profile is captured at
    * call time, so a save started for one app always writes that app even if the
-   * server answers after the user selected another one. Inputs may be built
-   * when the request actually runs, merging onto the newest saved snapshot.
+   * server answers after the user selected another one. The builder receives
+   * the captured profile as read from the newest saved config; if that profile
+   * was deleted meanwhile the queued save aborts instead of writing app B's
+   * values into app A.
    */
   const enqueueSave = useCallback(
     (
-      input: ConfigInput | (() => ConfigInput),
+      build: (saved: AppProfileView) => ConfigInput | null,
       options: {
         successToast?: string
         onSuccess?: () => void
@@ -414,10 +419,20 @@ export function App(): JSX.Element {
         const release = (): void => {
           if (released) return
           released = true
-          releasePending(options.pendingKeys ?? [])
+          releasePending(profileId, options.pendingKeys ?? [])
         }
         try {
-          const built = typeof input === 'function' ? input() : input
+          const savedProfile = saveTargetProfile(configRef.current, profileId)
+          if (!savedProfile) {
+            release()
+            options.onFailure?.('目标应用已不存在。')
+            return false
+          }
+          const built = build(savedProfile)
+          if (!built) {
+            release()
+            return false
+          }
           const saved = await request('config.save', {
             ...built,
             ...(profileId ? { profileId } : {})
@@ -448,21 +463,26 @@ export function App(): JSX.Element {
   /** Optimistically applies a discrete control, then saves it in the queue. */
   const autoSave = useCallback(
     (patch: Partial<DraftConfig>): void => {
+      const profileId = activeIdRef.current
       const keys = Object.keys(patch).filter(isDiscreteDraftKey) as DiscreteDraftKey[]
-      for (const key of keys) {
-        pendingDiscreteRef.current.set(key, (pendingDiscreteRef.current.get(key) ?? 0) + 1)
-      }
+      pendingDiscreteRef.current.retain(profileId, keys)
       commitDraft({ ...draftRef.current, ...patch })
       setSettingsError(null)
-      // Only this patch is captured. The base config is read when the queued
-      // request runs, so an earlier failed field is never re-sent with it.
-      void enqueueSave(() => buildDiscreteSaveInput(profileRef.current, patch), {
+      // Only this patch is captured. The base config is read from the captured
+      // profile when the queued request runs, so neither an earlier failed
+      // field nor another app's draft is ever re-sent with it.
+      void enqueueSave((saved) => buildDiscreteSaveInput(saved, patch), {
         successToast: '已自动保存',
         pendingKeys: keys,
         onFailure: (message) => {
-          commitDraft(
-            rollbackDiscreteDraft(draftRef.current, patch, profileRef.current, keys)
-          )
+          // Roll back only while that app is still on screen; a failure for app
+          // A must not rewrite the draft of app B the user has switched to.
+          if (activeIdRef.current === profileId) {
+            const target = saveTargetProfile(configRef.current, profileId)
+            if (target) {
+              commitDraft(rollbackDiscreteDraft(draftRef.current, patch, target, keys))
+            }
+          }
           setSettingsError(message)
           showToast(message, 'danger')
         }
@@ -485,11 +505,7 @@ export function App(): JSX.Element {
       groupSenderAllowlist: draftRef.current.groupSenderAllowlist
     }
     return enqueueSave(
-      () =>
-        buildTextSaveInput(profileRef.current, {
-          ...draftFromConfig(profileRef.current),
-          ...text
-        }),
+      (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
       {
         successToast: '已保存',
         onFailure: (message) => setSettingsError(message)
@@ -511,25 +527,23 @@ export function App(): JSX.Element {
    */
   const allowRefused = useCallback(
     (refused: LastRefused): Promise<boolean> => {
+      const profileId = activeIdRef.current
       const field = textKeyForRefused(refused.kind)
       const before = draftRef.current[field]
       const nextDraft = appendRefusedToDraft(draftRef.current, refused.kind, refused.id)
       const appended = nextDraft[field]
       commitDraft(nextDraft)
       setSettingsError(null)
-      return enqueueSave(
-        () => buildRefusedSaveInput(profileRef.current, refused.kind, refused.id),
-        {
-          successToast: '已加入白名单并立即生效',
-          onFailure: (message) => {
-            if (draftRef.current[field] === appended) {
-              commitDraft(withTextDraft(draftRef.current, field, before))
-            }
-            setSettingsError(message)
-            showToast(message, 'danger')
+      return enqueueSave((saved) => buildRefusedSaveInput(saved, refused.kind, refused.id), {
+        successToast: '已加入白名单并立即生效',
+        onFailure: (message) => {
+          if (activeIdRef.current === profileId && draftRef.current[field] === appended) {
+            commitDraft(withTextDraft(draftRef.current, field, before))
           }
+          setSettingsError(message)
+          showToast(message, 'danger')
         }
-      )
+      })
     },
     [commitDraft, enqueueSave, showToast]
   )
@@ -715,13 +729,16 @@ export function App(): JSX.Element {
     setBusy(true)
     setSettingsError(null)
     const profileId = activeIdRef.current
+    // Snapshot what is on screen for this app now; by the time the queued save
+    // runs the user may have switched to another app's draft.
+    const input = draftToInput(draftRef.current)
     try {
       // Join the save queue so an in-flight auto-save cannot race this write.
       return await runExclusive(async (): Promise<boolean> => {
         // Save first so the connection uses what is on screen. skipReconnect
         // keeps the save from opening a second connection.
         const saved = await request('config.save', {
-          ...draftToInput(draftRef.current),
+          ...input,
           ...(profileId ? { profileId } : {}),
           skipReconnect: true
         })
@@ -776,13 +793,25 @@ export function App(): JSX.Element {
     }
   }, [refreshStatus, showToast])
 
+  /**
+   * Selects another app from anywhere, including the "add app" wizard. It
+   * abandons the wizard state (and any QR session it started), so switching to
+   * an already configured app always lands on that app's real view instead of
+   * leaving the user stranded on the setup page.
+   */
   const doSwitch = useCallback(
     (profileId: string): void => {
       const chosen = configRef.current.apps.find((app) => app.id === profileId)
       if (!chosen) return
+      const session = qrRef.current.session
+      if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+      dispatchQr({ type: 'reset' })
+      setAddingApp(false)
+      setSecretInput('')
       selectProfile(chosen)
       setSettingsError(null)
       setSetupError(null)
+      setView(decideView(chosen))
     },
     [selectProfile]
   )
@@ -828,6 +857,84 @@ export function App(): JSX.Element {
     [textDirty]
   )
 
+  const addApp = useCallback(async (): Promise<void> => {
+    setBusy(true)
+    setSettingsError(null)
+    try {
+      const result = await request('profile.create', { domain: 'feishu' })
+      if (!result.ok || !result.profile) {
+        showToast(result.error ?? '添加应用失败。', 'danger')
+        return
+      }
+      const next = result.config ?? (await request('config.get'))
+      resetFromServer(next, result.profile.id)
+      const session = qrRef.current.session
+      if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+      dispatchQr({ type: 'reset' })
+      setSecretInput('')
+      setAddingApp(true)
+      setSetupTab('qr')
+      setSetupError(null)
+      setView('setup')
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [resetFromServer, showToast])
+
+  /**
+   * Leaves the "add app" wizard safely. A profile created by `+ 添加机器人`
+   * but never configured is removed again (when another app still exists);
+   * otherwise the panel selects another app and shows its real view.
+   */
+  const cancelAddApp = useCallback(async (): Promise<void> => {
+    const addedId = activeIdRef.current
+    const current = configRef.current.apps.find((app) => app.id === addedId)
+    if (!current) {
+      setAddingApp(false)
+      return
+    }
+    const session = qrRef.current.session
+    if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+    dispatchQr({ type: 'reset' })
+    setSecretInput('')
+    setAddingApp(false)
+    setSetupError(null)
+    const unconfigured = current.appId.trim() === '' && !current.hasSecret
+    if (unconfigured && configRef.current.apps.length >= 2) {
+      try {
+        const result = await request('profile.delete', { profileId: addedId })
+        if (result.ok) {
+          const next = result.config ?? (await request('config.get'))
+          const chosen = resetFromServer(next, null)
+          setView(chosen ? decideView(chosen) : 'setup')
+          await refreshStatus()
+          return
+        }
+      } catch {
+        // Fall through to a plain, non-destructive return.
+      }
+    }
+    const fallback = configRef.current.apps.find((app) => app.id !== addedId) ?? null
+    if (fallback) {
+      selectProfile(fallback)
+      setView(decideView(fallback))
+    } else {
+      setView('setup')
+    }
+    await refreshStatus().catch(() => undefined)
+  }, [refreshStatus, resetFromServer, selectProfile])
+
+  /**
+   * Adding another app leaves the current form. It uses the same three-way
+   * prompt as switching, so a dirty whitelist draft is never silently dropped.
+   */
+  const requestAdd = useCallback((): void => {
+    if (textDirty) setPendingLeave({ kind: 'add' })
+    else void addApp()
+  }, [addApp, textDirty])
+
   /** Actions that leave the form ask first when a whitelist draft is dirty. */
   const guardLeave = useCallback(
     (intent: LeaveIntent): void => {
@@ -854,11 +961,13 @@ export function App(): JSX.Element {
     if (!saved) return
     if (pending.kind === 'switch') {
       doSwitch(pending.profileId)
+    } else if (pending.kind === 'add') {
+      void addApp()
     } else {
       const target = configRef.current.apps.find((app) => app.id === pending.profileId)
       if (target) setPendingDelete(target)
     }
-  }, [connect, doSwitch, pendingLeave, performLeave, saveText])
+  }, [addApp, connect, doSwitch, pendingLeave, performLeave, saveText])
 
   const confirmLeaveDiscarding = useCallback((): void => {
     const pending = pendingLeave
@@ -869,55 +978,39 @@ export function App(): JSX.Element {
       performLeave(pending.intent)
     } else if (pending.kind === 'switch') {
       doSwitch(pending.profileId)
+    } else if (pending.kind === 'add') {
+      void addApp()
     } else {
       const target = configRef.current.apps.find((app) => app.id === pending.profileId)
       if (target) setPendingDelete(target)
     }
-  }, [commitDraft, doSwitch, pendingLeave, performLeave])
+  }, [addApp, commitDraft, doSwitch, pendingLeave, performLeave])
 
   const confirmDelete = useCallback(async (): Promise<void> => {
     const target = pendingDelete
     if (!target) return
     setBusy(true)
     try {
-      const result = await request('profile.delete', { profileId: target.id })
-      if (!result.ok) {
-        showToast(result.error ?? '删除应用失败。', 'danger')
-        return
-      }
-      setPendingDelete(null)
-      const next = result.config ?? (await request('config.get'))
-      const chosen = resetFromServer(next, null)
-      if (chosen) setView(decideView(chosen))
-      await refreshStatus()
-      showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+      // Deletion must not interleave with an in-flight config.save.
+      await runExclusive(async () => {
+        const result = await request('profile.delete', { profileId: target.id })
+        if (!result.ok) {
+          showToast(result.error ?? '删除应用失败。', 'danger')
+          return
+        }
+        setPendingDelete(null)
+        const next = result.config ?? (await request('config.get'))
+        const chosen = resetFromServer(next, null)
+        if (chosen) setView(decideView(chosen))
+        await refreshStatus()
+        showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+      })
     } catch (error) {
       showToast(describeError(error), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [pendingDelete, refreshStatus, resetFromServer, showToast])
-
-  const addApp = useCallback(async (): Promise<void> => {
-    setBusy(true)
-    try {
-      const result = await request('profile.create', { domain: 'feishu' })
-      if (!result.ok || !result.profile) {
-        showToast(result.error ?? '添加应用失败。', 'danger')
-        return
-      }
-      const next = result.config ?? (await request('config.get'))
-      resetFromServer(next, result.profile.id)
-      setAddingApp(true)
-      setSetupTab('qr')
-      setSetupError(null)
-      setView('setup')
-    } catch (error) {
-      showToast(describeError(error), 'danger')
-    } finally {
-      setBusy(false)
-    }
-  }, [resetFromServer, showToast])
+  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast])
 
   const exportBackup = useCallback(async (): Promise<void> => {
     try {
@@ -963,27 +1056,31 @@ export function App(): JSX.Element {
     if (!pending) return
     setBusy(true)
     try {
-      const result = await request('backup.import', { json: pending.json })
-      if (!result.ok) {
-        showToast(result.error ?? '导入配置失败。', 'danger')
-        return
-      }
-      setPendingImport(null)
-      const next = result.config ?? (await request('config.get'))
-      resetFromServer(next, activeIdRef.current)
-      await refreshStatus()
-      showToast(
-        `导入完成：更新 ${result.preview?.updated ?? 0} 个，新增 ${
-          result.preview?.added ?? 0
-        } 个。新应用需要填写密钥或扫码后才能连接。`,
-        'success'
-      )
+      // Import rewrites every profile, so it joins the same serial queue as
+      // config.save instead of racing an in-flight auto-save.
+      await runExclusive(async () => {
+        const result = await request('backup.import', { json: pending.json })
+        if (!result.ok) {
+          showToast(result.error ?? '导入配置失败。', 'danger')
+          return
+        }
+        setPendingImport(null)
+        const next = result.config ?? (await request('config.get'))
+        resetFromServer(next, activeIdRef.current)
+        await refreshStatus()
+        showToast(
+          `导入完成：更新 ${result.preview?.updated ?? 0} 个，新增 ${
+            result.preview?.added ?? 0
+          } 个。新应用需要填写密钥或扫码后才能连接。`,
+          'success'
+        )
+      })
     } catch (error) {
       showToast(describeError(error), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [pendingImport, refreshStatus, resetFromServer, showToast])
+  }, [pendingImport, refreshStatus, resetFromServer, runExclusive, showToast])
 
   hotkeyState.current = { textDirty, busy: busyAny, saveText }
   useEffect(() => {
@@ -1031,11 +1128,20 @@ export function App(): JSX.Element {
               返回设置
             </button>
           ) : null}
-          {!addingApp ? (
-            <button type="button" class="btn btn-sm" disabled={busyAny} onClick={addApp}>
+          {addingApp ? (
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyAny}
+              onClick={() => void cancelAddApp()}
+            >
+              取消添加
+            </button>
+          ) : (
+            <button type="button" class="btn btn-sm" disabled={busyAny} onClick={requestAdd}>
               + 添加机器人
             </button>
-          ) : null}
+          )}
           {topbarState}
         </div>
       </header>
@@ -1076,8 +1182,8 @@ export function App(): JSX.Element {
           <Alert>{loadError}</Alert>
         ) : view === 'setup' ? (
           <Setup
-            config={addingApp ? EMPTY_PROFILE : profile ?? EMPTY_PROFILE}
-            profileStatus={addingApp ? null : profileStatus}
+            config={profile ?? EMPTY_PROFILE}
+            profileStatus={profileStatus}
             draft={draft}
             onDraftChange={patchDraft}
             adding={addingApp}
@@ -1107,7 +1213,6 @@ export function App(): JSX.Element {
             config={profile ?? EMPTY_PROFILE}
             profileStatus={profileStatus}
             profiles={profiles}
-            activeProfileId={activeProfileId}
             draft={draft}
             onDraftChange={patchDraft}
             onAutoSave={autoSave}
@@ -1130,8 +1235,6 @@ export function App(): JSX.Element {
             onAllowRefused={allowRefused}
             onDismissRefused={(entry) => void dismissRefused(entry)}
             onClearRefused={() => void clearRefused()}
-            onSwitchProfile={requestSwitch}
-            onAddProfile={addApp}
             onDeleteProfile={requestRemove}
             onExportBackup={() => void exportBackup()}
             onPreviewImport={(json) => void previewImport(json)}
@@ -1258,6 +1361,14 @@ function leaveModalLabels(
   }
   if (pending?.kind === 'remove') {
     return { title: '白名单有未保存的更改', confirm: '保存并移除', secondary: '放弃更改并移除', body }
+  }
+  if (pending?.kind === 'add') {
+    return {
+      title: '白名单有未保存的更改',
+      confirm: '保存并新建',
+      secondary: '放弃更改并新建',
+      body
+    }
   }
   return {
     title: '白名单有未保存的更改',

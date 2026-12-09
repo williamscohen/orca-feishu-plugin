@@ -1,5 +1,5 @@
 // Orca plugin worker. One Feishu long connection per enabled app profile, one
-// bridge per connection. All Claude work goes through the local `orca` CLI
+// bridge per connection. All Orca Bot work goes through the local `orca` CLI
 // (src/cli.ts); see src/bridge.ts for the per-Feishu-chat loop.
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
@@ -37,8 +37,7 @@ import {
   profileDisplayName,
   refusedHistoryKeyForProfile,
   secretKeyForProfile,
-  SECRET_KEY,
-  shouldReconnectOnSave,
+  shouldReconnectProfileChange,
   STORAGE_KEYS,
   type AppProfileConfig
 } from './config'
@@ -347,8 +346,8 @@ class FeishuBridgeRuntime {
     return instance
   }
 
-  private async persistApps(): Promise<void> {
-    await this.storage.set(STORAGE_KEYS.config, { apps: this.apps } as unknown as JsonValue)
+  private async persistApps(apps: AppProfileConfig[] = this.apps): Promise<void> {
+    await this.storage.set(STORAGE_KEYS.config, { apps } as unknown as JsonValue)
   }
 
   private configView(): ConfigView {
@@ -443,7 +442,6 @@ class FeishuBridgeRuntime {
       return { ok: false, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
     }
     const id = target?.id ?? this.newProfileId()
-    const previousAppId = target?.appId ?? ''
     const next = normalizeAppProfile(
       {
         ...target,
@@ -477,14 +475,15 @@ class FeishuBridgeRuntime {
       return { ok: false, error: `App ID 已被另一个应用使用：${duplicate}。` }
     }
 
-    this.apps = candidate
-    const instance = await this.materializeInstance(next)
+    // Persist first: a failed write must leave the in-memory state untouched.
     try {
-      await this.persistApps()
+      await this.persistApps(candidate)
     } catch (error) {
       this.log(`保存配置失败：${describeError(error)}`)
       return { ok: false, error: '保存配置失败，请查看插件日志。' }
     }
+    this.apps = candidate
+    const instance = await this.materializeInstance(next)
     try {
       this.orca.panels.post('config.changed', this.configView())
     } catch {
@@ -501,16 +500,15 @@ class FeishuBridgeRuntime {
     }
     if (
       target &&
-      shouldReconnectOnSave({
+      shouldReconnectProfileChange(target, next, {
         hasChannel: instance.channel !== null,
-        previousAppId,
-        nextAppId: next.appId,
+        hasSecret: instance.hasSecret,
         skipReconnect: payload?.skipReconnect
       })
     ) {
-      // A Feishu app has one connection; replacing the appId means reconnecting.
-      // The panel's Connect button saves with skipReconnect and connects itself,
-      // so this path only runs for a plain "save" with a new App ID.
+      // A Feishu app has one connection, so replacing the App ID or domain of a
+      // live app means reconnecting; re-enabling a configured app connects it.
+      // The panel's Connect button saves with skipReconnect and connects itself.
       void this.connectInstance(instance).catch(() => {})
     }
     return { ok: true }
@@ -537,14 +535,15 @@ class FeishuBridgeRuntime {
       },
       id
     )
-    this.apps = [...this.apps, profile]
-    await this.materializeInstance(profile)
+    const candidate = [...this.apps, profile]
     try {
-      await this.persistApps()
+      await this.persistApps(candidate)
     } catch (error) {
       this.log(`保存配置失败：${describeError(error)}`)
       return { ok: false, error: '保存配置失败，请查看插件日志。' }
     }
+    this.apps = candidate
+    await this.materializeInstance(profile)
     this.postConfig()
     this.postStatus()
     void this.applyStatusBar()
@@ -561,11 +560,22 @@ class FeishuBridgeRuntime {
     if (this.apps.length <= 1) {
       return { ok: false, error: '至少保留一个应用；请先添加新应用再删除这个。' }
     }
+    const candidate = this.apps.filter((app) => app.id !== target.id)
+    // Persist the removal first; if it fails nothing else has been touched.
+    try {
+      await this.persistApps(candidate)
+    } catch (error) {
+      this.log(`保存配置失败：${describeError(error)}`)
+      return { ok: false, error: '保存配置失败，请查看插件日志。' }
+    }
+    this.apps = candidate
     const instance = this.instances.get(target.id)
     if (instance) await this.disconnectInstance(instance)
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
       if (typeof secret === 'string' && secret) this.redactedSecrets.delete(secret)
+      // `secretKeyForProfile` is the legacy `appSecret` key for the default
+      // profile, so this also removes the v0.3.x secret. No second delete.
       await this.orca.secrets.delete(secretKeyForProfile(target.id))
     } catch (error) {
       this.log(`清除应用密钥失败：${describeError(error)}`)
@@ -576,20 +586,12 @@ class FeishuBridgeRuntime {
         await this.storage.delete(refusedHistoryKeyForProfile(target.id))
         if (target.id === DEFAULT_PROFILE_ID) {
           await this.storage.delete(STORAGE_KEYS.lastRefused)
-          await this.storage.delete(SECRET_KEY)
         }
       }
     } catch (error) {
       this.log(`清理应用存储失败：${describeError(error)}`)
     }
     this.instances.delete(target.id)
-    this.apps = this.apps.filter((app) => app.id !== target.id)
-    try {
-      await this.persistApps()
-    } catch (error) {
-      this.log(`保存配置失败：${describeError(error)}`)
-      return { ok: false, error: '保存配置失败，请查看插件日志。' }
-    }
     this.postConfig()
     this.postStatus()
     void this.applyStatusBar()
@@ -674,31 +676,24 @@ class FeishuBridgeRuntime {
           (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
         )
     if (result.profileId && !target) throw new Error('目标应用不存在。')
+
+    const addedNew = target === undefined
     if (!target) {
       if (this.apps.length >= MAX_APPS) {
         throw new Error(`应用数量已达上限（最多 ${MAX_APPS} 个），无法创建新应用。`)
       }
       const id = this.newProfileId()
       target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id)
-      this.apps = [...this.apps, target]
-      await this.materializeInstance(target)
     }
 
-    this.redactedSecrets.add(result.appSecret)
-    try {
-      await this.orca.secrets.set(secretKeyForProfile(target.id), result.appSecret)
-    } catch (error) {
-      throw new Error(
-        this.redactSecrets(sanitizeCliText(describeError(error))) ||
-          '保存 App Secret 失败，请重试。'
-      )
-    }
-
+    // Build the prospective profile and the whole candidate list without
+    // touching this.apps yet: the duplicate check and every write must be able
+    // to fail cleanly.
+    //
     // The person who scanned is the owner: allow them in DM and in groups
     // without unblocking anyone else. The group sender list is strict, so
     // without this a freshly authorized app could not be used in any group.
     // normalizeStringList dedupes.
-    const index = this.apps.findIndex((app) => app.id === target!.id)
     const updated = normalizeAppProfile(
       {
         ...target,
@@ -713,10 +708,67 @@ class FeishuBridgeRuntime {
       },
       target.id
     )
-    if (index >= 0) this.apps[index] = updated
-    const instance = await this.materializeInstance(updated)
-    instance.hasSecret = true
-    await this.persistApps()
+    const candidate = addedNew
+      ? [...this.apps, updated]
+      : this.apps.map((app) => (app.id === updated.id ? updated : app))
+
+    // Reject a duplicate App ID before writing a secret or mutating memory.
+    const duplicate = findDuplicateAppId(candidate)
+    if (duplicate) {
+      throw new Error(`App ID 已被另一个应用使用：${duplicate}。`)
+    }
+
+    const key = secretKeyForProfile(updated.id)
+    // Remember what the write overwrites so a persistence failure can roll the
+    // secret back instead of leaving a key for a profile that was not saved.
+    let previousSecret: string | null | undefined
+    try {
+      const current = await this.orca.secrets.get(key)
+      previousSecret = typeof current === 'string' ? current : null
+    } catch {
+      previousSecret = undefined
+    }
+    const previousApps = this.apps
+    const existingInstance = this.instances.get(updated.id)
+    const previousProfile = existingInstance?.profile
+    const previousHasSecret = existingInstance?.hasSecret
+
+    this.redactedSecrets.add(result.appSecret)
+    try {
+      await this.orca.secrets.set(key, result.appSecret)
+    } catch (error) {
+      throw new Error(
+        this.redactSecrets(sanitizeCliText(describeError(error))) ||
+          '保存 App Secret 失败，请重试。'
+      )
+    }
+
+    // Commit memory only after both the secret write and the config persist
+    // succeed; either failure rolls everything back.
+    try {
+      this.apps = candidate
+      const instance = await this.materializeInstance(updated)
+      instance.hasSecret = true
+      await this.persistApps()
+    } catch (error) {
+      this.apps = previousApps
+      if (existingInstance) {
+        if (previousProfile) existingInstance.profile = previousProfile
+        existingInstance.hasSecret = previousHasSecret ?? false
+      } else {
+        this.instances.delete(updated.id)
+      }
+      try {
+        if (previousSecret) await this.orca.secrets.set(key, previousSecret)
+        else await this.orca.secrets.delete(key)
+      } catch {
+        // Best effort: the save already failed; a later scan can rewrite it.
+      }
+      throw new Error(
+        this.redactSecrets(sanitizeCliText(describeError(error))) ||
+          '保存配置失败，请查看插件日志。'
+      )
+    }
     this.postConfig()
     this.postStatus()
     await this.applyStatusBar()
@@ -1098,25 +1150,33 @@ class FeishuBridgeRuntime {
     }
     if (input?.dryRun === true) return { ok: true, dryRun: true, preview }
 
+    const previousById = new Map(this.apps.map((app) => [app.id, app]))
+    // Persist before touching instances: a failed write leaves the live worker
+    // exactly as it was, with no connections opened or dropped for a config
+    // that never landed.
+    try {
+      await this.persistApps(merged.apps)
+    } catch (error) {
+      return { ok: false, error: sanitizeCliText(describeError(error)) || '保存配置失败。' }
+    }
     this.apps = merged.apps
     for (const app of this.apps) {
       const instance = await this.materializeInstance(app)
-      // New profiles have no secret yet and stay disconnected. A changed App ID
-      // on an already-live profile needs a fresh connection.
+      // New profiles have no secret yet and stay disconnected.
       if (!app.enabled) {
         await this.disconnectInstance(instance)
-      } else if (
-        instance.channel &&
-        app.appId.trim() !== '' &&
-        instance.connectedAppId !== app.appId.trim()
+        continue
+      }
+      const previous = previousById.get(app.id)
+      if (
+        previous &&
+        shouldReconnectProfileChange(previous, app, {
+          hasChannel: instance.channel !== null,
+          hasSecret: instance.hasSecret
+        })
       ) {
         void this.connectInstance(instance).catch(() => {})
       }
-    }
-    try {
-      await this.persistApps()
-    } catch (error) {
-      return { ok: false, error: sanitizeCliText(describeError(error)) || '保存配置失败。' }
     }
     this.postConfig()
     this.postStatus()

@@ -109,6 +109,33 @@ export function shouldReconnectOnSave(input: ReconnectOnSaveInput): boolean {
   )
 }
 
+export interface ReconnectOnProfileChangeInput {
+  /** A Feishu channel is already open. */
+  hasChannel: boolean
+  /** The profile has a stored App Secret, so it can actually connect. */
+  hasSecret: boolean
+  /** Set by the panel's Connect button, which connects itself afterwards. */
+  skipReconnect?: boolean
+}
+
+/**
+ * Whether saving an existing profile's changes must refresh its connection:
+ * a live app whose App ID or domain changed, or an app turned back on after
+ * being disabled (its keychain entry is still there). A plain text or allowlist
+ * save keeps the current connection.
+ */
+export function shouldReconnectProfileChange(
+  previous: Pick<AppProfileConfig, 'appId' | 'domain' | 'enabled'>,
+  next: Pick<AppProfileConfig, 'appId' | 'domain' | 'enabled'>,
+  input: ReconnectOnProfileChangeInput
+): boolean {
+  if (input.skipReconnect === true) return false
+  if (input.hasChannel && (previous.appId !== next.appId || previous.domain !== next.domain)) {
+    return true
+  }
+  return previous.enabled === false && next.enabled === true && input.hasSecret
+}
+
 export const REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 } as const
 
 /** Bounds the routing allowlist; the panel only offers local bots anyway. */

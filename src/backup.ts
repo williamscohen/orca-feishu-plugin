@@ -227,28 +227,41 @@ export function mergeBackupIntoProfiles(
 ): BackupMergeResult {
   const apps = local.map((app) => ({ ...app, dmAllowlist: [...app.dmAllowlist], groupAllowlist: [...app.groupAllowlist], groupSenderAllowlist: [...app.groupSenderAllowlist], routableBots: [...app.routableBots] }))
   const used = new Set(apps.map((app) => app.id))
+  /** Local indexes already written by an earlier imported record. */
+  const claimed = new Set<number>()
   const added: string[] = []
   const updated: string[] = []
 
   for (const item of imported) {
     const appId = item.appId.trim()
     let index = appId
-      ? apps.findIndex((app) => app.appId.trim() !== '' && app.appId.trim() === appId)
+      ? apps.findIndex(
+          (app, at) =>
+            !claimed.has(at) && app.appId.trim() !== '' && app.appId.trim() === appId
+        )
       : -1
-    if (index < 0 && item.id) index = apps.findIndex((app) => app.id === item.id)
+    if (index < 0 && item.id) {
+      index = apps.findIndex((app, at) => !claimed.has(at) && app.id === item.id)
+    }
 
     if (index >= 0) {
+      // Two imported records (say one matching by id, one by App ID) must never
+      // rewrite the same local profile twice.
+      claimed.add(index)
       const previous = apps[index]
       const normalized = normalizeAppProfile(item, previous.id)
+      const name = trimmed(item.name) ? normalized.name : previous.name
       apps[index] = {
         ...normalized,
         // Keep the local id: the secret key is derived from it.
         id: previous.id,
         // An empty App ID in the backup must not erase the local one.
         appId: appId || previous.appId,
-        name: normalized.name
+        // A backup without a name keeps the local one instead of renaming the
+        // profile to its bot name.
+        name
       }
-      updated.push(normalized.name)
+      updated.push(name)
       continue
     }
 
@@ -258,6 +271,7 @@ export function mergeBackupIntoProfiles(
     used.add(id)
     const normalized = normalizeAppProfile(item, id)
     apps.push({ ...normalized, id, name: normalized.name || DEFAULT_APP_NAME })
+    claimed.add(apps.length - 1)
     added.push(normalized.name || DEFAULT_APP_NAME)
   }
 
@@ -266,6 +280,12 @@ export function mergeBackupIntoProfiles(
       ok: false,
       error: `导入后应用数量为 ${apps.length} 个，超过上限（最多 ${MAX_APPS} 个）。`
     }
+  }
+  // A backup that changes an App ID onto one that another profile already uses
+  // (or two records landing on the same profile) must be rejected as a whole.
+  const duplicate = findDuplicateAppId(apps)
+  if (duplicate) {
+    return { ok: false, error: `导入后存在重复的 App ID：${duplicate}。` }
   }
   return { ok: true, apps, added, updated }
 }

@@ -41,6 +41,10 @@ export const DOMAIN_LABEL: Record<QrDomain, string> = {
 }
 
 export interface DraftConfig {
+  /** Display name of the app; empty falls back to the bot name on the worker. */
+  name: string
+  /** Whether the worker opens a long connection for this app. */
+  enabled: boolean
   appId: string
   domain: QrDomain
   botName: string
@@ -65,6 +69,8 @@ export type TextDraftKey = 'dmAllowlist' | 'groupAllowlist' | 'groupSenderAllowl
  * textarea contents, so an auto-save cannot commit a half-typed id.
  */
 export type DiscreteDraftKey =
+  | 'name'
+  | 'enabled'
   | 'botName'
   | 'groupsEnabled'
   | 'groupReplyMode'
@@ -80,6 +86,8 @@ export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
 ]
 
 export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
+  'name',
+  'enabled',
   'botName',
   'groupsEnabled',
   'groupReplyMode',
@@ -95,6 +103,8 @@ export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
 
 export function draftFromConfig(config: AppProfileView): DraftConfig {
   return {
+    name: config.name,
+    enabled: config.enabled,
     appId: config.appId,
     domain: config.domain,
     botName: config.botName,
@@ -145,6 +155,8 @@ export function appendAllowedId(text: string, id: string): string {
 /** The draft from the settings view, in the shape `config.save` takes. */
 export function draftToInput(draft: DraftConfig): ConfigInput {
   return {
+    name: draft.name.trim(),
+    enabled: draft.enabled,
     appId: draft.appId.trim(),
     domain: draft.domain,
     botName: draft.botName.trim(),
@@ -163,6 +175,8 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
 /** True when saving the draft would change what the worker stores. */
 export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolean {
   return (
+    draft.name.trim() !== saved.name.trim() ||
+    draft.enabled !== saved.enabled ||
     draft.appId.trim() !== saved.appId.trim() ||
     draft.domain !== saved.domain ||
     draft.botName.trim() !== saved.botName.trim() ||
@@ -227,6 +241,8 @@ export function buildDiscreteSaveInput(
   patch: Partial<DraftConfig>
 ): ConfigInput {
   const merged = draftFromConfig(saved)
+  if (patch.name !== undefined) merged.name = patch.name
+  if (patch.enabled !== undefined) merged.enabled = patch.enabled
   if (patch.botName !== undefined) merged.botName = patch.botName
   if (patch.groupsEnabled !== undefined) merged.groupsEnabled = patch.groupsEnabled
   if (patch.groupReplyMode !== undefined) merged.groupReplyMode = patch.groupReplyMode
@@ -241,7 +257,15 @@ export function buildDiscreteSaveInput(
 
 /** The explicit "save whitelist" request: everything the user sees, parsed. */
 export function buildTextSaveInput(saved: AppProfileView, draft: DraftConfig): ConfigInput {
-  return { ...draftToInput(draft), appId: saved.appId, domain: saved.domain }
+  // App identity fields stay on their own auto-save path: a whitelist save
+  // never persists a half-typed rename or an unsaved enable toggle.
+  return {
+    ...draftToInput(draft),
+    name: saved.name,
+    enabled: saved.enabled,
+    appId: saved.appId,
+    domain: saved.domain
+  }
 }
 
 function addToList(list: readonly string[], id: string): string[] {
@@ -299,6 +323,8 @@ export function mergeConfigIntoDraft(
   for (const key of TEXT_DRAFT_KEYS) {
     if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key]
   }
+  if (pendingDiscreteKeys.has('name')) merged.name = draft.name
+  if (pendingDiscreteKeys.has('enabled')) merged.enabled = draft.enabled
   if (pendingDiscreteKeys.has('botName')) merged.botName = draft.botName
   if (pendingDiscreteKeys.has('groupsEnabled')) merged.groupsEnabled = draft.groupsEnabled
   if (pendingDiscreteKeys.has('groupReplyMode')) merged.groupReplyMode = draft.groupReplyMode
@@ -317,6 +343,10 @@ function discreteValueMatches(
   key: DiscreteDraftKey
 ): boolean {
   switch (key) {
+    case 'name':
+      return draft.name === values.name
+    case 'enabled':
+      return draft.enabled === values.enabled
     case 'botName':
       return draft.botName === values.botName
     case 'groupsEnabled':
@@ -348,6 +378,12 @@ export function rollbackDiscreteDraft(
   for (const key of keys) {
     if (!discreteValueMatches(draft, attempted, key)) continue
     switch (key) {
+      case 'name':
+        next = { ...next, name: saved.name }
+        break
+      case 'enabled':
+        next = { ...next, enabled: saved.enabled }
+        break
       case 'botName':
         next = { ...next, botName: saved.botName }
         break
@@ -399,6 +435,7 @@ export const INITIAL_QR_STATE: QrState = {
 }
 
 export type QrAction =
+  | { type: 'reset' }
   | { type: 'start' }
   | { type: 'ready'; session: QrSessionView }
   | { type: 'failed'; error: string }
@@ -423,6 +460,8 @@ export const QR_STATUS_TONE: Record<QrViewStatus, Tone> = {
 
 export function qrReducer(state: QrState, action: QrAction): QrState {
   switch (action.type) {
+    case 'reset':
+      return INITIAL_QR_STATE
     case 'start':
       return { status: 'idle', session: null, error: null, busy: true }
     case 'ready':
@@ -453,6 +492,64 @@ export function qrReducer(state: QrState, action: QrAction): QrState {
         default:
           return { ...state, status: 'polling', busy: false }
       }
+  }
+}
+
+/**
+ * The saved profile an already-queued save must write. A non-empty id that no
+ * longer exists returns null so the queued save aborts instead of silently
+ * falling back to another app's config. An empty id means "the first profile",
+ * matching the worker's own default.
+ */
+export function saveTargetProfile(config: ConfigView, profileId: string): AppProfileView | null {
+  if (!profileId) return config.apps[0] ?? null
+  return config.apps.find((app) => app.id === profileId) ?? null
+}
+
+/**
+ * Which discrete keys have a save in flight, kept per profile. An optimistic
+ * value from app A's queued save must never survive a server update for app B,
+ * and vice versa, so the two apps cannot pollute each other's drafts.
+ */
+export class PendingDiscreteTracker {
+  private readonly byProfile = new Map<string, Map<DiscreteDraftKey, number>>()
+
+  /** Records that one more queued save carries each key for this profile. */
+  retain(profileId: string, keys: readonly DiscreteDraftKey[]): void {
+    if (keys.length === 0) return
+    let counts = this.byProfile.get(profileId)
+    if (!counts) {
+      counts = new Map()
+      this.byProfile.set(profileId, counts)
+    }
+    for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+
+  /** Drops one reference per key; a key with no reference left stops holding. */
+  release(profileId: string, keys: readonly DiscreteDraftKey[]): void {
+    const counts = this.byProfile.get(profileId)
+    if (!counts) return
+    for (const key of keys) {
+      const count = counts.get(key) ?? 0
+      if (count <= 1) counts.delete(key)
+      else counts.set(key, count - 1)
+    }
+    if (counts.size === 0) this.byProfile.delete(profileId)
+  }
+
+  /** The in-flight keys of exactly this profile, never another app's. */
+  keysFor(profileId: string): Set<DiscreteDraftKey> {
+    return new Set(this.byProfile.get(profileId)?.keys() ?? [])
+  }
+
+  /** How many queued saves still carry this key; exposed for tests. */
+  countFor(profileId: string, key: DiscreteDraftKey): number {
+    return this.byProfile.get(profileId)?.get(key) ?? 0
+  }
+
+  /** True when no profile has anything in flight. */
+  get empty(): boolean {
+    return this.byProfile.size === 0
   }
 }
 

@@ -25,9 +25,8 @@ export interface SettingsProps {
   /** The currently selected app. */
   config: AppProfileView
   profileStatus: ProfileStatusView | null
-  /** Every app, for the switcher and deletion guard. */
+  /** Every app: the deletion guard needs the total count. */
   profiles: AppProfileView[]
-  activeProfileId: string
   draft: DraftConfig
   /** Text-only edit: does not save until the user asks. */
   onDraftChange: (patch: Partial<DraftConfig>) => void
@@ -53,8 +52,6 @@ export interface SettingsProps {
   onAllowRefused: (refused: LastRefused) => Promise<boolean>
   onDismissRefused: (entry: RefusedEntry) => void
   onClearRefused: () => void
-  onSwitchProfile: (profileId: string) => void
-  onAddProfile: () => void
   onDeleteProfile: (profile: AppProfileView) => void
   onExportBackup: () => void
   onPreviewImport: (json: string) => void
@@ -126,7 +123,7 @@ export function Settings(props: SettingsProps): JSX.Element {
               {textDirty ? <span class="badge badge-warn">未保存</span> : null}
             </div>
             <p class="hero-sub">
-              Feishu / Lark 消息接入 Claude。凭据只保存在本机；多个应用各自独立运行。
+              Feishu / Lark 消息接入 Orca Bot。凭据只保存在本机；多个应用各自独立运行。
             </p>
           </div>
           <div class="hero-actions">
@@ -152,7 +149,7 @@ export function Settings(props: SettingsProps): JSX.Element {
 
         <div class="summary">
           <span class="summary-item">
-            <span class="summary-key">Claude</span>
+            <span class="summary-key">Orca Bot</span>
             <span class="summary-value">{draft.botName || '未选择'}</span>
           </span>
           <span class="summary-item">
@@ -182,37 +179,6 @@ export function Settings(props: SettingsProps): JSX.Element {
         {profileStatus?.error ? <Alert>最近错误：{profileStatus.error}</Alert> : null}
         {props.error ? <Alert>{props.error}</Alert> : null}
       </section>
-
-      {props.profiles.length >= 2 ? (
-        <Card
-          title="应用"
-          description="每个应用使用独立的飞书长连接、白名单和会话映射，互不阻塞。"
-          actions={
-            <button type="button" class="btn btn-sm" disabled={busyAny} onClick={props.onAddProfile}>
-              + 添加机器人
-            </button>
-          }
-        >
-          <div class="profile-list">
-            {props.profiles.map((app) => {
-              const active = app.id === props.activeProfileId
-              return (
-                <button
-                  key={app.id}
-                  type="button"
-                  class={`profile-row ${active ? 'is-active' : ''}`}
-                  disabled={busyAny}
-                  onClick={() => props.onSwitchProfile(app.id)}
-                >
-                  <span class="profile-row-name">{profileLabel(app)}</span>
-                  <span class="profile-row-id mono">{app.appId || '未配置 App ID'}</span>
-                  {active ? <span class="badge badge-accent">当前</span> : null}
-                </button>
-              )
-            })}
-          </div>
-        </Card>
-      ) : null}
 
       <nav class="tabs" role="tablist" aria-label="设置">
         {(
@@ -261,7 +227,7 @@ function ConnectionTab({
   return (
     <>
       <Card
-        title="Claude"
+        title="Orca Bot"
         description="每条 Feishu 消息会作为 handoff 发到这个 Bot 的一个聊天，并读取该聊天的完整回复。"
         actions={
           <button type="button" class="btn btn-sm" disabled={busy || botsLoading} onClick={onRefreshBots}>
@@ -279,7 +245,7 @@ function ConnectionTab({
             >
               {draft.botName === '' ? (
                 <option value="" disabled>
-                  选择一个 Claude
+                  选择一个 Orca Bot
                 </option>
               ) : null}
               {options.map((option) => (
@@ -360,7 +326,7 @@ function ConnectionTab({
                     }}
                   />
                   <span class="check-label">{bot.name}</span>
-                  <span class="field-hint">{bot.agent || 'Claude'}</span>
+                  <span class="field-hint">{bot.agent || 'Orca Bot'}</span>
                 </label>
               )
             })}
@@ -560,11 +526,41 @@ function AccessTab(props: SettingsProps): JSX.Element {
 }
 
 function AppTab(props: SettingsProps): JSX.Element {
-  const { config, draft, authMethod, profiles } = props
+  const { config, draft, authMethod, profiles, onDraftChange, onAutoSave, busy } = props
   const [importText, setImportText] = useState('')
   const [fileError, setFileError] = useState<string | null>(null)
   return (
     <>
+      <Card
+        title="应用设置"
+        description="名称用于区分多个应用；停用后不会建立长连接，已有配置与密钥保留。"
+      >
+        <Field
+          label="应用名称"
+          hint="留空时自动使用绑定的 Bot 名称；仅在多个应用时用于区分。"
+        >
+          <input
+            class="input"
+            value={draft.name}
+            placeholder={config.botName || 'Feishu App'}
+            disabled={busy}
+            autocomplete="off"
+            onInput={(event) => onDraftChange({ name: event.currentTarget.value })}
+            onChange={(event) => onAutoSave({ name: event.currentTarget.value })}
+          />
+        </Field>
+
+        <div class="divider" />
+
+        <Switch
+          checked={draft.enabled}
+          onChange={(checked) => onAutoSave({ enabled: checked })}
+          disabled={busy}
+          label="启用此应用"
+          hint="关闭后断开并停止建立长连接；重新启用且密钥已保存时会自动重连。"
+        />
+      </Card>
+
       <Card title="应用信息">
         <dl class="info-list">
           <div class="info-row">

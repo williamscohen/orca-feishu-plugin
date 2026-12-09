@@ -552,6 +552,219 @@ test('a failed qr.start writes no secret and leaves the config unchanged', async
   }
 })
 
+test('qr success refuses a duplicate App ID before writing a secret or config', async () => {
+  let connects = 0
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async () => ({
+      client_id: 'cli_dup',
+      client_secret: 'dup-secret-value',
+      user_info: { open_id: 'ou_dup', tenant_brand: 'feishu' }
+    }),
+    connect: async () => {
+      connects += 1
+      return { ok: true }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_dup',
+      botName: 'Primary',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      profile: { id: string }
+    }
+    const secondId = created.profile.id
+
+    const started = (await worker.request('qr.start', {
+      domain: 'feishu',
+      profileId: secondId
+    })) as { ok: boolean }
+    assert.equal(started.ok, true)
+
+    await waitFor(
+      () =>
+        worker.posts.some(
+          (post) =>
+            post.event === 'qr.update' &&
+            (post.payload as { status?: string }).status === 'error'
+        )
+    )
+    const errorPost = worker.posts
+      .filter((post) => post.event === 'qr.update')
+      .map((post) => post.payload as { status?: string; error?: string })
+      .filter((payload) => payload.status === 'error')
+      .at(-1)
+    assert.match(errorPost?.error ?? '', /App ID/)
+
+    // No secret was written, no profile changed, and no connection started.
+    assert.equal(connects, 0)
+    assert.equal(host.data().secrets[`appSecret.${secondId}`], undefined)
+    const config = (await worker.request('config.get')) as {
+      apps: Array<{ id: string; appId: string; hasSecret: boolean }>
+    }
+    const second = config.apps.find((app) => app.id === secondId)!
+    assert.equal(second.appId, '')
+    assert.equal(second.hasSecret, false)
+    const primary = config.apps.find((app) => app.id === 'default')!
+    assert.equal(primary.appId, 'cli_dup')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('a failed QR persist rolls back the secret and the in-memory profile', async () => {
+  let connects = 0
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async () => ({
+      client_id: 'cli_rollback',
+      client_secret: 'qr-rollback-secret',
+      user_info: { open_id: 'ou_rollback', tenant_brand: 'feishu' }
+    }),
+    connect: async () => {
+      connects += 1
+      return { ok: true }
+    }
+  })
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'storage.set': () => {
+        throw hostError('action_failed', 'disk full')
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const started = (await worker.request('qr.start', {
+      domain: 'feishu',
+      profileId: 'default'
+    })) as { ok: boolean }
+    assert.equal(started.ok, true)
+
+    await waitFor(
+      () =>
+        worker.posts.some(
+          (post) =>
+            post.event === 'qr.update' &&
+            (post.payload as { status?: string }).status === 'error'
+        )
+    )
+    // The just-written secret is rolled back and no connection is opened.
+    assert.equal(connects, 0)
+    assert.equal(host.data().secrets.appSecret, undefined)
+    const view = appOf(await worker.request('config.get')) as {
+      appId: string
+      hasSecret: boolean
+    }
+    assert.equal(view.appId, '')
+    assert.equal(view.hasSecret, false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('a failed persist leaves an in-memory config save unapplied', async () => {
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'storage.set': () => {
+        throw hostError('action_failed', 'disk full')
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = (await worker.request('config.save', {
+      appId: 'cli_not_saved',
+      botName: 'Never',
+      dmAllowlist: ['ou_lost'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, false)
+
+    // config.get reads the live in-memory state, which must not have changed.
+    const view = appOf(await worker.request('config.get')) as {
+      appId: string
+      dmAllowlist: string[]
+    }
+    assert.equal(view.appId, '')
+    assert.deepEqual(view.dmAllowlist, [])
+    assert.equal(host.data().storage.config, undefined)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('re-enabling a configured profile reconnects it', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = {
+      appId: '',
+      name: 'Alpha',
+      botName: 'AlphaBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    }
+    const disabled = (await worker.request('config.save', {
+      ...base,
+      enabled: false
+    })) as { ok: boolean }
+    assert.equal(disabled.ok, true)
+    await worker.request('secret.set', { value: 'reenable-secret-value' })
+
+    const reenabled = (await worker.request('config.save', {
+      ...base,
+      enabled: true
+    })) as { ok: boolean }
+    assert.equal(reenabled.ok, true)
+
+    // The reconnect runs with an empty App ID, so it fails without a network
+    // call and leaves the profile in the error state.
+    type Status = { profiles: Array<{ state: string; error: string | null }> }
+    const deadline = Date.now() + 2000
+    let status = (await worker.request('status.get')) as Status
+    while (status.profiles[0].state !== 'error' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      status = (await worker.request('status.get')) as Status
+    }
+    assert.equal(status.profiles[0].state, 'error')
+    assert.match(status.profiles[0].error ?? '', /App ID/)
+    // Saving with enabled=false again disconnects instead of reconnecting.
+    const disabledAgain = (await worker.request('config.save', {
+      ...base,
+      enabled: false
+    })) as { ok: boolean }
+    assert.equal(disabledAgain.ok, true)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('a single profile keeps the v0.3.2 status bar text and tooltip', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })

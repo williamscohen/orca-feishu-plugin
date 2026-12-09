@@ -137972,8 +137972,12 @@ var PROFILE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
 function isValidProfileId(value) {
   return typeof value === "string" && PROFILE_ID_PATTERN.test(value);
 }
-function shouldReconnectOnSave(input) {
-  return input.hasChannel && input.previousAppId !== input.nextAppId && input.skipReconnect !== true;
+function shouldReconnectProfileChange(previous, next, input) {
+  if (input.skipReconnect === true) return false;
+  if (input.hasChannel && (previous.appId !== next.appId || previous.domain !== next.domain)) {
+    return true;
+  }
+  return previous.enabled === false && next.enabled === true && input.hasSecret;
 }
 var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
 var MAX_ROUTABLE_BOTS = 20;
@@ -138282,30 +138286,40 @@ function uniqueProfileId(used, makeId) {
 function mergeBackupIntoProfiles(local, imported, makeId = nextProfileId) {
   const apps = local.map((app) => ({ ...app, dmAllowlist: [...app.dmAllowlist], groupAllowlist: [...app.groupAllowlist], groupSenderAllowlist: [...app.groupSenderAllowlist], routableBots: [...app.routableBots] }));
   const used = new Set(apps.map((app) => app.id));
+  const claimed = /* @__PURE__ */ new Set();
   const added = [];
   const updated = [];
   for (const item of imported) {
     const appId = item.appId.trim();
-    let index = appId ? apps.findIndex((app) => app.appId.trim() !== "" && app.appId.trim() === appId) : -1;
-    if (index < 0 && item.id) index = apps.findIndex((app) => app.id === item.id);
+    let index = appId ? apps.findIndex(
+      (app, at) => !claimed.has(at) && app.appId.trim() !== "" && app.appId.trim() === appId
+    ) : -1;
+    if (index < 0 && item.id) {
+      index = apps.findIndex((app, at) => !claimed.has(at) && app.id === item.id);
+    }
     if (index >= 0) {
+      claimed.add(index);
       const previous = apps[index];
       const normalized2 = normalizeAppProfile(item, previous.id);
+      const name = trimmed(item.name) ? normalized2.name : previous.name;
       apps[index] = {
         ...normalized2,
         // Keep the local id: the secret key is derived from it.
         id: previous.id,
         // An empty App ID in the backup must not erase the local one.
         appId: appId || previous.appId,
-        name: normalized2.name
+        // A backup without a name keeps the local one instead of renaming the
+        // profile to its bot name.
+        name
       };
-      updated.push(normalized2.name);
+      updated.push(name);
       continue;
     }
     const id = item.id && isValidProfileId(item.id) && !used.has(item.id) ? item.id : uniqueProfileId(used, makeId);
     used.add(id);
     const normalized = normalizeAppProfile(item, id);
     apps.push({ ...normalized, id, name: normalized.name || DEFAULT_APP_NAME });
+    claimed.add(apps.length - 1);
     added.push(normalized.name || DEFAULT_APP_NAME);
   }
   if (apps.length > MAX_APPS) {
@@ -138313,6 +138327,10 @@ function mergeBackupIntoProfiles(local, imported, makeId = nextProfileId) {
       ok: false,
       error: `\u5BFC\u5165\u540E\u5E94\u7528\u6570\u91CF\u4E3A ${apps.length} \u4E2A\uFF0C\u8D85\u8FC7\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002`
     };
+  }
+  const duplicate = findDuplicateAppId(apps);
+  if (duplicate) {
+    return { ok: false, error: `\u5BFC\u5165\u540E\u5B58\u5728\u91CD\u590D\u7684 App ID\uFF1A${duplicate}\u3002` };
   }
   return { ok: true, apps, added, updated };
 }
@@ -141407,8 +141425,8 @@ var FeishuBridgeRuntime = class {
     this.instances.set(profile.id, instance);
     return instance;
   }
-  async persistApps() {
-    await this.storage.set(STORAGE_KEYS.config, { apps: this.apps });
+  async persistApps(apps = this.apps) {
+    await this.storage.set(STORAGE_KEYS.config, { apps });
   }
   configView() {
     const apps = this.apps.map((app) => ({
@@ -141492,7 +141510,6 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
     }
     const id = target?.id ?? this.newProfileId();
-    const previousAppId = target?.appId ?? "";
     const next = normalizeAppProfile(
       {
         ...target,
@@ -141522,14 +141539,14 @@ var FeishuBridgeRuntime = class {
     if (duplicate) {
       return { ok: false, error: `App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002` };
     }
-    this.apps = candidate;
-    const instance = await this.materializeInstance(next);
     try {
-      await this.persistApps();
+      await this.persistApps(candidate);
     } catch (error) {
       this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
       return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
     }
+    this.apps = candidate;
+    const instance = await this.materializeInstance(next);
     try {
       this.orca.panels.post("config.changed", this.configView());
     } catch {
@@ -141540,10 +141557,9 @@ var FeishuBridgeRuntime = class {
       await this.disconnectInstance(instance);
       return { ok: true };
     }
-    if (target && shouldReconnectOnSave({
+    if (target && shouldReconnectProfileChange(target, next, {
       hasChannel: instance.channel !== null,
-      previousAppId,
-      nextAppId: next.appId,
+      hasSecret: instance.hasSecret,
       skipReconnect: payload?.skipReconnect
     })) {
       void this.connectInstance(instance).catch(() => {
@@ -141569,14 +141585,15 @@ var FeishuBridgeRuntime = class {
       },
       id
     );
-    this.apps = [...this.apps, profile];
-    await this.materializeInstance(profile);
+    const candidate = [...this.apps, profile];
     try {
-      await this.persistApps();
+      await this.persistApps(candidate);
     } catch (error) {
       this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
       return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
     }
+    this.apps = candidate;
+    await this.materializeInstance(profile);
     this.postConfig();
     this.postStatus();
     void this.applyStatusBar();
@@ -141592,6 +141609,14 @@ var FeishuBridgeRuntime = class {
     if (this.apps.length <= 1) {
       return { ok: false, error: "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002" };
     }
+    const candidate = this.apps.filter((app) => app.id !== target.id);
+    try {
+      await this.persistApps(candidate);
+    } catch (error) {
+      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
+      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
+    }
+    this.apps = candidate;
     const instance = this.instances.get(target.id);
     if (instance) await this.disconnectInstance(instance);
     try {
@@ -141607,20 +141632,12 @@ var FeishuBridgeRuntime = class {
         await this.storage.delete(refusedHistoryKeyForProfile(target.id));
         if (target.id === DEFAULT_PROFILE_ID) {
           await this.storage.delete(STORAGE_KEYS.lastRefused);
-          await this.storage.delete(SECRET_KEY);
         }
       }
     } catch (error) {
       this.log(`\u6E05\u7406\u5E94\u7528\u5B58\u50A8\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
     this.instances.delete(target.id);
-    this.apps = this.apps.filter((app) => app.id !== target.id);
-    try {
-      await this.persistApps();
-    } catch (error) {
-      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
-      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
-    }
     this.postConfig();
     this.postStatus();
     void this.applyStatusBar();
@@ -141695,24 +141712,14 @@ var FeishuBridgeRuntime = class {
       (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
     );
     if (result.profileId && !target) throw new Error("\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002");
+    const addedNew = target === void 0;
     if (!target) {
       if (this.apps.length >= MAX_APPS) {
         throw new Error(`\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\uFF0C\u65E0\u6CD5\u521B\u5EFA\u65B0\u5E94\u7528\u3002`);
       }
       const id = this.newProfileId();
       target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id);
-      this.apps = [...this.apps, target];
-      await this.materializeInstance(target);
     }
-    this.redactedSecrets.add(result.appSecret);
-    try {
-      await this.orca.secrets.set(secretKeyForProfile(target.id), result.appSecret);
-    } catch (error) {
-      throw new Error(
-        this.redactSecrets(sanitizeCliText(describeError2(error))) || "\u4FDD\u5B58 App Secret \u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002"
-      );
-    }
-    const index = this.apps.findIndex((app) => app.id === target.id);
     const updated = normalizeAppProfile(
       {
         ...target,
@@ -141723,10 +141730,53 @@ var FeishuBridgeRuntime = class {
       },
       target.id
     );
-    if (index >= 0) this.apps[index] = updated;
-    const instance = await this.materializeInstance(updated);
-    instance.hasSecret = true;
-    await this.persistApps();
+    const candidate = addedNew ? [...this.apps, updated] : this.apps.map((app) => app.id === updated.id ? updated : app);
+    const duplicate = findDuplicateAppId(candidate);
+    if (duplicate) {
+      throw new Error(`App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002`);
+    }
+    const key = secretKeyForProfile(updated.id);
+    let previousSecret;
+    try {
+      const current = await this.orca.secrets.get(key);
+      previousSecret = typeof current === "string" ? current : null;
+    } catch {
+      previousSecret = void 0;
+    }
+    const previousApps = this.apps;
+    const existingInstance = this.instances.get(updated.id);
+    const previousProfile = existingInstance?.profile;
+    const previousHasSecret = existingInstance?.hasSecret;
+    this.redactedSecrets.add(result.appSecret);
+    try {
+      await this.orca.secrets.set(key, result.appSecret);
+    } catch (error) {
+      throw new Error(
+        this.redactSecrets(sanitizeCliText(describeError2(error))) || "\u4FDD\u5B58 App Secret \u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+      );
+    }
+    try {
+      this.apps = candidate;
+      const instance = await this.materializeInstance(updated);
+      instance.hasSecret = true;
+      await this.persistApps();
+    } catch (error) {
+      this.apps = previousApps;
+      if (existingInstance) {
+        if (previousProfile) existingInstance.profile = previousProfile;
+        existingInstance.hasSecret = previousHasSecret ?? false;
+      } else {
+        this.instances.delete(updated.id);
+      }
+      try {
+        if (previousSecret) await this.orca.secrets.set(key, previousSecret);
+        else await this.orca.secrets.delete(key);
+      } catch {
+      }
+      throw new Error(
+        this.redactSecrets(sanitizeCliText(describeError2(error))) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002"
+      );
+    }
     this.postConfig();
     this.postStatus();
     await this.applyStatusBar();
@@ -142050,20 +142100,27 @@ var FeishuBridgeRuntime = class {
       updatedNames: merged.updated
     };
     if (input?.dryRun === true) return { ok: true, dryRun: true, preview };
+    const previousById = new Map(this.apps.map((app) => [app.id, app]));
+    try {
+      await this.persistApps(merged.apps);
+    } catch (error) {
+      return { ok: false, error: sanitizeCliText(describeError2(error)) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002" };
+    }
     this.apps = merged.apps;
     for (const app of this.apps) {
       const instance = await this.materializeInstance(app);
       if (!app.enabled) {
         await this.disconnectInstance(instance);
-      } else if (instance.channel && app.appId.trim() !== "" && instance.connectedAppId !== app.appId.trim()) {
+        continue;
+      }
+      const previous = previousById.get(app.id);
+      if (previous && shouldReconnectProfileChange(previous, app, {
+        hasChannel: instance.channel !== null,
+        hasSecret: instance.hasSecret
+      })) {
         void this.connectInstance(instance).catch(() => {
         });
       }
-    }
-    try {
-      await this.persistApps();
-    } catch (error) {
-      return { ok: false, error: sanitizeCliText(describeError2(error)) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002" };
     }
     this.postConfig();
     this.postStatus();

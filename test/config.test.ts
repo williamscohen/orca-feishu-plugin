@@ -20,6 +20,7 @@ import {
   SECRET_KEY,
   secretKeyForProfile,
   shouldReconnectOnSave,
+  shouldReconnectProfileChange,
   STORAGE_KEYS
 } from '../src/config'
 
@@ -153,6 +154,45 @@ test('shouldReconnectOnSave only fires for an open channel, a changed App ID and
       nextAppId: 'cli_new'
     }),
     true
+  )
+})
+
+test('a live app reconnects on an App ID or domain change, and re-enabling reconnects', () => {
+  const previous = { appId: 'cli_old', domain: 'feishu' as const, enabled: true }
+  const appIdChange = { ...previous, appId: 'cli_new' }
+  const domainChange = { ...previous, domain: 'lark' as const }
+  const live = { hasChannel: true, hasSecret: true }
+
+  assert.equal(shouldReconnectProfileChange(previous, appIdChange, live), true)
+  assert.equal(shouldReconnectProfileChange(previous, domainChange, live), true)
+  // Nothing changed, no channel, or a panel-driven connect skips the reconnect.
+  assert.equal(shouldReconnectProfileChange(previous, previous, live), false)
+  assert.equal(
+    shouldReconnectProfileChange(previous, appIdChange, { hasChannel: false, hasSecret: true }),
+    false
+  )
+  assert.equal(
+    shouldReconnectProfileChange(previous, appIdChange, { ...live, skipReconnect: true }),
+    false
+  )
+
+  const disabled = { ...previous, enabled: false }
+  // Re-enabling reconnects only when a secret is actually stored.
+  assert.equal(
+    shouldReconnectProfileChange(disabled, previous, { hasChannel: false, hasSecret: true }),
+    true
+  )
+  assert.equal(
+    shouldReconnectProfileChange(disabled, previous, { hasChannel: false, hasSecret: false }),
+    false
+  )
+  assert.equal(
+    shouldReconnectProfileChange(disabled, previous, {
+      hasChannel: false,
+      hasSecret: true,
+      skipReconnect: true
+    }),
+    false
   )
 })
 
