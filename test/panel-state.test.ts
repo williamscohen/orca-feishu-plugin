@@ -215,6 +215,36 @@ test('a server update keeps dirty text drafts and only in-flight discrete edits'
   assert.equal(merged.botName, 'ServerBot')
 })
 
+test('a server push keeps a hand-typed, not-yet-saved App ID and domain', () => {
+  // The manual setup page: the user typed an App ID and picked Lark, but has
+  // not pressed "保存并进入设置" yet. Saving the secret triggers a config.get
+  // whose server value still has the old (empty) App ID and Feishu domain.
+  const draft = {
+    ...draftFromConfig(CONFIG),
+    appId: 'cli_typed_by_hand',
+    domain: 'lark' as const
+  }
+  const next: AppProfileView = {
+    ...CONFIG,
+    appId: '',
+    domain: 'feishu',
+    hasSecret: true
+  }
+
+  const merged = mergeConfigIntoDraft(next, draft, CONFIG)
+  assert.equal(merged.appId, 'cli_typed_by_hand')
+  assert.equal(merged.domain, 'lark')
+
+  // Once the draft matches what was saved, the server value wins as before.
+  const clean = mergeConfigIntoDraft(
+    { ...next, appId: 'cli_saved', domain: 'lark' },
+    { ...draft, appId: 'cli_saved', domain: 'lark' },
+    CONFIG
+  )
+  assert.equal(clean.appId, 'cli_saved')
+  assert.equal(clean.domain, 'lark')
+})
+
 test('server normalization wins over a stale draft when nothing is in flight', () => {
   const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
   const previous: AppProfileView = { ...CONFIG, routableBots: capped }
@@ -472,7 +502,13 @@ test('per-profile status rows drive the connection badge', () => {
     ]
   }
   assert.equal(statusForProfile(status, SECOND.id)?.state, 'error')
-  assert.equal(statusForProfile(status, 'missing')?.id, CONFIG.id)
+  // An explicit id the worker did not report is unknown: never borrow app one's
+  // state or refused history while an app is being added or imported.
+  assert.equal(statusForProfile(status, 'missing'), null)
+  assert.equal(statusForProfile(status, 'app_just_added'), null)
+  // Only an empty id means "the default app".
+  assert.equal(statusForProfile(status, '')?.id, CONFIG.id)
+  assert.equal(statusForProfile(status, null)?.id, CONFIG.id)
   assert.equal(statusForProfile(null, CONFIG.id), null)
   assert.equal(profileLabel({ name: '', botName: 'Bot' }), 'Bot')
   assert.equal(profileLabel({ name: '', botName: '' }), 'Feishu App')

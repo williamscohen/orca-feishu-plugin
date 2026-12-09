@@ -125,6 +125,51 @@ test('a v0.3.x config and secret load as the default profile without loss', asyn
   }
 })
 
+test('a failed migration write-back keeps the config that was read', async () => {
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      // The read succeeds; only the one-time v0.3.x -> { apps } write fails.
+      'storage.set': () => {
+        throw hostError('action_failed', 'disk read-only')
+      }
+    },
+    storage: {
+      config: {
+        appId: 'cli_legacy',
+        domain: 'lark',
+        botName: 'LegacyBot',
+        dmAllowlist: ['ou_legacy']
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    // Falling back to empty defaults here would let a later save overwrite the
+    // old config on disk with a blank app.
+    const view = appOf(await worker.request('config.get')) as {
+      id: string
+      appId: string
+      domain: string
+      botName: string
+      dmAllowlist: string[]
+    }
+    assert.equal(view.id, 'default')
+    assert.equal(view.appId, 'cli_legacy')
+    assert.equal(view.domain, 'lark')
+    assert.equal(view.botName, 'LegacyBot')
+    assert.deepEqual(view.dmAllowlist, ['ou_legacy'])
+    // The failed write did not alter the on-disk v0.3.x shape either.
+    const stored = host.data().storage.config as Record<string, unknown>
+    assert.equal(stored.appId, 'cli_legacy')
+    assert.equal(stored.apps, undefined)
+    assert.ok(worker.logs.some((line) => line.includes('迁移配置写回失败')))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('config is saved per profile and the app secret never comes back', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
@@ -404,6 +449,87 @@ test('connect without credentials reports an error and opens no connection', asy
   }
 })
 
+test('connecting a disabled profile is refused without touching the connection', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = {
+      appId: 'cli_disabled',
+      botName: 'Off',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    }
+    await worker.request('config.save', { ...base, skipReconnect: true })
+    await worker.request('secret.set', { value: 'disabled-secret-value' })
+    await worker.request('config.save', { ...base, enabled: false })
+
+    const result = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /已停用/)
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<{ state: string; error: string | null }>
+    }
+    assert.equal(status.profiles[0].state, 'disconnected')
+    assert.equal(status.profiles[0].error, null)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('batch connect skips an app with no App ID or secret instead of marking it an error', async () => {
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    secrets: { appSecret: 'configured-secret-value' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_configured',
+      botName: 'Configured',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    const created = (await worker.request('profile.create', { name: 'Unconfigured' })) as {
+      profile: { id: string }
+    }
+    const freshId = created.profile.id
+
+    // Fail the eligible app before it reaches the network; the unconfigured app
+    // must never be attempted at all.
+    host.respond('secrets.get', null)
+
+    const result = (await worker.request('bridge.connect')) as { ok: boolean; error?: string }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /App Secret/)
+
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<{ id: string; state: string; error: string | null }>
+    }
+    const fresh = status.profiles.find((profile) => profile.id === freshId)!
+    assert.equal(fresh.state, 'disconnected')
+    assert.equal(fresh.error, null)
+    // The eligible app did try, and its failure is reported on it alone.
+    const configured = status.profiles.find((profile) => profile.id === 'default')!
+    assert.equal(configured.state, 'error')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('disconnect is safe when nothing is connected', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
@@ -670,6 +796,111 @@ test('a failed QR persist rolls back the secret and the in-memory profile', asyn
     }
     assert.equal(view.appId, '')
     assert.equal(view.hasSecret, false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('a failed QR persist leaves memory untouched and restores the previous secret', async () => {
+  let connects = 0
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async () => ({
+      client_id: 'cli_replaced',
+      client_secret: 'new-secret-value',
+      user_info: { open_id: 'ou_replace', tenant_brand: 'feishu' }
+    }),
+    connect: async () => {
+      connects += 1
+      return { ok: true }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_existing',
+      botName: 'Existing',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'old-secret-value' })
+
+    // Only from here does the config write fail.
+    host.respond('storage.set', () => {
+      throw hostError('action_failed', 'disk full')
+    })
+
+    await worker.request('qr.start', { domain: 'feishu', profileId: 'default' })
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'qr.update' &&
+          (post.payload as { status?: string }).status === 'error'
+      )
+    )
+
+    // Persist runs before the memory commit, so the profile is unchanged.
+    assert.equal(connects, 0)
+    const view = appOf(await worker.request('config.get')) as {
+      appId: string
+      hasSecret: boolean
+    }
+    assert.equal(view.appId, 'cli_existing')
+    assert.equal(view.hasSecret, true)
+    // The previous string secret is restored, not deleted.
+    assert.equal(host.data().secrets.appSecret, 'old-secret-value')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('a QR rollback skips deleting a secret whose previous value could not be read', async () => {
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async () => ({
+      client_id: 'cli_unknown_previous',
+      client_secret: 'new-secret-value',
+      user_info: { open_id: 'ou_unknown', tenant_brand: 'feishu' }
+    }),
+    connect: async () => ({ ok: true })
+  })
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      // The read fails before the QR write, so the rollback cannot know whether
+      // a key existed; deleting it could destroy a working secret.
+      'secrets.get': () => {
+        throw hostError('action_failed', 'keyring locked')
+      },
+      'storage.set': () => {
+        throw hostError('action_failed', 'disk full')
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('qr.start', { domain: 'feishu', profileId: 'default' })
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'qr.update' &&
+          (post.payload as { status?: string }).status === 'error'
+      )
+    )
+    // The freshly written secret stays: the prior state was unknown.
+    assert.equal(host.data().secrets.appSecret, 'new-secret-value')
+    const view = appOf(await worker.request('config.get')) as { appId: string }
+    assert.equal(view.appId, '')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

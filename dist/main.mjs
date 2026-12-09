@@ -141326,12 +141326,11 @@ var FeishuBridgeRuntime = class {
       return app.enabled && app.appId.trim() !== "" && instance?.hasSecret === true;
     });
     if (eligible.length > 0) {
-      await Promise.all(
-        eligible.map((app) => {
-          const instance = this.instances.get(app.id);
-          return instance ? this.connectInstance(instance).catch(() => ({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" })) : Promise.resolve({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" });
-        })
-      );
+      for (const app of eligible) {
+        const instance = this.instances.get(app.id);
+        if (instance) void this.connectInstance(instance).catch(() => {
+        });
+      }
     } else {
       for (const instance of this.instances.values()) {
         instance.state = "disconnected";
@@ -141355,7 +141354,13 @@ var FeishuBridgeRuntime = class {
       const raw = await this.storage.get(STORAGE_KEYS.config);
       const { apps, migrated } = normalizeAppProfiles(raw);
       this.apps = apps;
-      if (migrated) await this.persistApps();
+      if (migrated) {
+        try {
+          await this.persistApps();
+        } catch (error) {
+          this.log(`\u8FC1\u79FB\u914D\u7F6E\u5199\u56DE\u5931\u8D25\uFF1A${describeError2(error)}`);
+        }
+      }
     } catch (error) {
       this.apps = normalizeAppProfiles(null).apps;
       this.log(`\u8BFB\u53D6\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
@@ -141743,10 +141748,6 @@ var FeishuBridgeRuntime = class {
     } catch {
       previousSecret = void 0;
     }
-    const previousApps = this.apps;
-    const existingInstance = this.instances.get(updated.id);
-    const previousProfile = existingInstance?.profile;
-    const previousHasSecret = existingInstance?.hasSecret;
     this.redactedSecrets.add(result.appSecret);
     try {
       await this.orca.secrets.set(key, result.appSecret);
@@ -141756,27 +141757,23 @@ var FeishuBridgeRuntime = class {
       );
     }
     try {
-      this.apps = candidate;
-      const instance = await this.materializeInstance(updated);
-      instance.hasSecret = true;
-      await this.persistApps();
+      await this.persistApps(candidate);
     } catch (error) {
-      this.apps = previousApps;
-      if (existingInstance) {
-        if (previousProfile) existingInstance.profile = previousProfile;
-        existingInstance.hasSecret = previousHasSecret ?? false;
-      } else {
-        this.instances.delete(updated.id);
-      }
       try {
-        if (previousSecret) await this.orca.secrets.set(key, previousSecret);
-        else await this.orca.secrets.delete(key);
+        if (typeof previousSecret === "string") {
+          await this.orca.secrets.set(key, previousSecret);
+        } else if (previousSecret === null) {
+          await this.orca.secrets.delete(key);
+        }
       } catch {
       }
       throw new Error(
         this.redactSecrets(sanitizeCliText(describeError2(error))) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002"
       );
     }
+    this.apps = candidate;
+    const instance = await this.materializeInstance(updated);
+    instance.hasSecret = true;
     this.postConfig();
     this.postStatus();
     await this.applyStatusBar();
@@ -141821,14 +141818,19 @@ var FeishuBridgeRuntime = class {
       const instance = this.instances.get(this.apps[0].id);
       return instance ? this.connectInstance(instance) : { ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" };
     }
-    const targets = this.apps.filter((app) => app.enabled).map((app) => this.instances.get(app.id)).filter((instance) => instance !== void 0);
-    if (targets.length === 0) return { ok: false, error: "\u6CA1\u6709\u5DF2\u542F\u7528\u7684\u5E94\u7528\u3002" };
+    const targets = this.apps.filter(
+      (app) => app.enabled && app.appId.trim() !== "" && this.instances.get(app.id)?.hasSecret === true
+    ).map((app) => this.instances.get(app.id)).filter((instance) => instance !== void 0);
+    if (targets.length === 0) return { ok: false, error: "\u6CA1\u6709\u53EF\u8FDE\u63A5\u7684\u5E94\u7528\u3002" };
     const results = await Promise.all(targets.map((instance) => this.connectInstance(instance)));
     const failure = results.find((result) => !result.ok);
     return failure ?? { ok: true };
   }
   connectInstance(instance) {
     const run = async () => {
+      if (!instance.profile.enabled) {
+        return { ok: false, error: "\u8BE5\u5E94\u7528\u5DF2\u505C\u7528\uFF0C\u8BF7\u5148\u542F\u7528\u540E\u518D\u8FDE\u63A5\u3002" };
+      }
       if (this.disposed) return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
       this.setInstanceState(instance, "connecting");
       instance.bridge?.stop();

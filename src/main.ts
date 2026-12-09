@@ -236,14 +236,14 @@ class FeishuBridgeRuntime {
       return app.enabled && app.appId.trim() !== '' && instance?.hasSecret === true
     })
     if (eligible.length > 0) {
-      await Promise.all(
-        eligible.map((app) => {
-          const instance = this.instances.get(app.id)
-          return instance
-            ? this.connectInstance(instance).catch(() => ({ ok: false, error: '连接失败。' }))
-            : Promise.resolve({ ok: false, error: '连接失败。' })
-        })
-      )
+      // v0.3.2 behavior: do not block activation while the slowest app
+      // connects (up to 15 s). Each connect updates the panel and status bar
+      // through setInstanceState as it settles, and failures are already
+      // reflected in the connection state with no unhandled rejection.
+      for (const app of eligible) {
+        const instance = this.instances.get(app.id)
+        if (instance) void this.connectInstance(instance).catch(() => {})
+      }
     } else {
       for (const instance of this.instances.values()) {
         instance.state = 'disconnected'
@@ -271,7 +271,16 @@ class FeishuBridgeRuntime {
       this.apps = apps
       // The v0.3.x single app becomes `default`, keeping its old secret and
       // mapping keys. Persist the new shape once; every value is preserved.
-      if (migrated) await this.persistApps()
+      // A failed write-back is separate from a failed read: the config was
+      // read fine, so keep it in memory instead of falling back to defaults,
+      // which a later save would then write over the old on-disk config.
+      if (migrated) {
+        try {
+          await this.persistApps()
+        } catch (error) {
+          this.log(`迁移配置写回失败：${describeError(error)}`)
+        }
+      }
     } catch (error) {
       this.apps = normalizeAppProfiles(null).apps
       this.log(`读取配置失败：${describeError(error)}`)
@@ -721,6 +730,9 @@ class FeishuBridgeRuntime {
     const key = secretKeyForProfile(updated.id)
     // Remember what the write overwrites so a persistence failure can roll the
     // secret back instead of leaving a key for a profile that was not saved.
+    // Three states matter: a string restores the old secret; null means no key
+    // existed; undefined means the read itself failed, so a rollback must not
+    // delete the key (it may still hold a real secret we could not read).
     let previousSecret: string | null | undefined
     try {
       const current = await this.orca.secrets.get(key)
@@ -728,10 +740,6 @@ class FeishuBridgeRuntime {
     } catch {
       previousSecret = undefined
     }
-    const previousApps = this.apps
-    const existingInstance = this.instances.get(updated.id)
-    const previousProfile = existingInstance?.profile
-    const previousHasSecret = existingInstance?.hasSecret
 
     this.redactedSecrets.add(result.appSecret)
     try {
@@ -743,24 +751,18 @@ class FeishuBridgeRuntime {
       )
     }
 
-    // Commit memory only after both the secret write and the config persist
-    // succeed; either failure rolls everything back.
+    // Persist the config first: if the write fails, this process has not
+    // changed yet, so only the secret needs rolling back.
     try {
-      this.apps = candidate
-      const instance = await this.materializeInstance(updated)
-      instance.hasSecret = true
-      await this.persistApps()
+      await this.persistApps(candidate)
     } catch (error) {
-      this.apps = previousApps
-      if (existingInstance) {
-        if (previousProfile) existingInstance.profile = previousProfile
-        existingInstance.hasSecret = previousHasSecret ?? false
-      } else {
-        this.instances.delete(updated.id)
-      }
       try {
-        if (previousSecret) await this.orca.secrets.set(key, previousSecret)
-        else await this.orca.secrets.delete(key)
+        if (typeof previousSecret === 'string') {
+          await this.orca.secrets.set(key, previousSecret)
+        } else if (previousSecret === null) {
+          await this.orca.secrets.delete(key)
+        }
+        // undefined: the earlier read failed; leave the key untouched.
       } catch {
         // Best effort: the save already failed; a later scan can rewrite it.
       }
@@ -769,6 +771,10 @@ class FeishuBridgeRuntime {
           '保存配置失败，请查看插件日志。'
       )
     }
+    // The write landed: only now commit the new config and instance state.
+    this.apps = candidate
+    const instance = await this.materializeInstance(updated)
+    instance.hasSecret = true
     this.postConfig()
     this.postStatus()
     await this.applyStatusBar()
@@ -820,11 +826,19 @@ class FeishuBridgeRuntime {
       const instance = this.instances.get(this.apps[0].id)
       return instance ? this.connectInstance(instance) : { ok: false, error: '连接失败。' }
     }
+    // Only apps that can actually connect are targeted: an enabled app with an
+    // App ID and a stored secret. A new, unconfigured app must not be marked as
+    // an error by a batch reconnect.
     const targets = this.apps
-      .filter((app) => app.enabled)
+      .filter(
+        (app) =>
+          app.enabled &&
+          app.appId.trim() !== '' &&
+          this.instances.get(app.id)?.hasSecret === true
+      )
       .map((app) => this.instances.get(app.id))
       .filter((instance): instance is AppInstance => instance !== undefined)
-    if (targets.length === 0) return { ok: false, error: '没有已启用的应用。' }
+    if (targets.length === 0) return { ok: false, error: '没有可连接的应用。' }
     const results = await Promise.all(targets.map((instance) => this.connectInstance(instance)))
     const failure = results.find((result) => !result.ok)
     return failure ?? { ok: true }
@@ -832,6 +846,11 @@ class FeishuBridgeRuntime {
 
   private connectInstance(instance: AppInstance): Promise<ActionResult> {
     const run = async (): Promise<ActionResult> => {
+      // A disabled profile never keeps a long connection; match the panel text
+      // instead of opening one and only failing later.
+      if (!instance.profile.enabled) {
+        return { ok: false, error: '该应用已停用，请先启用后再连接。' }
+      }
       if (this.disposed) return { ok: false, error: '插件正在停止。' }
       this.setInstanceState(instance, 'connecting')
       instance.bridge?.stop()

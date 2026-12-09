@@ -812,6 +812,8 @@ ${value}` : value;
     for (const key of TEXT_DRAFT_KEYS) {
       if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key];
     }
+    if (draft.appId.trim() !== previous.appId.trim()) merged.appId = draft.appId;
+    if (draft.domain !== previous.domain) merged.domain = draft.domain;
     if (pendingDiscreteKeys.has("name")) merged.name = draft.name;
     if (pendingDiscreteKeys.has("enabled")) merged.enabled = draft.enabled;
     if (pendingDiscreteKeys.has("botName")) merged.botName = draft.botName;
@@ -989,8 +991,7 @@ ${value}` : value;
   function statusForProfile(status, profileId) {
     if (!status) return null;
     if (profileId) {
-      const found = status.profiles.find((profile) => profile.id === profileId);
-      if (found) return found;
+      return status.profiles.find((profile) => profile.id === profileId) ?? null;
     }
     return status.profiles[0] ?? null;
   }
@@ -2587,27 +2588,29 @@ ${value}` : value;
       setBusy(true);
       setSettingsError(null);
       try {
-        const result = await request("profile.create", { domain: "feishu" });
-        if (!result.ok || !result.profile) {
-          showToast(result.error ?? "\u6DFB\u52A0\u5E94\u7528\u5931\u8D25\u3002", "danger");
-          return;
-        }
-        const next = result.config ?? await request("config.get");
-        resetFromServer(next, result.profile.id);
-        const session = qrRef.current.session;
-        if (session) void request("qr.cancel", { sessionId: session.sessionId }).catch(() => void 0);
-        dispatchQr({ type: "reset" });
-        setSecretInput("");
-        setAddingApp(true);
-        setSetupTab("qr");
-        setSetupError(null);
-        setView("setup");
+        await runExclusive(async () => {
+          const result = await request("profile.create", { domain: "feishu" });
+          if (!result.ok || !result.profile) {
+            showToast(result.error ?? "\u6DFB\u52A0\u5E94\u7528\u5931\u8D25\u3002", "danger");
+            return;
+          }
+          const next = result.config ?? await request("config.get");
+          resetFromServer(next, result.profile.id);
+          const session = qrRef.current.session;
+          if (session) void request("qr.cancel", { sessionId: session.sessionId }).catch(() => void 0);
+          dispatchQr({ type: "reset" });
+          setSecretInput("");
+          setAddingApp(true);
+          setSetupTab("qr");
+          setSetupError(null);
+          setView("setup");
+        });
       } catch (error) {
         showToast(describeError(error), "danger");
       } finally {
         setBusy(false);
       }
-    }, [resetFromServer, showToast]);
+    }, [resetFromServer, runExclusive, showToast]);
     const cancelAddApp = q2(async () => {
       const addedId = activeIdRef.current;
       const current = configRef.current.apps.find((app) => app.id === addedId);
@@ -2621,29 +2624,36 @@ ${value}` : value;
       setSecretInput("");
       setAddingApp(false);
       setSetupError(null);
-      const unconfigured = current.appId.trim() === "" && !current.hasSecret;
-      if (unconfigured && configRef.current.apps.length >= 2) {
-        try {
-          const result = await request("profile.delete", { profileId: addedId });
-          if (result.ok) {
-            const next = result.config ?? await request("config.get");
-            const chosen = resetFromServer(next, null);
-            setView(chosen ? decideView(chosen) : "setup");
-            await refreshStatus();
-            return;
+      setBusy(true);
+      try {
+        await runExclusive(async () => {
+          const unconfigured = current.appId.trim() === "" && !current.hasSecret;
+          if (unconfigured && configRef.current.apps.length >= 2) {
+            try {
+              const result = await request("profile.delete", { profileId: addedId });
+              if (result.ok) {
+                const next = result.config ?? await request("config.get");
+                const chosen = resetFromServer(next, null);
+                setView(chosen ? decideView(chosen) : "setup");
+                await refreshStatus();
+                return;
+              }
+            } catch {
+            }
           }
-        } catch {
-        }
+          const fallback = configRef.current.apps.find((app) => app.id !== addedId) ?? null;
+          if (fallback) {
+            selectProfile(fallback);
+            setView(decideView(fallback));
+          } else {
+            setView("setup");
+          }
+          await refreshStatus().catch(() => void 0);
+        });
+      } finally {
+        setBusy(false);
       }
-      const fallback = configRef.current.apps.find((app) => app.id !== addedId) ?? null;
-      if (fallback) {
-        selectProfile(fallback);
-        setView(decideView(fallback));
-      } else {
-        setView("setup");
-      }
-      await refreshStatus().catch(() => void 0);
-    }, [refreshStatus, resetFromServer, selectProfile]);
+    }, [refreshStatus, resetFromServer, runExclusive, selectProfile]);
     const requestAdd = q2(() => {
       if (textDirty) setPendingLeave({ kind: "add" });
       else void addApp();

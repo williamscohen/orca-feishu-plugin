@@ -861,27 +861,31 @@ export function App(): JSX.Element {
     setBusy(true)
     setSettingsError(null)
     try {
-      const result = await request('profile.create', { domain: 'feishu' })
-      if (!result.ok || !result.profile) {
-        showToast(result.error ?? '添加应用失败。', 'danger')
-        return
-      }
-      const next = result.config ?? (await request('config.get'))
-      resetFromServer(next, result.profile.id)
-      const session = qrRef.current.session
-      if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
-      dispatchQr({ type: 'reset' })
-      setSecretInput('')
-      setAddingApp(true)
-      setSetupTab('qr')
-      setSetupError(null)
-      setView('setup')
+      // Join the save queue: creating a profile rewrites the whole config list,
+      // so it must not race an in-flight discrete auto-save.
+      await runExclusive(async () => {
+        const result = await request('profile.create', { domain: 'feishu' })
+        if (!result.ok || !result.profile) {
+          showToast(result.error ?? '添加应用失败。', 'danger')
+          return
+        }
+        const next = result.config ?? (await request('config.get'))
+        resetFromServer(next, result.profile.id)
+        const session = qrRef.current.session
+        if (session) void request('qr.cancel', { sessionId: session.sessionId }).catch(() => undefined)
+        dispatchQr({ type: 'reset' })
+        setSecretInput('')
+        setAddingApp(true)
+        setSetupTab('qr')
+        setSetupError(null)
+        setView('setup')
+      })
     } catch (error) {
       showToast(describeError(error), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [resetFromServer, showToast])
+  }, [resetFromServer, runExclusive, showToast])
 
   /**
    * Leaves the "add app" wizard safely. A profile created by `+ 添加机器人`
@@ -901,30 +905,39 @@ export function App(): JSX.Element {
     setSecretInput('')
     setAddingApp(false)
     setSetupError(null)
-    const unconfigured = current.appId.trim() === '' && !current.hasSecret
-    if (unconfigured && configRef.current.apps.length >= 2) {
-      try {
-        const result = await request('profile.delete', { profileId: addedId })
-        if (result.ok) {
-          const next = result.config ?? (await request('config.get'))
-          const chosen = resetFromServer(next, null)
-          setView(chosen ? decideView(chosen) : 'setup')
-          await refreshStatus()
-          return
+    // Join the save queue: deleting rewrites the whole config list and must not
+    // race an in-flight discrete auto-save of the app being removed.
+    setBusy(true)
+    try {
+      await runExclusive(async () => {
+        const unconfigured = current.appId.trim() === '' && !current.hasSecret
+        if (unconfigured && configRef.current.apps.length >= 2) {
+          try {
+            const result = await request('profile.delete', { profileId: addedId })
+            if (result.ok) {
+              const next = result.config ?? (await request('config.get'))
+              const chosen = resetFromServer(next, null)
+              setView(chosen ? decideView(chosen) : 'setup')
+              await refreshStatus()
+              return
+            }
+          } catch {
+            // Fall through to a plain, non-destructive return.
+          }
         }
-      } catch {
-        // Fall through to a plain, non-destructive return.
-      }
+        const fallback = configRef.current.apps.find((app) => app.id !== addedId) ?? null
+        if (fallback) {
+          selectProfile(fallback)
+          setView(decideView(fallback))
+        } else {
+          setView('setup')
+        }
+        await refreshStatus().catch(() => undefined)
+      })
+    } finally {
+      setBusy(false)
     }
-    const fallback = configRef.current.apps.find((app) => app.id !== addedId) ?? null
-    if (fallback) {
-      selectProfile(fallback)
-      setView(decideView(fallback))
-    } else {
-      setView('setup')
-    }
-    await refreshStatus().catch(() => undefined)
-  }, [refreshStatus, resetFromServer, selectProfile])
+  }, [refreshStatus, resetFromServer, runExclusive, selectProfile])
 
   /**
    * Adding another app leaves the current form. It uses the same three-way

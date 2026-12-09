@@ -323,6 +323,12 @@ export function mergeConfigIntoDraft(
   for (const key of TEXT_DRAFT_KEYS) {
     if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key]
   }
+  // App identity is typed in the setup view and only saved by "保存并进入设置"
+  // (or an auto-save). A `hasSecret: true` push or `config.changed` arriving
+  // while the user is still typing must not replace a hand-typed App ID or
+  // open-platform choice with the server's older value (usually empty).
+  if (draft.appId.trim() !== previous.appId.trim()) merged.appId = draft.appId
+  if (draft.domain !== previous.domain) merged.domain = draft.domain
   if (pendingDiscreteKeys.has('name')) merged.name = draft.name
   if (pendingDiscreteKeys.has('enabled')) merged.enabled = draft.enabled
   if (pendingDiscreteKeys.has('botName')) merged.botName = draft.botName
@@ -573,9 +579,11 @@ export function statusForProfile(
   profileId: string | null
 ): ProfileStatusView | null {
   if (!status) return null
+  // An explicit id that the worker did not report is unknown, not "the first
+  // app": a just-added or just-imported profile must not briefly borrow the
+  // first app's state and refused history. Only an empty id means the default.
   if (profileId) {
-    const found = status.profiles.find((profile) => profile.id === profileId)
-    if (found) return found
+    return status.profiles.find((profile) => profile.id === profileId) ?? null
   }
   return status.profiles[0] ?? null
 }
