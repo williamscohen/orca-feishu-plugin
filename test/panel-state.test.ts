@@ -139,36 +139,44 @@ test('dirty text keys split allowlist edits from discrete controls', () => {
   assert.equal(countDirtyTextKeys(discreteOnly, CONFIG), 0)
 })
 
-test('an auto-save request merges discrete fields onto the saved allowlists', () => {
-  const draft = {
-    ...draftFromConfig(CONFIG),
+test('an auto-save request applies only its own patch onto the saved config', () => {
+  const input = buildDiscreteSaveInput(CONFIG, {
     botName: 'Other Bot',
     routableBots: ['Other Bot'],
     replyTimeoutMinutes: 7,
-    // Half-typed textarea content must never reach the wire.
-    dmAllowlist: 'ou_a\nou_half',
-    groupAllowlist: 'oc_half',
-    groupSenderAllowlist: 'ou_half'
-  }
-
-  const input = buildDiscreteSaveInput(CONFIG, draft)
+    // A stray text field in a patch must never reach the wire.
+    dmAllowlist: 'ou_half'
+  })
   assert.deepEqual(input.dmAllowlist, ['ou_a', 'ou_b'])
   assert.deepEqual(input.groupAllowlist, ['oc_a'])
   assert.deepEqual(input.groupSenderAllowlist, ['ou_group'])
   assert.equal(input.botName, 'Other Bot')
   assert.deepEqual(input.routableBots, ['Other Bot'])
   assert.equal(input.replyTimeoutMinutes, 7)
+  // Everything outside the patch comes from the saved config, never from a
+  // stale optimistic draft captured by an earlier click.
+  assert.equal(input.appId, CONFIG.appId)
+  assert.equal(input.domain, CONFIG.domain)
+  assert.equal(input.groupsEnabled, CONFIG.groupsEnabled)
+  assert.equal(input.groupReplyMode, CONFIG.groupReplyMode)
+  assert.equal(input.onItReaction, CONFIG.onItReaction)
+  assert.equal(input.showProgress, CONFIG.showProgress)
   // The explicit text save is the only path that carries the text.
-  assert.deepEqual(buildTextSaveInput(CONFIG, draft).dmAllowlist, ['ou_a', 'ou_half'])
+  assert.deepEqual(
+    buildTextSaveInput(CONFIG, { ...draftFromConfig(CONFIG), dmAllowlist: 'ou_a\nou_half' })
+      .dmAllowlist,
+    ['ou_a', 'ou_half']
+  )
 })
 
-test('a server update keeps dirty text drafts and in-flight discrete edits', () => {
+test('a server update keeps dirty text drafts and only in-flight discrete edits', () => {
   const dirtyDraft = {
     ...draftFromConfig(CONFIG),
     dmAllowlist: 'ou_a\nou_draft',
     groupAllowlist: 'oc_a\noc_draft',
-    // This control changed after the previous saved snapshot.
-    showProgress: true
+    // This control's save is still queued; this one's is not.
+    showProgress: true,
+    botName: 'LocalOnly'
   }
   const next: ConfigView = {
     ...CONFIG,
@@ -179,16 +187,37 @@ test('a server update keeps dirty text drafts and in-flight discrete edits', () 
     showProgress: false
   }
 
-  const merged = mergeConfigIntoDraft(next, dirtyDraft, CONFIG)
+  const merged = mergeConfigIntoDraft(next, dirtyDraft, CONFIG, new Set(['showProgress']))
   // Dirty textareas stay exactly as the user typed them.
   assert.equal(merged.dmAllowlist, 'ou_a\nou_draft')
   assert.equal(merged.groupAllowlist, 'oc_a\noc_draft')
   // A clean textarea follows the server.
   assert.equal(merged.groupSenderAllowlist, idsToText(next.groupSenderAllowlist))
-  // The optimistic discrete value survives until its own save lands.
+  // The in-flight optimistic value survives until its own save lands.
   assert.equal(merged.showProgress, true)
-  // A discrete value that matched the previous snapshot follows the server.
+  // A differing discrete value with no save in flight follows the server.
   assert.equal(merged.botName, 'ServerBot')
+})
+
+test('server normalization wins over a stale draft when nothing is in flight', () => {
+  const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
+  const previous: ConfigView = { ...CONFIG, routableBots: capped }
+  const draft = { ...draftFromConfig(previous), routableBots: [...capped, 'bot_extra'] }
+  // The server clipped the list back to exactly what `previous` already had.
+  const next: ConfigView = { ...previous, routableBots: [...capped] }
+
+  const merged = mergeConfigIntoDraft(next, draft, previous, new Set())
+  assert.deepEqual(merged.routableBots, capped)
+})
+
+test('an in-flight discrete key keeps its optimistic value over the server', () => {
+  const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
+  const previous: ConfigView = { ...CONFIG, routableBots: capped }
+  const draft = { ...draftFromConfig(previous), routableBots: [...capped, 'bot_extra'] }
+  const next: ConfigView = { ...previous, routableBots: [...capped] }
+
+  const merged = mergeConfigIntoDraft(next, draft, previous, new Set(['routableBots']))
+  assert.deepEqual(merged.routableBots, [...capped, 'bot_extra'])
 })
 
 test('allowRefused saves only the id and keeps unsaved textarea text', () => {

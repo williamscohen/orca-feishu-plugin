@@ -1,4 +1,5 @@
 /** @jsxImportSource preact */
+import { useState } from 'preact/hooks'
 import type { JSX } from 'preact'
 import { REPLY_TIMEOUT_MINUTES } from '../config'
 import type { BotView, ConfigView, LastRefused, StatusView } from '../protocol'
@@ -22,10 +23,6 @@ export interface SettingsProps {
   /** Discrete control edit: updates the UI and saves immediately. */
   onAutoSave: (patch: Partial<DraftConfig>) => void
   textDirty: boolean
-  /** How many of the three allowlist textareas have unsaved edits (1–3). */
-  textDirtyGroups: number
-  onSaveText: () => void
-  onRevertText: () => void
   bots: BotView[]
   botsError: string | null
   botsLoading: boolean
@@ -40,7 +37,7 @@ export interface SettingsProps {
   onReauthorize: () => void
   onManualSetup: () => void
   onClearSecret: () => void
-  onAllowRefused: (refused: LastRefused) => void
+  onAllowRefused: (refused: LastRefused) => Promise<boolean>
 }
 
 function botOptions(bots: BotView[], current: string): { value: string; label: string }[] {
@@ -321,15 +318,19 @@ function ConnectionTab({
 }
 
 function AccessTab(props: SettingsProps): JSX.Element {
-  const { draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props
+  const { config, draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props
+  const [savingRefusedId, setSavingRefusedId] = useState<string | null>(null)
   const refused = status?.lastRefused ?? null
+  // Compare against what is saved, not the textarea draft: pasting an id
+  // without saving must not make the button look like it is already applied.
   const refusedList =
     refused?.kind === 'dm'
-      ? draft.dmAllowlist
+      ? config.dmAllowlist
       : refused?.kind === 'group-sender'
-        ? draft.groupSenderAllowlist
-        : draft.groupAllowlist
-  const refusedPresent = refused ? parseIdLines(refusedList).includes(refused.id) : false
+        ? config.groupSenderAllowlist
+        : config.groupAllowlist
+  const refusedPresent = refused ? refusedList.includes(refused.id) : false
+  const refusedSaving = refused !== null && savingRefusedId === refused.id
   const refusedBadge =
     refused?.kind === 'dm' ? 'badge-accent' : refused?.kind === 'group-sender' ? 'badge-warn' : 'badge-neutral'
   const refusedKind =
@@ -441,8 +442,12 @@ function AccessTab(props: SettingsProps): JSX.Element {
               <button
                 type="button"
                 class="btn btn-sm"
-                disabled={refusedPresent}
-                onClick={() => onAllowRefused(refused)}
+                disabled={refusedPresent || busy || refusedSaving}
+                onClick={() => {
+                  if (refusedSaving) return
+                  setSavingRefusedId(refused.id)
+                  void onAllowRefused(refused).finally(() => setSavingRefusedId(null))
+                }}
               >
                 {refusedPresent ? `已在列表` : refusedAddLabel}
               </button>
