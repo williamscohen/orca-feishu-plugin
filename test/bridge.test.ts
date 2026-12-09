@@ -14,6 +14,7 @@ import {
   type BridgeOptions,
   type ChannelPort,
   type IncomingMessage,
+  type ItemsPort,
   type ReferencePort
 } from '../src/bridge'
 import { OrcaCli } from '../src/cli'
@@ -81,6 +82,8 @@ interface SetupOverrides {
   failReactions?: string[]
   /** Provides quoted/forwarded reference expansion. */
   references?: ReferencePort
+  /** Provides Orca item queries/answers (/items, /answer, quoted cards). */
+  items?: ItemsPort
 }
 
 interface ReactionRecord {
@@ -194,6 +197,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     options: { ...FAST, ...overrides.options },
     journal,
     references: overrides.references,
+    items: overrides.items,
     now,
     sleep
   })
@@ -1320,7 +1324,9 @@ test('without updateCard no progress card is posted', async () => {
 test('a timeout updates the card instead of sending a second notice', async () => {
   const ctx = setup(
     { bots: [], chats: [], autoReply: null },
-    { progress: true, options: { replyTimeoutMs: 60 } }
+    // With async push enabled the reassuring notice is intentional; this test
+    // covers the disabled-mode behaviour that keeps the card as the only voice.
+    { progress: true, config: { asyncPushEnabled: false }, options: { replyTimeoutMs: 60 } }
   )
   try {
     await ctx.bridge.handleMessage(dm('m1'))
@@ -2506,6 +2512,149 @@ test('a group whose sender is not in the strict allowlist is dropped', async () 
     assert.equal(ctx.refused.length, 1)
     assert.equal(ctx.refused[0].kind, 'group-sender')
     assert.equal(ctx.refused[0].id, 'ou_stranger')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/help is a zero-token cheatsheet and lists only configured bots', async () => {
+  const ctx = setup({ bots: [], chats: [] })
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/help'))
+    await settle(ctx.bridge)
+    const text = textOf(ctx.sent[0]) ?? ''
+    assert.match(text, /\/help/)
+    assert.match(text, /\/items/)
+    assert.match(text, /\/answer/)
+    assert.match(text, /TestBot/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/bots lists configured bots only, enriching paused state from the CLI', async () => {
+  const ctx = setup({
+    bots: [
+      { id: 'b1', name: 'TestBot', agent: 'claude', paused: false },
+      { id: 'b2', name: 'Unlisted', agent: 'codex', paused: true }
+    ],
+    chats: []
+  })
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/bots'))
+    await settle(ctx.bridge)
+    const text = textOf(ctx.sent[0]) ?? ''
+    assert.match(text, /TestBot/)
+    assert.equal(text.includes('Unlisted'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/items refuses a group chat with a privacy notice', async () => {
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      items: {
+        listItems: async () => {
+          throw new Error('must not query items from a group')
+        },
+        showItem: async () => null,
+        cardFor: () => null,
+        answerFromCard: async () => ({ ok: false, message: 'x' }),
+        answerByNumber: async () => ({ ok: false, message: 'x' })
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('m1', 'ou_user', '/items'))
+    await settle(ctx.bridge)
+    const text = textOf(ctx.sent[0]) ?? ''
+    assert.match(text, /仅支持私聊/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/items groups open items in a DM; /answer forwards the reply', async () => {
+  const item = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship it?',
+    status: 'needs_you',
+    chat: { id: 'chat-1' },
+    question: null,
+    version: 1,
+    lastEventId: 'e1',
+    updatedAt: 1
+  }
+  const calls: number[] = []
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      items: {
+        listItems: async () => [item],
+        showItem: async () => null,
+        cardFor: () => null,
+        answerFromCard: async () => ({ ok: false, message: 'x' }),
+        answerByNumber: async (itemNumber, text) => {
+          calls.push(itemNumber)
+          return { ok: true, message: `已回复事项 #${itemNumber}：${text}` }
+        }
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/items'))
+    await settle(ctx.bridge)
+    const listing = textOf(ctx.sent[0]) ?? ''
+    assert.match(listing, /待确认/)
+    assert.match(listing, /#42 Ship it\?/)
+    assert.match(listing, /\/answer <编号> <内容>/)
+
+    await ctx.bridge.handleMessage(dm('m2', '/answer 42 1'))
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, [42])
+    assert.match(textOf(ctx.sent.at(-1)!) ?? '', /已回复事项 #42/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a quoted decision card is answered as item text in a DM', async () => {
+  const answered: Array<{ messageId: string; text: string }> = []
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      items: {
+        listItems: async () => [],
+        showItem: async () => null,
+        cardFor: (messageId) =>
+          messageId === 'om_card'
+            ? {
+                itemNumber: 42,
+                botName: 'TestBot',
+                chatId: 'chat-1',
+                askEventId: 'e9',
+                options: [],
+                title: 'T',
+                createdAt: 1
+              }
+            : null,
+        answerFromCard: async (messageId, text) => {
+          answered.push({ messageId, text })
+          return { ok: true, message: '已回复事项 #42：Ship now' }
+        },
+        answerByNumber: async () => ({ ok: false, message: 'x' })
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage({ ...dm('m2', 'ship it today'), parentId: 'om_card' })
+    await settle(ctx.bridge)
+    assert.deepEqual(answered, [{ messageId: 'om_card', text: 'ship it today' }])
+    assert.match(textOf(ctx.sent.at(-1)!) ?? '', /已回复事项 #42/)
   } finally {
     ctx.stateFile.cleanup()
   }

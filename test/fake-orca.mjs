@@ -29,7 +29,10 @@ function clipAtWord(value, max) {
 }
 
 const args = process.argv.slice(2)
-const command = args.slice(0, 2).join(' ')
+// `bot item list|show` are the only three-token commands; everything else is
+// dispatched by its first two words.
+const command =
+  args[0] === 'bot' && args[1] === 'item' ? args.slice(0, 3).join(' ') : args.slice(0, 2).join(' ')
 const state = JSON.parse(readFileSync(statePath, 'utf8'))
 const save = () => writeFileSync(statePath, JSON.stringify(state))
 const finish = (value, code = 0) => {
@@ -65,6 +68,21 @@ if (command === 'bot list') {
       ? state.chatsRaw
       : { bot: flag('--bot') ?? null, chats: state.chats ?? [] }
   finish({ ok: true, result })
+} else if (command === 'bot item list') {
+  const status = flag('--status')
+  const limit = Number(flag('--limit') ?? 50)
+  const all = status
+    ? (state.items ?? []).filter((item) => status.split(',').includes(item.status))
+    : (state.items ?? [])
+  finish({
+    ok: true,
+    result: { botId: 'bot-1', botName: flag('--bot') ?? '', items: all.slice(0, limit) }
+  })
+} else if (command === 'bot item show') {
+  const number = Number(args[3])
+  const detail = (state.itemDetails ?? {})[String(number)]
+  if (!detail) fail('item_not_found', `no such item: ${number}`)
+  finish({ ok: true, result: detail })
 } else if (command === 'agent read') {
   const raw = args[2] ?? ''
   const chatId = raw.replace(/^orca_session_id:/, '')

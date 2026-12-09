@@ -30,8 +30,21 @@ import {
 } from './replies'
 import { normalizeReplyTimeoutMinutes, type BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
-import { sanitizeCliText, type ReadReplyResult } from './cli'
+import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
 import { mappingKey, resolveRoute } from './route'
+import {
+  AsyncWatchRegistry,
+  asyncPushStillAllowed,
+  type AsyncWatch
+} from './async-watch'
+import {
+  configuredBots,
+  normalizeItemStatus,
+  type ItemAnswerResult,
+  type OrcaItem,
+  type OrcaItemDetail
+} from './items'
+import type { TrackedDecisionCard } from './decision-card'
 import { READ_ONLY_SUMMARY_INSTRUCTION, type ReferenceContext, type ReferenceRequest } from './reference'
 import {
   ProgressCard,
@@ -45,6 +58,8 @@ export interface BridgeGateway {
   listChats(bot: string): Promise<BotChatView[]>
   readReply(chatId: string): Promise<ReadReplyResult>
   sendHandoff(options: { bot: string; chat: string; subject: string; body: string }): Promise<void>
+  /** Optional: `/bots` enriches the configured names with agent/paused state. */
+  listBots?(): Promise<BotInfo[]>
   /**
    * Maps a subject to the title the CLI will actually create. The Windows
    * `.cmd` path sanitizes it, so discovery must look for the same value;
@@ -101,6 +116,12 @@ export interface ReplyTarget {
 
 export interface BridgeOptions {
   pollIntervalMs?: number
+  /** Async background watch tuning; production uses the module defaults. */
+  asyncPollIntervalMs?: number
+  asyncTtlMs?: number
+  asyncMaxWatches?: number
+  /** Tests call `bridge.asyncWatches.pollOnce()`; production starts a timer. */
+  asyncAutoStart?: boolean
   /** Test/development override for the wait; production uses the saved config. */
   replyTimeoutMs?: number
   newChatTimeoutMs?: number
@@ -134,6 +155,11 @@ export const NOTIFY = {
   createFailed: '未能在 Orca 中创建 Bot 会话。请检查所选 Bot 是否可用，然后重试。',
   chatListFailed: '暂时无法读取 Orca Bot 会话，请稍后重试。',
   timedOut: '⏱ 等待机器人回复超时。请稍后在 Orca 中查看结果。',
+  asyncQueued:
+    '⏱ 等待超时。任务仍在后台运行，完成后会自动异步回推到此会话，无需留在 Orca 等待。',
+  privacyDmOnly: '该指令仅支持私聊，请在与机器人的私聊中使用。',
+  itemsUnavailable: '事项查询暂不可用，请稍后重试。',
+  answerUsage: '请使用 /answer <编号> <内容> 回答待确认事项。',
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
   senderRateLimited: '发送过于频繁，请稍后再试。',
@@ -259,6 +285,18 @@ export interface BridgeDeps {
   journal?: JournalProgressReader
   /** Quoted/forwarded reference expansion; absent disables it. */
   references?: ReferencePort
+  /** Orca item queries/answers; absent disables `/items`, `/answer` and cards. */
+  items?: ItemsPort
+}
+
+/** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
+export interface ItemsPort {
+  listItems(bot: string, options?: { status?: string; limit?: number }): Promise<OrcaItem[]>
+  showItem(itemNumber: number): Promise<OrcaItemDetail | null>
+  /** The tracked decision card a quoted DM message refers to, if any. */
+  cardFor(messageId: string): TrackedDecisionCard | null
+  answerFromCard(cardMessageId: string, text: string): Promise<ItemAnswerResult>
+  answerByNumber(itemNumber: number, text: string): Promise<ItemAnswerResult>
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -286,6 +324,8 @@ export class Bridge {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly references: ReferencePort | null
+  private readonly items: ItemsPort | null
+  private readonly asyncWatches: AsyncWatchRegistry
   private journal: JournalProgressReader | null
   private journalResolved: boolean
 
@@ -320,7 +360,19 @@ export class Bridge {
     this.now = deps.now ?? Date.now
     this.sleep = deps.sleep ?? defaultSleep
     this.references = deps.references ?? null
+    this.items = deps.items ?? null
     this.journal = deps.journal ?? null
+    this.asyncWatches = new AsyncWatchRegistry({
+      readReply: (chatId) => this.gateway.readReply(chatId),
+      getConfig: this.getConfig,
+      now: this.now,
+      log: (message) => this.log(message),
+      onReply: (watch, text) => this.deliverAsyncReply(watch, text),
+      pollIntervalMs: deps.options?.asyncPollIntervalMs,
+      ttlMs: deps.options?.asyncTtlMs,
+      maxWatches: deps.options?.asyncMaxWatches,
+      autoStart: deps.options?.asyncAutoStart
+    })
     this.journalResolved = deps.journal !== undefined
   }
 
@@ -374,8 +426,14 @@ export class Bridge {
     return { allowed: false, reason: 'rate_limited' }
   }
 
+  /** The background watches; exposed so tests can poll deterministically. */
+  get asyncWatcher(): AsyncWatchRegistry {
+    return this.asyncWatches
+  }
+
   stop(): void {
     this.stopped = true
+    this.asyncWatches.stop()
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
     this.senderBuckets.clear()
@@ -509,6 +567,39 @@ export class Bridge {
       await this.reportStatus(item, route.bot ?? primaryBot, config)
       return
     }
+    if (route.kind === 'help') {
+      await this.reportHelp(item, config)
+      return
+    }
+    if (route.kind === 'bots') {
+      await this.reportBots(item, config)
+      return
+    }
+    if (route.kind === 'items') {
+      await this.reportItems(item, config, route.bot, route.requested)
+      return
+    }
+    if (route.kind === 'answer') {
+      await this.handleAnswer(item, route.text)
+      return
+    }
+
+    // A private reply that quotes a tracked decision card is an answer. Only
+    // ordinary text qualifies: a slash command keeps its own meaning.
+    if (
+      route.kind === 'message' &&
+      item.chatType === 'p2p' &&
+      item.parentId &&
+      this.items &&
+      !textStartsWithSlash(route.text)
+    ) {
+      const card = this.items.cardFor(item.parentId)
+      if (card) {
+        const result = await this.items.answerFromCard(item.parentId, route.text)
+        await this.notify(item, result.message, true)
+        return
+      }
+    }
 
     let bot = primaryBot
     let requestText = route.kind === 'message' ? route.text : ''
@@ -567,6 +658,9 @@ export class Bridge {
     config: BridgeConfig
   ): Promise<void> {
     const key = mappingKey(item.chatId, bot, primaryBot)
+    // A new foreground turn supersedes a background watch for this exact
+    // conversation; otherwise the late answer would be pushed twice.
+    this.asyncWatches.cancel(key)
     const mapping = await this.mappings.get(key)
     // A handoff may only proceed after a successful read of the pre-send chat
     // list. Without it there is no trustworthy `beforeIds` baseline, so a
@@ -691,19 +785,204 @@ export class Bridge {
 
     if (progress) {
       const finished = await progress.finish('timeout', lastBasic, lastDetail)
-      if (!finished) await this.notify(item, NOTIFY.timedOut, true)
+      if (!finished) {
+        await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
+      }
     } else {
-      await this.notify(item, NOTIFY.timedOut, true)
+      await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
+    }
+
+    if (config.asyncPushEnabled) {
+      // Keep watching in the background. Registration replaces any older watch
+      // for this same (Feishu chat, bot) pair, so a later turn cannot cause two
+      // pushes, and `Bridge.stop()` drops every timer.
+      this.asyncWatches.register({
+        key: mappingKey(item.chatId, bot, primaryBot),
+        bot,
+        orcaChatId,
+        item,
+        body,
+        baseline
+      })
+    }
+  }
+
+  /** Cancels the background watch for one conversation and bot. */
+  private cancelAsyncWatch(chatId: string, bot: string, primaryBot: string): void {
+    this.asyncWatches.cancel(mappingKey(chatId, bot, primaryBot))
+  }
+
+  /** Pushes a late reply after re-checking the *current* access policy. */
+  private async deliverAsyncReply(watch: AsyncWatch, reply: string): Promise<void> {
+    const config = this.getConfig()
+    if (!asyncPushStillAllowed(watch.item, config, this.now())) {
+      // The sender/group was removed while the task ran: never widen access.
+      this.log('异步回推已取消：访问策略已变更。')
+      return
+    }
+    const target = this.replyTarget(watch.item, config)
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable)
+      return
+    }
+    const chunks = chunkText(stripAnsi(reply), this.chunkLimit)
+    if (chunks.length === 0) return
+    const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
+    for (let index = 0; index < chunks.length; index += 1) {
+      const suffix =
+        target.appendLink && index === chunks.length - 1
+          ? `\n\n回到原群：${target.appendLink}`
+          : ''
+      const text = `${index === 0 ? prefix : ''}${chunks[index]}${suffix}`
+      if (!(await this.sendWithFallback(target.chatId, text, target.replyTo))) {
+        this.log('异步回推发送失败。')
+        return
+      }
     }
   }
 
   /** Forgets one (Feishu chat, bot) session mapping. */
   private async resetMapping(chatId: string, bot: string, primaryBot: string): Promise<void> {
+    this.cancelAsyncWatch(chatId, bot, primaryBot)
     try {
       await this.mappings.remove(mappingKey(chatId, bot, primaryBot))
     } catch (error) {
       this.log(`重置会话映射失败：${describeError(error)}`)
     }
+  }
+
+  /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
+  private async reportHelp(item: IncomingMessage, config: BridgeConfig): Promise<void> {
+    const bots = configuredBots(config)
+    const lines = [
+      'Feishu Bridge 指令',
+      '/help  查看本页指令',
+      '/bots  本应用的 Bot 与状态',
+      '/items [Bot]  未关闭事项（仅私聊）',
+      '/answer <编号> <内容>  回答待确认事项（仅私聊）',
+      '/new [Bot] [内容]  新建 Orca 会话映射',
+      '/status [Bot]  查看连接与绑定状态',
+      `本应用 Bot：${bots.length > 0 ? bots.join('、') : '未配置'}`
+    ]
+    await this.notify(item, lines.join('\n'), false)
+  }
+
+  /** `/bots`: only configured bots; never another app's or an unlisted bot. */
+  private async reportBots(item: IncomingMessage, config: BridgeConfig): Promise<void> {
+    const bots = configuredBots(config)
+    if (bots.length === 0) {
+      await this.notify(item, '本应用尚未配置 Bot。', false)
+      return
+    }
+    let infos: BotInfo[] = []
+    try {
+      infos = (await this.gateway.listBots?.()) ?? []
+    } catch {
+      infos = []
+    }
+    const lines = bots.map((name) => {
+      const info = infos.find((candidate) => candidate.name.toLowerCase() === name.toLowerCase())
+      if (!info) return `${name}`
+      const agent = sanitizeCliText(info.agent, 40) || 'Bot'
+      return `${name}（${agent}${info.paused ? '，已暂停' : ''}）`
+    })
+    await this.notify(item, ['本应用的 Bot：', ...lines].join('\n'), false)
+  }
+
+  /**
+   * `/items [Bot]`: open items of configured bots, grouped by status. Private
+   * chats only: item titles/context are owner-facing and must never land in a
+   * group. Every value is sanitized again before it is shown.
+   */
+  private async reportItems(
+    item: IncomingMessage,
+    config: BridgeConfig,
+    requestedBot: string | null,
+    requestedToken: string | null
+  ): Promise<void> {
+    if (item.chatType !== 'p2p') {
+      await this.notify(item, NOTIFY.privacyDmOnly, false)
+      return
+    }
+    if (!this.items) {
+      await this.notify(item, NOTIFY.itemsUnavailable, false)
+      return
+    }
+    if (requestedToken && !requestedBot) {
+      await this.notify(item, `未配置 Bot：${sanitizeCliText(requestedToken, 40)}。`, false)
+      return
+    }
+    const bots = requestedBot ? [requestedBot] : configuredBots(config)
+    if (bots.length === 0) {
+      await this.notify(item, NOTIFY.noBot, false)
+      return
+    }
+    const status = 'needs-you,in-progress,waiting,planned'
+    const collected: Array<{ bot: string; item: OrcaItem }> = []
+    for (const bot of bots) {
+      try {
+        const items = await this.items.listItems(bot, { status, limit: 15 })
+        for (const entry of items) {
+          if (collected.length >= 15) break
+          collected.push({ bot, item: entry })
+        }
+      } catch (error) {
+        this.log(`读取事项失败：${describeError(error)}`)
+      }
+    }
+    if (collected.length === 0) {
+      await this.notify(item, '暂无未关闭事项。', false)
+      return
+    }
+    const groups = new Map<string, string[]>()
+    for (const { bot, item: entry } of collected) {
+      const statusKey = normalizeItemStatus(entry.status)
+      const list = groups.get(statusKey) ?? []
+      const title = sanitizeCliText(entry.title, 60) || '（无标题）'
+      const who = bots.length > 1 ? ` · ${sanitizeCliText(bot, 40)}` : ''
+      list.push(`#${entry.number} ${title}${who}`)
+      groups.set(statusKey, list)
+    }
+    const order = ['needs_you', 'in_progress', 'waiting', 'planned']
+    const labels: Record<string, string> = {
+      needs_you: '待确认',
+      in_progress: '进行中',
+      waiting: '等待中',
+      planned: '计划中'
+    }
+    const lines: string[] = []
+    for (const key of order) {
+      const list = groups.get(key)
+      if (!list || list.length === 0) continue
+      lines.push(`${labels[key] ?? key}：`, ...list.map((line) => `  ${line}`))
+    }
+    for (const [key, list] of groups) {
+      if (order.includes(key)) continue
+      lines.push(`${sanitizeCliText(key, 20)}：`, ...list.map((line) => `  ${line}`))
+    }
+    if (groups.has('needs_you')) {
+      lines.push('', '回复待确认项：/answer <编号> <内容>')
+    }
+    await this.notify(item, lines.join('\n'), false)
+  }
+
+  /** `/answer <编号> <内容>`: DM only, re-validated by the item service. */
+  private async handleAnswer(item: IncomingMessage, text: string): Promise<void> {
+    if (item.chatType !== 'p2p') {
+      await this.notify(item, NOTIFY.privacyDmOnly, false)
+      return
+    }
+    if (!this.items) {
+      await this.notify(item, NOTIFY.itemsUnavailable, false)
+      return
+    }
+    const match = /^(\d+)\s+([\s\S]+)$/.exec(text.trim())
+    if (!match) {
+      await this.notify(item, NOTIFY.answerUsage, false)
+      return
+    }
+    const result = await this.items.answerByNumber(Number(match[1]), match[2].trim())
+    await this.notify(item, result.message, true)
   }
 
   /**
@@ -1169,6 +1448,10 @@ export class Bridge {
     const waiters = this.idleWaiters.splice(0)
     for (const resolve of waiters) resolve()
   }
+}
+
+function textStartsWithSlash(value: string): boolean {
+  return value.trimStart().startsWith('/')
 }
 
 export function describeError(error: unknown): string {

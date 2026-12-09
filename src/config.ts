@@ -3,6 +3,7 @@
 import type { LastRefused, QrDomain } from './protocol'
 import { REFUSED_ID_MAX_LENGTH } from './refused'
 import { collapseInlineUnrenderable } from './text'
+import { truncateUtf16 } from './chunk'
 
 export type GroupReplyMode = 'in-place' | 'owner-dm'
 
@@ -53,6 +54,17 @@ export interface BridgeConfig {
    * bridge does not cancel the Orca turn; it only stops waiting and moves on.
    */
   replyTimeoutMinutes: number
+  /**
+   * When the foreground wait times out, keep watching the Orca chat in the
+   * background (bounded, in memory) and push the eventual reply back to the
+   * same Feishu conversation. On by default: long tasks need no setup.
+   */
+  asyncPushEnabled: boolean
+  /**
+   * Push Orca `Needs you` items to explicitly allowlisted owner DMs as
+   * decision cards, so an owner can answer without opening Orca. On by default.
+   */
+  itemCardsEnabled: boolean
 }
 
 export const STORAGE_KEYS = {
@@ -60,7 +72,9 @@ export const STORAGE_KEYS = {
   mappings: 'mappings',
   lastRefused: 'lastRefused',
   refusedHistory: 'refusedHistory',
-  lastStatus: 'lastStatus'
+  lastStatus: 'lastStatus',
+  /** Bounded `"<itemNumber>:<askEventId>"` history; never part of a backup. */
+  pushedItems: 'pushedItems'
 } as const
 
 /**
@@ -171,7 +185,9 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   routableBots: [],
   onItReaction: true,
   showProgress: false,
-  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
+  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
+  asyncPushEnabled: true,
+  itemCardsEnabled: true
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -223,7 +239,11 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // stays off rather than silently enabling rich progress cards.
     showProgress: value.showProgress === true,
     // Missing or damaged means the 2-minute default, clamped to 1–60.
-    replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes)
+    replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes),
+    // On by default: only an explicit `false` opts out, so a v0.4.0 upgrade
+    // gets the zero-config background push.
+    asyncPushEnabled: value.asyncPushEnabled !== false,
+    itemCardsEnabled: value.itemCardsEnabled !== false
   }
 }
 
@@ -239,11 +259,26 @@ export interface AppProfileConfig extends BridgeConfig {
 
 export const DEFAULT_APP_NAME = 'Feishu App'
 
+/** A display name is panel/log text: one line, no controls, at most 80 units. */
+export const MAX_APP_NAME_LENGTH = 80
+
+/**
+ * Cleans an app display name. The value comes from the panel or an untrusted
+ * backup and is shown in the panel, the status bar and logs, so C0/C1 controls,
+ * bidi and other format characters collapse into spaces and the length is
+ * bounded. An empty result falls back to the caller's default.
+ */
+export function sanitizeAppName(value: unknown): string {
+  const text = asString(value)
+  const cleaned = collapseInlineUnrenderable(text).replace(/\s+/g, ' ').trim()
+  return truncateUtf16(cleaned, MAX_APP_NAME_LENGTH).trimEnd()
+}
+
 /** A new profile with the given id and otherwise default configuration. */
 export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
   return {
     id,
-    name: name || DEFAULT_APP_NAME,
+    name: sanitizeAppName(name) || DEFAULT_APP_NAME,
     enabled: true,
     ...DEFAULT_CONFIG
   }
@@ -265,7 +300,7 @@ export function normalizeAppProfile(
   return {
     ...config,
     id: isValidProfileId(value.id) ? value.id : fallbackId,
-    name: asString(value.name) || config.botName || DEFAULT_APP_NAME,
+    name: sanitizeAppName(value.name) || sanitizeAppName(config.botName) || DEFAULT_APP_NAME,
     // Only an explicit false disables a profile; a legacy config enables it.
     enabled: value.enabled !== false
   }
@@ -362,9 +397,16 @@ export function refusedHistoryKeyForProfile(profileId: string): string {
     : `${STORAGE_KEYS.refusedHistory}.${profileId}`
 }
 
+/** Per-profile dedupe history of pushed decision cards; never exported. */
+export function pushedItemsKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.pushedItems
+    : `${STORAGE_KEYS.pushedItems}.${profileId}`
+}
+
 /** Display name: the configured name, else the bound bot, else a generic label. */
 export function profileDisplayName(app: Pick<AppProfileConfig, 'name' | 'botName'>): string {
-  return asString(app.name) || asString(app.botName) || DEFAULT_APP_NAME
+  return sanitizeAppName(app.name) || sanitizeAppName(app.botName) || DEFAULT_APP_NAME
 }
 
 /** Stores only an allowlist denial's source, never its message text. */

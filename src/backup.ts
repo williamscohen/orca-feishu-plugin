@@ -13,6 +13,7 @@ import {
   nextProfileId,
   normalizeAppProfile,
   normalizeConfig,
+  sanitizeAppName,
   type AppProfileConfig,
   type BridgeConfig
 } from './config'
@@ -58,13 +59,23 @@ const APP_FIELDS = [
   'routableBots',
   'onItReaction',
   'showProgress',
-  'replyTimeoutMinutes'
+  'replyTimeoutMinutes',
+  'asyncPushEnabled',
+  'itemCardsEnabled'
 ] as const
 
 const TOP_LEVEL_FIELDS = ['schemaVersion', 'exportedAt', 'apps'] as const
 
 /** Values that must never appear in a backup, in either direction. */
-const FORBIDDEN_FIELDS = ['appSecret', 'hasSecret', 'refusedHistory', 'mappings'] as const
+const FORBIDDEN_FIELDS = [
+  'appSecret',
+  'hasSecret',
+  'refusedHistory',
+  'mappings',
+  // Runtime dedupe history for pushed decision cards: local state, never a
+  // portable setting, so neither direction accepts it.
+  'pushedItems'
+] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -91,7 +102,9 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     routableBots: [...app.routableBots],
     onItReaction: app.onItReaction,
     showProgress: app.showProgress,
-    replyTimeoutMinutes: app.replyTimeoutMinutes
+    replyTimeoutMinutes: app.replyTimeoutMinutes,
+    asyncPushEnabled: app.asyncPushEnabled,
+    itemCardsEnabled: app.itemCardsEnabled
   }
 }
 
@@ -191,7 +204,7 @@ export function parseBackup(text: unknown): BackupParseResult {
     apps.push({
       ...config,
       ...(isValidProfileId(item.id) ? { id: item.id } : {}),
-      ...(trimmed(item.name) ? { name: trimmed(item.name) } : {}),
+      ...(sanitizeAppName(item.name) ? { name: sanitizeAppName(item.name) } : {}),
       enabled: item.enabled !== false
     })
   }

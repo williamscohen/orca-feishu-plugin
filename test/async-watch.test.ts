@@ -1,0 +1,393 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  ASYNC_POLL_INTERVAL_MS,
+  ASYNC_WATCH_TTL_MS,
+  AsyncWatchRegistry,
+  MAX_ASYNC_WATCHES,
+  asyncPushStillAllowed,
+  type AsyncWatchRegistration
+} from '../src/async-watch'
+import { Bridge, type BridgeGateway, type ChannelPort } from '../src/bridge'
+import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
+import { MappingStore } from '../src/mapping'
+import type { TranscriptEntry } from '../src/replies'
+import { memoryStorage } from './helpers'
+
+function body(sender = 'user-1', text = 'hello', ref = 'm1'): string {
+  return `[Feishu DM] ${sender}: ${text}\n[ref: ${ref}]`
+}
+
+function handoffEntry(
+  sender = 'user-1',
+  text = 'hello',
+  ref = 'm1',
+  headline = body(sender, text, ref)
+): TranscriptEntry {
+  return {
+    kind: 'message',
+    role: 'user',
+    text: [
+      '──── From: PLUGIN:FEISHU-BRIDGE (plugin:feishu-bridge) (handoff) ────',
+      `Subject: Feishu: ${sender}`,
+      `${headline}`,
+      '[Payload: {"botRequest":{"from":"plugin:feishu-bridge","kind":"handoff"}}]',
+      '────────────────────────────────────────────────────────────'
+    ].join('\n')
+  }
+}
+
+const OLD: TranscriptEntry[] = [
+  { kind: 'message', role: 'user', text: 'earlier' },
+  { kind: 'message', role: 'assistant', text: 'old reply' }
+]
+
+function watchRegistration(key: string): AsyncWatchRegistration {
+  return {
+    key,
+    bot: 'TestBot',
+    orcaChatId: 'chat-1',
+    item: {
+      messageId: 'm1',
+      chatType: 'p2p',
+      chatId: 'oc_dm_1',
+      senderId: 'ou_user',
+      mentionedBot: false,
+      senderType: 'user',
+      rawContentType: 'text',
+      content: 'hello'
+    },
+    body: body(),
+    baseline: { count: 0, newestAssistant: null, newestEntry: '' }
+  }
+}
+
+test('the registry dedupes by key, evicts the oldest and stops cleanly', () => {
+  let now = 1000
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries: [] }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => now,
+    log: () => {},
+    onReply: async () => {},
+    autoStart: false
+  })
+  registry.register(watchRegistration('k1'))
+  now += 10
+  registry.register(watchRegistration('k2'))
+  assert.equal(registry.size, 2)
+  // Re-registering the same conversation+bot replaces, never duplicates.
+  registry.register(watchRegistration('k1'))
+  assert.equal(registry.size, 2)
+  assert.equal(registry.has('k2'), true)
+
+  registry.stop()
+  assert.equal(registry.size, 0)
+  // A stopped registry ignores new registrations.
+  registry.register(watchRegistration('k3'))
+  assert.equal(registry.size, 0)
+})
+
+test('the registry caps watches and drops the oldest', () => {
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries: [] }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 0,
+    log: () => {},
+    onReply: async () => {},
+    autoStart: false,
+    maxWatches: 3
+  })
+  registry.register(watchRegistration('a'))
+  registry.register(watchRegistration('b'))
+  registry.register(watchRegistration('c'))
+  registry.register(watchRegistration('d'))
+  assert.equal(registry.size, 3)
+  assert.equal(registry.has('a'), false)
+  assert.equal(registry.has('d'), true)
+  assert.equal(MAX_ASYNC_WATCHES, 20)
+  assert.equal(ASYNC_WATCH_TTL_MS, 30 * 60_000)
+  assert.equal(ASYNC_POLL_INTERVAL_MS, 10_000)
+})
+
+test('the delayed authorization check follows the current allowlists', () => {
+  const item = {
+    chatType: 'p2p' as const,
+    chatId: 'oc_dm_1',
+    senderId: 'ou_user',
+    mentionedBot: false,
+    senderType: 'user' as const,
+    rawContentType: 'text',
+    content: 'hello'
+  }
+  const config: BridgeConfig = { ...DEFAULT_CONFIG, dmAllowlist: ['ou_user'] }
+  assert.equal(asyncPushStillAllowed(item, config, 10), true)
+  assert.equal(asyncPushStillAllowed(item, { ...config, dmAllowlist: [] }, 10), false)
+})
+
+function setupBridge(overrides: { config?: Partial<BridgeConfig> } = {}) {
+  const config: BridgeConfig = {
+    ...DEFAULT_CONFIG,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: true,
+    groupAllowlist: ['oc_group'],
+    groupSenderAllowlist: ['ou_user'],
+    asyncPushEnabled: true,
+    ...overrides.config
+  }
+  let now = 1_000_000
+  let entries: TranscriptEntry[] = [...OLD]
+  let state: string | null = 'working'
+  const sent: Array<{ chatId: string; input: { markdown: string } | { text: string } }> = []
+  const logs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [{ id: 'chat-1', title: null, lastActivityAt: null, lastSaid: null, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    },
+    async sendHandoff() {}
+  }
+  const channel: ChannelPort = {
+    async send(chatId, input) {
+      sent.push({ chatId, input: input as { markdown: string } | { text: string } })
+      return { messageId: 'out-1' }
+    }
+  }
+  const bridge = new Bridge({
+    gateway,
+    channel,
+    mappings: new MappingStore(
+      memoryStorage({
+        mappings: {
+          oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 },
+          oc_group: { orcaChatId: 'chat-1', updatedAt: 1 }
+        }
+      })
+    ),
+    getConfig: () => config,
+    log: (message) => logs.push(message),
+    options: {
+      pollIntervalMs: 100,
+      replyTimeoutMs: 100,
+      newChatTimeoutMs: 100,
+      newChatPollMs: 5,
+      asyncAutoStart: false,
+      asyncPollIntervalMs: 1000,
+      asyncTtlMs: 30 * 60_000
+    },
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms
+    }
+  })
+  return {
+    bridge,
+    config,
+    sent,
+    logs,
+    setReply(next: { entries: TranscriptEntry[]; state?: string | null }) {
+      entries = next.entries
+      state = next.state === undefined ? 'done' : next.state
+    },
+    advance(ms: number) {
+      now += ms
+    }
+  }
+}
+
+function dm(messageId: string, content = 'hello', extra: Record<string, unknown> = {}) {
+  return {
+    messageId,
+    chatId: 'oc_dm_1',
+    chatType: 'p2p' as const,
+    senderId: 'ou_user',
+    senderName: 'user-1',
+    content,
+    senderType: 'user',
+    rawContentType: 'text',
+    mentionedBot: false,
+    createTime: Date.now(),
+    ...extra
+  }
+}
+
+async function settle(bridge: Bridge): Promise<void> {
+  await bridge.whenIdle()
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
+test('a timeout registers a background watch and sends the reassuring notice', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    const notice = ctx.sent.find((record) => 'text' in record.input)
+    assert.ok(notice && 'text' in notice.input)
+    assert.match(notice.input.text, /后台运行/)
+    assert.match(notice.input.text, /自动异步回推/)
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('the background watch pushes a late answer with the async prefix', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 1)
+
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'late answer' }]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+
+    const push = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(push && 'markdown' in push.input)
+    assert.match(push.input.markdown, /^📬 异步回推（TestBot，任务已完成）/)
+    assert.match(push.input.markdown, /late answer$/)
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('a policy change while waiting drops the async push silently', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    ctx.config.dmAllowlist = []
+
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'must not leak' }]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown.includes('must not leak')),
+      false
+    )
+    assert.ok(ctx.logs.some((line) => line.includes('访问策略已变更')))
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('/new cancels the background watch for that conversation', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+
+    await ctx.bridge.handleMessage(dm('m2', '/new'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'stale answer' }]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown.includes('stale answer')),
+      false
+    )
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('an expired watch never pushes; stop() clears every timer and watch', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+
+    ctx.advance(30 * 60_000 + 1)
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'too late' }]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown.includes('too late')),
+      false
+    )
+
+    await ctx.bridge.handleMessage(dm('m2', 'again'))
+    await settle(ctx.bridge)
+    ctx.bridge.stop()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('two stable polls push even when the state never settles', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+
+    const entries = [
+      ...OLD,
+      handoffEntry(),
+      { kind: 'message', role: 'assistant', text: 'answer while working' }
+    ]
+    ctx.setReply({ entries, state: 'working' })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown.includes('answer while working')),
+      false
+    )
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(push && 'markdown' in push.input)
+    assert.match(push.input.markdown, /answer while working/)
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('owner-dm async push goes to the sender and appends the group link', async () => {
+  const ctx = setupBridge({ config: { groupReplyMode: 'owner-dm' } })
+  try {
+    await ctx.bridge.handleMessage({
+      messageId: 'm1',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'user-1',
+      content: 'hello',
+      senderType: 'user',
+      rawContentType: 'text',
+      mentionedBot: true,
+      createTime: Date.now()
+    })
+    await settle(ctx.bridge)
+    // The group's own chat never hears the timeout notice in owner-dm mode.
+    assert.equal(ctx.sent.length, 1)
+    assert.equal(ctx.sent[0].chatId, 'ou_user')
+
+    ctx.setReply({
+      entries: [
+        ...OLD,
+        handoffEntry('user-1', 'hello', 'm1', '[Feishu group] 群聊 / user-1: hello\n[ref: m1]'),
+        { kind: 'message', role: 'assistant', text: 'group answer' }
+      ]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.at(-1)
+    assert.ok(push && 'markdown' in push.input)
+    assert.equal(push.chatId, 'ou_user')
+    assert.match(push.input.markdown, /回到原群：https:\/\/applink\.feishu\.cn/)
+  } finally {
+    ctx.bridge.stop()
+  }
+})

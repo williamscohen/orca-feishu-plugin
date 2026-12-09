@@ -41,6 +41,9 @@ export function memoryStorage(initial: Record<string, unknown> = {}): MemoryStor
     },
     async set(key, value) {
       data.set(key, value)
+    },
+    async delete(key) {
+      data.delete(key)
     }
   }
 }

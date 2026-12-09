@@ -53,6 +53,8 @@ export interface AppProfileView {
   onItReaction: boolean
   showProgress: boolean
   replyTimeoutMinutes: number
+  asyncPushEnabled: boolean
+  itemCardsEnabled: boolean
   hasSecret: boolean
 }
 
@@ -83,6 +85,8 @@ export interface ConfigInput {
   onItReaction?: boolean
   showProgress: boolean
   replyTimeoutMinutes: number
+  asyncPushEnabled?: boolean
+  itemCardsEnabled?: boolean
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.

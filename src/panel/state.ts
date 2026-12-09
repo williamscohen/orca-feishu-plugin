@@ -59,6 +59,8 @@ export interface DraftConfig {
   onItReaction: boolean
   showProgress: boolean
   replyTimeoutMinutes: number
+  asyncPushEnabled: boolean
+  itemCardsEnabled: boolean
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
@@ -78,6 +80,8 @@ export type DiscreteDraftKey =
   | 'onItReaction'
   | 'showProgress'
   | 'replyTimeoutMinutes'
+  | 'asyncPushEnabled'
+  | 'itemCardsEnabled'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
@@ -94,7 +98,9 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'routableBots',
   'onItReaction',
   'showProgress',
-  'replyTimeoutMinutes'
+  'replyTimeoutMinutes',
+  'asyncPushEnabled',
+  'itemCardsEnabled'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -116,7 +122,9 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     routableBots: [...config.routableBots],
     onItReaction: config.onItReaction,
     showProgress: config.showProgress,
-    replyTimeoutMinutes: config.replyTimeoutMinutes
+    replyTimeoutMinutes: config.replyTimeoutMinutes,
+    asyncPushEnabled: config.asyncPushEnabled,
+    itemCardsEnabled: config.itemCardsEnabled
   }
 }
 
@@ -168,7 +176,9 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     routableBots: draft.routableBots,
     onItReaction: draft.onItReaction,
     showProgress: draft.showProgress,
-    replyTimeoutMinutes: draft.replyTimeoutMinutes
+    replyTimeoutMinutes: draft.replyTimeoutMinutes,
+    asyncPushEnabled: draft.asyncPushEnabled,
+    itemCardsEnabled: draft.itemCardsEnabled
   }
 }
 
@@ -188,7 +198,9 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     !sameList(draft.routableBots, saved.routableBots) ||
     draft.onItReaction !== saved.onItReaction ||
     draft.showProgress !== saved.showProgress ||
-    draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes
+    draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes ||
+    draft.asyncPushEnabled !== saved.asyncPushEnabled ||
+    draft.itemCardsEnabled !== saved.itemCardsEnabled
   )
 }
 
@@ -252,6 +264,8 @@ export function buildDiscreteSaveInput(
   if (patch.replyTimeoutMinutes !== undefined) {
     merged.replyTimeoutMinutes = patch.replyTimeoutMinutes
   }
+  if (patch.asyncPushEnabled !== undefined) merged.asyncPushEnabled = patch.asyncPushEnabled
+  if (patch.itemCardsEnabled !== undefined) merged.itemCardsEnabled = patch.itemCardsEnabled
   return draftToInput(merged)
 }
 
@@ -340,6 +354,12 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('replyTimeoutMinutes')) {
     merged.replyTimeoutMinutes = draft.replyTimeoutMinutes
   }
+  if (pendingDiscreteKeys.has('asyncPushEnabled')) {
+    merged.asyncPushEnabled = draft.asyncPushEnabled
+  }
+  if (pendingDiscreteKeys.has('itemCardsEnabled')) {
+    merged.itemCardsEnabled = draft.itemCardsEnabled
+  }
   return merged
 }
 
@@ -367,6 +387,10 @@ function discreteValueMatches(
       return draft.showProgress === values.showProgress
     case 'replyTimeoutMinutes':
       return draft.replyTimeoutMinutes === values.replyTimeoutMinutes
+    case 'asyncPushEnabled':
+      return draft.asyncPushEnabled === values.asyncPushEnabled
+    case 'itemCardsEnabled':
+      return draft.itemCardsEnabled === values.itemCardsEnabled
   }
 }
 
@@ -410,6 +434,12 @@ export function rollbackDiscreteDraft(
         break
       case 'replyTimeoutMinutes':
         next = { ...next, replyTimeoutMinutes: saved.replyTimeoutMinutes }
+        break
+      case 'asyncPushEnabled':
+        next = { ...next, asyncPushEnabled: saved.asyncPushEnabled }
+        break
+      case 'itemCardsEnabled':
+        next = { ...next, itemCardsEnabled: saved.itemCardsEnabled }
         break
     }
   }
@@ -608,5 +638,31 @@ export class SaveQueue {
       () => undefined
     )
     return next
+  }
+}
+
+
+/**
+ * True when an app still has neither an App ID nor a stored secret. Used when
+ * leaving the "add app" wizard: the check must run inside the save queue on the
+ * *current* config, not on the snapshot taken before the user clicked.
+ */
+export function isUnconfiguredProfile(
+  app: Pick<AppProfileView, 'appId' | 'hasSecret'> | null | undefined
+): boolean {
+  return Boolean(app) && app!.appId.trim() === '' && app!.hasSecret !== true
+}
+
+/**
+ * The auth URL is opened through the frame's `shell.openExternal`. Only HTTPS
+ * links are allowed; a `javascript:`, `file:` or `http:` URL is refused before
+ * the OS browser ever sees it.
+ */
+export function isSafeExternalUrl(url: unknown): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false
+  try {
+    return new URL(url).protocol === 'https:'
+  } catch {
+    return false
   }
 }

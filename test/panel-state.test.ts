@@ -16,6 +16,8 @@ import {
   idsToText,
   INITIAL_QR_STATE,
   isConfigDirty,
+  isSafeExternalUrl,
+  isUnconfiguredProfile,
   mergeConfigIntoDraft,
   parseIdLines,
   PendingDiscreteTracker,
@@ -50,6 +52,8 @@ const CONFIG: AppProfileView = {
   onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
+  asyncPushEnabled: true,
+  itemCardsEnabled: true,
   hasSecret: true
 }
 
@@ -94,7 +98,9 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     routableBots: [],
     onItReaction: true,
     showProgress: false,
-    replyTimeoutMinutes: 2
+    replyTimeoutMinutes: 2,
+    asyncPushEnabled: true,
+    itemCardsEnabled: true
   })
 })
 
@@ -655,4 +661,72 @@ test('worker/panel error text is redacted before it reaches a person', () => {
   // Short values are left alone so ordinary words are not mangled.
   assert.equal(redactSecrets('a secret word', ['a']), 'a secret word')
   assert.equal(redactSecrets('', [secret]), '')
+})
+
+test('the async push and item card switches are dirty and save discretely', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(isConfigDirty({ ...draft, asyncPushEnabled: false }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, itemCardsEnabled: false }, CONFIG), true)
+
+  const input = buildDiscreteSaveInput(CONFIG, {
+    asyncPushEnabled: false,
+    itemCardsEnabled: false,
+    // A stray textarea field must never ride a switch save.
+    dmAllowlist: 'ou_half'
+  })
+  assert.equal(input.asyncPushEnabled, false)
+  assert.equal(input.itemCardsEnabled, false)
+  assert.deepEqual(input.dmAllowlist, CONFIG.dmAllowlist)
+
+  // A whitelist save carries the draft's non-identity controls, like every
+  // other switch; only app identity is pinned to the saved config.
+  const text = buildTextSaveInput(CONFIG, {
+    ...draft,
+    dmAllowlist: 'ou_half',
+    asyncPushEnabled: false
+  })
+  assert.equal(text.asyncPushEnabled, false)
+  assert.equal(text.itemCardsEnabled, CONFIG.itemCardsEnabled)
+})
+
+test('a failed switch rollback restores only the failed keys', () => {
+  const failed = {
+    ...draftFromConfig(CONFIG),
+    asyncPushEnabled: false,
+    itemCardsEnabled: false,
+    showProgress: true
+  }
+  const rolledBack = rollbackDiscreteDraft(
+    failed,
+    { asyncPushEnabled: false, itemCardsEnabled: false },
+    CONFIG,
+    ['asyncPushEnabled', 'itemCardsEnabled']
+  )
+  assert.equal(rolledBack.asyncPushEnabled, CONFIG.asyncPushEnabled)
+  assert.equal(rolledBack.itemCardsEnabled, CONFIG.itemCardsEnabled)
+  // A key outside the failed request stays as the user left it.
+  assert.equal(rolledBack.showProgress, true)
+})
+
+test('only absolute https authorization URLs may be opened externally', () => {
+  assert.equal(isSafeExternalUrl('https://accounts.feishu.cn/open-apis/authen/v1/index?x=1'), true)
+  assert.equal(isSafeExternalUrl('  https://example.test/path  '), true)
+  assert.equal(isSafeExternalUrl('http://example.test/path'), false)
+  assert.equal(isSafeExternalUrl('file:///C:/Windows/System32/calc.exe'), false)
+  assert.equal(isSafeExternalUrl('javascript:alert(1)'), false)
+  assert.equal(isSafeExternalUrl('data:text/html,<script>alert(1)</script>'), false)
+  assert.equal(isSafeExternalUrl('//example.test/path'), false)
+  assert.equal(isSafeExternalUrl(''), false)
+  assert.equal(isSafeExternalUrl('   '), false)
+  assert.equal(isSafeExternalUrl(null), false)
+  assert.equal(isSafeExternalUrl(42), false)
+})
+
+test('an unconfigured profile needs both an empty App ID and no stored secret', () => {
+  assert.equal(isUnconfiguredProfile({ appId: '', hasSecret: false }), true)
+  assert.equal(isUnconfiguredProfile({ appId: '   ', hasSecret: false }), true)
+  assert.equal(isUnconfiguredProfile({ appId: 'cli_1', hasSecret: false }), false)
+  assert.equal(isUnconfiguredProfile({ appId: '', hasSecret: true }), false)
+  assert.equal(isUnconfiguredProfile(null), false)
+  assert.equal(isUnconfiguredProfile(undefined), false)
 })

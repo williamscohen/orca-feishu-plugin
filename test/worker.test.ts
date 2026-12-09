@@ -56,6 +56,8 @@ const EMPTY_PROFILE = {
   onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
+  asyncPushEnabled: true,
+  itemCardsEnabled: true,
   hasSecret: false
 }
 
@@ -112,6 +114,9 @@ test('a v0.3.x config and secret load as the default profile without loss', asyn
     assert.deepEqual(view.dmAllowlist, ['ou_legacy'])
     assert.deepEqual(view.groupAllowlist, ['oc_legacy'])
     assert.equal(view.hasSecret, true)
+    // v0.3.x config has no switches: both v0.4 features default to on.
+    assert.equal(view.asyncPushEnabled, true)
+    assert.equal(view.itemCardsEnabled, true)
     // The new shape is persisted, but the legacy keys are untouched.
     const stored = host.data().storage.config as { apps: Array<{ id: string }> }
     assert.equal(stored.apps[0].id, 'default')
@@ -349,6 +354,7 @@ test('deleting a profile cleans its secret, mappings and refused history', async
     await worker.request('secret.set', { profileId: id, value: 'doomed-secret-value' })
     // Preload scoped mapping/history so deletion has something to clean.
     host.respond('storage.get', null)
+    host.data().storage[`pushedItems.${id}`] = ['1:e1']
     const deleted = (await worker.request('profile.delete', { profileId: id })) as {
       ok: boolean
       config?: { apps: unknown[] }
@@ -358,6 +364,7 @@ test('deleting a profile cleans its secret, mappings and refused history', async
     assert.equal(host.data().secrets[`appSecret.${id}`], undefined)
     assert.equal(host.data().storage[`mappings.${id}`], undefined)
     assert.equal(host.data().storage[`refusedHistory.${id}`], undefined)
+    assert.equal(host.data().storage[`pushedItems.${id}`], undefined)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -1250,6 +1257,68 @@ test('qr.cancel is safe for a session that is not open', async () => {
   const worker = await mountWorker(main, { host })
   try {
     assert.deepEqual(await worker.request('qr.cancel', { sessionId: 'missing' }), { ok: true })
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the async push and item card switches persist as off and default on', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = {
+      appId: '',
+      botName: '',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    }
+    const saved = (await worker.request('config.save', {
+      ...base,
+      asyncPushEnabled: false,
+      itemCardsEnabled: false
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+
+    const view = appOf(await worker.request('config.get'))
+    assert.equal(view.asyncPushEnabled, false)
+    assert.equal(view.itemCardsEnabled, false)
+    const stored = host.data().storage.config as { apps: Array<Record<string, unknown>> }
+    assert.equal(stored.apps[0].asyncPushEnabled, false)
+    assert.equal(stored.apps[0].itemCardsEnabled, false)
+
+    // Saving without the switches keeps the stored false values (no reset).
+    await worker.request('config.save', { ...base, botName: 'Still Off' })
+    const kept = appOf(await worker.request('config.get'))
+    assert.equal(kept.asyncPushEnabled, false)
+    assert.equal(kept.itemCardsEnabled, false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('backup.import refuses local pushed-item history', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const incoming = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      apps: [{ appId: 'cli_1', pushedItems: ['42:e9'] }]
+    })
+    const result = (await worker.request('backup.import', { json: incoming })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /pushedItems/)
+    // A refused import leaves the live config untouched.
+    assert.equal((await worker.request('config.get') as { apps: unknown[] }).apps.length, 1)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

@@ -30,6 +30,8 @@ import {
   draftToInput,
   INITIAL_QR_STATE,
   isDiscreteDraftKey,
+  isSafeExternalUrl,
+  isUnconfiguredProfile,
   mergeConfigIntoDraft,
   PendingDiscreteTracker,
   profileById,
@@ -65,6 +67,8 @@ const EMPTY_PROFILE: AppProfileView = {
   onItReaction: true,
   showProgress: false,
   replyTimeoutMinutes: 2,
+  asyncPushEnabled: true,
+  itemCardsEnabled: true,
   hasSecret: false
 }
 
@@ -626,6 +630,12 @@ export function App(): JSX.Element {
 
   const openAuthUrl = useCallback(
     (url: string): void => {
+      // The QR flow hands us a Feishu URL. Refuse anything that is not HTTPS
+      // before it reaches the OS browser (no javascript:/file:/http:).
+      if (!isSafeExternalUrl(url)) {
+        showToast('授权链接不是 HTTPS，已拒绝打开。', 'danger')
+        return
+      }
       void (async () => {
         try {
           const opened = await openExternal(url)
@@ -910,8 +920,10 @@ export function App(): JSX.Element {
     setBusy(true)
     try {
       await runExclusive(async () => {
-        const unconfigured = current.appId.trim() === '' && !current.hasSecret
-        if (unconfigured && configRef.current.apps.length >= 2) {
+        // Re-read inside the queue: a save that landed between the click and
+        // this task may have configured (or removed) the profile already.
+        const latest = configRef.current.apps.find((app) => app.id === addedId)
+        if (isUnconfiguredProfile(latest) && configRef.current.apps.length >= 2) {
           try {
             const result = await request('profile.delete', { profileId: addedId })
             if (result.ok) {

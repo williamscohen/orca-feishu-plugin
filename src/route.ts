@@ -14,12 +14,25 @@
 //   /<Bot> /new          forget that routed bot's mapping
 //   /status              report the primary bot and connection state
 //   /status <Bot>        report that routable bot instead
+//   /help                zero-token command cheatsheet and configured bots
+//   /bots                only this app's configured bots and their state
+//   /items [Bot]         this app's open items (private chats only)
+//   /answer <n> <text>   answer a pending item (private chats only)
+//
+// `/help me` is deliberately ordinary text: built-ins match only the bare
+// command, so a bot prompt that starts with a built-in name still works.
 //
 // Parsing is pure and never touches config or state.
 
 export type RouteCommand =
   | { kind: 'new'; bot: string | null; text: string }
   | { kind: 'status'; bot: string | null }
+  | { kind: 'help' }
+  | { kind: 'bots' }
+  /** `requested` is the raw token the owner typed, so the bridge can refuse a
+   * Bot this app does not configure instead of listing every configured bot. */
+  | { kind: 'items'; bot: string | null; requested: string | null }
+  | { kind: 'answer'; text: string }
   | { kind: 'route'; bot: string; text: string }
   | { kind: 'message'; text: string }
 
@@ -84,6 +97,15 @@ export function resolveRoute(
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? '', routableBots) : null
     return { kind: 'status', bot: requested }
   }
+  // Zero-token built-ins match only the bare command: `/help me` stays a
+  // request for the primary bot (a documented backward-compatibility rule).
+  if (sameName(name, 'help') && !rest) return { kind: 'help' }
+  if (sameName(name, 'bots') && !rest) return { kind: 'bots' }
+  if (sameName(name, 'items')) {
+    const requested = rest ? splitToken(rest).token : ''
+    return { kind: 'items', bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null }
+  }
+  if (sameName(name, 'answer')) return { kind: 'answer', text: rest }
 
   // A routable bot wins over the primary so an owner can also prefix the
   // primary explicitly; only configured names are ever matched.
@@ -118,5 +140,12 @@ export function isBuiltInCommand(content: string): boolean {
   const { token, rest } = splitToken(content)
   const name = token.startsWith('/') ? token.slice(1) : ''
   if (rest) return false
-  return sameName(name, 'new') || sameName(name, 'status')
+  return (
+    sameName(name, 'new') ||
+    sameName(name, 'status') ||
+    sameName(name, 'help') ||
+    sameName(name, 'bots') ||
+    sameName(name, 'items') ||
+    sameName(name, 'answer')
+  )
 }
