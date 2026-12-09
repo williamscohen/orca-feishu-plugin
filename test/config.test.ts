@@ -2,12 +2,25 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DEFAULT_CONFIG,
+  DEFAULT_PROFILE_ID,
+  findDuplicateAppId,
+  isValidProfileId,
+  mappingKeyForProfile,
+  MAX_APPS,
+  nextProfileId,
+  normalizeAppProfile,
+  normalizeAppProfiles,
   normalizeConfig,
   normalizeRefused,
   normalizeReplyTimeoutMinutes,
   normalizeStringList,
+  profileDisplayName,
+  refusedHistoryKeyForProfile,
   REPLY_TIMEOUT_MINUTES,
-  shouldReconnectOnSave
+  SECRET_KEY,
+  secretKeyForProfile,
+  shouldReconnectOnSave,
+  STORAGE_KEYS
 } from '../src/config'
 
 test('allowlist text is trimmed, de-duplicated and comments are dropped', () => {
@@ -141,6 +154,100 @@ test('shouldReconnectOnSave only fires for an open channel, a changed App ID and
     }),
     true
   )
+})
+
+test('a v0.3.x single app migrates losslessly to the default profile', () => {
+  const legacy = {
+    appId: 'cli_legacy',
+    domain: 'lark',
+    botName: 'LegacyBot',
+    dmAllowlist: ['ou_a'],
+    groupsEnabled: true,
+    groupAllowlist: ['oc_a'],
+    groupSenderAllowlist: ['ou_member'],
+    groupReplyMode: 'owner-dm',
+    routableBots: ['Other'],
+    onItReaction: false,
+    showProgress: true,
+    replyTimeoutMinutes: 9
+  }
+  const { apps, migrated } = normalizeAppProfiles(legacy)
+  assert.equal(migrated, true)
+  assert.equal(apps.length, 1)
+  assert.equal(apps[0].id, DEFAULT_PROFILE_ID)
+  // Every old value survives: secret key and mapping key stay the legacy ones.
+  assert.deepEqual(
+    { ...apps[0], id: undefined, name: undefined, enabled: undefined },
+    {
+      ...normalizeConfig(legacy),
+      id: undefined,
+      name: undefined,
+      enabled: undefined
+    }
+  )
+  assert.equal(apps[0].name, 'LegacyBot')
+  assert.equal(apps[0].enabled, true)
+
+  const fresh = normalizeAppProfiles({ apps: [legacy, { id: 'app_two', appId: 'cli_two' }] })
+  assert.equal(fresh.migrated, false)
+  assert.equal(fresh.apps.length, 2)
+  assert.equal(fresh.apps[1].id, 'app_two')
+  // No stored config still yields one empty default profile, not zero.
+  assert.equal(normalizeAppProfiles(null).apps.length, 1)
+  assert.equal(normalizeAppProfiles(null).apps[0].id, DEFAULT_PROFILE_ID)
+})
+
+test('profiles cap at MAX_APPS and duplicate ids are repaired', () => {
+  assert.equal(MAX_APPS, 10)
+  const many = Array.from({ length: 14 }, (_, index) => ({ id: 'same', appId: `cli_${index}` }))
+  const { apps } = normalizeAppProfiles({ apps: many })
+  assert.equal(apps.length, MAX_APPS)
+  assert.equal(new Set(apps.map((app) => app.id)).size, MAX_APPS)
+  for (const app of apps) assert.match(app.id, /^[a-zA-Z0-9_-]{1,48}$/)
+})
+
+test('the default profile keeps legacy keys; every other profile is isolated', () => {
+  assert.equal(secretKeyForProfile(DEFAULT_PROFILE_ID), SECRET_KEY)
+  assert.equal(mappingKeyForProfile(DEFAULT_PROFILE_ID), STORAGE_KEYS.mappings)
+  assert.equal(
+    refusedHistoryKeyForProfile(DEFAULT_PROFILE_ID),
+    STORAGE_KEYS.refusedHistory
+  )
+  assert.equal(secretKeyForProfile('app_abc'), `${SECRET_KEY}.app_abc`)
+  assert.equal(mappingKeyForProfile('app_abc'), `${STORAGE_KEYS.mappings}.app_abc`)
+  assert.equal(
+    refusedHistoryKeyForProfile('app_abc'),
+    `${STORAGE_KEYS.refusedHistory}.app_abc`
+  )
+  assert.notEqual(secretKeyForProfile('app_a'), secretKeyForProfile('app_b'))
+})
+
+test('two different profiles may not share a non-empty App ID', () => {
+  assert.equal(findDuplicateAppId([{ appId: 'cli_1' }, { appId: 'cli_1' }]), 'cli_1')
+  assert.equal(findDuplicateAppId([{ appId: '' }, { appId: '' }]), null)
+  assert.equal(findDuplicateAppId([{ appId: ' cli_1 ' }, { appId: 'cli_1' }]), 'cli_1')
+  assert.equal(findDuplicateAppId([{ appId: 'cli_1' }, { appId: 'cli_2' }]), null)
+})
+
+test('profile ids and display names are validated and bounded', () => {
+  assert.equal(isValidProfileId('default'), true)
+  assert.equal(isValidProfileId('app_1234'), true)
+  assert.equal(isValidProfileId('bad id'), false)
+  assert.equal(isValidProfileId(''), false)
+  assert.equal(isValidProfileId('x'.repeat(49)), false)
+  assert.equal(isValidProfileId(42), false)
+
+  const id = nextProfileId(['app_12345678'])
+  assert.match(id, /^[a-zA-Z0-9_-]{1,48}$/)
+  assert.notEqual(id, 'app_12345678')
+
+  const fallback = normalizeAppProfile({ appId: 'cli_1', botName: 'MyBot' }, 'app_fallback')
+  assert.equal(fallback.id, 'app_fallback')
+  assert.equal(fallback.name, 'MyBot')
+  assert.equal(normalizeAppProfile({}, 'app_fallback').name, 'Feishu App')
+  assert.equal(profileDisplayName({ name: 'Named', botName: 'Bot' }), 'Named')
+  assert.equal(profileDisplayName({ name: '', botName: 'Bot' }), 'Bot')
+  assert.equal(profileDisplayName({ name: '', botName: '' }), 'Feishu App')
 })
 
 test('the last-refused helper accepts only a source id', () => {

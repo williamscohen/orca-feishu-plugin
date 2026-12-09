@@ -1,6 +1,6 @@
-// Orca plugin worker. One Feishu long connection per app, one bridge per worker.
-// All Orca Bot work goes through the local `orca` CLI (src/cli.ts); see src/bridge.ts
-// for the per-Feishu-chat loop.
+// Orca plugin worker. One Feishu long connection per enabled app profile, one
+// bridge per connection. All Claude work goes through the local `orca` CLI
+// (src/cli.ts); see src/bridge.ts for the per-Feishu-chat loop.
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLarkChannel,
@@ -11,6 +11,12 @@ import {
 // `@larksuite/channel` re-exports neither, so it comes from the node SDK.
 import { Domain } from '@larksuiteoapi/node-sdk'
 import {
+  exportBackup,
+  mergeBackupIntoProfiles,
+  parseBackup,
+  serializeBackup
+} from './backup'
+import {
   Bridge,
   describeError,
   type ChannelPort,
@@ -18,33 +24,53 @@ import {
 } from './bridge'
 import { createOrcaCli, sanitizeCliText, type BotInfo, type OrcaCli } from './cli'
 import {
-  DEFAULT_CONFIG,
-  normalizeConfig,
-  normalizeRefused,
+  DEFAULT_APP_NAME,
+  DEFAULT_PROFILE_ID,
+  findDuplicateAppId,
+  isValidProfileId,
+  mappingKeyForProfile,
+  MAX_APPS,
+  nextProfileId,
+  normalizeAppProfile,
+  normalizeAppProfiles,
   normalizeStringList,
+  profileDisplayName,
+  refusedHistoryKeyForProfile,
+  secretKeyForProfile,
   SECRET_KEY,
   shouldReconnectOnSave,
   STORAGE_KEYS,
-  type BridgeConfig
+  type AppProfileConfig
 } from './config'
 import { truncateUtf16 } from './chunk'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
 import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
+import { redactSecrets } from './redact'
+import {
+  GroupNameResolver,
+  normalizeRefusedHistory,
+  RefusedRecorder
+} from './refused'
 import { ReferenceExpander } from './reference'
-import { RefusedRecorder } from './refused'
 import { installSystemCaTrust } from './system-ca'
 import type {
   ActionResult,
+  AppProfileView,
+  BackupImportResult,
+  BackupPreview,
   BotView,
   ConfigInput,
   ConfigView,
   ConnectionState,
   LastRefused,
+  ProfileStatusView,
   QrDomain,
   QrStartResult,
   QrUpdateEvent,
+  RefusedKind,
+  RefusedListResult,
   StatusView
 } from './protocol'
 
@@ -73,7 +99,7 @@ const CONNECTION_LABEL: Record<ConnectionState, string> = {
 export interface QrRuntimeOverrides {
   register?: RegisterAppFn
   renderQr?: RenderQrFn
-  connect?: () => Promise<ActionResult>
+  connect?: (profileId?: string) => Promise<ActionResult>
 }
 
 let qrRuntimeOverrides: QrRuntimeOverrides = {}
@@ -88,37 +114,59 @@ export function resetQrRuntimeOverrides(): void {
   qrRuntimeOverrides = {}
 }
 
+/** All per-profile connection state; nothing is shared between two apps. */
+interface AppInstance {
+  profile: AppProfileConfig
+  hasSecret: boolean
+  state: ConnectionState
+  lastError: string | null
+  channel: LarkChannel | null
+  bridge: Bridge | null
+  connectedAppId: string
+  /** One connect/disconnect queue per profile: apps never block each other. */
+  connectChain: Promise<ActionResult>
+  dedup: Deduper
+  chatNames: Map<string, string | undefined>
+  mappings: MappingStore
+  refusedRecorder: RefusedRecorder
+  groupNames: GroupNameResolver
+}
+
+function aggregateState(states: readonly ConnectionState[]): ConnectionState {
+  if (states.length === 0) return 'disconnected'
+  if (states.every((state) => state === 'connected')) return 'connected'
+  if (states.some((state) => state === 'connecting')) return 'connecting'
+  if (states.some((state) => state === 'error')) return 'error'
+  return 'disconnected'
+}
+
+function aggregateTone(states: readonly ConnectionState[]): 'neutral' | 'accent' | 'success' | 'danger' {
+  if (states.length > 0 && states.every((state) => state === 'connected')) return 'success'
+  if (states.some((state) => state === 'connecting')) return 'accent'
+  if (states.some((state) => state === 'error')) return 'danger'
+  return 'neutral'
+}
+
 class FeishuBridgeRuntime {
   private readonly orca: OrcaWorkerApi
+  private readonly storage: JsonStorage
   private cliInstance: OrcaCli | null = null
-  private readonly mappings: MappingStore
-  private readonly dedup = new Deduper()
-  private readonly chatNames = new Map<string, string | undefined>()
   private readonly qrAuth: QrAuthManager
-  /** Every secret seen this run, so the SDK logger redacts all of them. */
+  /** Every secret seen this run, so logs and panel errors can redact all of them. */
   private readonly redactedSecrets = new Set<string>()
 
-  private config: BridgeConfig = { ...DEFAULT_CONFIG }
-  private hasSecret = false
-  private state: ConnectionState = 'disconnected'
-  private lastError: string | null = null
-  private lastRefused: LastRefused | null = null
-  private refusedRecorder: RefusedRecorder | null = null
-
-  private channel: LarkChannel | null = null
-  private bridge: Bridge | null = null
-  private connectedAppId = ''
-  private connectChain: Promise<ActionResult> = Promise.resolve({ ok: true })
+  private apps: AppProfileConfig[] = []
+  private readonly instances = new Map<string, AppInstance>()
   private disposed = false
   private loggedDrop = 0
 
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
-    const storage: JsonStorage = {
+    this.storage = {
       get: (key) => orca.storage.get(key),
-      set: (key, value) => orca.storage.set(key, value as JsonValue)
+      set: (key, value) => orca.storage.set(key, value as JsonValue),
+      delete: (key) => orca.storage.delete(key)
     }
-    this.mappings = new MappingStore(storage)
     this.qrAuth = new QrAuthManager({
       register: qrRuntimeOverrides.register,
       renderQr: qrRuntimeOverrides.renderQr,
@@ -131,17 +179,32 @@ class FeishuBridgeRuntime {
 
     orca.panels.handle('config.get', async () => this.configView())
     orca.panels.handle('config.save', async (input) => this.saveConfig(input))
-    orca.panels.handle('secret.set', async ({ value }) => this.saveSecret(value))
-    orca.panels.handle('secret.clear', async () => this.clearSecret())
+    orca.panels.handle('profile.create', async (input) => this.createProfile(input))
+    orca.panels.handle('profile.delete', async ({ profileId }) => this.deleteProfile(profileId))
+    orca.panels.handle('secret.set', async ({ value, profileId }) =>
+      this.saveSecret(value, profileId)
+    )
+    orca.panels.handle('secret.clear', async (input) => this.clearSecret(input?.profileId))
     orca.panels.handle('bots.list', async () => this.listBots())
     orca.panels.handle('status.get', async () => this.statusView())
-    orca.panels.handle('bridge.connect', async () => this.connect())
-    orca.panels.handle('bridge.disconnect', async () => this.disconnect())
-    orca.panels.handle('qr.start', async (input) => this.startQr(input?.domain))
+    orca.panels.handle('bridge.connect', async (input) => this.connect(input?.profileId))
+    orca.panels.handle('bridge.disconnect', async (input) =>
+      this.disconnect(input?.profileId)
+    )
+    orca.panels.handle('qr.start', async (input) =>
+      this.startQr(input?.domain, input?.profileId)
+    )
     orca.panels.handle('qr.cancel', async ({ sessionId }) => {
       this.qrAuth.cancel(sessionId)
       return { ok: true }
     })
+    orca.panels.handle('refused.list', async (input) => this.refusedList(input?.profileId))
+    orca.panels.handle('refused.dismiss', async ({ profileId, kind, id }) =>
+      this.dismissRefused(profileId, kind, id)
+    )
+    orca.panels.handle('refused.clear', async (input) => this.clearRefused(input?.profileId))
+    orca.panels.handle('backup.export', async () => this.exportBackupRpc())
+    orca.panels.handle('backup.import', async (input) => this.importBackupRpc(input))
 
     // The two palette commands behind `contributes.commands`. The status bar
     // item runs `feishu.reconnect`, so clicking it acts immediately. Orca
@@ -156,7 +219,7 @@ class FeishuBridgeRuntime {
       // Refresh the visible tooltip as well as returning text for the command
       // palette / CLI. The log line carries no secret.
       await this.applyStatusBar()
-      this.log(`已刷新状态栏：${CONNECTION_LABEL[this.state]}`)
+      this.log(`已刷新状态栏：${this.summaryLabel()}`)
       return this.commandStatus()
     })
   }
@@ -169,87 +232,255 @@ class FeishuBridgeRuntime {
 
   async init(): Promise<void> {
     await this.loadState()
-    if (this.config.appId && this.hasSecret) {
-      void this.connect().catch(() => {})
+    const eligible = this.apps.filter((app) => {
+      const instance = this.instances.get(app.id)
+      return app.enabled && app.appId.trim() !== '' && instance?.hasSecret === true
+    })
+    if (eligible.length > 0) {
+      await Promise.all(
+        eligible.map((app) => {
+          const instance = this.instances.get(app.id)
+          return instance
+            ? this.connectInstance(instance).catch(() => ({ ok: false, error: '连接失败。' }))
+            : Promise.resolve({ ok: false, error: '连接失败。' })
+        })
+      )
     } else {
-      this.setState('disconnected')
+      for (const instance of this.instances.values()) {
+        instance.state = 'disconnected'
+      }
+      this.postStatus()
+      await this.applyStatusBar()
     }
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
     this.qrAuth.cancelAll()
-    this.bridge?.stop()
-    this.bridge = null
-    await this.closeChannel()
-    this.state = 'disconnected'
+    for (const instance of this.instances.values()) {
+      instance.bridge?.stop()
+      instance.bridge = null
+      await this.closeChannel(instance)
+      instance.state = 'disconnected'
+    }
   }
 
   private async loadState(): Promise<void> {
     try {
-      this.config = normalizeConfig(await this.orca.storage.get(STORAGE_KEYS.config))
+      const raw = await this.storage.get(STORAGE_KEYS.config)
+      const { apps, migrated } = normalizeAppProfiles(raw)
+      this.apps = apps
+      // The v0.3.x single app becomes `default`, keeping its old secret and
+      // mapping keys. Persist the new shape once; every value is preserved.
+      if (migrated) await this.persistApps()
     } catch (error) {
-      this.config = { ...DEFAULT_CONFIG }
+      this.apps = normalizeAppProfiles(null).apps
       this.log(`读取配置失败：${describeError(error)}`)
     }
+    for (const app of this.apps) {
+      await this.materializeInstance(app)
+    }
+  }
+
+  /**
+   * Creates (or refreshes) one profile's runtime state. A new profile reads its
+   * own scoped secret-key existence and refused history; `default` also reads
+   * the legacy single `lastRefused` value so the upgrade is lossless.
+   */
+  private async materializeInstance(profile: AppProfileConfig): Promise<AppInstance> {
+    const existing = this.instances.get(profile.id)
+    if (existing) {
+      existing.profile = profile
+      return existing
+    }
+
+    let hasSecret = false
     try {
-      const secret = await this.orca.secrets.get(SECRET_KEY)
-      this.hasSecret = typeof secret === 'string' && secret.length > 0
+      const secret = await this.orca.secrets.get(secretKeyForProfile(profile.id))
+      if (typeof secret === 'string' && secret.length > 0) {
+        hasSecret = true
+        this.redactedSecrets.add(secret)
+      }
     } catch (error) {
-      this.hasSecret = false
+      hasSecret = false
       this.log(`读取密钥状态失败：${describeError(error)}`)
     }
+
+    let rawHistory: unknown = null
+    const historyKey = refusedHistoryKeyForProfile(profile.id)
     try {
-      this.lastRefused = normalizeRefused(await this.orca.storage.get(STORAGE_KEYS.lastRefused))
+      rawHistory = await this.storage.get(historyKey)
+      if (rawHistory == null && profile.id === DEFAULT_PROFILE_ID) {
+        rawHistory = await this.storage.get(STORAGE_KEYS.lastRefused)
+      }
     } catch {
-      this.lastRefused = null
+      rawHistory = null
     }
+
+    const instance: AppInstance = {
+      profile,
+      hasSecret,
+      state: 'disconnected',
+      lastError: null,
+      channel: null,
+      bridge: null,
+      connectedAppId: '',
+      connectChain: Promise.resolve({ ok: true }),
+      dedup: new Deduper(),
+      chatNames: new Map<string, string | undefined>(),
+      mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
+      refusedRecorder: new RefusedRecorder({
+        initial: normalizeRefusedHistory(rawHistory),
+        write: async (entries) => {
+          await this.storage.set(historyKey, entries as unknown as JsonValue)
+        },
+        notify: () => {
+          this.postStatus()
+          void this.applyStatusBar()
+        }
+      }),
+      groupNames: new GroupNameResolver({
+        fetchName: (chatId) => this.fetchChatName(instance, chatId)
+      })
+    }
+    this.instances.set(profile.id, instance)
+    return instance
+  }
+
+  private async persistApps(): Promise<void> {
+    await this.storage.set(STORAGE_KEYS.config, { apps: this.apps } as unknown as JsonValue)
   }
 
   private configView(): ConfigView {
-    return { ...this.config, hasSecret: this.hasSecret }
+    const apps: AppProfileView[] = this.apps.map((app) => ({
+      ...app,
+      hasSecret: this.instances.get(app.id)?.hasSecret ?? false
+    }))
+    return {
+      apps,
+      activeProfileId: apps[0]?.id ?? DEFAULT_PROFILE_ID
+    }
   }
 
   private statusView(): StatusView {
+    const profiles: ProfileStatusView[] = this.apps.map((app) => {
+      const instance = this.instances.get(app.id)
+      return {
+        id: app.id,
+        name: profileDisplayName(app),
+        enabled: app.enabled,
+        state: instance?.state ?? 'disconnected',
+        error: instance?.lastError ?? null,
+        appId: app.appId,
+        hasSecret: instance?.hasSecret ?? false,
+        botName: app.botName,
+        refusedHistory: instance?.refusedRecorder.entries ?? []
+      }
+    })
+    const primary = profiles[0]
+    const newest = primary?.refusedHistory[0]
     return {
-      state: this.state,
-      error: this.lastError,
-      lastRefused: this.lastRefused,
-      appId: this.config.appId,
-      hasSecret: this.hasSecret,
-      botName: this.config.botName
+      state: aggregateState(profiles.map((profile) => profile.state)),
+      error: profiles.find((profile) => profile.error)?.error ?? null,
+      lastRefused: newest ? { kind: newest.kind, id: newest.id, at: newest.lastAt } : null,
+      appId: primary?.appId ?? '',
+      hasSecret: primary?.hasSecret ?? false,
+      botName: primary?.botName ?? '',
+      profiles,
+      connectedCount: profiles.filter((profile) => profile.state === 'connected').length,
+      totalCount: profiles.length
     }
   }
 
   /** The status-bar command's answer: state and configuration, never a secret. */
   private commandStatus(): string {
-    const bot = this.config.botName.trim() || '未选择'
-    const appId = this.config.appId.trim() || '未配置'
-    const error = this.lastError ? `；最近错误：${this.lastError}` : ''
-    return `Feishu Bridge：${CONNECTION_LABEL[this.state]}；Bot：${bot}；App ID：${appId}；密钥：${
-      this.hasSecret ? '已保存' : '未保存'
-    }${error}`
+    if (this.apps.length <= 1) {
+      const instance = this.apps[0] ? this.instances.get(this.apps[0].id) : undefined
+      const app = this.apps[0]
+      const bot = app?.botName.trim() || '未选择'
+      const appId = app?.appId.trim() || '未配置'
+      const error = instance?.lastError ? `；最近错误：${instance.lastError}` : ''
+      return `Feishu Bridge：${CONNECTION_LABEL[instance?.state ?? 'disconnected']}；Bot：${bot}；App ID：${appId}；密钥：${
+        instance?.hasSecret ? '已保存' : '未保存'
+      }${error}`
+    }
+    const connected = this.statusView().connectedCount
+    const names = this.apps
+      .map((app) => {
+        const state = this.instances.get(app.id)?.state ?? 'disconnected'
+        return `${sanitizeCliText(profileDisplayName(app))} ${CONNECTION_LABEL[state]}`
+      })
+      .join('、')
+    return `Feishu Bridge：${connected}/${this.apps.length} 已连接；${names}`
+  }
+
+  private summaryLabel(): string {
+    const status = this.statusView()
+    return `${status.connectedCount}/${status.totalCount} 已连接`
+  }
+
+  private findProfile(profileId: string | undefined): AppProfileConfig | undefined {
+    if (!profileId) return this.apps[0]
+    return this.apps.find((app) => app.id === profileId)
+  }
+
+  private instanceFor(profileId: string | undefined): AppInstance | undefined {
+    const profile = this.findProfile(profileId)
+    return profile ? this.instances.get(profile.id) : undefined
   }
 
   private async saveConfig(input: ConfigInput): Promise<ActionResult> {
-    const previousAppId = this.config.appId
-    this.config = normalizeConfig({
-      appId: input?.appId,
-      // The manual form does not edit the domain; keep whatever the QR flow set.
-      domain: input?.domain ?? this.config.domain,
-      botName: input?.botName,
-      dmAllowlist: normalizeStringList(input?.dmAllowlist),
-      groupsEnabled: input?.groupsEnabled === true,
-      groupAllowlist: normalizeStringList(input?.groupAllowlist),
-      groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
-      groupReplyMode: input?.groupReplyMode ?? this.config.groupReplyMode,
-      routableBots: normalizeStringList(input?.routableBots),
-      onItReaction: input?.onItReaction ?? this.config.onItReaction,
-      showProgress: input?.showProgress,
-      replyTimeoutMinutes: input?.replyTimeoutMinutes
-    })
+    const payload = input ?? ({} as ConfigInput)
+    const creating = payload.createProfile === true
+    let target: AppProfileConfig | undefined
+    if (payload.profileId) {
+      target = this.apps.find((app) => app.id === payload.profileId)
+      if (!target) return { ok: false, error: '目标应用不存在。' }
+    } else if (!creating) {
+      target = this.apps[0]
+    }
+    if (creating && this.apps.length >= MAX_APPS) {
+      return { ok: false, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
+    }
+    const id = target?.id ?? this.newProfileId()
+    const previousAppId = target?.appId ?? ''
+    const next = normalizeAppProfile(
+      {
+        ...target,
+        id,
+        name: payload.name ?? target?.name ?? '',
+        enabled: payload.enabled ?? target?.enabled ?? true,
+        appId: payload.appId,
+        domain: payload.domain ?? target?.domain,
+        botName: payload.botName,
+        dmAllowlist: normalizeStringList(payload.dmAllowlist),
+        groupsEnabled: payload.groupsEnabled === true,
+        groupAllowlist: normalizeStringList(payload.groupAllowlist),
+        groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
+        groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
+        routableBots: normalizeStringList(payload.routableBots),
+        onItReaction: payload.onItReaction ?? target?.onItReaction,
+        showProgress: payload.showProgress ?? target?.showProgress,
+        replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes
+      },
+      id
+    )
+    if (!target && !isValidProfileId(next.id)) {
+      next.id = this.newProfileId()
+    }
+
+    const candidate = target
+      ? this.apps.map((app) => (app.id === target!.id ? next : app))
+      : [...this.apps, next]
+    const duplicate = findDuplicateAppId(candidate)
+    if (duplicate) {
+      return { ok: false, error: `App ID 已被另一个应用使用：${duplicate}。` }
+    }
+
+    this.apps = candidate
+    const instance = await this.materializeInstance(next)
     try {
-      await this.orca.storage.set(STORAGE_KEYS.config, this.config as unknown as JsonValue)
+      await this.persistApps()
     } catch (error) {
       this.log(`保存配置失败：${describeError(error)}`)
       return { ok: false, error: '保存配置失败，请查看插件日志。' }
@@ -263,25 +494,114 @@ class FeishuBridgeRuntime {
     // A save changes the bot name and other tooltip fields; refresh the bar now
     // instead of waiting for the next connection-state transition.
     void this.applyStatusBar()
+
+    if (!next.enabled) {
+      await this.disconnectInstance(instance)
+      return { ok: true }
+    }
     if (
+      target &&
       shouldReconnectOnSave({
-        hasChannel: this.channel !== null,
+        hasChannel: instance.channel !== null,
         previousAppId,
-        nextAppId: this.config.appId,
-        skipReconnect: input?.skipReconnect
+        nextAppId: next.appId,
+        skipReconnect: payload?.skipReconnect
       })
     ) {
       // A Feishu app has one connection; replacing the appId means reconnecting.
       // The panel's Connect button saves with skipReconnect and connects itself,
       // so this path only runs for a plain "save" with a new App ID.
-      void this.connect().catch(() => {})
+      void this.connectInstance(instance).catch(() => {})
     }
     return { ok: true }
   }
 
-  private async saveSecret(value: string): Promise<ActionResult> {
+  private newProfileId(): string {
+    let id = nextProfileId(this.apps.map((app) => app.id))
+    while (this.apps.some((app) => app.id === id)) id = nextProfileId([...this.apps.map((a) => a.id), id])
+    return id
+  }
+
+  private async createProfile(
+    input: { name?: string; domain?: QrDomain } | undefined
+  ): Promise<{ ok: boolean; error?: string; profile?: AppProfileView; config?: ConfigView }> {
+    if (this.apps.length >= MAX_APPS) {
+      return { ok: false, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
+    }
+    const id = this.newProfileId()
+    const profile = normalizeAppProfile(
+      {
+        id,
+        name: typeof input?.name === 'string' ? input.name : '',
+        domain: input?.domain ?? 'feishu'
+      },
+      id
+    )
+    this.apps = [...this.apps, profile]
+    await this.materializeInstance(profile)
+    try {
+      await this.persistApps()
+    } catch (error) {
+      this.log(`保存配置失败：${describeError(error)}`)
+      return { ok: false, error: '保存配置失败，请查看插件日志。' }
+    }
+    this.postConfig()
+    this.postStatus()
+    void this.applyStatusBar()
+    return {
+      ok: true,
+      profile: { ...profile, hasSecret: false },
+      config: this.configView()
+    }
+  }
+
+  private async deleteProfile(profileId: string): Promise<{ ok: boolean; error?: string; config?: ConfigView }> {
+    const target = this.apps.find((app) => app.id === profileId)
+    if (!target) return { ok: false, error: '目标应用不存在。' }
+    if (this.apps.length <= 1) {
+      return { ok: false, error: '至少保留一个应用；请先添加新应用再删除这个。' }
+    }
+    const instance = this.instances.get(target.id)
+    if (instance) await this.disconnectInstance(instance)
+    try {
+      const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
+      if (typeof secret === 'string' && secret) this.redactedSecrets.delete(secret)
+      await this.orca.secrets.delete(secretKeyForProfile(target.id))
+    } catch (error) {
+      this.log(`清除应用密钥失败：${describeError(error)}`)
+    }
+    try {
+      if (this.storage.delete) {
+        await this.storage.delete(mappingKeyForProfile(target.id))
+        await this.storage.delete(refusedHistoryKeyForProfile(target.id))
+        if (target.id === DEFAULT_PROFILE_ID) {
+          await this.storage.delete(STORAGE_KEYS.lastRefused)
+          await this.storage.delete(SECRET_KEY)
+        }
+      }
+    } catch (error) {
+      this.log(`清理应用存储失败：${describeError(error)}`)
+    }
+    this.instances.delete(target.id)
+    this.apps = this.apps.filter((app) => app.id !== target.id)
+    try {
+      await this.persistApps()
+    } catch (error) {
+      this.log(`保存配置失败：${describeError(error)}`)
+      return { ok: false, error: '保存配置失败，请查看插件日志。' }
+    }
+    this.postConfig()
+    this.postStatus()
+    void this.applyStatusBar()
+    return { ok: true, config: this.configView() }
+  }
+
+  private async saveSecret(value: string, profileId?: string): Promise<ActionResult> {
     const secret = typeof value === 'string' ? value.trim() : ''
+    const profile = this.findProfile(profileId)
+    if (!profile) return { ok: false, error: '目标应用不存在。' }
     if (!secret) return { ok: false, error: 'App Secret 不能为空。' }
+    const instance = this.instances.get(profile.id)
     try {
       const protection = await this.orca.host.call('secrets.protection')
       if (protection.status !== 'os-keyring') {
@@ -290,21 +610,33 @@ class FeishuBridgeRuntime {
           error: '系统密钥库不可用，拒绝保存 App Secret（不会退回到明文存储）。'
         }
       }
-      await this.orca.secrets.set(SECRET_KEY, secret)
+      // Register before writing so a failure that echoes the value is redacted.
       this.redactedSecrets.add(secret)
-      this.hasSecret = true
+      await this.orca.secrets.set(secretKeyForProfile(profile.id), secret)
+      if (instance) instance.hasSecret = true
       this.postStatus()
       return { ok: true, hasSecret: true }
     } catch (error) {
       this.log(`保存密钥失败：${describeError(error)}`)
-      return { ok: false, error: sanitizeCliText(describeError(error)) || '保存密钥失败。' }
+      const message =
+        this.redactSecrets(sanitizeCliText(describeError(error))) || '保存密钥失败。'
+      return { ok: false, error: message }
     }
   }
 
-  private async clearSecret(): Promise<ActionResult> {
+  private async clearSecret(profileId?: string): Promise<ActionResult> {
+    const profile = this.findProfile(profileId)
+    if (!profile) return { ok: false, error: '目标应用不存在。' }
     try {
-      await this.orca.secrets.delete(SECRET_KEY)
-      this.hasSecret = false
+      const key = secretKeyForProfile(profile.id)
+      const current = await this.orca.secrets.get(key)
+      if (typeof current === 'string' && current) this.redactedSecrets.delete(current)
+      await this.orca.secrets.delete(key)
+      const instance = this.instances.get(profile.id)
+      if (instance) {
+        instance.hasSecret = false
+        await this.disconnectInstance(instance)
+      }
       this.postStatus()
       return { ok: true, hasSecret: false }
     } catch (error) {
@@ -313,13 +645,21 @@ class FeishuBridgeRuntime {
     }
   }
 
-  private startQr(domain: QrDomain | undefined): Promise<QrStartResult> {
-    return this.qrAuth.start({ domain: domain === 'lark' ? 'lark' : 'feishu' })
+  private startQr(domain: QrDomain | undefined, profileId?: string): Promise<QrStartResult> {
+    if (profileId && !this.apps.some((app) => app.id === profileId)) {
+      return Promise.resolve({ ok: false, error: '目标应用不存在。' })
+    }
+    return this.qrAuth.start({
+      domain: domain === 'lark' ? 'lark' : 'feishu',
+      ...(profileId ? { profileId } : {})
+    })
   }
 
   /**
    * Persists the scanned app's credentials and reconnects. The secret goes
-   * straight into the OS keychain; no panel-visible value carries it.
+   * straight into the OS keychain; no panel-visible value carries it. With no
+   * target profile the scan creates a new `app_<id>` profile (or fills the
+   * still-empty default profile on first run, as v0.3.2 did).
    */
   private async completeQrAuth(result: QrAuthResult): Promise<void> {
     // Same pre-check as the manual path: never fall back to plaintext.
@@ -327,40 +667,75 @@ class FeishuBridgeRuntime {
     if (protection.status !== 'os-keyring') {
       throw new Error('系统密钥库不可用，拒绝保存 App Secret（不会退回到明文存储）。')
     }
-    await this.orca.secrets.set(SECRET_KEY, result.appSecret)
+
+    let target: AppProfileConfig | undefined = result.profileId
+      ? this.apps.find((app) => app.id === result.profileId)
+      : this.apps.find(
+          (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
+        )
+    if (result.profileId && !target) throw new Error('目标应用不存在。')
+    if (!target) {
+      if (this.apps.length >= MAX_APPS) {
+        throw new Error(`应用数量已达上限（最多 ${MAX_APPS} 个），无法创建新应用。`)
+      }
+      const id = this.newProfileId()
+      target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id)
+      this.apps = [...this.apps, target]
+      await this.materializeInstance(target)
+    }
+
     this.redactedSecrets.add(result.appSecret)
-    this.hasSecret = true
+    try {
+      await this.orca.secrets.set(secretKeyForProfile(target.id), result.appSecret)
+    } catch (error) {
+      throw new Error(
+        this.redactSecrets(sanitizeCliText(describeError(error))) ||
+          '保存 App Secret 失败，请重试。'
+      )
+    }
 
     // The person who scanned is the owner: allow them in DM and in groups
     // without unblocking anyone else. The group sender list is strict, so
     // without this a freshly authorized app could not be used in any group.
     // normalizeStringList dedupes.
-    const dmAllowlist = result.userOpenId
-      ? normalizeStringList([...this.config.dmAllowlist, result.userOpenId])
-      : this.config.dmAllowlist
-    const groupSenderAllowlist = result.userOpenId
-      ? normalizeStringList([...this.config.groupSenderAllowlist, result.userOpenId])
-      : this.config.groupSenderAllowlist
-    this.config = normalizeConfig({
-      ...this.config,
-      appId: result.appId,
-      domain: result.domain,
-      dmAllowlist,
-      groupSenderAllowlist
-    })
-    await this.orca.storage.set(STORAGE_KEYS.config, this.config as unknown as JsonValue)
-    try {
-      this.orca.panels.post('config.changed', this.configView())
-    } catch {
-      // No open panel.
-    }
+    const index = this.apps.findIndex((app) => app.id === target!.id)
+    const updated = normalizeAppProfile(
+      {
+        ...target,
+        appId: result.appId,
+        domain: result.domain,
+        dmAllowlist: result.userOpenId
+          ? normalizeStringList([...target.dmAllowlist, result.userOpenId])
+          : target.dmAllowlist,
+        groupSenderAllowlist: result.userOpenId
+          ? normalizeStringList([...target.groupSenderAllowlist, result.userOpenId])
+          : target.groupSenderAllowlist
+      },
+      target.id
+    )
+    if (index >= 0) this.apps[index] = updated
+    const instance = await this.materializeInstance(updated)
+    instance.hasSecret = true
+    await this.persistApps()
+    this.postConfig()
     this.postStatus()
-    await (qrRuntimeOverrides.connect ?? (() => this.connect()))()
+    await this.applyStatusBar()
+    await (qrRuntimeOverrides.connect ?? ((profileId?: string) => this.connect(profileId)))(
+      updated.id
+    )
   }
 
   private postQrUpdate(event: QrUpdateEvent): void {
     try {
       this.orca.panels.post('qr.update', event)
+    } catch {
+      // No open panel.
+    }
+  }
+
+  private postConfig(): void {
+    try {
+      this.orca.panels.post('config.changed', this.configView())
     } catch {
       // No open panel.
     }
@@ -382,32 +757,54 @@ class FeishuBridgeRuntime {
     }
   }
 
-  private connect(): Promise<ActionResult> {
+  /** Reconnects one named profile, or every enabled profile when none is named. */
+  private async connect(profileId?: string): Promise<ActionResult> {
+    if (profileId) {
+      const instance = this.instanceFor(profileId)
+      return instance ? this.connectInstance(instance) : { ok: false, error: '目标应用不存在。' }
+    }
+    // A single profile keeps v0.3.2 behavior exactly, including its errors.
+    if (this.apps.length === 1) {
+      const instance = this.instances.get(this.apps[0].id)
+      return instance ? this.connectInstance(instance) : { ok: false, error: '连接失败。' }
+    }
+    const targets = this.apps
+      .filter((app) => app.enabled)
+      .map((app) => this.instances.get(app.id))
+      .filter((instance): instance is AppInstance => instance !== undefined)
+    if (targets.length === 0) return { ok: false, error: '没有已启用的应用。' }
+    const results = await Promise.all(targets.map((instance) => this.connectInstance(instance)))
+    const failure = results.find((result) => !result.ok)
+    return failure ?? { ok: true }
+  }
+
+  private connectInstance(instance: AppInstance): Promise<ActionResult> {
     const run = async (): Promise<ActionResult> => {
       if (this.disposed) return { ok: false, error: '插件正在停止。' }
-      this.setState('connecting')
-      this.bridge?.stop()
-      this.bridge = null
-      this.chatNames.clear()
-      await this.closeChannel()
+      this.setInstanceState(instance, 'connecting')
+      instance.bridge?.stop()
+      instance.bridge = null
+      instance.chatNames.clear()
+      await this.closeChannel(instance)
 
-      const appId = this.config.appId.trim()
+      const profile = instance.profile
+      const appId = profile.appId.trim()
       let secret = ''
       try {
-        secret = (await this.orca.secrets.get(SECRET_KEY)) ?? ''
+        secret = (await this.orca.secrets.get(secretKeyForProfile(profile.id))) ?? ''
         if (secret) this.redactedSecrets.add(secret)
       } catch (error) {
         this.log(`读取密钥失败：${describeError(error)}`)
-        return this.connectFailed('无法读取已保存的 App Secret。')
+        return this.connectFailed(instance, '无法读取已保存的 App Secret。')
       }
-      if (!appId) return this.connectFailed('请填写 App ID。')
-      if (!secret) return this.connectFailed('请先保存 App Secret。')
+      if (!appId) return this.connectFailed(instance, '请填写 App ID。')
+      if (!secret) return this.connectFailed(instance, '请先保存 App Secret。')
 
       let cli: OrcaCli
       try {
         cli = this.cli
       } catch (error) {
-        return this.connectFailed(describeError(error))
+        return this.connectFailed(instance, describeError(error))
       }
 
       let channel: LarkChannel | null = null
@@ -417,7 +814,7 @@ class FeishuBridgeRuntime {
           appSecret: secret,
           // `createLarkChannel` takes the Domain enum; `registerApp` takes a
           // host string. Do not mix the two shapes up.
-          domain: this.config.domain === 'lark' ? Domain.Lark : Domain.Feishu,
+          domain: profile.domain === 'lark' ? Domain.Lark : Domain.Feishu,
           transport: 'websocket',
           source: 'orca-feishu-bridge',
           resolveSenderNames: true,
@@ -435,7 +832,7 @@ class FeishuBridgeRuntime {
           logger: createRedactingLogger({ secrets: [secret, ...this.redactedSecrets] }),
           loggerLevel: 0 as never
         })
-        this.attachChannelHandlers(channel)
+        this.attachChannelHandlers(instance, channel)
         await channel.connect()
         if (this.disposed) {
           // The plugin stopped while we were connecting.
@@ -448,11 +845,11 @@ class FeishuBridgeRuntime {
         } catch {
           // Ignore cleanup failure.
         }
-        return this.connectFailed(describeError(error))
+        return this.connectFailed(instance, describeError(error))
       }
 
-      this.channel = channel
-      this.connectedAppId = appId
+      instance.channel = channel
+      instance.connectedAppId = appId
       const port: ChannelPort = {
         send: (chatId, input, options) => channel!.send(chatId, input, options),
         updateCard: (messageId, card) => channel!.updateCard(messageId, card),
@@ -465,43 +862,55 @@ class FeishuBridgeRuntime {
           await channel!.removeReaction(messageId, reactionId)
         }
       }
-      this.bridge = new Bridge({
+      instance.bridge = new Bridge({
         gateway: cli,
         channel: port,
-        mappings: this.mappings,
-        getConfig: () => this.config,
-        log: (message) => this.log(message),
-        onRefused: (refused) => this.recordRefused(refused),
-        dedup: this.dedup,
+        mappings: instance.mappings,
+        getConfig: () => instance.profile,
+        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
+        onRefused: (refused) => this.recordRefused(instance, refused),
+        dedup: instance.dedup,
         references: new ReferenceExpander({
           fetchRawMessage: (messageId) => channel!.fetchRawMessage(messageId)
         })
       })
-      this.setState('connected')
+      this.setInstanceState(instance, 'connected')
       return { ok: true }
     }
 
-    const next = this.connectChain.then(run, run)
-    this.connectChain = next.catch(() => ({ ok: false, error: '连接失败。' }))
+    const next = instance.connectChain.then(run, run)
+    instance.connectChain = next.catch(() => ({ ok: false, error: '连接失败。' }))
     return next
   }
 
-  private disconnect(): Promise<ActionResult> {
+  private async disconnect(profileId?: string): Promise<ActionResult> {
+    if (profileId) {
+      const instance = this.instanceFor(profileId)
+      if (!instance) return { ok: false, error: '目标应用不存在。' }
+      return this.disconnectInstance(instance)
+    }
+    const results = await Promise.all(
+      [...this.instances.values()].map((instance) => this.disconnectInstance(instance))
+    )
+    return results.find((result) => !result.ok) ?? { ok: true }
+  }
+
+  private disconnectInstance(instance: AppInstance): Promise<ActionResult> {
     const run = async (): Promise<ActionResult> => {
-      this.bridge?.stop()
-      this.bridge = null
-      await this.closeChannel()
-      this.setState('disconnected')
+      instance.bridge?.stop()
+      instance.bridge = null
+      await this.closeChannel(instance)
+      this.setInstanceState(instance, 'disconnected')
       return { ok: true }
     }
-    const next = this.connectChain.then(run, run)
-    this.connectChain = next.catch(() => ({ ok: false, error: '断开失败。' }))
+    const next = instance.connectChain.then(run, run)
+    instance.connectChain = next.catch(() => ({ ok: false, error: '断开失败。' }))
     return next
   }
 
-  private async closeChannel(): Promise<void> {
-    const channel = this.channel
-    this.channel = null
+  private async closeChannel(instance: AppInstance): Promise<void> {
+    const channel = instance.channel
+    instance.channel = null
     if (!channel) return
     try {
       await channel.disconnect()
@@ -510,31 +919,39 @@ class FeishuBridgeRuntime {
     }
   }
 
-  private connectFailed(error: string): ActionResult {
+  private connectFailed(instance: AppInstance, error: string): ActionResult {
     const message = this.redactSecrets(sanitizeCliText(error)) || '连接失败。'
-    this.setState('error', message)
+    this.setInstanceState(instance, 'error', message)
     return { ok: false, error: message }
   }
 
-  private attachChannelHandlers(channel: LarkChannel): void {
-    channel.on('message', (message) => this.onMessage(channel, message))
+  private attachChannelHandlers(instance: AppInstance, channel: LarkChannel): void {
+    channel.on('message', (message) => this.onMessage(instance, channel, message))
     channel.on('error', (error) => {
       if (this.disposed) return
-      this.setState('error', sanitizeCliText(error.message) || 'Feishu 连接错误。')
+      this.setInstanceState(
+        instance,
+        'error',
+        sanitizeCliText(error.message) || 'Feishu 连接错误。'
+      )
     })
     channel.on('reconnecting', () => {
       if (this.disposed) return
       // The SDK owns reconnection; never open a second channel here.
-      this.setState('connecting')
+      this.setInstanceState(instance, 'connecting')
     })
     channel.on('reconnected', () => {
       if (this.disposed) return
-      this.setState('connected')
+      this.setInstanceState(instance, 'connected')
     })
   }
 
-  private onMessage(channel: LarkChannel, message: NormalizedMessage): void {
-    if (this.disposed || !this.bridge) return
+  private onMessage(
+    instance: AppInstance,
+    channel: LarkChannel,
+    message: NormalizedMessage
+  ): void {
+    if (this.disposed || !instance.bridge) return
     if (!message?.messageId || !message.chatId) return
 
     try {
@@ -546,12 +963,13 @@ class FeishuBridgeRuntime {
 
     void (async () => {
       let chatName: string | undefined
+      const config = instance.profile
       if (
         message.chatType === 'group' &&
-        this.config.groupsEnabled &&
-        this.config.groupAllowlist.includes(message.chatId)
+        config.groupsEnabled &&
+        config.groupAllowlist.includes(message.chatId)
       ) {
-        chatName = await this.resolveChatName(channel, message.chatId)
+        chatName = await this.resolveChatName(instance, channel, message.chatId)
       }
       const item: IncomingMessage = {
         messageId: message.messageId,
@@ -573,7 +991,7 @@ class FeishuBridgeRuntime {
         parentId: message.replyToMessageId,
         createTime: message.createTime
       }
-      const decision = await this.bridge?.handleMessage(item)
+      const decision = await instance.bridge?.handleMessage(item)
       if (decision && !decision.allowed && decision.reason !== 'duplicate') {
         this.logDrop(decision.reason)
       }
@@ -581,10 +999,11 @@ class FeishuBridgeRuntime {
   }
 
   private async resolveChatName(
+    instance: AppInstance,
     channel: LarkChannel,
     chatId: string
   ): Promise<string | undefined> {
-    if (this.chatNames.has(chatId)) return this.chatNames.get(chatId)
+    if (instance.chatNames.has(chatId)) return instance.chatNames.get(chatId)
     let name: string | undefined
     try {
       const info = await channel.getChatInfo(chatId)
@@ -592,34 +1011,117 @@ class FeishuBridgeRuntime {
     } catch {
       name = undefined
     }
-    if (this.chatNames.size >= 200) this.chatNames.clear()
-    this.chatNames.set(chatId, name)
+    if (instance.chatNames.size >= 200) instance.chatNames.clear()
+    instance.chatNames.set(chatId, name)
     return name
+  }
+
+  private async fetchChatName(
+    instance: AppInstance,
+    chatId: string
+  ): Promise<string | undefined> {
+    const channel = instance.channel
+    if (!channel) return undefined
+    try {
+      const info = await channel.getChatInfo(chatId)
+      return typeof info?.name === 'string' ? info.name : undefined
+    } catch {
+      return undefined
+    }
   }
 
   /**
    * The panel helper is best-effort and unauthenticated: any Feishu user can
    * trigger a refusal. `RefusedRecorder` bounds storage writes and status
-   * pushes to once per conversation per window.
+   * pushes to once per conversation per window; the group-name lookup has its
+   * own 60 s window, cache, timeout and sanitisation.
    */
-  private getRefusedRecorder(): RefusedRecorder {
-    if (!this.refusedRecorder) {
-      this.refusedRecorder = new RefusedRecorder({
-        initial: this.lastRefused,
-        write: async (value) => {
-          await this.orca.storage.set(STORAGE_KEYS.lastRefused, value as unknown as JsonValue)
-        },
-        notify: (value) => {
-          this.lastRefused = value
-          this.postStatus()
-        }
-      })
+  private async recordRefused(instance: AppInstance, refused: LastRefused): Promise<void> {
+    let name: string | undefined
+    if (refused.kind === 'group') {
+      name = await instance.groupNames.resolve(refused.id)
     }
-    return this.refusedRecorder
+    await instance.refusedRecorder.record(refused, name)
   }
 
-  private async recordRefused(refused: LastRefused): Promise<void> {
-    await this.getRefusedRecorder().record(refused)
+  private refusedList(profileId?: string): RefusedListResult {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
+    return { ok: true, entries: instance.refusedRecorder.entries }
+  }
+
+  private async dismissRefused(
+    profileId: string | undefined,
+    kind: RefusedKind,
+    id: string
+  ): Promise<RefusedListResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
+    const entries = await instance.refusedRecorder.dismiss(kind, id)
+    return { ok: true, entries }
+  }
+
+  private async clearRefused(profileId?: string): Promise<RefusedListResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
+    const entries = await instance.refusedRecorder.clear()
+    return { ok: true, entries }
+  }
+
+  private exportBackupRpc(): { ok: boolean; json?: string; filename?: string; error?: string } {
+    try {
+      const payload = exportBackup(this.apps)
+      const date = new Date().toISOString().slice(0, 10)
+      return {
+        ok: true,
+        json: serializeBackup(payload),
+        filename: `feishu-bridge-backup-${date}.json`
+      }
+    } catch (error) {
+      return { ok: false, error: sanitizeCliText(describeError(error)) || '导出配置失败。' }
+    }
+  }
+
+  private async importBackupRpc(input: {
+    json: string
+    dryRun?: boolean
+  }): Promise<BackupImportResult> {
+    const parsed = parseBackup(input?.json)
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    const merged = mergeBackupIntoProfiles(this.apps, parsed.apps)
+    if (!merged.ok) return { ok: false, error: merged.error }
+    const preview: BackupPreview = {
+      added: merged.added.length,
+      updated: merged.updated.length,
+      addedNames: merged.added,
+      updatedNames: merged.updated
+    }
+    if (input?.dryRun === true) return { ok: true, dryRun: true, preview }
+
+    this.apps = merged.apps
+    for (const app of this.apps) {
+      const instance = await this.materializeInstance(app)
+      // New profiles have no secret yet and stay disconnected. A changed App ID
+      // on an already-live profile needs a fresh connection.
+      if (!app.enabled) {
+        await this.disconnectInstance(instance)
+      } else if (
+        instance.channel &&
+        app.appId.trim() !== '' &&
+        instance.connectedAppId !== app.appId.trim()
+      ) {
+        void this.connectInstance(instance).catch(() => {})
+      }
+    }
+    try {
+      await this.persistApps()
+    } catch (error) {
+      return { ok: false, error: sanitizeCliText(describeError(error)) || '保存配置失败。' }
+    }
+    this.postConfig()
+    this.postStatus()
+    void this.applyStatusBar()
+    return { ok: true, preview, config: this.configView() }
   }
 
   private logDrop(reason: string): void {
@@ -631,17 +1133,16 @@ class FeishuBridgeRuntime {
 
   /** Removes every secret seen this run from text shown in UI/log surfaces. */
   private redactSecrets(text: string): string {
-    if (!text) return text
-    let redacted = text
-    for (const secret of this.redactedSecrets) {
-      if (secret.length >= 4) redacted = redacted.split(secret).join('[已隐藏]')
-    }
-    return redacted
+    return redactSecrets(text, this.redactedSecrets)
   }
 
-  private setState(state: ConnectionState, error: string | null = null): void {
-    this.state = state
-    this.lastError = error === null ? null : this.redactSecrets(error)
+  private setInstanceState(
+    instance: AppInstance,
+    state: ConnectionState,
+    error: string | null = null
+  ): void {
+    instance.state = state
+    instance.lastError = error === null ? null : this.redactSecrets(error)
     this.postStatus()
     void this.applyStatusBar()
   }
@@ -655,23 +1156,50 @@ class FeishuBridgeRuntime {
   }
 
   /**
-   * A live, single-line summary for the status-bar tooltip. It names the
-   * connection state, the selected bot and the last sanitized error, and never
-   * includes the App Secret or a raw allowlist id.
+   * A live, single-line summary for the status-bar tooltip. With one profile it
+   * is identical to v0.3.2. With several it names each app, never a raw
+   * allowlist id or a secret, and is capped at 180 characters.
    */
   private statusBarTooltip(): string {
-    const bot = sanitizeCliText(this.config.botName).trim() || '未选择 Bot'
-    const error = this.lastError
-      ? ` · 错误：${truncateUtf16(sanitizeCliText(this.lastError), 100)}`
-      : ''
+    if (this.apps.length <= 1) {
+      const app = this.apps[0]
+      const instance = app ? this.instances.get(app.id) : undefined
+      const bot = sanitizeCliText(app?.botName ?? '').trim() || '未选择 Bot'
+      const error = instance?.lastError
+        ? ` · 错误：${truncateUtf16(sanitizeCliText(instance.lastError), 100)}`
+        : ''
+      return truncateUtf16(
+        `Feishu Bridge · ${CONNECTION_LABEL[instance?.state ?? 'disconnected']} · Bot：${bot}${error}`,
+        180
+      )
+    }
+    const status = this.statusView()
+    const names = this.apps
+      .map((app) => {
+        const state = this.instances.get(app.id)?.state ?? 'disconnected'
+        const name = truncateUtf16(sanitizeCliText(profileDisplayName(app)), 24)
+        return `${name}：${CONNECTION_LABEL[state]}`
+      })
+      .join(' · ')
     return truncateUtf16(
-      `Feishu Bridge · ${CONNECTION_LABEL[this.state]} · Bot：${bot}${error}`,
+      sanitizeCliText(
+        `Feishu Bridge · ${status.connectedCount}/${status.totalCount} 已连接 · ${names}`
+      ),
       180
     )
   }
 
   private async applyStatusBar(): Promise<void> {
-    const entry = STATUS_BAR[this.state]
+    const states = this.apps.map(
+      (app) => this.instances.get(app.id)?.state ?? 'disconnected'
+    )
+    const entry =
+      this.apps.length <= 1
+        ? STATUS_BAR[states[0] ?? 'disconnected']
+        : {
+            text: `Feishu ${this.statusView().connectedCount}/${this.apps.length} 已连接`,
+            tone: aggregateTone(states)
+          }
     try {
       await this.orca.host.call('statusBar.update', {
         id: STATUS_BAR_ID,

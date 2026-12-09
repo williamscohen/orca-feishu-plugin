@@ -2,21 +2,32 @@
 import { useState } from 'preact/hooks'
 import type { JSX } from 'preact'
 import { REPLY_TIMEOUT_MINUTES } from '../config'
-import type { BotView, ConfigView, LastRefused, StatusView } from '../protocol'
+import type {
+  AppProfileView,
+  BotView,
+  LastRefused,
+  ProfileStatusView,
+  RefusedEntry
+} from '../protocol'
 import { Alert, Card, Chevron, EmptyState, Field, StatusPill, Switch } from './components'
 import {
   CONNECTION_LABEL,
   CONNECTION_TONE,
   DOMAIN_LABEL,
   parseIdLines,
+  profileLabel,
   type DraftConfig
 } from './state'
 
 export type SettingsTab = 'connect' | 'access' | 'app'
 
 export interface SettingsProps {
-  config: ConfigView
-  status: StatusView | null
+  /** The currently selected app. */
+  config: AppProfileView
+  profileStatus: ProfileStatusView | null
+  /** Every app, for the switcher and deletion guard. */
+  profiles: AppProfileView[]
+  activeProfileId: string
   draft: DraftConfig
   /** Text-only edit: does not save until the user asks. */
   onDraftChange: (patch: Partial<DraftConfig>) => void
@@ -29,6 +40,8 @@ export interface SettingsProps {
   tab: SettingsTab
   onTab: (tab: SettingsTab) => void
   busy: boolean
+  /** busy plus an in-flight whitelist save; disables leave/top controls too. */
+  busyAny: boolean
   authMethod: string
   error: string | null
   onConnect: () => void
@@ -38,6 +51,13 @@ export interface SettingsProps {
   onManualSetup: () => void
   onClearSecret: () => void
   onAllowRefused: (refused: LastRefused) => Promise<boolean>
+  onDismissRefused: (entry: RefusedEntry) => void
+  onClearRefused: () => void
+  onSwitchProfile: (profileId: string) => void
+  onAddProfile: () => void
+  onDeleteProfile: (profile: AppProfileView) => void
+  onExportBackup: () => void
+  onPreviewImport: (json: string) => void
 }
 
 function botOptions(bots: BotView[], current: string): { value: string; label: string }[] {
@@ -64,9 +84,29 @@ function formatRelativeTime(at: number, now = Date.now()): string {
   return new Date(at).toLocaleDateString()
 }
 
+function refusedKindLabel(kind: RefusedEntry['kind']): string {
+  return kind === 'dm' ? 'DM' : kind === 'group-sender' ? '群发送者' : '群聊'
+}
+
+function refusedBadgeClass(kind: RefusedEntry['kind']): string {
+  return kind === 'dm' ? 'badge-accent' : kind === 'group-sender' ? 'badge-warn' : 'badge-neutral'
+}
+
+function refusedAddLabel(kind: RefusedEntry['kind']): string {
+  if (kind === 'dm') return '立即加入 DM 名单'
+  if (kind === 'group-sender') return '立即加入群发送者名单'
+  return '立即加入群列表'
+}
+
+function refusedInSaved(config: AppProfileView, entry: RefusedEntry): boolean {
+  if (entry.kind === 'dm') return config.dmAllowlist.includes(entry.id)
+  if (entry.kind === 'group-sender') return config.groupSenderAllowlist.includes(entry.id)
+  return config.groupAllowlist.includes(entry.id)
+}
+
 export function Settings(props: SettingsProps): JSX.Element {
-  const { config, status, draft, textDirty, busy } = props
-  const state = status?.state ?? 'disconnected'
+  const { config, profileStatus, draft, textDirty, busyAny } = props
+  const state = profileStatus?.state ?? 'disconnected'
   const connected = state === 'connected' || state === 'connecting'
   const missingCredentials = !config.appId.trim() || !config.hasSecret
   const dmCount = parseIdLines(draft.dmAllowlist).length
@@ -79,19 +119,21 @@ export function Settings(props: SettingsProps): JSX.Element {
         <div class="hero-head">
           <div class="hero-head-text">
             <div class="hero-title-row">
-              <h1 class="hero-title">Feishu Bridge</h1>
+              <h1 class="hero-title">{profileLabel(config)}</h1>
               <StatusPill tone={CONNECTION_TONE[state]} dot>
                 {CONNECTION_LABEL[state]}
               </StatusPill>
               {textDirty ? <span class="badge badge-warn">未保存</span> : null}
             </div>
-            <p class="hero-sub">Feishu / Lark 消息接入 Orca Bot。凭据只保存在本机。</p>
+            <p class="hero-sub">
+              Feishu / Lark 消息接入 Claude。凭据只保存在本机；多个应用各自独立运行。
+            </p>
           </div>
           <div class="hero-actions">
             <button
               type="button"
               class="btn btn-primary"
-              disabled={busy || missingCredentials}
+              disabled={busyAny || missingCredentials}
               title={missingCredentials ? '先填写 App ID 并保存 App Secret' : undefined}
               onClick={props.onConnect}
             >
@@ -100,7 +142,7 @@ export function Settings(props: SettingsProps): JSX.Element {
             <button
               type="button"
               class="btn"
-              disabled={busy || !connected}
+              disabled={busyAny || !connected}
               onClick={props.onDisconnect}
             >
               断开
@@ -110,7 +152,7 @@ export function Settings(props: SettingsProps): JSX.Element {
 
         <div class="summary">
           <span class="summary-item">
-            <span class="summary-key">Orca Bot</span>
+            <span class="summary-key">Claude</span>
             <span class="summary-value">{draft.botName || '未选择'}</span>
           </span>
           <span class="summary-item">
@@ -124,7 +166,10 @@ export function Settings(props: SettingsProps): JSX.Element {
           <span class="summary-item">
             <span class="summary-key">访问策略</span>
             <span class="summary-value">
-              DM {dmCount} 个 · {draft.groupsEnabled ? `群聊 ${groupCount} 个 · 群发送者 ${groupSenderCount} 个` : '群聊关闭'}
+              DM {dmCount} 个 ·{' '}
+              {draft.groupsEnabled
+                ? `群聊 ${groupCount} 个 · 群发送者 ${groupSenderCount} 个`
+                : '群聊关闭'}
             </span>
           </span>
         </div>
@@ -134,9 +179,40 @@ export function Settings(props: SettingsProps): JSX.Element {
             {config.appId.trim() ? 'App Secret 未保存。' : 'App ID 未保存。'}请到「应用」标签页补全。
           </p>
         ) : null}
-        {status?.error ? <Alert>最近错误：{status.error}</Alert> : null}
+        {profileStatus?.error ? <Alert>最近错误：{profileStatus.error}</Alert> : null}
         {props.error ? <Alert>{props.error}</Alert> : null}
       </section>
+
+      {props.profiles.length >= 2 ? (
+        <Card
+          title="应用"
+          description="每个应用使用独立的飞书长连接、白名单和会话映射，互不阻塞。"
+          actions={
+            <button type="button" class="btn btn-sm" disabled={busyAny} onClick={props.onAddProfile}>
+              + 添加机器人
+            </button>
+          }
+        >
+          <div class="profile-list">
+            {props.profiles.map((app) => {
+              const active = app.id === props.activeProfileId
+              return (
+                <button
+                  key={app.id}
+                  type="button"
+                  class={`profile-row ${active ? 'is-active' : ''}`}
+                  disabled={busyAny}
+                  onClick={() => props.onSwitchProfile(app.id)}
+                >
+                  <span class="profile-row-name">{profileLabel(app)}</span>
+                  <span class="profile-row-id mono">{app.appId || '未配置 App ID'}</span>
+                  {active ? <span class="badge badge-accent">当前</span> : null}
+                </button>
+              )
+            })}
+          </div>
+        </Card>
+      ) : null}
 
       <nav class="tabs" role="tablist" aria-label="设置">
         {(
@@ -164,7 +240,8 @@ export function Settings(props: SettingsProps): JSX.Element {
       {props.tab === 'app' ? <AppTab {...props} /> : null}
 
       <p class="footnote">
-        支持文本、引用回复与合并转发；图片/文件只显示占位说明，不下载内容。长回复按 4000 字符分段；卸载插件会删除保存的密钥与映射。
+        支持文本、引用回复与合并转发；图片/文件只显示占位说明，不下载内容。长回复按 4000
+        字符分段；卸载插件会删除保存的密钥与映射。
       </p>
     </div>
   )
@@ -184,7 +261,7 @@ function ConnectionTab({
   return (
     <>
       <Card
-        title="Orca Bot"
+        title="Claude"
         description="每条 Feishu 消息会作为 handoff 发到这个 Bot 的一个聊天，并读取该聊天的完整回复。"
         actions={
           <button type="button" class="btn btn-sm" disabled={busy || botsLoading} onClick={onRefreshBots}>
@@ -202,7 +279,7 @@ function ConnectionTab({
             >
               {draft.botName === '' ? (
                 <option value="" disabled>
-                  选择一个 Orca Bot
+                  选择一个 Claude
                 </option>
               ) : null}
               {options.map((option) => (
@@ -283,7 +360,7 @@ function ConnectionTab({
                     }}
                   />
                   <span class="check-label">{bot.name}</span>
-                  <span class="field-hint">{bot.agent || 'Orca Bot'}</span>
+                  <span class="field-hint">{bot.agent || 'Claude'}</span>
                 </label>
               )
             })}
@@ -318,31 +395,9 @@ function ConnectionTab({
 }
 
 function AccessTab(props: SettingsProps): JSX.Element {
-  const { config, draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props
+  const { config, draft, onDraftChange, onAutoSave, profileStatus, onAllowRefused, busy } = props
   const [savingRefusedId, setSavingRefusedId] = useState<string | null>(null)
-  const refused = status?.lastRefused ?? null
-  // Compare against what is saved, not the textarea draft: pasting an id
-  // without saving must not make the button look like it is already applied.
-  const refusedList =
-    refused?.kind === 'dm'
-      ? config.dmAllowlist
-      : refused?.kind === 'group-sender'
-        ? config.groupSenderAllowlist
-        : config.groupAllowlist
-  const refusedPresent = refused ? refusedList.includes(refused.id) : false
-  const refusedSaving = refused !== null && savingRefusedId === refused.id
-  const refusedBadge =
-    refused?.kind === 'dm' ? 'badge-accent' : refused?.kind === 'group-sender' ? 'badge-warn' : 'badge-neutral'
-  const refusedKind =
-    refused?.kind === 'dm' ? '发送者 open_id' : refused?.kind === 'group-sender' ? '群发送者 open_id' : '群 chat_id'
-  const refusedTitle =
-    refused?.kind === 'dm' ? 'DM' : refused?.kind === 'group-sender' ? '群发送者' : '群聊'
-  const refusedAddLabel =
-    refused?.kind === 'dm'
-      ? '立即加入 DM 名单'
-      : refused?.kind === 'group-sender'
-        ? '立即加入群发送者名单'
-        : '立即加入群列表'
+  const history = profileStatus?.refusedHistory ?? []
   return (
     <>
       <Card
@@ -427,44 +482,77 @@ function AccessTab(props: SettingsProps): JSX.Element {
       </Card>
 
       <Card
-        title="最近被拒绝的来源"
-        description="默认拒绝时只记录 open_id / chat_id，不记录消息内容。"
+        title="发现的群与被拒绝来源"
+        description="默认拒绝时只记录 open_id / chat_id；群名尽力解析，绝不记录消息正文。每个应用最多保留 20 条。"
+        actions={
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={history.length === 0 || busy}
+            onClick={props.onClearRefused}
+          >
+            清空记录
+          </button>
+        }
       >
-        {refused ? (
-          <div class="refused">
-            <div class="refused-head">
-              <span class={`badge ${refusedBadge}`}>{refusedTitle}</span>
-              <span class="refused-kind">{refusedKind}</span>
-              <span class="refused-time">{formatRelativeTime(refused.at)}</span>
-            </div>
-            <code class="refused-id">{refused.id}</code>
-            <div class="actions">
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={refusedPresent || busy || refusedSaving}
-                onClick={() => {
-                  if (refusedSaving) return
-                  setSavingRefusedId(refused.id)
-                  void onAllowRefused(refused).finally(() => setSavingRefusedId(null))
-                }}
-              >
-                {refusedPresent ? `已在列表` : refusedAddLabel}
-              </button>
-              <span class="field-hint">
-                {refused.kind === 'group' && !draft.groupsEnabled
-                  ? '点击立即生效；还需打开「允许群聊」。'
-                  : refused.kind === 'group-sender' && !draft.groupsEnabled
-                    ? '点击立即生效；还需打开「允许群聊」。'
-                    : '点击立即生效。'}
-              </span>
-            </div>
-          </div>
-        ) : (
+        {history.length === 0 ? (
           <EmptyState
             title="暂无被拒绝的来源"
             hint="有人绕过白名单发消息时，这里会出现其 open_id 或 chat_id。"
           />
+        ) : (
+          <div class="refused-list">
+            {history.slice(0, 20).map((entry) => {
+              const key = `${entry.kind}:${entry.id}`
+              const present = refusedInSaved(config, entry)
+              const saving = savingRefusedId === key
+              return (
+                <div class="refused-row" key={key}>
+                  <div class="refused-head">
+                    <span class={`badge ${refusedBadgeClass(entry.kind)}`}>
+                      {refusedKindLabel(entry.kind)}
+                    </span>
+                    {entry.name ? <span class="refused-name">{entry.name}</span> : null}
+                    <span class="refused-time">
+                      {formatRelativeTime(entry.lastAt)} · {entry.count} 次
+                    </span>
+                  </div>
+                  <code class="refused-id">{entry.id}</code>
+                  <div class="actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={present || busy || saving}
+                      onClick={() => {
+                        if (saving) return
+                        setSavingRefusedId(key)
+                        void onAllowRefused({
+                          kind: entry.kind,
+                          id: entry.id,
+                          at: entry.lastAt
+                        }).finally(() => setSavingRefusedId(null))
+                      }}
+                    >
+                      {present ? '已在列表' : refusedAddLabel(entry.kind)}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => props.onDismissRefused(entry)}
+                    >
+                      忽略
+                    </button>
+                    <span class="field-hint">
+                      {entry.kind !== 'dm' && !draft.groupsEnabled
+                        ? '点击立即生效；还需打开「允许群聊」。'
+                        : '点击立即生效。'}
+                    </span>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         )}
       </Card>
     </>
@@ -472,11 +560,17 @@ function AccessTab(props: SettingsProps): JSX.Element {
 }
 
 function AppTab(props: SettingsProps): JSX.Element {
-  const { config, draft, authMethod } = props
+  const { config, draft, authMethod, profiles } = props
+  const [importText, setImportText] = useState('')
+  const [fileError, setFileError] = useState<string | null>(null)
   return (
     <>
       <Card title="应用信息">
         <dl class="info-list">
+          <div class="info-row">
+            <dt>应用名称</dt>
+            <dd>{profileLabel(config)}</dd>
+          </div>
           <div class="info-row">
             <dt>应用 ID</dt>
             <dd class="mono">{config.appId || draft.appId || '未配置'}</dd>
@@ -501,16 +595,16 @@ function AppTab(props: SettingsProps): JSX.Element {
         description="重新授权会切回首次接入页面的扫码流程；手动填写会切到手动表单。"
       >
         <div class="actions">
-          <button type="button" class="btn" onClick={props.onReauthorize}>
+          <button type="button" class="btn" disabled={props.busyAny} onClick={props.onReauthorize}>
             重新授权
           </button>
-          <button type="button" class="btn" onClick={props.onManualSetup}>
+          <button type="button" class="btn" disabled={props.busyAny} onClick={props.onManualSetup}>
             手动填写
           </button>
           <button
             type="button"
             class="btn btn-danger"
-            disabled={!config.hasSecret}
+            disabled={props.busyAny || !config.hasSecret}
             onClick={props.onClearSecret}
           >
             清除密钥
@@ -519,6 +613,82 @@ function AppTab(props: SettingsProps): JSX.Element {
         <p class="field-hint">
           清除密钥会从系统密钥库删除 App Secret；已填写的白名单与 Bot 选择保留。
         </p>
+      </Card>
+
+      <Card
+        title="删除应用"
+        description="删除会断开连接，并清理这个应用自己的密钥、会话映射与拒绝记录；其它应用不受影响。"
+      >
+        <div class="actions">
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={props.busyAny || profiles.length <= 1}
+            onClick={() => props.onDeleteProfile(config)}
+          >
+            删除此应用
+          </button>
+          <span class="field-hint">
+            {profiles.length <= 1 ? '至少保留一个应用。' : '此操作不可撤销。'}
+          </span>
+        </div>
+      </Card>
+
+      <Card
+        title="配置备份"
+        description="导出只包含应用配置，不含 App Secret、拒绝记录或会话映射。导入会保留本地已有的密钥。"
+        actions={
+          <button type="button" class="btn btn-sm" disabled={props.busyAny} onClick={props.onExportBackup}>
+            导出配置
+          </button>
+        }
+      >
+        <Field
+          label="导入配置"
+          hint="选择 JSON 文件，或把内容粘贴到下面的文本框；先预览再确认。"
+        >
+          <input
+            class="input"
+            type="file"
+            accept="application/json,.json"
+            disabled={props.busyAny}
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              if (!file) return
+              setFileError(null)
+              void file
+                .text()
+                .then((text) => setImportText(text))
+                .catch(() => setFileError('读取文件失败，请直接粘贴 JSON。'))
+            }}
+          />
+        </Field>
+        <textarea
+          class="textarea"
+          rows={6}
+          value={importText}
+          placeholder='{"schemaVersion":1,"exportedAt":"…","apps":[…]}'
+          onInput={(event) => setImportText(event.currentTarget.value)}
+        />
+        {fileError ? <Alert tone="warning">{fileError}</Alert> : null}
+        <div class="actions">
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={props.busyAny || importText.trim() === ''}
+            onClick={() => props.onPreviewImport(importText)}
+          >
+            预览导入
+          </button>
+          <button
+            type="button"
+            class="btn"
+            disabled={props.busyAny || importText.trim() === ''}
+            onClick={() => setImportText('')}
+          >
+            清空
+          </button>
+        </div>
       </Card>
 
       <Card title="权限说明">

@@ -1,7 +1,7 @@
 // Pure HTML-panel state: no Preact, no DOM, no Orca test host.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ConfigView, QrUpdateEvent } from '../src/protocol'
+import type { AppProfileView, QrUpdateEvent } from '../src/protocol'
 import {
   appendAllowedId,
   appendRefusedToDraft,
@@ -18,14 +18,24 @@ import {
   isConfigDirty,
   mergeConfigIntoDraft,
   parseIdLines,
+  profileById,
+  profileLabel,
   qrReducer,
   revertTextDraft,
   rollbackDiscreteDraft,
+  SaveQueue,
+  statusForProfile,
   withTextDraft,
+  type DiscreteDraftKey,
   type QrState
 } from '../src/panel/state'
+import { redactSecrets } from '../src/redact'
+import type { ConfigView, StatusView } from '../src/protocol'
 
-const CONFIG: ConfigView = {
+const CONFIG: AppProfileView = {
+  id: 'default',
+  name: 'Test App',
+  enabled: true,
   appId: 'cli_example',
   domain: 'feishu',
   botName: 'TestBot',
@@ -178,7 +188,7 @@ test('a server update keeps dirty text drafts and only in-flight discrete edits'
     showProgress: true,
     botName: 'LocalOnly'
   }
-  const next: ConfigView = {
+  const next: AppProfileView = {
     ...CONFIG,
     botName: 'ServerBot',
     dmAllowlist: ['ou_a', 'ou_b', 'ou_server'],
@@ -201,10 +211,10 @@ test('a server update keeps dirty text drafts and only in-flight discrete edits'
 
 test('server normalization wins over a stale draft when nothing is in flight', () => {
   const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
-  const previous: ConfigView = { ...CONFIG, routableBots: capped }
+  const previous: AppProfileView = { ...CONFIG, routableBots: capped }
   const draft = { ...draftFromConfig(previous), routableBots: [...capped, 'bot_extra'] }
   // The server clipped the list back to exactly what `previous` already had.
-  const next: ConfigView = { ...previous, routableBots: [...capped] }
+  const next: AppProfileView = { ...previous, routableBots: [...capped] }
 
   const merged = mergeConfigIntoDraft(next, draft, previous, new Set())
   assert.deepEqual(merged.routableBots, capped)
@@ -212,9 +222,9 @@ test('server normalization wins over a stale draft when nothing is in flight', (
 
 test('an in-flight discrete key keeps its optimistic value over the server', () => {
   const capped = Array.from({ length: 20 }, (_, index) => `bot_${index}`)
-  const previous: ConfigView = { ...CONFIG, routableBots: capped }
+  const previous: AppProfileView = { ...CONFIG, routableBots: capped }
   const draft = { ...draftFromConfig(previous), routableBots: [...capped, 'bot_extra'] }
-  const next: ConfigView = { ...previous, routableBots: [...capped] }
+  const next: AppProfileView = { ...previous, routableBots: [...capped] }
 
   const merged = mergeConfigIntoDraft(next, draft, previous, new Set(['routableBots']))
   assert.deepEqual(merged.routableBots, [...capped, 'bot_extra'])
@@ -360,4 +370,147 @@ test('the QR reducer reports start and cancel failures and defaults error text',
 
   const missingText = qrReducer(ready, { type: 'update', event: update('error') })
   assert.equal(missingText.error, '授权失败，请重试。')
+})
+
+const SECOND: AppProfileView = {
+  ...CONFIG,
+  id: 'app_second',
+  name: 'Second App',
+  appId: 'cli_second',
+  botName: 'SecondBot',
+  dmAllowlist: ['ou_second'],
+  groupAllowlist: ['oc_second'],
+  groupSenderAllowlist: ['ou_second_sender'],
+  hasSecret: false
+}
+
+function twoAppConfig(): ConfigView {
+  return { apps: [CONFIG, SECOND], activeProfileId: CONFIG.id }
+}
+
+test('the active profile is selected by id and never leaks another app\'s fields', () => {
+  const config = twoAppConfig()
+  assert.equal(profileById(config, SECOND.id)?.appId, 'cli_second')
+  assert.equal(profileById(config, 'missing')?.id, CONFIG.id)
+  assert.equal(profileById({ apps: [], activeProfileId: '' }, SECOND.id), null)
+
+  const secondDraft = draftFromConfig(SECOND)
+  assert.deepEqual(parseIdLines(secondDraft.dmAllowlist), ['ou_second'])
+  assert.equal(secondDraft.botName, 'SecondBot')
+
+  const first = profileById(config, CONFIG.id)!
+  const pending = new Set<DiscreteDraftKey>()
+  pending.add('showProgress')
+  const merged = mergeConfigIntoDraft(
+    { ...first, dmAllowlist: ['ou_server'], showProgress: false },
+    { ...draftFromConfig(first), dmAllowlist: 'ou_draft', showProgress: true },
+    first,
+    pending
+  )
+  assert.equal(merged.dmAllowlist, 'ou_draft')
+  assert.equal(merged.showProgress, true)
+  // The second app is never part of the first app's draft merge.
+  assert.equal(merged.botName, CONFIG.botName)
+})
+
+test('per-profile status rows drive the connection badge', () => {
+  const status: StatusView = {
+    state: 'connected',
+    error: null,
+    lastRefused: null,
+    appId: CONFIG.appId,
+    hasSecret: true,
+    botName: CONFIG.botName,
+    connectedCount: 1,
+    totalCount: 2,
+    profiles: [
+      {
+        id: CONFIG.id,
+        name: CONFIG.name,
+        enabled: true,
+        state: 'connected',
+        error: null,
+        appId: CONFIG.appId,
+        hasSecret: true,
+        botName: CONFIG.botName,
+        refusedHistory: []
+      },
+      {
+        id: SECOND.id,
+        name: SECOND.name,
+        enabled: true,
+        state: 'error',
+        error: '连接错误',
+        appId: SECOND.appId,
+        hasSecret: false,
+        botName: SECOND.botName,
+        refusedHistory: []
+      }
+    ]
+  }
+  assert.equal(statusForProfile(status, SECOND.id)?.state, 'error')
+  assert.equal(statusForProfile(status, 'missing')?.id, CONFIG.id)
+  assert.equal(statusForProfile(null, CONFIG.id), null)
+  assert.equal(profileLabel({ name: '', botName: 'Bot' }), 'Bot')
+  assert.equal(profileLabel({ name: '', botName: '' }), 'Feishu App')
+})
+
+test('SaveQueue runs saves strictly one after another and survives a failure', async () => {
+  const queue = new SaveQueue()
+  const events: string[] = []
+  const gate: { release?: () => void } = {}
+  const first = queue.run(async () => {
+    events.push('first:start')
+    await new Promise<void>((resolve) => {
+      gate.release = resolve
+    })
+    events.push('first:end')
+    return 1
+  })
+  const second = queue.run(async () => {
+    events.push('second:start')
+    throw new Error('failed save')
+  })
+  const third = queue.run(async () => {
+    events.push('third:start')
+    return 3
+  })
+
+  // Let the queue start its first task; it then blocks on the gate.
+  await Promise.resolve()
+  await Promise.resolve()
+  // The first save is still running: nothing else may start.
+  assert.deepEqual(events, ['first:start'])
+  gate.release?.()
+  assert.equal(await first, 1)
+  await assert.rejects(second, /failed save/)
+  assert.equal(await third, 3)
+  assert.deepEqual(events, ['first:start', 'first:end', 'second:start', 'third:start'])
+})
+
+test('saving one profile never rewrites another profile\'s patched fields', () => {
+  const config = twoAppConfig()
+  const firstDraft = { ...draftFromConfig(config.apps[0]), showProgress: true }
+  const secondDraft = { ...draftFromConfig(config.apps[1]), dmAllowlist: 'ou_typed' }
+
+  const firstInput = buildDiscreteSaveInput(config.apps[0], { showProgress: true })
+  const secondInput = buildTextSaveInput(config.apps[1], secondDraft)
+  assert.equal(firstInput.showProgress, true)
+  assert.deepEqual(firstInput.dmAllowlist, CONFIG.dmAllowlist)
+  assert.equal(firstDraft.showProgress, true)
+
+  assert.deepEqual(secondInput.appId, SECOND.appId)
+  assert.deepEqual(secondInput.dmAllowlist, ['ou_typed'])
+  assert.equal(secondInput.showProgress, SECOND.showProgress)
+})
+
+test('worker/panel error text is redacted before it reaches a person', () => {
+  const secret = 'local-test-secret-value'
+  const text = '保存失败：request body {"app_secret":"local-test-secret-value"}'
+  const redacted = redactSecrets(text, [secret])
+  assert.equal(redacted.includes(secret), false)
+  assert.match(redacted, /\[已隐藏\]/)
+  // Short values are left alone so ordinary words are not mangled.
+  assert.equal(redactSecrets('a secret word', ['a']), 'a secret word')
+  assert.equal(redactSecrets('', [secret]), '')
 })

@@ -911,6 +911,35 @@ ${value}` : value;
         }
     }
   }
+  function profileById(config, id) {
+    if (id) {
+      const found = config.apps.find((app) => app.id === id);
+      if (found) return found;
+    }
+    return config.apps[0] ?? null;
+  }
+  function statusForProfile(status, profileId) {
+    if (!status) return null;
+    if (profileId) {
+      const found = status.profiles.find((profile) => profile.id === profileId);
+      if (found) return found;
+    }
+    return status.profiles[0] ?? null;
+  }
+  function profileLabel(profile) {
+    return profile.name.trim() || profile.botName.trim() || "Feishu App";
+  }
+  var SaveQueue = class {
+    tail = Promise.resolve();
+    run(task) {
+      const next = this.tail.then(task, task);
+      this.tail = next.then(
+        () => void 0,
+        () => void 0
+      );
+      return next;
+    }
+  };
 
   // src/panel/settings.tsx
   function botOptions(bots, current) {
@@ -935,9 +964,25 @@ ${value}` : value;
     if (days < 30) return `${days} \u5929\u524D`;
     return new Date(at).toLocaleDateString();
   }
+  function refusedKindLabel(kind) {
+    return kind === "dm" ? "DM" : kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005" : "\u7FA4\u804A";
+  }
+  function refusedBadgeClass(kind) {
+    return kind === "dm" ? "badge-accent" : kind === "group-sender" ? "badge-warn" : "badge-neutral";
+  }
+  function refusedAddLabel(kind) {
+    if (kind === "dm") return "\u7ACB\u5373\u52A0\u5165 DM \u540D\u5355";
+    if (kind === "group-sender") return "\u7ACB\u5373\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u540D\u5355";
+    return "\u7ACB\u5373\u52A0\u5165\u7FA4\u5217\u8868";
+  }
+  function refusedInSaved(config, entry) {
+    if (entry.kind === "dm") return config.dmAllowlist.includes(entry.id);
+    if (entry.kind === "group-sender") return config.groupSenderAllowlist.includes(entry.id);
+    return config.groupAllowlist.includes(entry.id);
+  }
   function Settings(props) {
-    const { config, status, draft, textDirty, busy } = props;
-    const state = status?.state ?? "disconnected";
+    const { config, profileStatus, draft, textDirty, busyAny } = props;
+    const state = profileStatus?.state ?? "disconnected";
     const connected = state === "connected" || state === "connecting";
     const missingCredentials = !config.appId.trim() || !config.hasSecret;
     const dmCount = parseIdLines(draft.dmAllowlist).length;
@@ -948,11 +993,11 @@ ${value}` : value;
         /* @__PURE__ */ u3("div", { class: "hero-head", children: [
           /* @__PURE__ */ u3("div", { class: "hero-head-text", children: [
             /* @__PURE__ */ u3("div", { class: "hero-title-row", children: [
-              /* @__PURE__ */ u3("h1", { class: "hero-title", children: "Feishu Bridge" }),
+              /* @__PURE__ */ u3("h1", { class: "hero-title", children: profileLabel(config) }),
               /* @__PURE__ */ u3(StatusPill, { tone: CONNECTION_TONE[state], dot: true, children: CONNECTION_LABEL[state] }),
               textDirty ? /* @__PURE__ */ u3("span", { class: "badge badge-warn", children: "\u672A\u4FDD\u5B58" }) : null
             ] }),
-            /* @__PURE__ */ u3("p", { class: "hero-sub", children: "Feishu / Lark \u6D88\u606F\u63A5\u5165 Orca Bot\u3002\u51ED\u636E\u53EA\u4FDD\u5B58\u5728\u672C\u673A\u3002" })
+            /* @__PURE__ */ u3("p", { class: "hero-sub", children: "Feishu / Lark \u6D88\u606F\u63A5\u5165 Claude\u3002\u51ED\u636E\u53EA\u4FDD\u5B58\u5728\u672C\u673A\uFF1B\u591A\u4E2A\u5E94\u7528\u5404\u81EA\u72EC\u7ACB\u8FD0\u884C\u3002" })
           ] }),
           /* @__PURE__ */ u3("div", { class: "hero-actions", children: [
             /* @__PURE__ */ u3(
@@ -960,7 +1005,7 @@ ${value}` : value;
               {
                 type: "button",
                 class: "btn btn-primary",
-                disabled: busy || missingCredentials,
+                disabled: busyAny || missingCredentials,
                 title: missingCredentials ? "\u5148\u586B\u5199 App ID \u5E76\u4FDD\u5B58 App Secret" : void 0,
                 onClick: props.onConnect,
                 children: connected ? "\u91CD\u65B0\u8FDE\u63A5" : "\u8FDE\u63A5"
@@ -971,7 +1016,7 @@ ${value}` : value;
               {
                 type: "button",
                 class: "btn",
-                disabled: busy || !connected,
+                disabled: busyAny || !connected,
                 onClick: props.onDisconnect,
                 children: "\u65AD\u5F00"
               }
@@ -980,7 +1025,7 @@ ${value}` : value;
         ] }),
         /* @__PURE__ */ u3("div", { class: "summary", children: [
           /* @__PURE__ */ u3("span", { class: "summary-item", children: [
-            /* @__PURE__ */ u3("span", { class: "summary-key", children: "Orca Bot" }),
+            /* @__PURE__ */ u3("span", { class: "summary-key", children: "Claude" }),
             /* @__PURE__ */ u3("span", { class: "summary-value", children: draft.botName || "\u672A\u9009\u62E9" })
           ] }),
           /* @__PURE__ */ u3("span", { class: "summary-item", children: [
@@ -996,7 +1041,8 @@ ${value}` : value;
             /* @__PURE__ */ u3("span", { class: "summary-value", children: [
               "DM ",
               dmCount,
-              " \u4E2A \xB7 ",
+              " \u4E2A \xB7",
+              " ",
               draft.groupsEnabled ? `\u7FA4\u804A ${groupCount} \u4E2A \xB7 \u7FA4\u53D1\u9001\u8005 ${groupSenderCount} \u4E2A` : "\u7FA4\u804A\u5173\u95ED"
             ] })
           ] })
@@ -1005,12 +1051,38 @@ ${value}` : value;
           config.appId.trim() ? "App Secret \u672A\u4FDD\u5B58\u3002" : "App ID \u672A\u4FDD\u5B58\u3002",
           "\u8BF7\u5230\u300C\u5E94\u7528\u300D\u6807\u7B7E\u9875\u8865\u5168\u3002"
         ] }) : null,
-        status?.error ? /* @__PURE__ */ u3(Alert, { children: [
+        profileStatus?.error ? /* @__PURE__ */ u3(Alert, { children: [
           "\u6700\u8FD1\u9519\u8BEF\uFF1A",
-          status.error
+          profileStatus.error
         ] }) : null,
         props.error ? /* @__PURE__ */ u3(Alert, { children: props.error }) : null
       ] }),
+      props.profiles.length >= 2 ? /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u5E94\u7528",
+          description: "\u6BCF\u4E2A\u5E94\u7528\u4F7F\u7528\u72EC\u7ACB\u7684\u98DE\u4E66\u957F\u8FDE\u63A5\u3001\u767D\u540D\u5355\u548C\u4F1A\u8BDD\u6620\u5C04\uFF0C\u4E92\u4E0D\u963B\u585E\u3002",
+          actions: /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: busyAny, onClick: props.onAddProfile, children: "+ \u6DFB\u52A0\u673A\u5668\u4EBA" }),
+          children: /* @__PURE__ */ u3("div", { class: "profile-list", children: props.profiles.map((app) => {
+            const active = app.id === props.activeProfileId;
+            return /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `profile-row ${active ? "is-active" : ""}`,
+                disabled: busyAny,
+                onClick: () => props.onSwitchProfile(app.id),
+                children: [
+                  /* @__PURE__ */ u3("span", { class: "profile-row-name", children: profileLabel(app) }),
+                  /* @__PURE__ */ u3("span", { class: "profile-row-id mono", children: app.appId || "\u672A\u914D\u7F6E App ID" }),
+                  active ? /* @__PURE__ */ u3("span", { class: "badge badge-accent", children: "\u5F53\u524D" }) : null
+                ]
+              },
+              app.id
+            );
+          }) })
+        }
+      ) : null,
       /* @__PURE__ */ u3("nav", { class: "tabs", role: "tablist", "aria-label": "\u8BBE\u7F6E", children: [
         ["connect", "\u8FDE\u63A5"],
         ["access", "\u8BBF\u95EE\u63A7\u5236"],
@@ -1048,7 +1120,7 @@ ${value}` : value;
       /* @__PURE__ */ u3(
         Card,
         {
-          title: "Orca Bot",
+          title: "Claude",
           description: "\u6BCF\u6761 Feishu \u6D88\u606F\u4F1A\u4F5C\u4E3A handoff \u53D1\u5230\u8FD9\u4E2A Bot \u7684\u4E00\u4E2A\u804A\u5929\uFF0C\u5E76\u8BFB\u53D6\u8BE5\u804A\u5929\u7684\u5B8C\u6574\u56DE\u590D\u3002",
           actions: /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: busy || botsLoading, onClick: onRefreshBots, children: botsLoading ? "\u5237\u65B0\u4E2D\u2026" : "\u5237\u65B0 Bot \u5217\u8868" }),
           children: [
@@ -1061,7 +1133,7 @@ ${value}` : value;
                   disabled: busy,
                   onChange: (event) => onAutoSave({ botName: event.currentTarget.value }),
                   children: [
-                    draft.botName === "" ? /* @__PURE__ */ u3("option", { value: "", disabled: true, children: "\u9009\u62E9\u4E00\u4E2A Orca Bot" }) : null,
+                    draft.botName === "" ? /* @__PURE__ */ u3("option", { value: "", disabled: true, children: "\u9009\u62E9\u4E00\u4E2A Claude" }) : null,
                     options.map((option) => /* @__PURE__ */ u3("option", { value: option.value, children: option.label }, option.value))
                   ]
                 }
@@ -1149,7 +1221,7 @@ ${value}` : value;
                   }
                 ),
                 /* @__PURE__ */ u3("span", { class: "check-label", children: bot.name }),
-                /* @__PURE__ */ u3("span", { class: "field-hint", children: bot.agent || "Orca Bot" })
+                /* @__PURE__ */ u3("span", { class: "field-hint", children: bot.agent || "Claude" })
               ] }, bot.id || bot.name);
             }) }),
             draft.routableBots.length > 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u5185\u7F6E\u547D\u4EE4\uFF1A/new \u91CD\u7F6E\u5F53\u524D\u4F1A\u8BDD\u6620\u5C04\uFF0C/status \u67E5\u770B\u7ED1\u5B9A\u72B6\u6001\u3002Bot \u540D\u79F0\u6309\u5927\u5C0F\u5199\u4E0D\u654F\u611F\u7CBE\u786E\u5339\u914D\u3002" }) : null
@@ -1177,16 +1249,9 @@ ${value}` : value;
     ] });
   }
   function AccessTab(props) {
-    const { config, draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props;
+    const { config, draft, onDraftChange, onAutoSave, profileStatus, onAllowRefused, busy } = props;
     const [savingRefusedId, setSavingRefusedId] = d2(null);
-    const refused = status?.lastRefused ?? null;
-    const refusedList = refused?.kind === "dm" ? config.dmAllowlist : refused?.kind === "group-sender" ? config.groupSenderAllowlist : config.groupAllowlist;
-    const refusedPresent = refused ? refusedList.includes(refused.id) : false;
-    const refusedSaving = refused !== null && savingRefusedId === refused.id;
-    const refusedBadge = refused?.kind === "dm" ? "badge-accent" : refused?.kind === "group-sender" ? "badge-warn" : "badge-neutral";
-    const refusedKind = refused?.kind === "dm" ? "\u53D1\u9001\u8005 open_id" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005 open_id" : "\u7FA4 chat_id";
-    const refusedTitle = refused?.kind === "dm" ? "DM" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005" : "\u7FA4\u804A";
-    const refusedAddLabel = refused?.kind === "dm" ? "\u7ACB\u5373\u52A0\u5165 DM \u540D\u5355" : refused?.kind === "group-sender" ? "\u7ACB\u5373\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u540D\u5355" : "\u7ACB\u5373\u52A0\u5165\u7FA4\u5217\u8868";
+    const history = profileStatus?.refusedHistory ?? [];
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3(
         Card,
@@ -1282,47 +1347,87 @@ ${value}` : value;
       /* @__PURE__ */ u3(
         Card,
         {
-          title: "\u6700\u8FD1\u88AB\u62D2\u7EDD\u7684\u6765\u6E90",
-          description: "\u9ED8\u8BA4\u62D2\u7EDD\u65F6\u53EA\u8BB0\u5F55 open_id / chat_id\uFF0C\u4E0D\u8BB0\u5F55\u6D88\u606F\u5185\u5BB9\u3002",
-          children: refused ? /* @__PURE__ */ u3("div", { class: "refused", children: [
-            /* @__PURE__ */ u3("div", { class: "refused-head", children: [
-              /* @__PURE__ */ u3("span", { class: `badge ${refusedBadge}`, children: refusedTitle }),
-              /* @__PURE__ */ u3("span", { class: "refused-kind", children: refusedKind }),
-              /* @__PURE__ */ u3("span", { class: "refused-time", children: formatRelativeTime(refused.at) })
-            ] }),
-            /* @__PURE__ */ u3("code", { class: "refused-id", children: refused.id }),
-            /* @__PURE__ */ u3("div", { class: "actions", children: [
-              /* @__PURE__ */ u3(
-                "button",
-                {
-                  type: "button",
-                  class: "btn btn-sm",
-                  disabled: refusedPresent || busy || refusedSaving,
-                  onClick: () => {
-                    if (refusedSaving) return;
-                    setSavingRefusedId(refused.id);
-                    void onAllowRefused(refused).finally(() => setSavingRefusedId(null));
-                  },
-                  children: refusedPresent ? `\u5DF2\u5728\u5217\u8868` : refusedAddLabel
-                }
-              ),
-              /* @__PURE__ */ u3("span", { class: "field-hint", children: refused.kind === "group" && !draft.groupsEnabled ? "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\uFF1B\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : refused.kind === "group-sender" && !draft.groupsEnabled ? "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\uFF1B\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\u3002" })
-            ] })
-          ] }) : /* @__PURE__ */ u3(
+          title: "\u53D1\u73B0\u7684\u7FA4\u4E0E\u88AB\u62D2\u7EDD\u6765\u6E90",
+          description: "\u9ED8\u8BA4\u62D2\u7EDD\u65F6\u53EA\u8BB0\u5F55 open_id / chat_id\uFF1B\u7FA4\u540D\u5C3D\u529B\u89E3\u6790\uFF0C\u7EDD\u4E0D\u8BB0\u5F55\u6D88\u606F\u6B63\u6587\u3002\u6BCF\u4E2A\u5E94\u7528\u6700\u591A\u4FDD\u7559 20 \u6761\u3002",
+          actions: /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: history.length === 0 || busy,
+              onClick: props.onClearRefused,
+              children: "\u6E05\u7A7A\u8BB0\u5F55"
+            }
+          ),
+          children: history.length === 0 ? /* @__PURE__ */ u3(
             EmptyState,
             {
               title: "\u6682\u65E0\u88AB\u62D2\u7EDD\u7684\u6765\u6E90",
               hint: "\u6709\u4EBA\u7ED5\u8FC7\u767D\u540D\u5355\u53D1\u6D88\u606F\u65F6\uFF0C\u8FD9\u91CC\u4F1A\u51FA\u73B0\u5176 open_id \u6216 chat_id\u3002"
             }
-          )
+          ) : /* @__PURE__ */ u3("div", { class: "refused-list", children: history.slice(0, 20).map((entry) => {
+            const key = `${entry.kind}:${entry.id}`;
+            const present = refusedInSaved(config, entry);
+            const saving = savingRefusedId === key;
+            return /* @__PURE__ */ u3("div", { class: "refused-row", children: [
+              /* @__PURE__ */ u3("div", { class: "refused-head", children: [
+                /* @__PURE__ */ u3("span", { class: `badge ${refusedBadgeClass(entry.kind)}`, children: refusedKindLabel(entry.kind) }),
+                entry.name ? /* @__PURE__ */ u3("span", { class: "refused-name", children: entry.name }) : null,
+                /* @__PURE__ */ u3("span", { class: "refused-time", children: [
+                  formatRelativeTime(entry.lastAt),
+                  " \xB7 ",
+                  entry.count,
+                  " \u6B21"
+                ] })
+              ] }),
+              /* @__PURE__ */ u3("code", { class: "refused-id", children: entry.id }),
+              /* @__PURE__ */ u3("div", { class: "actions", children: [
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: present || busy || saving,
+                    onClick: () => {
+                      if (saving) return;
+                      setSavingRefusedId(key);
+                      void onAllowRefused({
+                        kind: entry.kind,
+                        id: entry.id,
+                        at: entry.lastAt
+                      }).finally(() => setSavingRefusedId(null));
+                    },
+                    children: present ? "\u5DF2\u5728\u5217\u8868" : refusedAddLabel(entry.kind)
+                  }
+                ),
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: busy,
+                    onClick: () => props.onDismissRefused(entry),
+                    children: "\u5FFD\u7565"
+                  }
+                ),
+                /* @__PURE__ */ u3("span", { class: "field-hint", children: entry.kind !== "dm" && !draft.groupsEnabled ? "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\uFF1B\u8FD8\u9700\u6253\u5F00\u300C\u5141\u8BB8\u7FA4\u804A\u300D\u3002" : "\u70B9\u51FB\u7ACB\u5373\u751F\u6548\u3002" })
+              ] })
+            ] }, key);
+          }) })
         }
       )
     ] });
   }
   function AppTab(props) {
-    const { config, draft, authMethod } = props;
+    const { config, draft, authMethod, profiles } = props;
+    const [importText, setImportText] = d2("");
+    const [fileError, setFileError] = d2(null);
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3(Card, { title: "\u5E94\u7528\u4FE1\u606F", children: /* @__PURE__ */ u3("dl", { class: "info-list", children: [
+        /* @__PURE__ */ u3("div", { class: "info-row", children: [
+          /* @__PURE__ */ u3("dt", { children: "\u5E94\u7528\u540D\u79F0" }),
+          /* @__PURE__ */ u3("dd", { children: profileLabel(config) })
+        ] }),
         /* @__PURE__ */ u3("div", { class: "info-row", children: [
           /* @__PURE__ */ u3("dt", { children: "\u5E94\u7528 ID" }),
           /* @__PURE__ */ u3("dd", { class: "mono", children: config.appId || draft.appId || "\u672A\u914D\u7F6E" })
@@ -1347,20 +1452,105 @@ ${value}` : value;
           description: "\u91CD\u65B0\u6388\u6743\u4F1A\u5207\u56DE\u9996\u6B21\u63A5\u5165\u9875\u9762\u7684\u626B\u7801\u6D41\u7A0B\uFF1B\u624B\u52A8\u586B\u5199\u4F1A\u5207\u5230\u624B\u52A8\u8868\u5355\u3002",
           children: [
             /* @__PURE__ */ u3("div", { class: "actions", children: [
-              /* @__PURE__ */ u3("button", { type: "button", class: "btn", onClick: props.onReauthorize, children: "\u91CD\u65B0\u6388\u6743" }),
-              /* @__PURE__ */ u3("button", { type: "button", class: "btn", onClick: props.onManualSetup, children: "\u624B\u52A8\u586B\u5199" }),
+              /* @__PURE__ */ u3("button", { type: "button", class: "btn", disabled: props.busyAny, onClick: props.onReauthorize, children: "\u91CD\u65B0\u6388\u6743" }),
+              /* @__PURE__ */ u3("button", { type: "button", class: "btn", disabled: props.busyAny, onClick: props.onManualSetup, children: "\u624B\u52A8\u586B\u5199" }),
               /* @__PURE__ */ u3(
                 "button",
                 {
                   type: "button",
                   class: "btn btn-danger",
-                  disabled: !config.hasSecret,
+                  disabled: props.busyAny || !config.hasSecret,
                   onClick: props.onClearSecret,
                   children: "\u6E05\u9664\u5BC6\u94A5"
                 }
               )
             ] }),
             /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u6E05\u9664\u5BC6\u94A5\u4F1A\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664 App Secret\uFF1B\u5DF2\u586B\u5199\u7684\u767D\u540D\u5355\u4E0E Bot \u9009\u62E9\u4FDD\u7559\u3002" })
+          ]
+        }
+      ),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u5220\u9664\u5E94\u7528",
+          description: "\u5220\u9664\u4F1A\u65AD\u5F00\u8FDE\u63A5\uFF0C\u5E76\u6E05\u7406\u8FD9\u4E2A\u5E94\u7528\u81EA\u5DF1\u7684\u5BC6\u94A5\u3001\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\uFF1B\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002",
+          children: /* @__PURE__ */ u3("div", { class: "actions", children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-danger",
+                disabled: props.busyAny || profiles.length <= 1,
+                onClick: () => props.onDeleteProfile(config),
+                children: "\u5220\u9664\u6B64\u5E94\u7528"
+              }
+            ),
+            /* @__PURE__ */ u3("span", { class: "field-hint", children: profiles.length <= 1 ? "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\u3002" : "\u6B64\u64CD\u4F5C\u4E0D\u53EF\u64A4\u9500\u3002" })
+          ] })
+        }
+      ),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u914D\u7F6E\u5907\u4EFD",
+          description: "\u5BFC\u51FA\u53EA\u5305\u542B\u5E94\u7528\u914D\u7F6E\uFF0C\u4E0D\u542B App Secret\u3001\u62D2\u7EDD\u8BB0\u5F55\u6216\u4F1A\u8BDD\u6620\u5C04\u3002\u5BFC\u5165\u4F1A\u4FDD\u7559\u672C\u5730\u5DF2\u6709\u7684\u5BC6\u94A5\u3002",
+          actions: /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: props.busyAny, onClick: props.onExportBackup, children: "\u5BFC\u51FA\u914D\u7F6E" }),
+          children: [
+            /* @__PURE__ */ u3(
+              Field,
+              {
+                label: "\u5BFC\u5165\u914D\u7F6E",
+                hint: "\u9009\u62E9 JSON \u6587\u4EF6\uFF0C\u6216\u628A\u5185\u5BB9\u7C98\u8D34\u5230\u4E0B\u9762\u7684\u6587\u672C\u6846\uFF1B\u5148\u9884\u89C8\u518D\u786E\u8BA4\u3002",
+                children: /* @__PURE__ */ u3(
+                  "input",
+                  {
+                    class: "input",
+                    type: "file",
+                    accept: "application/json,.json",
+                    disabled: props.busyAny,
+                    onChange: (event) => {
+                      const file = event.currentTarget.files?.[0];
+                      if (!file) return;
+                      setFileError(null);
+                      void file.text().then((text) => setImportText(text)).catch(() => setFileError("\u8BFB\u53D6\u6587\u4EF6\u5931\u8D25\uFF0C\u8BF7\u76F4\u63A5\u7C98\u8D34 JSON\u3002"));
+                    }
+                  }
+                )
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "textarea",
+              {
+                class: "textarea",
+                rows: 6,
+                value: importText,
+                placeholder: '{"schemaVersion":1,"exportedAt":"\u2026","apps":[\u2026]}',
+                onInput: (event) => setImportText(event.currentTarget.value)
+              }
+            ),
+            fileError ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: fileError }) : null,
+            /* @__PURE__ */ u3("div", { class: "actions", children: [
+              /* @__PURE__ */ u3(
+                "button",
+                {
+                  type: "button",
+                  class: "btn btn-primary",
+                  disabled: props.busyAny || importText.trim() === "",
+                  onClick: () => props.onPreviewImport(importText),
+                  children: "\u9884\u89C8\u5BFC\u5165"
+                }
+              ),
+              /* @__PURE__ */ u3(
+                "button",
+                {
+                  type: "button",
+                  class: "btn",
+                  disabled: props.busyAny || importText.trim() === "",
+                  onClick: () => setImportText(""),
+                  children: "\u6E05\u7A7A"
+                }
+              )
+            ] })
           ]
         }
       ),
@@ -1400,11 +1590,11 @@ ${value}` : value;
     return `\u94FE\u63A5\u7EA6 ${Math.ceil(expireIn / 60)} \u5206\u949F\u5185\u6709\u6548\u3002`;
   }
   function Setup(props) {
-    const { status, tab, onTab } = props;
-    const state = status?.state ?? "disconnected";
+    const { profileStatus, tab, onTab } = props;
+    const state = profileStatus?.state ?? "disconnected";
     return /* @__PURE__ */ u3("div", { class: "stack", children: [
       /* @__PURE__ */ u3("section", { class: "hero", children: [
-        /* @__PURE__ */ u3("h1", { class: "hero-title", children: "\u8FDE\u63A5\u98DE\u4E66" }),
+        /* @__PURE__ */ u3("h1", { class: "hero-title", children: props.adding ? "\u6DFB\u52A0\u98DE\u4E66\u5E94\u7528" : "\u8FDE\u63A5\u98DE\u4E66" }),
         /* @__PURE__ */ u3("p", { class: "hero-lead", children: "\u628A Feishu / Lark \u6D88\u606F\u63A5\u5230\u4E00\u4E2A Orca Bot \u804A\u5929\u3002App Secret \u53EA\u5199\u5165\u7CFB\u7EDF\u5BC6\u94A5\u5E93\uFF0C\u4E0D\u4F1A\u51FA\u73B0\u5728\u9762\u677F\u91CC\u3002" })
       ] }),
       /* @__PURE__ */ u3("div", { class: "steps", children: [
@@ -1635,7 +1825,11 @@ ${value}` : value;
   }
 
   // src/panel/app.tsx
-  var EMPTY_CONFIG = {
+  var EMPTY_CONFIG = { apps: [], activeProfileId: "" };
+  var EMPTY_PROFILE = {
+    id: "",
+    name: "",
+    enabled: true,
     appId: "",
     domain: "feishu",
     botName: "",
@@ -1650,15 +1844,44 @@ ${value}` : value;
     replyTimeoutMinutes: 2,
     hasSecret: false
   };
+  function downloadText(text, filename) {
+    try {
+      if (typeof document === "undefined" || typeof URL?.createObjectURL !== "function") return false;
+      const blob = new Blob([text], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.rel = "noopener";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1e3);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async function copyText(text) {
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard) return false;
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   function App() {
     const [loading, setLoading] = d2(true);
     const [loadError, setLoadError] = d2(null);
     const [view, setView] = d2("setup");
     const [config, setConfig] = d2(EMPTY_CONFIG);
+    const [activeProfileId, setActiveProfileId] = d2("");
     const [status, setStatus] = d2(null);
-    const [draft, setDraft] = d2(() => draftFromConfig(EMPTY_CONFIG));
+    const [draft, setDraft] = d2(() => draftFromConfig(EMPTY_PROFILE));
     const [qrDomain, setQrDomain] = d2("feishu");
     const [qr, dispatchQr] = y2(qrReducer, INITIAL_QR_STATE);
+    const [addingApp, setAddingApp] = d2(false);
     const [setupTab, setSetupTab] = d2("qr");
     const [secretInput, setSecretInput] = d2("");
     const [setupError, setSetupError] = d2(null);
@@ -1673,14 +1896,22 @@ ${value}` : value;
     const [botsLoading, setBotsLoading] = d2(false);
     const [confirmClear, setConfirmClear] = d2(false);
     const [pendingLeave, setPendingLeave] = d2(null);
+    const [pendingDelete, setPendingDelete] = d2(null);
+    const [pendingImport, setPendingImport] = d2(null);
+    const [backupText, setBackupText] = d2(null);
     const [toast, setToast] = d2(null);
     const toastTimer = A2(null);
     const qrRef = A2(qr);
     qrRef.current = qr;
     const configRef = A2(config);
     const draftRef = A2(draft);
-    const saveChain = A2(Promise.resolve());
+    const activeIdRef = A2("");
+    const profileRef = A2(EMPTY_PROFILE);
+    const statusRef = A2(status);
+    statusRef.current = status;
+    const saveQueue = A2(new SaveQueue());
     const savingTextRef = A2(false);
+    const connectBusyRef = A2(false);
     const pendingDiscreteRef = A2(/* @__PURE__ */ new Map());
     const hotkeyState = A2({
       textDirty: false,
@@ -1726,23 +1957,42 @@ ${value}` : value;
       draftRef.current = next;
       setDraft(next);
     }, []);
-    const resetFromServer = q2(
-      (next) => {
-        commitConfig(next);
-        commitDraft(draftFromConfig(next));
-        setQrDomain(next.domain);
+    const selectProfile = q2(
+      (profile2) => {
+        activeIdRef.current = profile2.id;
+        profileRef.current = profile2;
+        setActiveProfileId(profile2.id);
+        commitDraft(draftFromConfig(profile2));
+        setQrDomain(profile2.domain);
       },
-      [commitConfig, commitDraft]
+      [commitDraft]
+    );
+    const resetFromServer = q2(
+      (next, preferredId) => {
+        const chosen = profileById(next, preferredId ?? activeIdRef.current);
+        commitConfig(next);
+        if (chosen) selectProfile(chosen);
+        return chosen;
+      },
+      [commitConfig, selectProfile]
     );
     const mergeFromServer = q2(
       (next) => {
-        const pending = new Set(pendingDiscreteRef.current.keys());
-        const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current, pending);
+        const previous = profileRef.current;
+        const chosen = profileById(next, activeIdRef.current) ?? next.apps[0] ?? null;
         commitConfig(next);
+        if (!chosen) return;
+        if (chosen.id !== previous.id) {
+          selectProfile(chosen);
+          return;
+        }
+        const pending = new Set(pendingDiscreteRef.current.keys());
+        const merged = mergeConfigIntoDraft(nextProfile(next, chosen.id), draftRef.current, previous, pending);
+        profileRef.current = chosen;
         commitDraft(merged);
-        setQrDomain(next.domain);
+        setQrDomain(chosen.domain);
       },
-      [commitConfig, commitDraft]
+      [commitConfig, commitDraft, selectProfile]
     );
     h2(() => {
       let mounted = true;
@@ -1753,10 +2003,10 @@ ${value}` : value;
             request("status.get")
           ]);
           if (!mounted) return;
-          resetFromServer(configView);
+          const chosen = resetFromServer(configView);
           setStatus(statusView);
-          setView(decideView(configView));
-          setAuthMethod(configView.appId.trim() ? "\u5DF2\u914D\u7F6E" : "\u672A\u914D\u7F6E");
+          setView(chosen ? decideView(chosen) : "setup");
+          setAuthMethod(chosen?.appId.trim() ? "\u5DF2\u914D\u7F6E" : "\u672A\u914D\u7F6E");
           setLoading(false);
           await refreshBots(false);
         } catch (error) {
@@ -1769,6 +2019,24 @@ ${value}` : value;
         mounted = false;
       };
     }, [resetFromServer, refreshBots]);
+    const applyQrSuccess = q2(
+      async (profileId, appId) => {
+        try {
+          const [nextConfig, nextStatus] = await Promise.all([
+            request("config.get"),
+            request("status.get")
+          ]);
+          setStatus(nextStatus);
+          const preferred = profileId ?? (appId ? nextConfig.apps.find((app) => app.appId === appId)?.id : void 0) ?? nextConfig.apps[nextConfig.apps.length - 1]?.id;
+          const chosen = resetFromServer(nextConfig, preferred ?? null);
+          setAddingApp(false);
+          setView(chosen ? decideView(chosen) : "setup");
+        } catch (error) {
+          showToast(describeError(error), "danger");
+        }
+      },
+      [resetFromServer, showToast]
+    );
     h2(() => {
       const frame2 = frameApi();
       if (!frame2) return;
@@ -1781,25 +2049,13 @@ ${value}` : value;
           setAuthMethod("\u4E00\u952E\u6388\u6743");
           setSetupError(null);
           showToast("\u6388\u6743\u6210\u529F\uFF0CApp Secret \u5DF2\u4FDD\u5B58\u5230\u7CFB\u7EDF\u5BC6\u94A5\u5E93", "success");
-          void (async () => {
-            try {
-              const [nextConfig, nextStatus] = await Promise.all([
-                request("config.get"),
-                request("status.get")
-              ]);
-              mergeFromServer(nextConfig);
-              setStatus(nextStatus);
-              setView(decideView(nextConfig));
-            } catch (error) {
-              showToast(describeError(error), "danger");
-            }
-          })();
+          void applyQrSuccess(event.profileId, event.appId);
         })
       ];
       return () => {
         for (const subscription of subscriptions) subscription.dispose();
       };
-    }, [mergeFromServer, showToast]);
+    }, [applyQrSuccess, mergeFromServer, showToast]);
     h2(() => {
       return () => {
         const session = qrRef.current.session;
@@ -1812,13 +2068,20 @@ ${value}` : value;
       },
       [commitDraft]
     );
+    const profile = T2(() => profileById(config, activeProfileId), [config, activeProfileId]);
+    const profileStatus = T2(
+      () => statusForProfile(status, profile?.id ?? null),
+      [status, profile?.id]
+    );
     const textDirtyGroups = T2(
-      () => countDirtyTextKeys(draft, config),
-      [draft, config]
+      () => profile ? countDirtyTextKeys(draft, profile) : 0,
+      [draft, profile]
     );
     const textDirty = textDirtyGroups > 0;
-    const configured = config.appId.trim() !== "" && config.hasSecret;
+    const configured = Boolean(profile && profile.appId.trim() !== "" && profile.hasSecret);
     const canOpenExternal = Boolean(frameApi()?.shell);
+    const busyAny = busy || savingText;
+    const profiles = config.apps;
     const refreshConfig = q2(async () => {
       const next = await request("config.get");
       mergeFromServer(next);
@@ -1831,12 +2094,7 @@ ${value}` : value;
       }
     }, []);
     const runExclusive = q2((task) => {
-      const next = saveChain.current.then(task, task);
-      saveChain.current = next.then(
-        () => void 0,
-        () => void 0
-      );
-      return next;
+      return saveQueue.current.run(task);
     }, []);
     const releasePending = q2((keys) => {
       for (const key of keys) {
@@ -1847,6 +2105,7 @@ ${value}` : value;
     }, []);
     const enqueueSave = q2(
       (input, options = {}) => {
+        const profileId = activeIdRef.current;
         return runExclusive(async () => {
           let released = false;
           const release = () => {
@@ -1855,7 +2114,11 @@ ${value}` : value;
             releasePending(options.pendingKeys ?? []);
           };
           try {
-            const saved = await request("config.save", typeof input === "function" ? input() : input);
+            const built = typeof input === "function" ? input() : input;
+            const saved = await request("config.save", {
+              ...built,
+              ...profileId ? { profileId } : {}
+            });
             release();
             if (!saved.ok) {
               const message = saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002";
@@ -1884,11 +2147,13 @@ ${value}` : value;
         }
         commitDraft({ ...draftRef.current, ...patch });
         setSettingsError(null);
-        void enqueueSave(() => buildDiscreteSaveInput(configRef.current, patch), {
+        void enqueueSave(() => buildDiscreteSaveInput(profileRef.current, patch), {
           successToast: "\u5DF2\u81EA\u52A8\u4FDD\u5B58",
           pendingKeys: keys,
           onFailure: (message) => {
-            commitDraft(rollbackDiscreteDraft(draftRef.current, patch, configRef.current, keys));
+            commitDraft(
+              rollbackDiscreteDraft(draftRef.current, patch, profileRef.current, keys)
+            );
             setSettingsError(message);
             showToast(message, "danger");
           }
@@ -1907,7 +2172,10 @@ ${value}` : value;
         groupSenderAllowlist: draftRef.current.groupSenderAllowlist
       };
       return enqueueSave(
-        () => buildTextSaveInput(configRef.current, { ...draftFromConfig(configRef.current), ...text }),
+        () => buildTextSaveInput(profileRef.current, {
+          ...draftFromConfig(profileRef.current),
+          ...text
+        }),
         {
           successToast: "\u5DF2\u4FDD\u5B58",
           onFailure: (message) => setSettingsError(message)
@@ -1918,7 +2186,7 @@ ${value}` : value;
       });
     }, [enqueueSave]);
     const revertText = q2(() => {
-      commitDraft(revertTextDraft(draftRef.current, configRef.current));
+      commitDraft(revertTextDraft(draftRef.current, profileRef.current));
     }, [commitDraft]);
     const allowRefused = q2(
       (refused) => {
@@ -1928,24 +2196,67 @@ ${value}` : value;
         const appended = nextDraft[field];
         commitDraft(nextDraft);
         setSettingsError(null);
-        return enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
-          successToast: "\u5DF2\u52A0\u5165\u767D\u540D\u5355\u5E76\u7ACB\u5373\u751F\u6548",
-          onFailure: (message) => {
-            if (draftRef.current[field] === appended) {
-              commitDraft(withTextDraft(draftRef.current, field, before));
+        return enqueueSave(
+          () => buildRefusedSaveInput(profileRef.current, refused.kind, refused.id),
+          {
+            successToast: "\u5DF2\u52A0\u5165\u767D\u540D\u5355\u5E76\u7ACB\u5373\u751F\u6548",
+            onFailure: (message) => {
+              if (draftRef.current[field] === appended) {
+                commitDraft(withTextDraft(draftRef.current, field, before));
+              }
+              setSettingsError(message);
+              showToast(message, "danger");
             }
-            setSettingsError(message);
-            showToast(message, "danger");
           }
-        });
+        );
       },
       [commitDraft, enqueueSave, showToast]
     );
+    const dismissRefused = q2(
+      async (entry) => {
+        try {
+          const result = await request("refused.dismiss", {
+            ...activeIdRef.current ? { profileId: activeIdRef.current } : {},
+            kind: entry.kind,
+            id: entry.id
+          });
+          if (!result.ok) {
+            showToast(result.error ?? "\u5FFD\u7565\u5931\u8D25\u3002", "danger");
+            return;
+          }
+          await refreshStatus();
+          showToast("\u5DF2\u5FFD\u7565\u8BE5\u6765\u6E90\u3002", "success");
+        } catch (error) {
+          showToast(describeError(error), "danger");
+        }
+      },
+      [refreshStatus, showToast]
+    );
+    const clearRefused = q2(async () => {
+      try {
+        const result = await request(
+          "refused.clear",
+          activeIdRef.current ? { profileId: activeIdRef.current } : {}
+        );
+        if (!result.ok) {
+          showToast(result.error ?? "\u6E05\u7A7A\u5931\u8D25\u3002", "danger");
+          return;
+        }
+        await refreshStatus();
+        showToast("\u5DF2\u6E05\u7A7A\u62D2\u7EDD\u8BB0\u5F55\u3002", "success");
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      }
+    }, [refreshStatus, showToast]);
     const startQr = q2(async () => {
       dispatchQr({ type: "start" });
       setSetupError(null);
+      const target = activeIdRef.current;
       try {
-        const result = await request("qr.start", { domain: qrDomain });
+        const result = await request("qr.start", {
+          domain: qrDomain,
+          ...target ? { profileId: target } : {}
+        });
         if (result.ok && result.sessionId && result.authUrl) {
           dispatchQr({
             type: "ready",
@@ -1995,12 +2306,16 @@ ${value}` : value;
       setSecretBusy(true);
       setSetupError(null);
       try {
-        const result = await request("secret.set", { value });
+        const result = await request("secret.set", {
+          value,
+          ...activeIdRef.current ? { profileId: activeIdRef.current } : {}
+        });
         if (!result.ok) {
           setSetupError(result.error ?? "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002");
           return;
         }
-        commitConfig({ ...configRef.current, hasSecret: true });
+        profileRef.current = { ...profileRef.current, hasSecret: true };
+        await refreshConfig();
         setSecretInput("");
         showToast("App Secret \u5DF2\u4FDD\u5B58\u5230\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u3002", "success");
         await refreshStatus();
@@ -2009,20 +2324,24 @@ ${value}` : value;
       } finally {
         setSecretBusy(false);
       }
-    }, [commitConfig, refreshStatus, secretInput, showToast]);
+    }, [refreshConfig, refreshStatus, secretInput, showToast]);
     const clearSecret = q2(async () => {
       setBusy(true);
       setSetupError(null);
       setSettingsError(null);
       try {
-        const result = await request("secret.clear");
+        const result = await request(
+          "secret.clear",
+          activeIdRef.current ? { profileId: activeIdRef.current } : {}
+        );
         if (!result.ok) {
           const message = result.error ?? "\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\u3002";
           if (view === "setup") setSetupError(message);
           else setSettingsError(message);
           return;
         }
-        commitConfig({ ...configRef.current, hasSecret: false });
+        profileRef.current = { ...profileRef.current, hasSecret: false };
+        await refreshConfig();
         setConfirmClear(false);
         showToast("App Secret \u5DF2\u6E05\u9664\u3002", "success");
         await refreshStatus();
@@ -2033,7 +2352,7 @@ ${value}` : value;
       } finally {
         setBusy(false);
       }
-    }, [commitConfig, refreshStatus, showToast, view]);
+    }, [refreshConfig, refreshStatus, showToast, view]);
     const saveAndEnter = q2(async () => {
       if (!draftRef.current.appId.trim()) return;
       setBusy(true);
@@ -2041,6 +2360,7 @@ ${value}` : value;
       try {
         const saved = await request("config.save", {
           ...draftToInput(draftRef.current),
+          ...activeIdRef.current ? { profileId: activeIdRef.current } : {},
           skipReconnect: true
         });
         if (!saved.ok) {
@@ -2048,6 +2368,7 @@ ${value}` : value;
           return;
         }
         await refreshConfig();
+        setAddingApp(false);
         setAuthMethod("\u624B\u52A8\u586B\u5199");
         setView("settings");
         setSettingsTab("connect");
@@ -2059,12 +2380,16 @@ ${value}` : value;
       }
     }, [refreshConfig, showToast]);
     const connect = q2(async () => {
+      if (connectBusyRef.current) return false;
+      connectBusyRef.current = true;
       setBusy(true);
       setSettingsError(null);
+      const profileId = activeIdRef.current;
       try {
         return await runExclusive(async () => {
           const saved = await request("config.save", {
             ...draftToInput(draftRef.current),
+            ...profileId ? { profileId } : {},
             skipReconnect: true
           });
           if (!saved.ok) {
@@ -2072,7 +2397,7 @@ ${value}` : value;
             return false;
           }
           await refreshConfig();
-          const result = await request("bridge.connect");
+          const result = await request("bridge.connect", profileId ? { profileId } : void 0);
           if (!result.ok) {
             setSettingsError(result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002");
             showToast(result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002", "danger");
@@ -2088,14 +2413,19 @@ ${value}` : value;
         showToast(message, "danger");
         return false;
       } finally {
+        connectBusyRef.current = false;
         setBusy(false);
       }
     }, [refreshConfig, refreshStatus, runExclusive, showToast]);
     const disconnect = q2(async () => {
       setBusy(true);
       setSettingsError(null);
+      const profileId = activeIdRef.current;
       try {
-        const result = await request("bridge.disconnect");
+        const result = await request(
+          "bridge.disconnect",
+          profileId ? { profileId } : void 0
+        );
         if (!result.ok) {
           setSettingsError(result.error ?? "\u65AD\u5F00\u5931\u8D25\u3002");
           showToast(result.error ?? "\u65AD\u5F00\u5931\u8D25\u3002", "danger");
@@ -2111,6 +2441,16 @@ ${value}` : value;
         setBusy(false);
       }
     }, [refreshStatus, showToast]);
+    const doSwitch = q2(
+      (profileId) => {
+        const chosen = configRef.current.apps.find((app) => app.id === profileId);
+        if (!chosen) return;
+        selectProfile(chosen);
+        setSettingsError(null);
+        setSetupError(null);
+      },
+      [selectProfile]
+    );
     const performLeave = q2(
       (intent) => {
         if (intent === "connect") {
@@ -2118,10 +2458,12 @@ ${value}` : value;
         } else if (intent === "disconnect") {
           void disconnect();
         } else if (intent === "reauthorize") {
+          setAddingApp(false);
           setSetupTab("qr");
           setSetupError(null);
           setView("setup");
         } else {
+          setAddingApp(false);
           setSetupTab("manual");
           setSetupError(null);
           setView("setup");
@@ -2129,28 +2471,167 @@ ${value}` : value;
       },
       [connect, disconnect]
     );
+    const requestSwitch = q2(
+      (profileId) => {
+        if (profileId === activeIdRef.current) return;
+        if (textDirty) setPendingLeave({ kind: "switch", profileId });
+        else doSwitch(profileId);
+      },
+      [doSwitch, textDirty]
+    );
+    const requestRemove = q2(
+      (target) => {
+        if (target.id === activeIdRef.current && textDirty) {
+          setPendingLeave({ kind: "remove", profileId: target.id });
+        } else {
+          setPendingDelete(target);
+        }
+      },
+      [textDirty]
+    );
     const guardLeave = q2(
       (intent) => {
-        if (textDirty) setPendingLeave(intent);
+        if (textDirty) setPendingLeave({ kind: "action", intent });
         else performLeave(intent);
       },
       [performLeave, textDirty]
     );
     const confirmLeaveSaving = q2(async () => {
-      const intent = pendingLeave;
-      if (!intent) return;
-      const saved = intent === "connect" ? await connect() : await saveText();
+      const pending = pendingLeave;
+      if (!pending) return;
+      if (pending.kind === "action") {
+        const saved2 = pending.intent === "connect" ? await connect() : await saveText();
+        setPendingLeave(null);
+        if (saved2 && pending.intent !== "connect") performLeave(pending.intent);
+        return;
+      }
+      const saved = await saveText();
       setPendingLeave(null);
-      if (saved && intent !== "connect") performLeave(intent);
-    }, [connect, pendingLeave, performLeave, saveText]);
+      if (!saved) return;
+      if (pending.kind === "switch") {
+        doSwitch(pending.profileId);
+      } else {
+        const target = configRef.current.apps.find((app) => app.id === pending.profileId);
+        if (target) setPendingDelete(target);
+      }
+    }, [connect, doSwitch, pendingLeave, performLeave, saveText]);
     const confirmLeaveDiscarding = q2(() => {
-      const intent = pendingLeave;
-      if (!intent) return;
+      const pending = pendingLeave;
+      if (!pending) return;
       setPendingLeave(null);
-      commitDraft(revertTextDraft(draftRef.current, configRef.current));
-      performLeave(intent);
-    }, [commitDraft, pendingLeave, performLeave]);
-    const busyAny = busy || savingText;
+      commitDraft(revertTextDraft(draftRef.current, profileRef.current));
+      if (pending.kind === "action") {
+        performLeave(pending.intent);
+      } else if (pending.kind === "switch") {
+        doSwitch(pending.profileId);
+      } else {
+        const target = configRef.current.apps.find((app) => app.id === pending.profileId);
+        if (target) setPendingDelete(target);
+      }
+    }, [commitDraft, doSwitch, pendingLeave, performLeave]);
+    const confirmDelete = q2(async () => {
+      const target = pendingDelete;
+      if (!target) return;
+      setBusy(true);
+      try {
+        const result = await request("profile.delete", { profileId: target.id });
+        if (!result.ok) {
+          showToast(result.error ?? "\u5220\u9664\u5E94\u7528\u5931\u8D25\u3002", "danger");
+          return;
+        }
+        setPendingDelete(null);
+        const next = result.config ?? await request("config.get");
+        const chosen = resetFromServer(next, null);
+        if (chosen) setView(decideView(chosen));
+        await refreshStatus();
+        showToast("\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u76F8\u5173\u5BC6\u94A5\u3001\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u5DF2\u6E05\u7406\u3002", "success");
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      } finally {
+        setBusy(false);
+      }
+    }, [pendingDelete, refreshStatus, resetFromServer, showToast]);
+    const addApp = q2(async () => {
+      setBusy(true);
+      try {
+        const result = await request("profile.create", { domain: "feishu" });
+        if (!result.ok || !result.profile) {
+          showToast(result.error ?? "\u6DFB\u52A0\u5E94\u7528\u5931\u8D25\u3002", "danger");
+          return;
+        }
+        const next = result.config ?? await request("config.get");
+        resetFromServer(next, result.profile.id);
+        setAddingApp(true);
+        setSetupTab("qr");
+        setSetupError(null);
+        setView("setup");
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      } finally {
+        setBusy(false);
+      }
+    }, [resetFromServer, showToast]);
+    const exportBackup = q2(async () => {
+      try {
+        const result = await request("backup.export");
+        if (!result.ok || !result.json) {
+          showToast(result.error ?? "\u5BFC\u51FA\u914D\u7F6E\u5931\u8D25\u3002", "danger");
+          return;
+        }
+        const filename = result.filename ?? "feishu-bridge-backup.json";
+        if (downloadText(result.json, filename)) {
+          showToast("\u5DF2\u5BFC\u51FA\u914D\u7F6E\uFF08\u4E0D\u542B\u5BC6\u94A5\uFF09\u3002", "success");
+          return;
+        }
+        if (await copyText(result.json)) {
+          showToast("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u4E0B\u8F7D\uFF0C\u5DF2\u590D\u5236 JSON \u5230\u526A\u8D34\u677F\u3002", "success");
+          return;
+        }
+        setBackupText(result.json);
+        showToast("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u4E0B\u8F7D\u6216\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u3002", "info");
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      }
+    }, [showToast]);
+    const previewImport = q2(
+      async (json) => {
+        try {
+          const result = await request("backup.import", { json, dryRun: true });
+          if (!result.ok || !result.preview) {
+            showToast(result.error ?? "\u5BFC\u5165\u9884\u89C8\u5931\u8D25\u3002", "danger");
+            return;
+          }
+          setPendingImport({ json, preview: result.preview });
+        } catch (error) {
+          showToast(describeError(error), "danger");
+        }
+      },
+      [showToast]
+    );
+    const confirmImport = q2(async () => {
+      const pending = pendingImport;
+      if (!pending) return;
+      setBusy(true);
+      try {
+        const result = await request("backup.import", { json: pending.json });
+        if (!result.ok) {
+          showToast(result.error ?? "\u5BFC\u5165\u914D\u7F6E\u5931\u8D25\u3002", "danger");
+          return;
+        }
+        setPendingImport(null);
+        const next = result.config ?? await request("config.get");
+        resetFromServer(next, activeIdRef.current);
+        await refreshStatus();
+        showToast(
+          `\u5BFC\u5165\u5B8C\u6210\uFF1A\u66F4\u65B0 ${result.preview?.updated ?? 0} \u4E2A\uFF0C\u65B0\u589E ${result.preview?.added ?? 0} \u4E2A\u3002\u65B0\u5E94\u7528\u9700\u8981\u586B\u5199\u5BC6\u94A5\u6216\u626B\u7801\u540E\u624D\u80FD\u8FDE\u63A5\u3002`,
+          "success"
+        );
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      } finally {
+        setBusy(false);
+      }
+    }, [pendingImport, refreshStatus, resetFromServer, showToast]);
     hotkeyState.current = { textDirty, busy: busyAny, saveText };
     h2(() => {
       if (view !== "settings") return;
@@ -2164,9 +2645,10 @@ ${value}` : value;
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
     }, [view]);
-    const state = status?.state ?? "disconnected";
+    const state = profileStatus?.state ?? "disconnected";
     const connected = state === "connected" || state === "connecting";
     const topbarState = /* @__PURE__ */ u3(StatusPill, { tone: CONNECTION_TONE[state], dot: true, children: CONNECTION_LABEL[state] });
+    const leaveLabels = leaveModalLabels(pendingLeave, connected, textDirtyGroups);
     return /* @__PURE__ */ u3("div", { class: "app", children: [
       /* @__PURE__ */ u3("header", { class: "topbar", children: [
         /* @__PURE__ */ u3("div", { class: "brand", children: [
@@ -2174,10 +2656,42 @@ ${value}` : value;
           /* @__PURE__ */ u3("span", { class: "brand-name", children: "Feishu Bridge" })
         ] }),
         /* @__PURE__ */ u3("div", { class: "topbar-actions", children: [
-          view === "setup" && configured ? /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", onClick: () => setView("settings"), children: "\u8FD4\u56DE\u8BBE\u7F6E" }) : null,
+          view !== "settings" && configured ? /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: busyAny,
+              onClick: () => {
+                setAddingApp(false);
+                setView("settings");
+              },
+              children: "\u8FD4\u56DE\u8BBE\u7F6E"
+            }
+          ) : null,
+          !addingApp ? /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: busyAny, onClick: addApp, children: "+ \u6DFB\u52A0\u673A\u5668\u4EBA" }) : null,
           topbarState
         ] })
       ] }),
+      profiles.length >= 2 && !loading && !loadError ? /* @__PURE__ */ u3("nav", { class: "app-switcher", "aria-label": "\u98DE\u4E66\u5E94\u7528", children: /* @__PURE__ */ u3("div", { class: "app-switcher-list", children: profiles.map((app) => {
+        const appStatus = statusForProfile(status, app.id);
+        const appState = appStatus?.state ?? "disconnected";
+        return /* @__PURE__ */ u3(
+          "button",
+          {
+            type: "button",
+            class: `app-chip ${app.id === activeProfileId ? "is-active" : ""}`,
+            disabled: busyAny,
+            onClick: () => requestSwitch(app.id),
+            children: [
+              /* @__PURE__ */ u3("span", { class: `app-dot app-dot-${appState}` }),
+              /* @__PURE__ */ u3("span", { class: "app-chip-name", children: profileLabel(app) }),
+              /* @__PURE__ */ u3("span", { class: "app-chip-state", children: CONNECTION_LABEL[appState] })
+            ]
+          },
+          app.id
+        );
+      }) }) }) : null,
       /* @__PURE__ */ u3("main", { class: `content ${view === "settings" && textDirty ? "has-save-bar" : ""}`, children: loading ? /* @__PURE__ */ u3("div", { class: "stack", children: [
         /* @__PURE__ */ u3(Skeleton, { width: "46%", height: "26px" }),
         /* @__PURE__ */ u3(Skeleton, { width: "100%", height: "92px" }),
@@ -2186,10 +2700,11 @@ ${value}` : value;
       ] }) : loadError ? /* @__PURE__ */ u3(Alert, { children: loadError }) : view === "setup" ? /* @__PURE__ */ u3(
         Setup,
         {
-          config,
-          status,
+          config: addingApp ? EMPTY_PROFILE : profile ?? EMPTY_PROFILE,
+          profileStatus: addingApp ? null : profileStatus,
           draft,
           onDraftChange: patchDraft,
+          adding: addingApp,
           tab: setupTab,
           onTab: (tab) => {
             setSetupTab(tab);
@@ -2214,8 +2729,10 @@ ${value}` : value;
       ) : /* @__PURE__ */ u3(
         Settings,
         {
-          config,
-          status,
+          config: profile ?? EMPTY_PROFILE,
+          profileStatus,
+          profiles,
+          activeProfileId,
           draft,
           onDraftChange: patchDraft,
           onAutoSave: autoSave,
@@ -2226,6 +2743,7 @@ ${value}` : value;
           tab: settingsTab,
           onTab: setSettingsTab,
           busy,
+          busyAny,
           authMethod,
           error: settingsError,
           onConnect: () => guardLeave("connect"),
@@ -2234,7 +2752,14 @@ ${value}` : value;
           onReauthorize: () => guardLeave("reauthorize"),
           onManualSetup: () => guardLeave("manual"),
           onClearSecret: () => setConfirmClear(true),
-          onAllowRefused: allowRefused
+          onAllowRefused: allowRefused,
+          onDismissRefused: (entry) => void dismissRefused(entry),
+          onClearRefused: () => void clearRefused(),
+          onSwitchProfile: requestSwitch,
+          onAddProfile: addApp,
+          onDeleteProfile: requestRemove,
+          onExportBackup: () => void exportBackup(),
+          onPreviewImport: (json) => void previewImport(json)
         }
       ) }),
       view === "settings" && textDirty ? /* @__PURE__ */ u3("div", { class: "save-bar", role: "region", "aria-label": "\u672A\u4FDD\u5B58\u7684\u767D\u540D\u5355\u66F4\u6539", children: /* @__PURE__ */ u3("div", { class: "save-bar-inner", children: [
@@ -2260,17 +2785,53 @@ ${value}` : value;
       pendingLeave ? /* @__PURE__ */ u3(
         Modal,
         {
-          title: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539",
-          confirmLabel: pendingLeave === "connect" && connected ? "\u4FDD\u5B58\u5E76\u91CD\u8FDE" : "\u4FDD\u5B58\u5E76\u7EE7\u7EED",
-          secondaryLabel: "\u653E\u5F03\u66F4\u6539\u5E76\u7EE7\u7EED",
+          title: leaveLabels.title,
+          confirmLabel: leaveLabels.confirm,
+          secondaryLabel: leaveLabels.secondary,
           busy: busyAny,
           onCancel: () => setPendingLeave(null),
           onSecondary: confirmLeaveDiscarding,
           onConfirm: () => void confirmLeaveSaving(),
+          children: leaveLabels.body
+        }
+      ) : null,
+      pendingDelete ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: `\u5220\u9664\u5E94\u7528\u300C${profileLabel(pendingDelete)}\u300D\uFF1F`,
+          confirmLabel: busy ? "\u6B63\u5728\u5220\u9664\u2026" : "\u5220\u9664",
+          danger: true,
+          busy,
+          onCancel: () => setPendingDelete(null),
+          onConfirm: () => void confirmDelete(),
+          children: "\u4F1A\u65AD\u5F00\u8BE5\u5E94\u7528\u7684\u957F\u8FDE\u63A5\uFF0C\u5E76\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\u5B83\u7684 App Secret\uFF0C\u540C\u65F6\u6E05\u7406\u5B83\u7684\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002"
+        }
+      ) : null,
+      pendingImport ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: "\u786E\u8BA4\u5BFC\u5165\u914D\u7F6E\uFF1F",
+          confirmLabel: busy ? "\u6B63\u5728\u5BFC\u5165\u2026" : "\u5BFC\u5165",
+          busy,
+          onCancel: () => setPendingImport(null),
+          onConfirm: () => void confirmImport(),
           children: [
-            "\u6709 ",
-            textDirtyGroups,
-            " \u9879\u767D\u540D\u5355\u4FEE\u6539\u5C1A\u672A\u4FDD\u5B58\u3002\u5148\u4FDD\u5B58\u8FD9\u4E9B\u66F4\u6539\uFF0C\u8FD8\u662F\u653E\u5F03\u5B83\u4EEC\u7EE7\u7EED\uFF1F"
+            /* @__PURE__ */ u3("p", { class: "body-text", children: [
+              "\u5C06\u66F4\u65B0 ",
+              pendingImport.preview.updated,
+              " \u4E2A\u3001\u65B0\u589E ",
+              pendingImport.preview.added,
+              " ",
+              "\u4E2A\u5E94\u7528\u3002\u5DF2\u6709\u5E94\u7528\u7684 App Secret \u4F1A\u4FDD\u7559\uFF1B\u65B0\u589E\u5E94\u7528\u9700\u8981\u586B\u5199\u5BC6\u94A5\u6216\u626B\u7801\u540E\u624D\u80FD\u8FDE\u63A5\u3002"
+            ] }),
+            pendingImport.preview.updatedNames.length > 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: [
+              "\u66F4\u65B0\uFF1A",
+              pendingImport.preview.updatedNames.join("\u3001")
+            ] }) : null,
+            pendingImport.preview.addedNames.length > 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: [
+              "\u65B0\u589E\uFF1A",
+              pendingImport.preview.addedNames.join("\u3001")
+            ] }) : null
           ]
         }
       ) : null,
@@ -2283,11 +2844,40 @@ ${value}` : value;
           busy,
           onCancel: () => setConfirmClear(false),
           onConfirm: () => void clearSecret(),
-          children: "\u5BC6\u94A5\u4F1A\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\uFF0CFeishu \u8FDE\u63A5\u5C06\u65E0\u6CD5\u7EE7\u7EED\u4F7F\u7528\u3002\u767D\u540D\u5355\u3001Bot \u9009\u62E9\u7B49\u5176\u4ED6\u914D\u7F6E\u4F1A\u4FDD\u7559\u3002"
+          children: "\u5BC6\u94A5\u4F1A\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\uFF0C\u8FD9\u4E2A Feishu \u5E94\u7528\u5C06\u65E0\u6CD5\u7EE7\u7EED\u8FDE\u63A5\u3002\u767D\u540D\u5355\u3001Bot \u9009\u62E9\u7B49\u5176\u4ED6\u914D\u7F6E\u4F1A\u4FDD\u7559\u3002"
+        }
+      ) : null,
+      backupText ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: "\u590D\u5236\u914D\u7F6E JSON",
+          confirmLabel: "\u5173\u95ED",
+          busy: false,
+          onCancel: () => setBackupText(null),
+          onConfirm: () => setBackupText(null),
+          children: /* @__PURE__ */ u3("textarea", { class: "textarea url-box", readOnly: true, rows: 8, value: backupText })
         }
       ) : null,
       toast ? /* @__PURE__ */ u3(Toast, { text: toast.text, tone: toast.tone, lifted: view === "settings" && textDirty }) : null
     ] });
+  }
+  function nextProfile(config, id) {
+    return config.apps.find((app) => app.id === id) ?? config.apps[0] ?? EMPTY_PROFILE;
+  }
+  function leaveModalLabels(pending, connected, dirtyCount) {
+    const body = `\u6709 ${dirtyCount} \u9879\u767D\u540D\u5355\u4FEE\u6539\u5C1A\u672A\u4FDD\u5B58\u3002\u5148\u4FDD\u5B58\u8FD9\u4E9B\u66F4\u6539\uFF0C\u8FD8\u662F\u653E\u5F03\u5B83\u4EEC\u7EE7\u7EED\uFF1F`;
+    if (pending?.kind === "switch") {
+      return { title: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539", confirm: "\u4FDD\u5B58\u5E76\u5207\u6362", secondary: "\u653E\u5F03\u66F4\u6539\u5E76\u5207\u6362", body };
+    }
+    if (pending?.kind === "remove") {
+      return { title: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539", confirm: "\u4FDD\u5B58\u5E76\u79FB\u9664", secondary: "\u653E\u5F03\u66F4\u6539\u5E76\u79FB\u9664", body };
+    }
+    return {
+      title: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539",
+      confirm: pending?.kind === "action" && pending.intent === "connect" && connected ? "\u4FDD\u5B58\u5E76\u91CD\u8FDE" : "\u4FDD\u5B58\u5E76\u7EE7\u7EED",
+      secondary: "\u653E\u5F03\u66F4\u6539\u5E76\u7EE7\u7EED",
+      body
+    };
   }
 
   // src/panel/index.tsx

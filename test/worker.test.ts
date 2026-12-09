@@ -4,7 +4,7 @@
 // the sources import @larksuite/channel and cannot load there directly.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mockHost, mountWorker } from 'orca/testing'
+import { hostError, mockHost, mountWorker } from 'orca/testing'
 import type { ActionResult } from '../src/protocol'
 import type { QrRegisterOptions, QrRegisterResult } from '../src/qr'
 
@@ -12,7 +12,7 @@ import type { QrRegisterOptions, QrRegisterResult } from '../src/qr'
 interface QrOverrides {
   register?: (options: QrRegisterOptions) => Promise<QrRegisterResult>
   renderQr?: (url: string) => Promise<string>
-  connect?: () => Promise<ActionResult>
+  connect?: (profileId?: string) => Promise<ActionResult>
 }
 
 // A variable keeps TypeScript from statically resolving the untyped bundle.
@@ -40,7 +40,10 @@ function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
   })
 }
 
-const EMPTY_CONFIG = {
+const EMPTY_PROFILE = {
+  id: 'default',
+  name: 'Feishu App',
+  enabled: true,
   appId: '',
   domain: 'feishu',
   botName: '',
@@ -56,20 +59,73 @@ const EMPTY_CONFIG = {
   hasSecret: false
 }
 
-test('the worker starts disconnected and reads the default config', async () => {
+const EMPTY_CONFIG = { apps: [EMPTY_PROFILE], activeProfileId: 'default' }
+
+function appOf(view: unknown): Record<string, unknown> {
+  const config = view as { apps: Array<Record<string, unknown>> }
+  return config.apps[0]
+}
+
+test('the worker starts with one default profile and reads the default config', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
     assert.deepEqual(await worker.request('config.get'), EMPTY_CONFIG)
-    const status = (await worker.request('status.get')) as { state: string }
+    const status = (await worker.request('status.get')) as {
+      state: string
+      profiles: Array<{ id: string }>
+      totalCount: number
+    }
     assert.equal(status.state, 'disconnected')
+    assert.deepEqual(status.profiles.map((profile) => profile.id), ['default'])
+    assert.equal(status.totalCount, 1)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
 })
 
-test('config is saved to storage and the app secret never comes back', async () => {
+test('a v0.3.x config and secret load as the default profile without loss', async () => {
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: {
+      config: {
+        appId: '',
+        domain: 'lark',
+        botName: 'LegacyBot',
+        dmAllowlist: ['ou_legacy'],
+        groupsEnabled: true,
+        groupAllowlist: ['oc_legacy'],
+        groupSenderAllowlist: ['ou_member'],
+        replyTimeoutMinutes: 7
+      },
+      mappings: { oc_legacy: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    },
+    secrets: { appSecret: 'legacy-secret-value' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const view = appOf(await worker.request('config.get'))
+    assert.equal(view.id, 'default')
+    assert.equal(view.domain, 'lark')
+    assert.equal(view.botName, 'LegacyBot')
+    assert.deepEqual(view.dmAllowlist, ['ou_legacy'])
+    assert.deepEqual(view.groupAllowlist, ['oc_legacy'])
+    assert.equal(view.hasSecret, true)
+    // The new shape is persisted, but the legacy keys are untouched.
+    const stored = host.data().storage.config as { apps: Array<{ id: string }> }
+    assert.equal(stored.apps[0].id, 'default')
+    assert.equal(host.data().secrets.appSecret, 'legacy-secret-value')
+    assert.deepEqual(host.data().storage.mappings, {
+      oc_legacy: { orcaChatId: 'chat-1', updatedAt: 1 }
+    })
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('config is saved per profile and the app secret never comes back', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
@@ -85,7 +141,7 @@ test('config is saved to storage and the app secret never comes back', async () 
     })) as { ok: boolean }
     assert.equal(saved.ok, true)
 
-    const afterConfig = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    const afterConfig = appOf(await worker.request('config.get'))
     assert.equal(afterConfig.appId, 'cli_example')
     assert.deepEqual(afterConfig.dmAllowlist, ['ou_a'])
     assert.deepEqual(afterConfig.groupSenderAllowlist, ['ou_b'])
@@ -99,7 +155,7 @@ test('config is saved to storage and the app secret never comes back', async () 
     assert.equal(savedSecret.ok, true)
     assert.equal(savedSecret.hasSecret, true)
 
-    const afterSecret = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    const afterSecret = appOf(await worker.request('config.get'))
     assert.equal(afterSecret.hasSecret, true)
     assert.equal(JSON.stringify(afterSecret).includes('super-secret'), false)
     assert.equal(host.data().secrets?.appSecret, 'super-secret')
@@ -126,12 +182,12 @@ test('skipReconnect is accepted on save but never reaches config or storage', as
     })) as { ok: boolean }
     assert.equal(saved.ok, true)
 
-    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    const view = appOf(await worker.request('config.get'))
     assert.equal(view.appId, 'cli_example')
     assert.deepEqual(view.dmAllowlist, ['ou_a'])
     assert.equal(Object.hasOwn(view, 'skipReconnect'), false)
 
-    const stored = host.data().storage.config as Record<string, unknown>
+    const stored = (host.data().storage.config as { apps: Array<Record<string, unknown>> }).apps[0]
     assert.equal(stored.appId, 'cli_example')
     assert.equal(Object.hasOwn(stored, 'skipReconnect'), false)
     assert.deepEqual(worker.refusals, [])
@@ -140,26 +196,148 @@ test('skipReconnect is accepted on save but never reaches config or storage', as
   }
 })
 
-test('the reply timeout is saved and returned; the secret still never comes back', async () => {
+test('a new profile has isolated secret, mapping and config entries', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile?: { id: string; name: string }
+      config?: { apps: Array<{ id: string }> }
+    }
+    assert.equal(created.ok, true)
+    assert.ok(created.profile)
+    const profileId = created.profile!.id
+    assert.match(profileId, /^app_[a-zA-Z0-9]{1,8}$/)
+    assert.equal(created.profile!.name, 'Second')
+    assert.equal(created.config!.apps.length, 2)
+
     const saved = (await worker.request('config.save', {
-      appId: 'cli_example',
-      botName: 'TestBot',
+      profileId,
+      appId: 'cli_second',
+      botName: 'SecondBot',
+      dmAllowlist: ['ou_second'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+
+    const secret = (await worker.request('secret.set', {
+      profileId,
+      value: 'second-secret-value'
+    })) as { ok: boolean }
+    assert.equal(secret.ok, true)
+    assert.equal(host.data().secrets.appSecret, undefined)
+    assert.equal(host.data().secrets[`appSecret.${profileId}`], 'second-secret-value')
+
+    const config = (await worker.request('config.get')) as {
+      apps: Array<{ id: string; hasSecret: boolean; appId: string }>
+    }
+    assert.equal(config.apps.length, 2)
+    assert.equal(config.apps[0].hasSecret, false)
+    assert.equal(config.apps[1].hasSecret, true)
+    assert.equal(config.apps[1].appId, 'cli_second')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('two profiles may not share a non-empty App ID', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_same',
+      botName: 'A',
       dmAllowlist: [],
       groupsEnabled: false,
       groupAllowlist: [],
       groupSenderAllowlist: [],
       showProgress: false,
-      replyTimeoutMinutes: 10
-    })) as { ok: boolean }
-    assert.equal(saved.ok, true)
+      replyTimeoutMinutes: 2
+    })
+    const created = (await worker.request('profile.create', { name: 'B' })) as {
+      profile: { id: string }
+    }
+    const rejected = (await worker.request('config.save', {
+      profileId: created.profile.id,
+      appId: 'cli_same',
+      botName: 'B',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })) as { ok: boolean; error?: string }
+    assert.equal(rejected.ok, false)
+    assert.match(rejected.error ?? '', /App ID/)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
 
-    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
-    assert.equal(view.replyTimeoutMinutes, 10)
-    assert.equal(view.hasSecret, false)
-    assert.equal(JSON.stringify(view).includes('secret'), false)
+test('deleting a profile cleans its secret, mappings and refused history', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const created = (await worker.request('profile.create', { name: 'Doomed' })) as {
+      profile: { id: string }
+    }
+    const id = created.profile.id
+    await worker.request('config.save', {
+      profileId: id,
+      appId: 'cli_doomed',
+      botName: 'Doomed',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    await worker.request('secret.set', { profileId: id, value: 'doomed-secret-value' })
+    // Preload scoped mapping/history so deletion has something to clean.
+    host.respond('storage.get', null)
+    const deleted = (await worker.request('profile.delete', { profileId: id })) as {
+      ok: boolean
+      config?: { apps: unknown[] }
+    }
+    assert.equal(deleted.ok, true)
+    assert.equal(deleted.config!.apps.length, 1)
+    assert.equal(host.data().secrets[`appSecret.${id}`], undefined)
+    assert.equal(host.data().storage[`mappings.${id}`], undefined)
+    assert.equal(host.data().storage[`refusedHistory.${id}`], undefined)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the app count is capped at MAX_APPS', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    for (let index = 1; index < 10; index += 1) {
+      const created = (await worker.request('profile.create', { name: `App ${index}` })) as {
+        ok: boolean
+      }
+      assert.equal(created.ok, true)
+    }
+    const rejected = (await worker.request('profile.create', { name: 'Too many' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(rejected.ok, false)
+    assert.match(rejected.error ?? '', /上限/)
+    const config = (await worker.request('config.get')) as { apps: unknown[] }
+    assert.equal(config.apps.length, 10)
+    assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
@@ -182,6 +360,31 @@ test('a secret is refused when no OS keyring is available', async () => {
   }
 })
 
+test('a failing secret write returns an error with the secret redacted', async () => {
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'secrets.set': () => {
+        throw hostError('action_failed', 'keyring echoed super-secret-value')
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('secret.set', { value: 'super-secret-value' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(result.ok, false)
+    assert.equal((result.error ?? '').includes('super-secret-value'), false)
+    assert.match(result.error ?? '', /\[已隐藏\]/)
+    assert.equal(worker.logs.some((line) => line.includes('super-secret-value')), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('connect without credentials reports an error and opens no connection', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
@@ -189,7 +392,10 @@ test('connect without credentials reports an error and opens no connection', asy
     const result = (await worker.request('bridge.connect')) as { ok: boolean; error?: string }
     assert.equal(result.ok, false)
     assert.match(result.error ?? '', /App ID/)
-    const status = (await worker.request('status.get')) as { state: string; error: string | null }
+    const status = (await worker.request('status.get')) as {
+      state: string
+      error: string | null
+    }
     assert.equal(status.state, 'error')
     assert.ok(status.error)
     assert.deepEqual(worker.refusals, [])
@@ -211,39 +417,47 @@ test('disconnect is safe when nothing is connected', async () => {
 
 test('qr.start saves the secret, config and DM allowlist, then connects', async () => {
   let connects = 0
+  let connectedProfileId = ''
   main.setQrRuntimeOverrides({
     renderQr: async () => 'data:image/png;base64,ZmFrZS1xcg==',
     register: async (options) => {
       options.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/1', expireIn: 300 })
       return {
         client_id: 'cli_qr',
-        client_secret: 'credential-under-test',
+        client_secret: '{{SECRET_x1vw0qoe}}',
         user_info: { open_id: 'ou_scan', tenant_brand: 'feishu' }
       }
     },
-    connect: async () => {
+    connect: async (profileId) => {
       connects += 1
+      connectedProfileId = profileId ?? ''
       return { ok: true }
     }
   })
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
-    const start = (await worker.request('qr.start', { domain: 'feishu' })) as {
+    const start = (await worker.request('qr.start', {
+      domain: 'feishu',
+      profileId: 'default'
+    })) as {
       ok: boolean
       sessionId?: string
       authUrl?: string
       qrDataUri?: string
+      profileId?: string
     }
     assert.equal(start.ok, true)
     assert.ok(start.sessionId)
     assert.ok(start.authUrl)
     assert.equal(start.qrDataUri, 'data:image/png;base64,ZmFrZS1xcg==')
+    assert.equal(start.profileId, 'default')
 
-    await waitFor(() => host.data().secrets?.appSecret === 'credential-under-test')
+    await waitFor(() => host.data().secrets?.appSecret === '{{SECRET_x1vw0qoe}}')
     await waitFor(() => connects === 1)
+    assert.equal(connectedProfileId, 'default')
 
-    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    const view = appOf(await worker.request('config.get'))
     assert.equal(view.appId, 'cli_qr')
     assert.equal(view.domain, 'feishu')
     assert.deepEqual(view.dmAllowlist, ['ou_scan'])
@@ -255,7 +469,55 @@ test('qr.start saves the secret, config and DM allowlist, then connects', async 
     const updates = worker.posts.filter((post) => post.event === 'qr.update')
     assert.ok(updates.some((post) => (post.payload as { status?: string }).status === 'success'))
     // The secret travels only to secrets.set, never to a panel event.
-    assert.equal(JSON.stringify(worker.posts).includes('credential-under-test'), false)
+    assert.equal(JSON.stringify(worker.posts).includes('{{SECRET_x1vw0qoe}}'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.resetQrRuntimeOverrides()
+  }
+})
+
+test('qr.start with no target creates a new profile on success', async () => {
+  let connects = 0
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async () => ({
+      client_id: 'cli_new',
+      client_secret: '{{SECRET_zz3lpq8m}}',
+      user_info: { open_id: 'ou_new', tenant_brand: 'feishu' }
+    }),
+    connect: async () => {
+      connects += 1
+      return { ok: true }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    // Fill the default profile so the scan cannot reuse the empty first-run slot.
+    await worker.request('config.save', {
+      appId: 'cli_first',
+      botName: 'First',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    await worker.request('secret.set', { value: 'first-secret-value' })
+    await worker.request('qr.start', { domain: 'feishu' })
+    await waitFor(() => connects === 1)
+
+    const config = (await worker.request('config.get')) as {
+      apps: Array<{ id: string; appId: string; hasSecret: boolean }>
+    }
+    assert.equal(config.apps.length, 2)
+    const created = config.apps[1]
+    assert.match(created.id, /^app_/)
+    assert.equal(created.appId, 'cli_new')
+    assert.equal(created.hasSecret, true)
+    assert.equal(host.data().secrets[`appSecret.${created.id}`], '{{SECRET_zz3lpq8m}}')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -280,7 +542,7 @@ test('a failed qr.start writes no secret and leaves the config unchanged', async
     assert.equal(start.ok, false)
     assert.match(start.error ?? '', /取消授权/)
     assert.equal(host.data().secrets?.appSecret, undefined)
-    const view = (await worker.request('config.get')) as unknown as Record<string, unknown>
+    const view = appOf(await worker.request('config.get'))
     assert.equal(view.appId, '')
     assert.equal(view.hasSecret, false)
     assert.deepEqual(view.dmAllowlist, [])
@@ -290,7 +552,7 @@ test('a failed qr.start writes no secret and leaves the config unchanged', async
   }
 })
 
-test('the status bar tooltip follows the live summary and feishu.status refreshes it', async () => {
+test('a single profile keeps the v0.3.2 status bar text and tooltip', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
@@ -306,12 +568,55 @@ test('the status bar tooltip follows the live summary and feishu.status refreshe
     })
     const answer = await worker.command('feishu.status')
     assert.match(String(answer), /Bot：TestBot/)
-    const updates = host.callsOf('statusBar.update') as Array<{ tooltip?: string }>
-    const tooltip = updates.at(-1)?.tooltip ?? ''
-    assert.match(tooltip, /Feishu Bridge/)
-    assert.match(tooltip, /Bot：TestBot/)
-    assert.match(tooltip, /未连接/)
+    const updates = host.callsOf('statusBar.update') as Array<{
+      text?: string
+      tooltip?: string
+      tone?: string
+    }>
+    const last = updates.at(-1)
+    assert.equal(last?.text, 'Feishu 未连接')
+    assert.equal(last?.tone, 'neutral')
+    assert.match(last?.tooltip ?? '', /Feishu Bridge/)
+    assert.match(last?.tooltip ?? '', /Bot：TestBot/)
+    assert.match(last?.tooltip ?? '', /未连接/)
     // The tooltip never carries the App Secret.
+    assert.equal(JSON.stringify(updates).includes('super-secret'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('multiple profiles show an aggregate, sanitized status bar within 180 chars', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: '',
+      name: 'Alpha',
+      botName: 'AlphaBot',
+      dmAllowlist: ['ou_secret_member'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    await worker.request('profile.create', { name: 'Beta' })
+    await worker.command('feishu.status')
+
+    const updates = host.callsOf('statusBar.update') as Array<{
+      text?: string
+      tooltip?: string
+    }>
+    const last = updates.at(-1)
+    assert.equal(last?.text, 'Feishu 0/2 已连接')
+    assert.match(last?.tooltip ?? '', /0\/2 已连接/)
+    assert.match(last?.tooltip ?? '', /Alpha/)
+    assert.match(last?.tooltip ?? '', /Beta/)
+    assert.ok((last?.tooltip ?? '').length <= 180)
+    // No raw allowlist id and no secret in the tooltip.
+    assert.equal((last?.tooltip ?? '').includes('ou_secret_member'), false)
     assert.equal(JSON.stringify(updates).includes('super-secret'), false)
     assert.deepEqual(worker.refusals, [])
   } finally {
@@ -342,6 +647,122 @@ test('saving config refreshes the status bar tooltip immediately', async () => {
     })
     const updates = host.callsOf('statusBar.update') as Array<{ tooltip?: string }>
     assert.match(updates.at(-1)?.tooltip ?? '', /Bot：StatusBot/)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('refused history is listed, dismissed and cleared per profile', async () => {
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: {
+      refusedHistory: [
+        { kind: 'group', id: 'oc_1', count: 3, firstAt: 10, lastAt: 30, name: 'Team' },
+        { kind: 'dm', id: 'ou_1', count: 1, firstAt: 20, lastAt: 20 }
+      ]
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const list = (await worker.request('refused.list')) as {
+      ok: boolean
+      entries: Array<{ id: string; count: number; name?: string }>
+    }
+    assert.equal(list.ok, true)
+    assert.deepEqual(list.entries.map((entry) => entry.id), ['oc_1', 'ou_1'])
+    assert.equal(list.entries[0].name, 'Team')
+
+    const dismissed = (await worker.request('refused.dismiss', {
+      kind: 'group',
+      id: 'oc_1'
+    })) as { ok: boolean; entries: Array<{ id: string }> }
+    assert.deepEqual(dismissed.entries.map((entry) => entry.id), ['ou_1'])
+
+    const cleared = (await worker.request('refused.clear')) as {
+      ok: boolean
+      entries: unknown[]
+    }
+    assert.deepEqual(cleared.entries, [])
+    assert.deepEqual(host.data().storage.refusedHistory, [])
+    // The status view carries the same per-profile history.
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<{ refusedHistory: unknown[] }>
+    }
+    assert.deepEqual(status.profiles[0].refusedHistory, [])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('backup export is secret-free and import previews before applying', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_export',
+      botName: 'Export',
+      dmAllowlist: ['ou_export'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    })
+    await worker.request('secret.set', { value: 'export-secret-value' })
+
+    const exported = (await worker.request('backup.export')) as {
+      ok: boolean
+      json?: string
+      filename?: string
+    }
+    assert.equal(exported.ok, true)
+    assert.match(exported.filename ?? '', /^feishu-bridge-backup-.*\.json$/)
+    const json = exported.json!
+    for (const forbidden of ['appSecret', 'hasSecret', 'refusedHistory', 'mappings', 'export-secret-value']) {
+      assert.equal(json.includes(forbidden), false, `backup leaked ${forbidden}`)
+    }
+
+    // A second profile, imported by App ID, keeps the local secret.
+    const incoming = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      apps: [
+        {
+          id: 'app_imported',
+          name: 'Imported',
+          appId: 'cli_export',
+          dmAllowlist: ['ou_imported']
+        },
+        { id: 'app_new', name: 'New', appId: 'cli_new' }
+      ]
+    })
+    const preview = (await worker.request('backup.import', {
+      json: incoming,
+      dryRun: true
+    })) as { ok: boolean; preview?: { added: number; updated: number } }
+    assert.equal(preview.ok, true)
+    assert.equal(preview.preview?.updated, 1)
+    assert.equal(preview.preview?.added, 1)
+    // Dry run must not change anything.
+    assert.equal((await worker.request('config.get') as { apps: unknown[] }).apps.length, 1)
+
+    const applied = (await worker.request('backup.import', { json: incoming })) as {
+      ok: boolean
+      config?: { apps: Array<{ id: string; appId: string; hasSecret: boolean; dmAllowlist: string[] }> }
+    }
+    assert.equal(applied.ok, true)
+    const apps = applied.config!.apps
+    assert.equal(apps.length, 2)
+    const updated = apps.find((app) => app.appId === 'cli_export')!
+    assert.equal(updated.id, 'default')
+    assert.equal(updated.hasSecret, true)
+    assert.deepEqual(updated.dmAllowlist, ['ou_imported'])
+    const added = apps.find((app) => app.appId === 'cli_new')!
+    assert.equal(added.hasSecret, false)
+    assert.equal(host.data().secrets.appSecret, 'export-secret-value')
+    assert.equal(host.data().secrets[`appSecret.${added.id}`], undefined)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

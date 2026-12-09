@@ -3,16 +3,19 @@
 import type {
   ConfigInput,
   ConfigView,
+  AppProfileView,
   ConnectionState,
   LastRefused,
+  ProfileStatusView,
   QrDomain,
-  QrUpdateEvent
+  QrUpdateEvent,
+  StatusView
 } from '../protocol'
 
 export type PanelView = 'setup' | 'settings'
 
 /** Setup is the first-run view until an app id and a stored secret both exist. */
-export function decideView(config: Pick<ConfigView, 'appId' | 'hasSecret'>): PanelView {
+export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>): PanelView {
   return config.appId.trim() !== '' && config.hasSecret ? 'settings' : 'setup'
 }
 
@@ -90,7 +93,7 @@ export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
   return (DISCRETE_DRAFT_KEYS as readonly string[]).includes(key)
 }
 
-export function draftFromConfig(config: ConfigView): DraftConfig {
+export function draftFromConfig(config: AppProfileView): DraftConfig {
   return {
     appId: config.appId,
     domain: config.domain,
@@ -158,7 +161,7 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
 }
 
 /** True when saving the draft would change what the worker stores. */
-export function isConfigDirty(draft: DraftConfig, saved: ConfigView): boolean {
+export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolean {
   return (
     draft.appId.trim() !== saved.appId.trim() ||
     draft.domain !== saved.domain ||
@@ -180,15 +183,15 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
 }
 
 /** The allowlist textareas whose current text differs from what was saved. */
-export function dirtyTextKeys(draft: DraftConfig, saved: ConfigView): TextDraftKey[] {
+export function dirtyTextKeys(draft: DraftConfig, saved: AppProfileView): TextDraftKey[] {
   return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]))
 }
 
-export function countDirtyTextKeys(draft: DraftConfig, saved: ConfigView): number {
+export function countDirtyTextKeys(draft: DraftConfig, saved: AppProfileView): number {
   return dirtyTextKeys(draft, saved).length
 }
 
-export function isTextDraftDirty(draft: DraftConfig, saved: ConfigView): boolean {
+export function isTextDraftDirty(draft: DraftConfig, saved: AppProfileView): boolean {
   return countDirtyTextKeys(draft, saved) > 0
 }
 
@@ -220,7 +223,7 @@ export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: strin
  * from an earlier, failed save is never re-sent by a later one.
  */
 export function buildDiscreteSaveInput(
-  saved: ConfigView,
+  saved: AppProfileView,
   patch: Partial<DraftConfig>
 ): ConfigInput {
   const merged = draftFromConfig(saved)
@@ -237,7 +240,7 @@ export function buildDiscreteSaveInput(
 }
 
 /** The explicit "save whitelist" request: everything the user sees, parsed. */
-export function buildTextSaveInput(saved: ConfigView, draft: DraftConfig): ConfigInput {
+export function buildTextSaveInput(saved: AppProfileView, draft: DraftConfig): ConfigInput {
   return { ...draftToInput(draft), appId: saved.appId, domain: saved.domain }
 }
 
@@ -248,7 +251,7 @@ function addToList(list: readonly string[], id: string): string[] {
 }
 
 /** Persists a refused id on top of the saved lists only, never the draft text. */
-export function buildRefusedSaveInput(saved: ConfigView, kind: DraftRefusedKind, id: string): ConfigInput {
+export function buildRefusedSaveInput(saved: AppProfileView, kind: DraftRefusedKind, id: string): ConfigInput {
   const input = draftToInput(draftFromConfig(saved))
   if (kind === 'dm') input.dmAllowlist = addToList(input.dmAllowlist, id)
   else if (kind === 'group-sender') input.groupSenderAllowlist = addToList(input.groupSenderAllowlist, id)
@@ -270,7 +273,7 @@ export function appendRefusedToDraft(
 }
 
 /** Restores every allowlist textarea from the last saved config. */
-export function revertTextDraft(draft: DraftConfig, saved: ConfigView): DraftConfig {
+export function revertTextDraft(draft: DraftConfig, saved: AppProfileView): DraftConfig {
   return {
     ...draft,
     dmAllowlist: idsToText(saved.dmAllowlist),
@@ -287,9 +290,9 @@ export function revertTextDraft(draft: DraftConfig, saved: ConfigView): DraftCon
  * value is never stuck behind a local draft that happens to match `previous`.
  */
 export function mergeConfigIntoDraft(
-  next: ConfigView,
+  next: AppProfileView,
   draft: DraftConfig,
-  previous: ConfigView,
+  previous: AppProfileView,
   pendingDiscreteKeys: ReadonlySet<DiscreteDraftKey> = new Set()
 ): DraftConfig {
   const merged = draftFromConfig(next)
@@ -338,7 +341,7 @@ function discreteValueMatches(
 export function rollbackDiscreteDraft(
   draft: DraftConfig,
   attempted: Partial<DraftConfig>,
-  saved: ConfigView,
+  saved: AppProfileView,
   keys: readonly DiscreteDraftKey[]
 ): DraftConfig {
   let next = draft
@@ -450,5 +453,55 @@ export function qrReducer(state: QrState, action: QrAction): QrState {
         default:
           return { ...state, status: 'polling', busy: false }
       }
+  }
+}
+
+/** The profile the panel is editing: the requested id, else the first one. */
+export function profileById(config: ConfigView, id: string | null): AppProfileView | null {
+  if (id) {
+    const found = config.apps.find((app) => app.id === id)
+    if (found) return found
+  }
+  return config.apps[0] ?? null
+}
+
+/** The first profile, or null while the worker has not answered yet. */
+export function firstProfile(config: ConfigView): AppProfileView | null {
+  return config.apps[0] ?? null
+}
+
+/** One profile's live status row, if the worker reported it. */
+export function statusForProfile(
+  status: StatusView | null,
+  profileId: string | null
+): ProfileStatusView | null {
+  if (!status) return null
+  if (profileId) {
+    const found = status.profiles.find((profile) => profile.id === profileId)
+    if (found) return found
+  }
+  return status.profiles[0] ?? null
+}
+
+/** Display name: configured name, else the bound bot, else a generic label. */
+export function profileLabel(profile: Pick<AppProfileView, 'name' | 'botName'>): string {
+  return profile.name.trim() || profile.botName.trim() || 'Feishu App'
+}
+
+/**
+ * A serial queue for saves. Each task starts only after the previous settles,
+ * and a failure never blocks the next one. Exported so the state machine has a
+ * deterministic unit-test surface outside the Preact component.
+ */
+export class SaveQueue {
+  private tail: Promise<void> = Promise.resolve()
+
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(task, task)
+    this.tail = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
   }
 }

@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import type { JSX } from 'preact'
-import type { ConfigView, QrDomain, StatusView } from '../protocol'
+import type { AppProfileView, ProfileStatusView, QrDomain } from '../protocol'
 import { Alert, Card, Chevron, Field, StatusPill } from './components'
 import {
   CONNECTION_LABEL,
@@ -15,10 +15,12 @@ import {
 export type SetupTab = 'qr' | 'manual'
 
 export interface SetupProps {
-  config: ConfigView
-  status: StatusView | null
+  config: AppProfileView
+  profileStatus: ProfileStatusView | null
   draft: DraftConfig
   onDraftChange: (patch: Partial<DraftConfig>) => void
+  /** Adding another app to an already configured worker. */
+  adding: boolean
   tab: SetupTab
   onTab: (tab: SetupTab) => void
   qrDomain: QrDomain
@@ -45,12 +47,12 @@ function formatExpiry(expireIn: number | undefined): string {
 }
 
 export function Setup(props: SetupProps): JSX.Element {
-  const { status, tab, onTab } = props
-  const state = status?.state ?? 'disconnected'
+  const { profileStatus, tab, onTab } = props
+  const state = profileStatus?.state ?? 'disconnected'
   return (
     <div class="stack">
       <section class="hero">
-        <h1 class="hero-title">连接飞书</h1>
+        <h1 class="hero-title">{props.adding ? '添加飞书应用' : '连接飞书'}</h1>
         <p class="hero-lead">
           把 Feishu / Lark 消息接到一个 Orca Bot 聊天。App Secret 只写入系统密钥库，不会出现在面板里。
         </p>

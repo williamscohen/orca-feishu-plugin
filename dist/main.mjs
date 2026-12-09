@@ -14468,25 +14468,25 @@ var require_axios = __commonJS({
       if (hostname.charAt(0) === "[" && hostname.charAt(hostname.length - 1) === "]") {
         hostname = hostname.slice(1, -1);
       }
-      let trimmed = trimTrailingDots(hostname);
-      if (trimmed.indexOf(":") !== -1) {
+      let trimmed2 = trimTrailingDots(hostname);
+      if (trimmed2.indexOf(":") !== -1) {
         try {
-          trimmed = new URL("http://[" + trimmed + "]/").hostname.slice(1, -1);
+          trimmed2 = new URL("http://[" + trimmed2 + "]/").hostname.slice(1, -1);
         } catch (_err) {
-          return trimmed;
+          return trimmed2;
         }
-      } else if (/[\u0080-\uffff]/.test(trimmed)) {
-        const prefix = /^[*.]+/.exec(trimmed);
+      } else if (/[\u0080-\uffff]/.test(trimmed2)) {
+        const prefix = /^[*.]+/.exec(trimmed2);
         const start = prefix ? prefix[0] : "";
-        const ascii = url.domainToASCII(trimmed.slice(start.length));
+        const ascii = url.domainToASCII(trimmed2.slice(start.length));
         if (!ascii) return "";
-        trimmed = start + trimTrailingDots(ascii);
+        trimmed2 = start + trimTrailingDots(ascii);
       }
-      const ipv4 = normalizeIPAddress(trimmed);
-      if (ipv4 !== trimmed) {
+      const ipv4 = normalizeIPAddress(trimmed2);
+      if (ipv4 !== trimmed2) {
         return ipv4;
       }
-      return unmapIPv4MappedIPv6(trimmed);
+      return unmapIPv4MappedIPv6(trimmed2);
     };
     var normalizeCidrBase = (input) => {
       let base = input;
@@ -136088,13 +136088,13 @@ function matchNameAt(text, start, lookup) {
       openId: direct,
       length: candidate.length
     };
-    const trimmed = candidate.replace(TRAILING_PUNCTUATION, "");
-    if (trimmed !== candidate) {
-      const t = lookup(trimmed);
+    const trimmed2 = candidate.replace(TRAILING_PUNCTUATION, "");
+    if (trimmed2 !== candidate) {
+      const t = lookup(trimmed2);
       if (isValidOpenId(t)) return {
-        name: trimmed,
+        name: trimmed2,
         openId: t,
-        length: trimmed.length
+        length: trimmed2.length
       };
     }
   }
@@ -137696,6 +137696,627 @@ function cardActionId(action) {
 // src/main.ts
 var import_node_sdk2 = __toESM(require_lib2(), 1);
 
+// src/text.ts
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+var ZWNJ = String.fromCharCode(8204);
+var ZWJ = String.fromCharCode(8205);
+var INLINE_UNRENDERABLE_RUN = new RegExp(
+  String.raw`(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?!(?:${ZWNJ}|${ZWJ}))\p{Cf})+`,
+  "gu"
+);
+function collapseInlineUnrenderable(value) {
+  return value.replace(LONE_SURROGATE, "").replace(INLINE_UNRENDERABLE_RUN, " ");
+}
+var HANDOFF_CONTROLS = /[\u0000-\u0008\u000B-\u001F\u007F\u0080-\u009F]/g;
+var HANDOFF_FORMAT = new RegExp(
+  String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
+  "gu"
+);
+var LINE_SEPARATORS = new RegExp(
+  `[${String.fromCharCode(8232)}${String.fromCharCode(8233)}]`,
+  "g"
+);
+function sanitizeHandoffText(value) {
+  return value.replace(LONE_SURROGATE, "").replace(HANDOFF_CONTROLS, "").replace(HANDOFF_FORMAT, "").replace(LINE_SEPARATORS, "\n");
+}
+
+// src/refused.ts
+var REFUSED_WINDOW_MS = 6e4;
+var REFUSED_ID_MAX_LENGTH = 128;
+var MAX_REFUSED_HISTORY = 20;
+var REFUSED_NAME_MAX_LENGTH = 80;
+var GROUP_NAME_TIMEOUT_MS = 3e3;
+var GROUP_NAME_WINDOW_MS = 6e4;
+var MAX_TRACKED_CONVERSATIONS = 500;
+var MAX_GROUP_NAME_CACHE = 200;
+function isRefusedKind(value) {
+  return value === "dm" || value === "group" || value === "group-sender";
+}
+function sanitizeRefusedId(raw) {
+  return typeof raw === "string" ? collapseInlineUnrenderable(raw).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
+}
+function sanitizeGroupName(raw) {
+  if (typeof raw !== "string") return void 0;
+  const name = collapseInlineUnrenderable(raw).trim().slice(0, REFUSED_NAME_MAX_LENGTH);
+  return name || void 0;
+}
+function normalizeRefusedValue(input, at) {
+  if (!isRefusedKind(input.kind)) return null;
+  const id = sanitizeRefusedId(input.id);
+  if (!id) return null;
+  return { kind: input.kind, id, at: Number.isFinite(at) ? at : 0 };
+}
+function toPositiveCount(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 1;
+  const whole = Math.trunc(raw);
+  return whole >= 1 ? whole : 1;
+}
+function toTime(raw, fallback) {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : fallback;
+}
+function mergeEntry(current, next) {
+  if (!current) return next;
+  return {
+    kind: next.kind,
+    id: next.id,
+    count: current.count + next.count,
+    firstAt: Math.min(current.firstAt, next.firstAt),
+    lastAt: Math.max(current.lastAt, next.lastAt),
+    ...current.name || next.name ? { name: current.name ?? next.name } : {}
+  };
+}
+function normalizeRefusedHistory(raw) {
+  const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const merged = /* @__PURE__ */ new Map();
+  for (const item of items) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const value = item;
+    if (!isRefusedKind(value.kind)) continue;
+    const id = sanitizeRefusedId(value.id);
+    if (!id) continue;
+    const legacyAt = toTime(value.at, 0);
+    const lastAt = toTime(value.lastAt, legacyAt);
+    const firstAt = Math.min(toTime(value.firstAt, legacyAt), lastAt);
+    const name = sanitizeGroupName(value.name);
+    const entry = {
+      kind: value.kind,
+      id,
+      count: toPositiveCount(value.count),
+      firstAt,
+      lastAt,
+      ...name ? { name } : {}
+    };
+    const key = `${entry.kind}:${entry.id}`;
+    merged.set(key, mergeEntry(merged.get(key), entry));
+  }
+  return [...merged.values()].sort((a, b) => b.lastAt - a.lastAt).slice(0, MAX_REFUSED_HISTORY);
+}
+function touchNewest(entries, entry) {
+  const without = entries.filter(
+    (current) => !(current.kind === entry.kind && current.id === entry.id)
+  );
+  return [entry, ...without].sort((a, b) => b.lastAt - a.lastAt).slice(0, MAX_REFUSED_HISTORY);
+}
+var RefusedRecorder = class {
+  writeValue;
+  notify;
+  now;
+  windowMs;
+  lastWriteAt = /* @__PURE__ */ new Map();
+  history;
+  constructor(options) {
+    this.writeValue = options.write;
+    this.notify = options.notify;
+    this.now = options.now ?? Date.now;
+    this.windowMs = typeof options.windowMs === "number" && options.windowMs >= 0 ? options.windowMs : REFUSED_WINDOW_MS;
+    this.history = normalizeRefusedHistory(options.initial ?? null);
+  }
+  /** A copy of the current history, newest first. */
+  get entries() {
+    return this.history.map((entry) => ({ ...entry, ...entry.name ? { name: entry.name } : {} }));
+  }
+  /** The newest accepted refusal, for older status-view consumers. */
+  get current() {
+    const newest = this.history[0];
+    return newest ? { kind: newest.kind, id: newest.id, at: newest.lastAt } : null;
+  }
+  /**
+   * Returns true when this refusal was accepted for storage/notification. An
+   * accepted repeat merges into its existing row: count grows, `firstAt` keeps
+   * the first sighting and `lastAt` becomes now. A best-effort group name is
+   * merged when provided.
+   */
+  async record(input, name) {
+    const now = this.now();
+    const value = normalizeRefusedValue(input, now);
+    if (!value) return false;
+    const key = `${value.kind}:${value.id}`;
+    const previous = this.lastWriteAt.get(key);
+    if (previous !== void 0 && now >= previous && now - previous < this.windowMs) {
+      return false;
+    }
+    this.lastWriteAt.set(key, now);
+    this.pruneTracked(now);
+    const cleanName = sanitizeGroupName(name);
+    const existing = this.history.find(
+      (entry2) => entry2.kind === value.kind && entry2.id === value.id
+    );
+    const entry = existing ? {
+      ...existing,
+      count: existing.count + 1,
+      lastAt: now,
+      ...cleanName ? { name: cleanName } : {}
+    } : {
+      kind: value.kind,
+      id: value.id,
+      count: 1,
+      firstAt: now,
+      lastAt: now,
+      ...cleanName ? { name: cleanName } : {}
+    };
+    this.history = touchNewest(this.history, entry);
+    const snapshot = this.entries;
+    try {
+      await this.writeValue(snapshot);
+    } catch {
+    }
+    try {
+      this.notify?.(snapshot);
+    } catch {
+    }
+    return true;
+  }
+  /** Removes one row (the panel's "忽略") and persists the result. */
+  async dismiss(kind, id) {
+    const cleanId = sanitizeRefusedId(id);
+    this.history = this.history.filter(
+      (entry) => !(entry.kind === kind && entry.id === cleanId)
+    );
+    return this.persist();
+  }
+  /** Empties the history (the panel's "清空记录"). */
+  async clear() {
+    this.history = [];
+    return this.persist();
+  }
+  async persist() {
+    const snapshot = this.entries;
+    try {
+      await this.writeValue(snapshot);
+    } catch {
+    }
+    try {
+      this.notify?.(snapshot);
+    } catch {
+    }
+    return snapshot;
+  }
+  /** Drops expired entries, then the oldest ones if still over the cap. */
+  pruneTracked(now) {
+    for (const [key, at] of this.lastWriteAt) {
+      if (now - at >= this.windowMs) this.lastWriteAt.delete(key);
+    }
+    if (this.lastWriteAt.size <= MAX_TRACKED_CONVERSATIONS) return;
+    const oldest = [...this.lastWriteAt.entries()].sort((a, b) => a[1] - b[1]).slice(0, this.lastWriteAt.size - MAX_TRACKED_CONVERSATIONS);
+    for (const [key] of oldest) this.lastWriteAt.delete(key);
+  }
+};
+function withTimeout(promise, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("group name lookup timed out")), timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+var GroupNameResolver = class {
+  fetchName;
+  now;
+  timeoutMs;
+  windowMs;
+  maxCache;
+  cache = /* @__PURE__ */ new Map();
+  constructor(options) {
+    this.fetchName = options.fetchName;
+    this.now = options.now ?? Date.now;
+    this.timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : GROUP_NAME_TIMEOUT_MS;
+    this.windowMs = typeof options.windowMs === "number" && options.windowMs >= 0 ? options.windowMs : GROUP_NAME_WINDOW_MS;
+    this.maxCache = typeof options.maxCache === "number" && options.maxCache > 0 ? options.maxCache : MAX_GROUP_NAME_CACHE;
+  }
+  async resolve(chatId) {
+    if (typeof chatId !== "string" || !chatId) return void 0;
+    const now = this.now();
+    const cached = this.cache.get(chatId);
+    if (cached && now >= cached.at && now - cached.at < this.windowMs) {
+      return cached.name;
+    }
+    this.cache.set(chatId, { name: cached?.name, at: now });
+    let raw;
+    try {
+      raw = await withTimeout(Promise.resolve(this.fetchName(chatId)), this.timeoutMs);
+    } catch {
+      raw = void 0;
+    }
+    const name = sanitizeGroupName(raw);
+    this.cache.set(chatId, { name, at: now });
+    this.prune();
+    return name;
+  }
+  prune() {
+    if (this.cache.size <= this.maxCache) return;
+    const oldest = [...this.cache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, this.cache.size - this.maxCache);
+    for (const [key] of oldest) this.cache.delete(key);
+  }
+};
+
+// src/config.ts
+var STORAGE_KEYS = {
+  config: "config",
+  mappings: "mappings",
+  lastRefused: "lastRefused",
+  refusedHistory: "refusedHistory",
+  lastStatus: "lastStatus"
+};
+var SECRET_KEY = "appSecret";
+var DEFAULT_PROFILE_ID = "default";
+var MAX_APPS = 10;
+var PROFILE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
+function isValidProfileId(value) {
+  return typeof value === "string" && PROFILE_ID_PATTERN.test(value);
+}
+function shouldReconnectOnSave(input) {
+  return input.hasChannel && input.previousAppId !== input.nextAppId && input.skipReconnect !== true;
+}
+var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
+var MAX_ROUTABLE_BOTS = 20;
+function normalizeReplyTimeoutMinutes(value) {
+  let parsed;
+  if (typeof value === "number") {
+    parsed = value;
+  } else if (typeof value === "string" && value.trim() !== "") {
+    parsed = Number(value);
+  } else {
+    return REPLY_TIMEOUT_MINUTES.default;
+  }
+  if (!Number.isFinite(parsed)) return REPLY_TIMEOUT_MINUTES.default;
+  const whole = Math.trunc(parsed);
+  return Math.min(REPLY_TIMEOUT_MINUTES.max, Math.max(REPLY_TIMEOUT_MINUTES.min, whole));
+}
+var DEFAULT_CONFIG = {
+  appId: "",
+  domain: "feishu",
+  botName: "",
+  dmAllowlist: [],
+  groupsEnabled: false,
+  groupAllowlist: [],
+  groupSenderAllowlist: [],
+  groupReplyMode: "in-place",
+  routableBots: [],
+  onItReaction: true,
+  showProgress: false,
+  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
+};
+function normalizeStringList(raw) {
+  if (typeof raw === "string") return normalizeStringList([raw]);
+  if (!Array.isArray(raw)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    for (const line of item.split(/\r?\n/)) {
+      const value = line.trim();
+      if (!value || value.startsWith("#")) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
+function asString2(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function normalizeConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
+  const value = raw;
+  return {
+    appId: asString2(value.appId),
+    // Only the international brand is distinct; missing or damaged means Feishu.
+    domain: value.domain === "lark" ? "lark" : "feishu",
+    botName: asString2(value.botName),
+    dmAllowlist: normalizeStringList(value.dmAllowlist),
+    groupsEnabled: value.groupsEnabled === true,
+    groupAllowlist: normalizeStringList(value.groupAllowlist),
+    // An absent or empty list is strict: groups then accept nobody. Keeping
+    // the value (rather than inserting the owner implicitly here) preserves
+    // what the panel shows; QR onboarding adds the scanning owner explicitly.
+    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
+    // Only the explicit private mode is distinct; anything else replies in place.
+    groupReplyMode: value.groupReplyMode === "owner-dm" ? "owner-dm" : "in-place",
+    routableBots: normalizeStringList(value.routableBots).slice(0, MAX_ROUTABLE_BOTS),
+    // On by default. Only an explicit `false` turns the reaction off; an older
+    // config (field absent) gets the new default, and a damaged value stays on.
+    onItReaction: value.onItReaction !== false,
+    // Opt-in only: an older config without the field, or a damaged value,
+    // stays off rather than silently enabling rich progress cards.
+    showProgress: value.showProgress === true,
+    // Missing or damaged means the 2-minute default, clamped to 1–60.
+    replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes)
+  };
+}
+var DEFAULT_APP_NAME = "Feishu App";
+function emptyAppProfile(id, name = "") {
+  return {
+    id,
+    name: name || DEFAULT_APP_NAME,
+    enabled: true,
+    ...DEFAULT_CONFIG
+  };
+}
+function normalizeAppProfile(raw, fallbackId = DEFAULT_PROFILE_ID) {
+  const value = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const config = normalizeConfig(value);
+  return {
+    ...config,
+    id: isValidProfileId(value.id) ? value.id : fallbackId,
+    name: asString2(value.name) || config.botName || DEFAULT_APP_NAME,
+    // Only an explicit false disables a profile; a legacy config enables it.
+    enabled: value.enabled !== false
+  };
+}
+function normalizeAppProfiles(raw) {
+  let list = [];
+  let migrated = false;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const value = raw;
+    if (Array.isArray(value.apps)) {
+      list = value.apps;
+    } else if (Object.keys(value).length > 0) {
+      list = [value];
+      migrated = true;
+    }
+  } else if (Array.isArray(raw)) {
+    list = raw;
+  }
+  const used = /* @__PURE__ */ new Set();
+  const apps = [];
+  for (const item of list.slice(0, MAX_APPS)) {
+    const fallback = apps.length === 0 ? DEFAULT_PROFILE_ID : nextProfileId(used);
+    const profile = normalizeAppProfile(item, fallback);
+    if (used.has(profile.id)) profile.id = nextProfileId(used);
+    used.add(profile.id);
+    apps.push(profile);
+  }
+  if (apps.length === 0) apps.push(emptyAppProfile(DEFAULT_PROFILE_ID));
+  return { apps, migrated };
+}
+function nextProfileId(used = []) {
+  const taken = new Set(used);
+  for (let attempt = 0; attempt < 1e3; attempt += 1) {
+    const source = typeof globalThis.crypto?.randomUUID === "function" ? globalThis.crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    const id = `app_${source.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8)}`;
+    if (!taken.has(id) && isValidProfileId(id)) return id;
+  }
+  return `app_${Math.random().toString(36).slice(2, 10)}`;
+}
+function findDuplicateAppId(apps) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const app of apps) {
+    const id = app.appId.trim();
+    if (!id) continue;
+    if (seen.has(id)) return id;
+    seen.add(id);
+  }
+  return null;
+}
+function secretKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? SECRET_KEY : `${SECRET_KEY}.${profileId}`;
+}
+function mappingKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.mappings : `${STORAGE_KEYS.mappings}.${profileId}`;
+}
+function refusedHistoryKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.refusedHistory : `${STORAGE_KEYS.refusedHistory}.${profileId}`;
+}
+function profileDisplayName(app) {
+  return asString2(app.name) || asString2(app.botName) || DEFAULT_APP_NAME;
+}
+
+// src/backup.ts
+var BACKUP_SCHEMA_VERSION = 1;
+var MAX_BACKUP_BYTES = 256 * 1024;
+var APP_FIELDS = [
+  "id",
+  "name",
+  "enabled",
+  "appId",
+  "domain",
+  "botName",
+  "dmAllowlist",
+  "groupsEnabled",
+  "groupAllowlist",
+  "groupSenderAllowlist",
+  "groupReplyMode",
+  "routableBots",
+  "onItReaction",
+  "showProgress",
+  "replyTimeoutMinutes"
+];
+var TOP_LEVEL_FIELDS = ["schemaVersion", "exportedAt", "apps"];
+var FORBIDDEN_FIELDS = ["appSecret", "hasSecret", "refusedHistory", "mappings"];
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function trimmed(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function exportApp(app) {
+  return {
+    id: app.id,
+    name: app.name,
+    enabled: app.enabled !== false,
+    appId: app.appId,
+    domain: app.domain,
+    botName: app.botName,
+    dmAllowlist: [...app.dmAllowlist],
+    groupsEnabled: app.groupsEnabled,
+    groupAllowlist: [...app.groupAllowlist],
+    groupSenderAllowlist: [...app.groupSenderAllowlist],
+    groupReplyMode: app.groupReplyMode,
+    routableBots: [...app.routableBots],
+    onItReaction: app.onItReaction,
+    showProgress: app.showProgress,
+    replyTimeoutMinutes: app.replyTimeoutMinutes
+  };
+}
+function exportBackup(apps, now = Date.now()) {
+  return {
+    schemaVersion: BACKUP_SCHEMA_VERSION,
+    exportedAt: new Date(now).toISOString(),
+    apps: apps.map(exportApp)
+  };
+}
+function serializeBackup(payload) {
+  return JSON.stringify(payload, null, 2);
+}
+function parseBackup(text) {
+  if (typeof text !== "string" || text.trim() === "") {
+    return { ok: false, error: "\u8BF7\u7C98\u8D34\u6216\u9009\u62E9\u4E00\u4E2A\u5907\u4EFD JSON \u6587\u4EF6\u3002" };
+  }
+  if (new TextEncoder().encode(text).byteLength > MAX_BACKUP_BYTES) {
+    return { ok: false, error: "\u5907\u4EFD\u6587\u4EF6\u8FC7\u5927\uFF08\u8D85\u8FC7 256 KB\uFF09\u3002" };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "\u5907\u4EFD\u4E0D\u662F\u6709\u6548\u7684 JSON\u3002" };
+  }
+  if (!isRecord(raw)) return { ok: false, error: "\u5907\u4EFD\u683C\u5F0F\u65E0\u6548\uFF1A\u9876\u5C42\u5FC5\u987B\u662F\u5BF9\u8C61\u3002" };
+  for (const key of Object.keys(raw)) {
+    if (TOP_LEVEL_FIELDS.includes(key)) continue;
+    if (FORBIDDEN_FIELDS.includes(key)) {
+      return { ok: false, error: `\u5907\u4EFD\u5305\u542B\u654F\u611F\u5B57\u6BB5 ${key}\uFF0C\u5DF2\u62D2\u7EDD\u5BFC\u5165\u3002` };
+    }
+    return { ok: false, error: `\u5907\u4EFD\u5305\u542B\u4E0D\u652F\u6301\u7684\u5B57\u6BB5\uFF1A${key}\u3002` };
+  }
+  if (raw.schemaVersion !== BACKUP_SCHEMA_VERSION) {
+    return { ok: false, error: "\u4E0D\u652F\u6301\u7684\u5907\u4EFD\u7248\u672C\uFF08\u9700\u8981 schemaVersion 1\uFF09\u3002" };
+  }
+  if (typeof raw.exportedAt !== "string" || raw.exportedAt.trim() === "") {
+    return { ok: false, error: "\u5907\u4EFD\u7F3A\u5C11 exportedAt\u3002" };
+  }
+  if (!Array.isArray(raw.apps)) {
+    return { ok: false, error: "\u5907\u4EFD\u7F3A\u5C11 apps \u5217\u8868\u3002" };
+  }
+  if (raw.apps.length === 0) {
+    return { ok: false, error: "\u5907\u4EFD\u4E2D\u6CA1\u6709\u5E94\u7528\u914D\u7F6E\u3002" };
+  }
+  if (raw.apps.length > MAX_APPS) {
+    return { ok: false, error: `\u5907\u4EFD\u4E2D\u7684\u5E94\u7528\u6570\u91CF\u8D85\u8FC7\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
+  }
+  const apps = [];
+  const ids = /* @__PURE__ */ new Set();
+  for (const [index, item] of raw.apps.entries()) {
+    if (!isRecord(item)) {
+      return { ok: false, error: `\u7B2C ${index + 1} \u4E2A\u5E94\u7528\u914D\u7F6E\u65E0\u6548\uFF1A\u5FC5\u987B\u662F\u5BF9\u8C61\u3002` };
+    }
+    for (const key of Object.keys(item)) {
+      if (FORBIDDEN_FIELDS.includes(key)) {
+        return { ok: false, error: `\u5907\u4EFD\u5305\u542B\u654F\u611F\u5B57\u6BB5 ${key}\uFF0C\u5DF2\u62D2\u7EDD\u5BFC\u5165\u3002` };
+      }
+      if (!APP_FIELDS.includes(key)) {
+        return { ok: false, error: `\u5907\u4EFD\u5305\u542B\u4E0D\u652F\u6301\u7684\u5B57\u6BB5\uFF1A${key}\u3002` };
+      }
+    }
+    if (item.id !== void 0 && !isValidProfileId(item.id)) {
+      return { ok: false, error: `\u7B2C ${index + 1} \u4E2A\u5E94\u7528\u7684 id \u65E0\u6548\u3002` };
+    }
+    if (isValidProfileId(item.id)) {
+      if (ids.has(item.id)) {
+        return { ok: false, error: `\u5907\u4EFD\u4E2D\u5B58\u5728\u91CD\u590D\u7684\u5E94\u7528 id\uFF1A${item.id}\u3002` };
+      }
+      ids.add(item.id);
+    }
+    if (item.name !== void 0 && typeof item.name !== "string") {
+      return { ok: false, error: `\u7B2C ${index + 1} \u4E2A\u5E94\u7528\u7684 name \u65E0\u6548\u3002` };
+    }
+    if (item.enabled !== void 0 && typeof item.enabled !== "boolean") {
+      return { ok: false, error: `\u7B2C ${index + 1} \u4E2A\u5E94\u7528\u7684 enabled \u65E0\u6548\u3002` };
+    }
+    if (item.appId !== void 0 && typeof item.appId !== "string") {
+      return { ok: false, error: `\u7B2C ${index + 1} \u4E2A\u5E94\u7528\u7684 appId \u65E0\u6548\u3002` };
+    }
+    const config = normalizeConfig(item);
+    apps.push({
+      ...config,
+      ...isValidProfileId(item.id) ? { id: item.id } : {},
+      ...trimmed(item.name) ? { name: trimmed(item.name) } : {},
+      enabled: item.enabled !== false
+    });
+  }
+  const duplicate = findDuplicateAppId(apps);
+  if (duplicate) {
+    return { ok: false, error: `\u5907\u4EFD\u4E2D\u5B58\u5728\u91CD\u590D\u7684 App ID\uFF1A${duplicate}\u3002` };
+  }
+  return { ok: true, apps };
+}
+function uniqueProfileId(used, makeId) {
+  let id = makeId();
+  if (!isValidProfileId(id) || used.has(id)) id = nextProfileId(used);
+  let suffix = 1;
+  while (used.has(id)) {
+    id = `app_${`${suffix}`}`.slice(0, 48);
+    suffix += 1;
+  }
+  return id;
+}
+function mergeBackupIntoProfiles(local, imported, makeId = nextProfileId) {
+  const apps = local.map((app) => ({ ...app, dmAllowlist: [...app.dmAllowlist], groupAllowlist: [...app.groupAllowlist], groupSenderAllowlist: [...app.groupSenderAllowlist], routableBots: [...app.routableBots] }));
+  const used = new Set(apps.map((app) => app.id));
+  const added = [];
+  const updated = [];
+  for (const item of imported) {
+    const appId = item.appId.trim();
+    let index = appId ? apps.findIndex((app) => app.appId.trim() !== "" && app.appId.trim() === appId) : -1;
+    if (index < 0 && item.id) index = apps.findIndex((app) => app.id === item.id);
+    if (index >= 0) {
+      const previous = apps[index];
+      const normalized2 = normalizeAppProfile(item, previous.id);
+      apps[index] = {
+        ...normalized2,
+        // Keep the local id: the secret key is derived from it.
+        id: previous.id,
+        // An empty App ID in the backup must not erase the local one.
+        appId: appId || previous.appId,
+        name: normalized2.name
+      };
+      updated.push(normalized2.name);
+      continue;
+    }
+    const id = item.id && isValidProfileId(item.id) && !used.has(item.id) ? item.id : uniqueProfileId(used, makeId);
+    used.add(id);
+    const normalized = normalizeAppProfile(item, id);
+    apps.push({ ...normalized, id, name: normalized.name || DEFAULT_APP_NAME });
+    added.push(normalized.name || DEFAULT_APP_NAME);
+  }
+  if (apps.length > MAX_APPS) {
+    return {
+      ok: false,
+      error: `\u5BFC\u5165\u540E\u5E94\u7528\u6570\u91CF\u4E3A ${apps.length} \u4E2A\uFF0C\u8D85\u8FC7\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002`
+    };
+  }
+  return { ok: true, apps, added, updated };
+}
+
 // src/bridge.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
 
@@ -137718,8 +138339,8 @@ function truncateUtf16(text, maxLength) {
   return text.slice(0, end);
 }
 function fenceAt(line) {
-  const trimmed = line.trimStart();
-  const match = /^(`{3,}|~{3,})\s*([^\s`]*)\s*(.*)$/.exec(trimmed);
+  const trimmed2 = line.trimStart();
+  const match = /^(`{3,}|~{3,})\s*([^\s`]*)\s*(.*)$/.exec(trimmed2);
   if (!match) return null;
   return { marker: match[1][0], info: match[2] ?? "", rest: match[3] ?? "" };
 }
@@ -137796,30 +138417,6 @@ function chunkText(input, limit = 4e3) {
   const nonEmpty = parts.filter((part) => part.length > 0);
   if (nonEmpty.length <= 1) return nonEmpty.length ? nonEmpty : [text];
   return nonEmpty.map((part, index) => `(${index + 1}/${nonEmpty.length}) ${part}`);
-}
-
-// src/text.ts
-var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
-var ZWNJ = String.fromCharCode(8204);
-var ZWJ = String.fromCharCode(8205);
-var INLINE_UNRENDERABLE_RUN = new RegExp(
-  String.raw`(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?!(?:${ZWNJ}|${ZWJ}))\p{Cf})+`,
-  "gu"
-);
-function collapseInlineUnrenderable(value) {
-  return value.replace(LONE_SURROGATE, "").replace(INLINE_UNRENDERABLE_RUN, " ");
-}
-var HANDOFF_CONTROLS = /[\u0000-\u0008\u000B-\u001F\u007F\u0080-\u009F]/g;
-var HANDOFF_FORMAT = new RegExp(
-  String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
-  "gu"
-);
-var LINE_SEPARATORS = new RegExp(
-  `[${String.fromCharCode(8232)}${String.fromCharCode(8233)}]`,
-  "g"
-);
-function sanitizeHandoffText(value) {
-  return value.replace(LONE_SURROGATE, "").replace(HANDOFF_CONTROLS, "").replace(HANDOFF_FORMAT, "").replace(LINE_SEPARATORS, "\n");
 }
 
 // src/dedup.ts
@@ -138061,7 +138658,7 @@ function parseEnvelope(stdout) {
 function asArray2(value) {
   return Array.isArray(value) ? value : [];
 }
-function asString2(value) {
+function asString3(value) {
   return typeof value === "string" ? value : "";
 }
 function asNullableNumber(value) {
@@ -138070,7 +138667,7 @@ function asNullableNumber(value) {
 function toBotChat(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw;
-  const id = asString2(value.id);
+  const id = asString3(value.id);
   if (!id) return null;
   return {
     id,
@@ -138115,13 +138712,13 @@ var OrcaCli = class {
     return asArray2(record.bots).flatMap((raw) => {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
       const value = raw;
-      const name = asString2(value.name);
+      const name = asString3(value.name);
       if (!name) return [];
       return [
         {
-          id: asString2(value.id),
+          id: asString3(value.id),
           name,
-          agent: asString2(value.agent),
+          agent: asString3(value.agent),
           paused: value.paused === true
         }
       ];
@@ -138196,7 +138793,7 @@ var OrcaCli = class {
     const envelope = parseEnvelope(result.stdout);
     if (envelope?.ok === true) return envelope.result;
     if (envelope?.ok === false) {
-      const code = asString2(envelope.error?.code) || "cli_error";
+      const code = asString3(envelope.error?.code) || "cli_error";
       const message = sanitizeCliText(envelope.error?.message) || `orca \u9000\u51FA\u7801 ${result.code}`;
       throw new OrcaCliError(code, message);
     }
@@ -138398,170 +138995,10 @@ function progressView(entries, maxSteps = 8, detail = true) {
   return view;
 }
 
-// src/refused.ts
-var REFUSED_WINDOW_MS = 6e4;
-var REFUSED_ID_MAX_LENGTH = 128;
-var MAX_TRACKED_CONVERSATIONS = 500;
-function normalizeRefusedValue(input, at) {
-  if (input.kind !== "dm" && input.kind !== "group" && input.kind !== "group-sender") return null;
-  const id = typeof input.id === "string" ? collapseInlineUnrenderable(input.id).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
-  if (!id) return null;
-  return { kind: input.kind, id, at: Number.isFinite(at) ? at : 0 };
-}
-var RefusedRecorder = class {
-  writeValue;
-  notify;
-  now;
-  windowMs;
-  lastWriteAt = /* @__PURE__ */ new Map();
-  last;
-  constructor(options) {
-    this.writeValue = options.write;
-    this.notify = options.notify;
-    this.now = options.now ?? Date.now;
-    this.windowMs = typeof options.windowMs === "number" && options.windowMs >= 0 ? options.windowMs : REFUSED_WINDOW_MS;
-    this.last = options.initial ?? null;
-  }
-  /** The last accepted refusal, for the status view. */
-  get current() {
-    return this.last;
-  }
-  /** Returns true when this refusal was accepted for storage/notification. */
-  async record(input) {
-    const now = this.now();
-    const value = normalizeRefusedValue(input, now);
-    if (!value) return false;
-    const key = `${value.kind}:${value.id}`;
-    const previous = this.lastWriteAt.get(key);
-    if (previous !== void 0 && now >= previous && now - previous < this.windowMs) {
-      return false;
-    }
-    this.lastWriteAt.set(key, now);
-    this.prune(now);
-    this.last = value;
-    try {
-      await this.writeValue(value);
-    } catch {
-    }
-    try {
-      this.notify?.(value);
-    } catch {
-    }
-    return true;
-  }
-  /** Drops expired entries, then the oldest ones if still over the cap. */
-  prune(now) {
-    for (const [key, at] of this.lastWriteAt) {
-      if (now - at >= this.windowMs) this.lastWriteAt.delete(key);
-    }
-    if (this.lastWriteAt.size <= MAX_TRACKED_CONVERSATIONS) return;
-    const oldest = [...this.lastWriteAt.entries()].sort((a, b) => a[1] - b[1]).slice(0, this.lastWriteAt.size - MAX_TRACKED_CONVERSATIONS);
-    for (const [key] of oldest) this.lastWriteAt.delete(key);
-  }
-};
-
-// src/config.ts
-var STORAGE_KEYS = {
-  config: "config",
-  mappings: "mappings",
-  lastRefused: "lastRefused",
-  lastStatus: "lastStatus"
-};
-var SECRET_KEY = "appSecret";
-function shouldReconnectOnSave(input) {
-  return input.hasChannel && input.previousAppId !== input.nextAppId && input.skipReconnect !== true;
-}
-var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
-var MAX_ROUTABLE_BOTS = 20;
-function normalizeReplyTimeoutMinutes(value) {
-  let parsed;
-  if (typeof value === "number") {
-    parsed = value;
-  } else if (typeof value === "string" && value.trim() !== "") {
-    parsed = Number(value);
-  } else {
-    return REPLY_TIMEOUT_MINUTES.default;
-  }
-  if (!Number.isFinite(parsed)) return REPLY_TIMEOUT_MINUTES.default;
-  const whole = Math.trunc(parsed);
-  return Math.min(REPLY_TIMEOUT_MINUTES.max, Math.max(REPLY_TIMEOUT_MINUTES.min, whole));
-}
-var DEFAULT_CONFIG = {
-  appId: "",
-  domain: "feishu",
-  botName: "",
-  dmAllowlist: [],
-  groupsEnabled: false,
-  groupAllowlist: [],
-  groupSenderAllowlist: [],
-  groupReplyMode: "in-place",
-  routableBots: [],
-  onItReaction: true,
-  showProgress: false,
-  replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default
-};
-function normalizeStringList(raw) {
-  if (typeof raw === "string") return normalizeStringList([raw]);
-  if (!Array.isArray(raw)) return [];
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    for (const line of item.split(/\r?\n/)) {
-      const value = line.trim();
-      if (!value || value.startsWith("#")) continue;
-      if (seen.has(value)) continue;
-      seen.add(value);
-      out.push(value);
-    }
-  }
-  return out;
-}
-function asString3(value) {
-  return typeof value === "string" ? value.trim() : "";
-}
-function normalizeConfig(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
-  const value = raw;
-  return {
-    appId: asString3(value.appId),
-    // Only the international brand is distinct; missing or damaged means Feishu.
-    domain: value.domain === "lark" ? "lark" : "feishu",
-    botName: asString3(value.botName),
-    dmAllowlist: normalizeStringList(value.dmAllowlist),
-    groupsEnabled: value.groupsEnabled === true,
-    groupAllowlist: normalizeStringList(value.groupAllowlist),
-    // An absent or empty list is strict: groups then accept nobody. Keeping
-    // the value (rather than inserting the owner implicitly here) preserves
-    // what the panel shows; QR onboarding adds the scanning owner explicitly.
-    groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
-    // Only the explicit private mode is distinct; anything else replies in place.
-    groupReplyMode: value.groupReplyMode === "owner-dm" ? "owner-dm" : "in-place",
-    routableBots: normalizeStringList(value.routableBots).slice(0, MAX_ROUTABLE_BOTS),
-    // On by default. Only an explicit `false` turns the reaction off; an older
-    // config (field absent) gets the new default, and a damaged value stays on.
-    onItReaction: value.onItReaction !== false,
-    // Opt-in only: an older config without the field, or a damaged value,
-    // stays off rather than silently enabling rich progress cards.
-    showProgress: value.showProgress === true,
-    // Missing or damaged means the 2-minute default, clamped to 1–60.
-    replyTimeoutMinutes: normalizeReplyTimeoutMinutes(value.replyTimeoutMinutes)
-  };
-}
-function normalizeRefused(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const value = raw;
-  const kind = value.kind;
-  const id = typeof value.id === "string" ? collapseInlineUnrenderable(value.id).trim().slice(0, REFUSED_ID_MAX_LENGTH) : "";
-  const at = typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0;
-  if (kind !== "dm" && kind !== "group" && kind !== "group-sender" || !id) return null;
-  return { kind, id, at };
-}
-
 // src/route.ts
 function splitToken(content) {
-  const trimmed = content.trimStart();
-  const match = /^(\S+)(?:\s+([\s\S]*))?/.exec(trimmed);
+  const trimmed2 = content.trimStart();
+  const match = /^(\S+)(?:\s+([\s\S]*))?/.exec(trimmed2);
   if (!match) return { token: "", rest: "" };
   return { token: match[1], rest: (match[2] ?? "").trim() };
 }
@@ -139399,12 +139836,12 @@ var JournalProgressReader = class {
         if (text) thinking = text;
       }
     }
-    const trimmed = this.maxSteps > 0 ? steps.slice(-this.maxSteps) : [];
-    for (let index = 0; index < trimmed.length - 1; index += 1) {
-      delete trimmed[index].output;
+    const trimmed2 = this.maxSteps > 0 ? steps.slice(-this.maxSteps) : [];
+    for (let index = 0; index < trimmed2.length - 1; index += 1) {
+      delete trimmed2[index].output;
     }
-    if (trimmed.length === 0 && !thinking) return null;
-    return thinking ? { steps: trimmed, thinking } : { steps: trimmed };
+    if (trimmed2.length === 0 && !thinking) return null;
+    return thinking ? { steps: trimmed2, thinking } : { steps: trimmed2 };
   }
   resolveDbPath() {
     if (this.explicitDbPath) {
@@ -140544,6 +140981,7 @@ var QrAuthManager = class {
    */
   start(input) {
     const domain = input?.domain === "lark" ? "lark" : "feishu";
+    const profileId = typeof input?.profileId === "string" && input.profileId ? input.profileId : void 0;
     let resolveStart = () => {
     };
     const start = new Promise((resolve) => {
@@ -140551,6 +140989,7 @@ var QrAuthManager = class {
     });
     const session = {
       id: this.createSessionId(),
+      ...profileId ? { profileId } : {},
       controller: new AbortController(),
       timer: null,
       settled: false,
@@ -140608,13 +141047,18 @@ var QrAuthManager = class {
       this.log(`\u4E8C\u7EF4\u7801\u6E32\u67D3\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u6388\u6743\u94FE\u63A5\uFF1A${session.id}`);
     }
     if (session.settled) return;
-    this.emit({ sessionId: session.id, status: "polling" });
+    this.emit({
+      sessionId: session.id,
+      status: "polling",
+      ...session.profileId ? { profileId: session.profileId } : {}
+    });
     this.settleStart(session, {
       ok: true,
       sessionId: session.id,
       authUrl: info.url,
       qrDataUri,
-      expireIn: Number.isFinite(info.expireIn) ? info.expireIn : void 0
+      expireIn: Number.isFinite(info.expireIn) ? info.expireIn : void 0,
+      ...session.profileId ? { profileId: session.profileId } : {}
     });
   }
   async handleSuccess(session, result) {
@@ -140632,17 +141076,31 @@ var QrAuthManager = class {
     const userOpenId = typeof openId === "string" && openId ? openId : void 0;
     const domain = domainFromTenantBrand(readField2(result.user_info, "tenant_brand"));
     try {
-      await this.onSuccess?.({ appId, appSecret, userOpenId, domain });
+      await this.onSuccess?.({
+        appId,
+        appSecret,
+        userOpenId,
+        domain,
+        ...session.profileId ? { profileId: session.profileId } : {}
+      });
     } catch (error) {
       this.log(`\u4FDD\u5B58\u6388\u6743\u7ED3\u679C\u5931\u8D25\uFF1A${session.id}`);
       this.emit({
         sessionId: session.id,
         status: "error",
+        ...session.profileId ? { profileId: session.profileId } : {},
         error: errorDescriptionOf(error) || "\u4FDD\u5B58 App Secret \u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002"
       });
       return;
     }
-    this.emit({ sessionId: session.id, status: "success", appId, userOpenId, domain });
+    this.emit({
+      sessionId: session.id,
+      status: "success",
+      appId,
+      userOpenId,
+      domain,
+      ...session.profileId ? { profileId: session.profileId } : {}
+    });
   }
   handleFailure(session, error) {
     if (session.settled) return;
@@ -140688,6 +141146,20 @@ var QrAuthManager = class {
     }
   }
 };
+
+// src/redact.ts
+var MIN_REDACTABLE_SECRET_LENGTH = 4;
+var REDACTED_PLACEHOLDER = "[\u5DF2\u9690\u85CF]";
+function redactSecrets2(text, secrets) {
+  if (!text) return text;
+  let redacted = text;
+  for (const secret of secrets) {
+    if (typeof secret !== "string" || secret.length < MIN_REDACTABLE_SECRET_LENGTH) continue;
+    if (!redacted.includes(secret)) continue;
+    redacted = redacted.split(secret).join(REDACTED_PLACEHOLDER);
+  }
+  return redacted;
+}
 
 // src/system-ca.ts
 import * as tls2 from "node:tls";
@@ -140742,34 +141214,37 @@ function setQrRuntimeOverrides(overrides) {
 function resetQrRuntimeOverrides() {
   qrRuntimeOverrides = {};
 }
+function aggregateState(states) {
+  if (states.length === 0) return "disconnected";
+  if (states.every((state) => state === "connected")) return "connected";
+  if (states.some((state) => state === "connecting")) return "connecting";
+  if (states.some((state) => state === "error")) return "error";
+  return "disconnected";
+}
+function aggregateTone(states) {
+  if (states.length > 0 && states.every((state) => state === "connected")) return "success";
+  if (states.some((state) => state === "connecting")) return "accent";
+  if (states.some((state) => state === "error")) return "danger";
+  return "neutral";
+}
 var FeishuBridgeRuntime = class {
   orca;
+  storage;
   cliInstance = null;
-  mappings;
-  dedup = new Deduper();
-  chatNames = /* @__PURE__ */ new Map();
   qrAuth;
-  /** Every secret seen this run, so the SDK logger redacts all of them. */
+  /** Every secret seen this run, so logs and panel errors can redact all of them. */
   redactedSecrets = /* @__PURE__ */ new Set();
-  config = { ...DEFAULT_CONFIG };
-  hasSecret = false;
-  state = "disconnected";
-  lastError = null;
-  lastRefused = null;
-  refusedRecorder = null;
-  channel = null;
-  bridge = null;
-  connectedAppId = "";
-  connectChain = Promise.resolve({ ok: true });
+  apps = [];
+  instances = /* @__PURE__ */ new Map();
   disposed = false;
   loggedDrop = 0;
   constructor(orca) {
     this.orca = orca;
-    const storage = {
+    this.storage = {
       get: (key) => orca.storage.get(key),
-      set: (key, value) => orca.storage.set(key, value)
+      set: (key, value) => orca.storage.set(key, value),
+      delete: (key) => orca.storage.delete(key)
     };
-    this.mappings = new MappingStore(storage);
     this.qrAuth = new QrAuthManager({
       register: qrRuntimeOverrides.register,
       renderQr: qrRuntimeOverrides.renderQr,
@@ -140780,17 +141255,36 @@ var FeishuBridgeRuntime = class {
     });
     orca.panels.handle("config.get", async () => this.configView());
     orca.panels.handle("config.save", async (input) => this.saveConfig(input));
-    orca.panels.handle("secret.set", async ({ value }) => this.saveSecret(value));
-    orca.panels.handle("secret.clear", async () => this.clearSecret());
+    orca.panels.handle("profile.create", async (input) => this.createProfile(input));
+    orca.panels.handle("profile.delete", async ({ profileId }) => this.deleteProfile(profileId));
+    orca.panels.handle(
+      "secret.set",
+      async ({ value, profileId }) => this.saveSecret(value, profileId)
+    );
+    orca.panels.handle("secret.clear", async (input) => this.clearSecret(input?.profileId));
     orca.panels.handle("bots.list", async () => this.listBots());
     orca.panels.handle("status.get", async () => this.statusView());
-    orca.panels.handle("bridge.connect", async () => this.connect());
-    orca.panels.handle("bridge.disconnect", async () => this.disconnect());
-    orca.panels.handle("qr.start", async (input) => this.startQr(input?.domain));
+    orca.panels.handle("bridge.connect", async (input) => this.connect(input?.profileId));
+    orca.panels.handle(
+      "bridge.disconnect",
+      async (input) => this.disconnect(input?.profileId)
+    );
+    orca.panels.handle(
+      "qr.start",
+      async (input) => this.startQr(input?.domain, input?.profileId)
+    );
     orca.panels.handle("qr.cancel", async ({ sessionId }) => {
       this.qrAuth.cancel(sessionId);
       return { ok: true };
     });
+    orca.panels.handle("refused.list", async (input) => this.refusedList(input?.profileId));
+    orca.panels.handle(
+      "refused.dismiss",
+      async ({ profileId, kind, id }) => this.dismissRefused(profileId, kind, id)
+    );
+    orca.panels.handle("refused.clear", async (input) => this.clearRefused(input?.profileId));
+    orca.panels.handle("backup.export", async () => this.exportBackupRpc());
+    orca.panels.handle("backup.import", async (input) => this.importBackupRpc(input));
     orca.commands.register("feishu.reconnect", async () => {
       const result = await this.connect();
       await this.applyStatusBar();
@@ -140798,7 +141292,7 @@ var FeishuBridgeRuntime = class {
     });
     orca.commands.register("feishu.status", async () => {
       await this.applyStatusBar();
-      this.log(`\u5DF2\u5237\u65B0\u72B6\u6001\u680F\uFF1A${CONNECTION_LABEL[this.state]}`);
+      this.log(`\u5DF2\u5237\u65B0\u72B6\u6001\u680F\uFF1A${this.summaryLabel()}`);
       return this.commandStatus();
     });
   }
@@ -140809,80 +141303,229 @@ var FeishuBridgeRuntime = class {
   }
   async init() {
     await this.loadState();
-    if (this.config.appId && this.hasSecret) {
-      void this.connect().catch(() => {
-      });
+    const eligible = this.apps.filter((app) => {
+      const instance = this.instances.get(app.id);
+      return app.enabled && app.appId.trim() !== "" && instance?.hasSecret === true;
+    });
+    if (eligible.length > 0) {
+      await Promise.all(
+        eligible.map((app) => {
+          const instance = this.instances.get(app.id);
+          return instance ? this.connectInstance(instance).catch(() => ({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" })) : Promise.resolve({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" });
+        })
+      );
     } else {
-      this.setState("disconnected");
+      for (const instance of this.instances.values()) {
+        instance.state = "disconnected";
+      }
+      this.postStatus();
+      await this.applyStatusBar();
     }
   }
   async dispose() {
     this.disposed = true;
     this.qrAuth.cancelAll();
-    this.bridge?.stop();
-    this.bridge = null;
-    await this.closeChannel();
-    this.state = "disconnected";
+    for (const instance of this.instances.values()) {
+      instance.bridge?.stop();
+      instance.bridge = null;
+      await this.closeChannel(instance);
+      instance.state = "disconnected";
+    }
   }
   async loadState() {
     try {
-      this.config = normalizeConfig(await this.orca.storage.get(STORAGE_KEYS.config));
+      const raw = await this.storage.get(STORAGE_KEYS.config);
+      const { apps, migrated } = normalizeAppProfiles(raw);
+      this.apps = apps;
+      if (migrated) await this.persistApps();
     } catch (error) {
-      this.config = { ...DEFAULT_CONFIG };
+      this.apps = normalizeAppProfiles(null).apps;
       this.log(`\u8BFB\u53D6\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
+    for (const app of this.apps) {
+      await this.materializeInstance(app);
+    }
+  }
+  /**
+   * Creates (or refreshes) one profile's runtime state. A new profile reads its
+   * own scoped secret-key existence and refused history; `default` also reads
+   * the legacy single `lastRefused` value so the upgrade is lossless.
+   */
+  async materializeInstance(profile) {
+    const existing = this.instances.get(profile.id);
+    if (existing) {
+      existing.profile = profile;
+      return existing;
+    }
+    let hasSecret = false;
     try {
-      const secret = await this.orca.secrets.get(SECRET_KEY);
-      this.hasSecret = typeof secret === "string" && secret.length > 0;
+      const secret = await this.orca.secrets.get(secretKeyForProfile(profile.id));
+      if (typeof secret === "string" && secret.length > 0) {
+        hasSecret = true;
+        this.redactedSecrets.add(secret);
+      }
     } catch (error) {
-      this.hasSecret = false;
+      hasSecret = false;
       this.log(`\u8BFB\u53D6\u5BC6\u94A5\u72B6\u6001\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
+    let rawHistory = null;
+    const historyKey = refusedHistoryKeyForProfile(profile.id);
     try {
-      this.lastRefused = normalizeRefused(await this.orca.storage.get(STORAGE_KEYS.lastRefused));
+      rawHistory = await this.storage.get(historyKey);
+      if (rawHistory == null && profile.id === DEFAULT_PROFILE_ID) {
+        rawHistory = await this.storage.get(STORAGE_KEYS.lastRefused);
+      }
     } catch {
-      this.lastRefused = null;
+      rawHistory = null;
     }
+    const instance = {
+      profile,
+      hasSecret,
+      state: "disconnected",
+      lastError: null,
+      channel: null,
+      bridge: null,
+      connectedAppId: "",
+      connectChain: Promise.resolve({ ok: true }),
+      dedup: new Deduper(),
+      chatNames: /* @__PURE__ */ new Map(),
+      mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
+      refusedRecorder: new RefusedRecorder({
+        initial: normalizeRefusedHistory(rawHistory),
+        write: async (entries) => {
+          await this.storage.set(historyKey, entries);
+        },
+        notify: () => {
+          this.postStatus();
+          void this.applyStatusBar();
+        }
+      }),
+      groupNames: new GroupNameResolver({
+        fetchName: (chatId) => this.fetchChatName(instance, chatId)
+      })
+    };
+    this.instances.set(profile.id, instance);
+    return instance;
+  }
+  async persistApps() {
+    await this.storage.set(STORAGE_KEYS.config, { apps: this.apps });
   }
   configView() {
-    return { ...this.config, hasSecret: this.hasSecret };
+    const apps = this.apps.map((app) => ({
+      ...app,
+      hasSecret: this.instances.get(app.id)?.hasSecret ?? false
+    }));
+    return {
+      apps,
+      activeProfileId: apps[0]?.id ?? DEFAULT_PROFILE_ID
+    };
   }
   statusView() {
+    const profiles = this.apps.map((app) => {
+      const instance = this.instances.get(app.id);
+      return {
+        id: app.id,
+        name: profileDisplayName(app),
+        enabled: app.enabled,
+        state: instance?.state ?? "disconnected",
+        error: instance?.lastError ?? null,
+        appId: app.appId,
+        hasSecret: instance?.hasSecret ?? false,
+        botName: app.botName,
+        refusedHistory: instance?.refusedRecorder.entries ?? []
+      };
+    });
+    const primary = profiles[0];
+    const newest = primary?.refusedHistory[0];
     return {
-      state: this.state,
-      error: this.lastError,
-      lastRefused: this.lastRefused,
-      appId: this.config.appId,
-      hasSecret: this.hasSecret,
-      botName: this.config.botName
+      state: aggregateState(profiles.map((profile) => profile.state)),
+      error: profiles.find((profile) => profile.error)?.error ?? null,
+      lastRefused: newest ? { kind: newest.kind, id: newest.id, at: newest.lastAt } : null,
+      appId: primary?.appId ?? "",
+      hasSecret: primary?.hasSecret ?? false,
+      botName: primary?.botName ?? "",
+      profiles,
+      connectedCount: profiles.filter((profile) => profile.state === "connected").length,
+      totalCount: profiles.length
     };
   }
   /** The status-bar command's answer: state and configuration, never a secret. */
   commandStatus() {
-    const bot = this.config.botName.trim() || "\u672A\u9009\u62E9";
-    const appId = this.config.appId.trim() || "\u672A\u914D\u7F6E";
-    const error = this.lastError ? `\uFF1B\u6700\u8FD1\u9519\u8BEF\uFF1A${this.lastError}` : "";
-    return `Feishu Bridge\uFF1A${CONNECTION_LABEL[this.state]}\uFF1BBot\uFF1A${bot}\uFF1BApp ID\uFF1A${appId}\uFF1B\u5BC6\u94A5\uFF1A${this.hasSecret ? "\u5DF2\u4FDD\u5B58" : "\u672A\u4FDD\u5B58"}${error}`;
+    if (this.apps.length <= 1) {
+      const instance = this.apps[0] ? this.instances.get(this.apps[0].id) : void 0;
+      const app = this.apps[0];
+      const bot = app?.botName.trim() || "\u672A\u9009\u62E9";
+      const appId = app?.appId.trim() || "\u672A\u914D\u7F6E";
+      const error = instance?.lastError ? `\uFF1B\u6700\u8FD1\u9519\u8BEF\uFF1A${instance.lastError}` : "";
+      return `Feishu Bridge\uFF1A${CONNECTION_LABEL[instance?.state ?? "disconnected"]}\uFF1BBot\uFF1A${bot}\uFF1BApp ID\uFF1A${appId}\uFF1B\u5BC6\u94A5\uFF1A${instance?.hasSecret ? "\u5DF2\u4FDD\u5B58" : "\u672A\u4FDD\u5B58"}${error}`;
+    }
+    const connected = this.statusView().connectedCount;
+    const names = this.apps.map((app) => {
+      const state = this.instances.get(app.id)?.state ?? "disconnected";
+      return `${sanitizeCliText(profileDisplayName(app))} ${CONNECTION_LABEL[state]}`;
+    }).join("\u3001");
+    return `Feishu Bridge\uFF1A${connected}/${this.apps.length} \u5DF2\u8FDE\u63A5\uFF1B${names}`;
+  }
+  summaryLabel() {
+    const status = this.statusView();
+    return `${status.connectedCount}/${status.totalCount} \u5DF2\u8FDE\u63A5`;
+  }
+  findProfile(profileId) {
+    if (!profileId) return this.apps[0];
+    return this.apps.find((app) => app.id === profileId);
+  }
+  instanceFor(profileId) {
+    const profile = this.findProfile(profileId);
+    return profile ? this.instances.get(profile.id) : void 0;
   }
   async saveConfig(input) {
-    const previousAppId = this.config.appId;
-    this.config = normalizeConfig({
-      appId: input?.appId,
-      // The manual form does not edit the domain; keep whatever the QR flow set.
-      domain: input?.domain ?? this.config.domain,
-      botName: input?.botName,
-      dmAllowlist: normalizeStringList(input?.dmAllowlist),
-      groupsEnabled: input?.groupsEnabled === true,
-      groupAllowlist: normalizeStringList(input?.groupAllowlist),
-      groupSenderAllowlist: normalizeStringList(input?.groupSenderAllowlist),
-      groupReplyMode: input?.groupReplyMode ?? this.config.groupReplyMode,
-      routableBots: normalizeStringList(input?.routableBots),
-      onItReaction: input?.onItReaction ?? this.config.onItReaction,
-      showProgress: input?.showProgress,
-      replyTimeoutMinutes: input?.replyTimeoutMinutes
-    });
+    const payload = input ?? {};
+    const creating = payload.createProfile === true;
+    let target;
+    if (payload.profileId) {
+      target = this.apps.find((app) => app.id === payload.profileId);
+      if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    } else if (!creating) {
+      target = this.apps[0];
+    }
+    if (creating && this.apps.length >= MAX_APPS) {
+      return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
+    }
+    const id = target?.id ?? this.newProfileId();
+    const previousAppId = target?.appId ?? "";
+    const next = normalizeAppProfile(
+      {
+        ...target,
+        id,
+        name: payload.name ?? target?.name ?? "",
+        enabled: payload.enabled ?? target?.enabled ?? true,
+        appId: payload.appId,
+        domain: payload.domain ?? target?.domain,
+        botName: payload.botName,
+        dmAllowlist: normalizeStringList(payload.dmAllowlist),
+        groupsEnabled: payload.groupsEnabled === true,
+        groupAllowlist: normalizeStringList(payload.groupAllowlist),
+        groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
+        groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
+        routableBots: normalizeStringList(payload.routableBots),
+        onItReaction: payload.onItReaction ?? target?.onItReaction,
+        showProgress: payload.showProgress ?? target?.showProgress,
+        replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes
+      },
+      id
+    );
+    if (!target && !isValidProfileId(next.id)) {
+      next.id = this.newProfileId();
+    }
+    const candidate = target ? this.apps.map((app) => app.id === target.id ? next : app) : [...this.apps, next];
+    const duplicate = findDuplicateAppId(candidate);
+    if (duplicate) {
+      return { ok: false, error: `App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002` };
+    }
+    this.apps = candidate;
+    const instance = await this.materializeInstance(next);
     try {
-      await this.orca.storage.set(STORAGE_KEYS.config, this.config);
+      await this.persistApps();
     } catch (error) {
       this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
       return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
@@ -140893,20 +141536,102 @@ var FeishuBridgeRuntime = class {
     }
     this.postStatus();
     void this.applyStatusBar();
-    if (shouldReconnectOnSave({
-      hasChannel: this.channel !== null,
+    if (!next.enabled) {
+      await this.disconnectInstance(instance);
+      return { ok: true };
+    }
+    if (target && shouldReconnectOnSave({
+      hasChannel: instance.channel !== null,
       previousAppId,
-      nextAppId: this.config.appId,
-      skipReconnect: input?.skipReconnect
+      nextAppId: next.appId,
+      skipReconnect: payload?.skipReconnect
     })) {
-      void this.connect().catch(() => {
+      void this.connectInstance(instance).catch(() => {
       });
     }
     return { ok: true };
   }
-  async saveSecret(value) {
+  newProfileId() {
+    let id = nextProfileId(this.apps.map((app) => app.id));
+    while (this.apps.some((app) => app.id === id)) id = nextProfileId([...this.apps.map((a) => a.id), id]);
+    return id;
+  }
+  async createProfile(input) {
+    if (this.apps.length >= MAX_APPS) {
+      return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
+    }
+    const id = this.newProfileId();
+    const profile = normalizeAppProfile(
+      {
+        id,
+        name: typeof input?.name === "string" ? input.name : "",
+        domain: input?.domain ?? "feishu"
+      },
+      id
+    );
+    this.apps = [...this.apps, profile];
+    await this.materializeInstance(profile);
+    try {
+      await this.persistApps();
+    } catch (error) {
+      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
+      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
+    }
+    this.postConfig();
+    this.postStatus();
+    void this.applyStatusBar();
+    return {
+      ok: true,
+      profile: { ...profile, hasSecret: false },
+      config: this.configView()
+    };
+  }
+  async deleteProfile(profileId) {
+    const target = this.apps.find((app) => app.id === profileId);
+    if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    if (this.apps.length <= 1) {
+      return { ok: false, error: "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002" };
+    }
+    const instance = this.instances.get(target.id);
+    if (instance) await this.disconnectInstance(instance);
+    try {
+      const secret = await this.orca.secrets.get(secretKeyForProfile(target.id));
+      if (typeof secret === "string" && secret) this.redactedSecrets.delete(secret);
+      await this.orca.secrets.delete(secretKeyForProfile(target.id));
+    } catch (error) {
+      this.log(`\u6E05\u9664\u5E94\u7528\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
+    }
+    try {
+      if (this.storage.delete) {
+        await this.storage.delete(mappingKeyForProfile(target.id));
+        await this.storage.delete(refusedHistoryKeyForProfile(target.id));
+        if (target.id === DEFAULT_PROFILE_ID) {
+          await this.storage.delete(STORAGE_KEYS.lastRefused);
+          await this.storage.delete(SECRET_KEY);
+        }
+      }
+    } catch (error) {
+      this.log(`\u6E05\u7406\u5E94\u7528\u5B58\u50A8\u5931\u8D25\uFF1A${describeError2(error)}`);
+    }
+    this.instances.delete(target.id);
+    this.apps = this.apps.filter((app) => app.id !== target.id);
+    try {
+      await this.persistApps();
+    } catch (error) {
+      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError2(error)}`);
+      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
+    }
+    this.postConfig();
+    this.postStatus();
+    void this.applyStatusBar();
+    return { ok: true, config: this.configView() };
+  }
+  async saveSecret(value, profileId) {
     const secret = typeof value === "string" ? value.trim() : "";
+    const profile = this.findProfile(profileId);
+    if (!profile) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
     if (!secret) return { ok: false, error: "App Secret \u4E0D\u80FD\u4E3A\u7A7A\u3002" };
+    const instance = this.instances.get(profile.id);
     try {
       const protection = await this.orca.host.call("secrets.protection");
       if (protection.status !== "os-keyring") {
@@ -140915,20 +141640,30 @@ var FeishuBridgeRuntime = class {
           error: "\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u4E0D\u53EF\u7528\uFF0C\u62D2\u7EDD\u4FDD\u5B58 App Secret\uFF08\u4E0D\u4F1A\u9000\u56DE\u5230\u660E\u6587\u5B58\u50A8\uFF09\u3002"
         };
       }
-      await this.orca.secrets.set(SECRET_KEY, secret);
       this.redactedSecrets.add(secret);
-      this.hasSecret = true;
+      await this.orca.secrets.set(secretKeyForProfile(profile.id), secret);
+      if (instance) instance.hasSecret = true;
       this.postStatus();
       return { ok: true, hasSecret: true };
     } catch (error) {
       this.log(`\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
-      return { ok: false, error: sanitizeCliText(describeError2(error)) || "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002" };
+      const message = this.redactSecrets(sanitizeCliText(describeError2(error))) || "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002";
+      return { ok: false, error: message };
     }
   }
-  async clearSecret() {
+  async clearSecret(profileId) {
+    const profile = this.findProfile(profileId);
+    if (!profile) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
     try {
-      await this.orca.secrets.delete(SECRET_KEY);
-      this.hasSecret = false;
+      const key = secretKeyForProfile(profile.id);
+      const current = await this.orca.secrets.get(key);
+      if (typeof current === "string" && current) this.redactedSecrets.delete(current);
+      await this.orca.secrets.delete(key);
+      const instance = this.instances.get(profile.id);
+      if (instance) {
+        instance.hasSecret = false;
+        await this.disconnectInstance(instance);
+      }
       this.postStatus();
       return { ok: true, hasSecret: false };
     } catch (error) {
@@ -140936,41 +141671,78 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\u3002" };
     }
   }
-  startQr(domain) {
-    return this.qrAuth.start({ domain: domain === "lark" ? "lark" : "feishu" });
+  startQr(domain, profileId) {
+    if (profileId && !this.apps.some((app) => app.id === profileId)) {
+      return Promise.resolve({ ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" });
+    }
+    return this.qrAuth.start({
+      domain: domain === "lark" ? "lark" : "feishu",
+      ...profileId ? { profileId } : {}
+    });
   }
   /**
    * Persists the scanned app's credentials and reconnects. The secret goes
-   * straight into the OS keychain; no panel-visible value carries it.
+   * straight into the OS keychain; no panel-visible value carries it. With no
+   * target profile the scan creates a new `app_<id>` profile (or fills the
+   * still-empty default profile on first run, as v0.3.2 did).
    */
   async completeQrAuth(result) {
     const protection = await this.orca.host.call("secrets.protection");
     if (protection.status !== "os-keyring") {
       throw new Error("\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u4E0D\u53EF\u7528\uFF0C\u62D2\u7EDD\u4FDD\u5B58 App Secret\uFF08\u4E0D\u4F1A\u9000\u56DE\u5230\u660E\u6587\u5B58\u50A8\uFF09\u3002");
     }
-    await this.orca.secrets.set(SECRET_KEY, result.appSecret);
-    this.redactedSecrets.add(result.appSecret);
-    this.hasSecret = true;
-    const dmAllowlist = result.userOpenId ? normalizeStringList([...this.config.dmAllowlist, result.userOpenId]) : this.config.dmAllowlist;
-    const groupSenderAllowlist = result.userOpenId ? normalizeStringList([...this.config.groupSenderAllowlist, result.userOpenId]) : this.config.groupSenderAllowlist;
-    this.config = normalizeConfig({
-      ...this.config,
-      appId: result.appId,
-      domain: result.domain,
-      dmAllowlist,
-      groupSenderAllowlist
-    });
-    await this.orca.storage.set(STORAGE_KEYS.config, this.config);
-    try {
-      this.orca.panels.post("config.changed", this.configView());
-    } catch {
+    let target = result.profileId ? this.apps.find((app) => app.id === result.profileId) : this.apps.find(
+      (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
+    );
+    if (result.profileId && !target) throw new Error("\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002");
+    if (!target) {
+      if (this.apps.length >= MAX_APPS) {
+        throw new Error(`\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\uFF0C\u65E0\u6CD5\u521B\u5EFA\u65B0\u5E94\u7528\u3002`);
+      }
+      const id = this.newProfileId();
+      target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id);
+      this.apps = [...this.apps, target];
+      await this.materializeInstance(target);
     }
+    this.redactedSecrets.add(result.appSecret);
+    try {
+      await this.orca.secrets.set(secretKeyForProfile(target.id), result.appSecret);
+    } catch (error) {
+      throw new Error(
+        this.redactSecrets(sanitizeCliText(describeError2(error))) || "\u4FDD\u5B58 App Secret \u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+      );
+    }
+    const index = this.apps.findIndex((app) => app.id === target.id);
+    const updated = normalizeAppProfile(
+      {
+        ...target,
+        appId: result.appId,
+        domain: result.domain,
+        dmAllowlist: result.userOpenId ? normalizeStringList([...target.dmAllowlist, result.userOpenId]) : target.dmAllowlist,
+        groupSenderAllowlist: result.userOpenId ? normalizeStringList([...target.groupSenderAllowlist, result.userOpenId]) : target.groupSenderAllowlist
+      },
+      target.id
+    );
+    if (index >= 0) this.apps[index] = updated;
+    const instance = await this.materializeInstance(updated);
+    instance.hasSecret = true;
+    await this.persistApps();
+    this.postConfig();
     this.postStatus();
-    await (qrRuntimeOverrides.connect ?? (() => this.connect()))();
+    await this.applyStatusBar();
+    await (qrRuntimeOverrides.connect ?? ((profileId) => this.connect(profileId)))(
+      updated.id
+    );
   }
   postQrUpdate(event) {
     try {
       this.orca.panels.post("qr.update", event);
+    } catch {
+    }
+  }
+  postConfig() {
+    try {
+      this.orca.panels.post("config.changed", this.configView());
     } catch {
     }
   }
@@ -140989,30 +141761,47 @@ var FeishuBridgeRuntime = class {
       return { bots: [], error: sanitizeCliText(describeError2(error)) };
     }
   }
-  connect() {
+  /** Reconnects one named profile, or every enabled profile when none is named. */
+  async connect(profileId) {
+    if (profileId) {
+      const instance = this.instanceFor(profileId);
+      return instance ? this.connectInstance(instance) : { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    }
+    if (this.apps.length === 1) {
+      const instance = this.instances.get(this.apps[0].id);
+      return instance ? this.connectInstance(instance) : { ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" };
+    }
+    const targets = this.apps.filter((app) => app.enabled).map((app) => this.instances.get(app.id)).filter((instance) => instance !== void 0);
+    if (targets.length === 0) return { ok: false, error: "\u6CA1\u6709\u5DF2\u542F\u7528\u7684\u5E94\u7528\u3002" };
+    const results = await Promise.all(targets.map((instance) => this.connectInstance(instance)));
+    const failure = results.find((result) => !result.ok);
+    return failure ?? { ok: true };
+  }
+  connectInstance(instance) {
     const run = async () => {
       if (this.disposed) return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
-      this.setState("connecting");
-      this.bridge?.stop();
-      this.bridge = null;
-      this.chatNames.clear();
-      await this.closeChannel();
-      const appId = this.config.appId.trim();
+      this.setInstanceState(instance, "connecting");
+      instance.bridge?.stop();
+      instance.bridge = null;
+      instance.chatNames.clear();
+      await this.closeChannel(instance);
+      const profile = instance.profile;
+      const appId = profile.appId.trim();
       let secret = "";
       try {
-        secret = await this.orca.secrets.get(SECRET_KEY) ?? "";
+        secret = await this.orca.secrets.get(secretKeyForProfile(profile.id)) ?? "";
         if (secret) this.redactedSecrets.add(secret);
       } catch (error) {
         this.log(`\u8BFB\u53D6\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError2(error)}`);
-        return this.connectFailed("\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 App Secret\u3002");
+        return this.connectFailed(instance, "\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 App Secret\u3002");
       }
-      if (!appId) return this.connectFailed("\u8BF7\u586B\u5199 App ID\u3002");
-      if (!secret) return this.connectFailed("\u8BF7\u5148\u4FDD\u5B58 App Secret\u3002");
+      if (!appId) return this.connectFailed(instance, "\u8BF7\u586B\u5199 App ID\u3002");
+      if (!secret) return this.connectFailed(instance, "\u8BF7\u5148\u4FDD\u5B58 App Secret\u3002");
       let cli;
       try {
         cli = this.cli;
       } catch (error) {
-        return this.connectFailed(describeError2(error));
+        return this.connectFailed(instance, describeError2(error));
       }
       let channel = null;
       try {
@@ -141021,7 +141810,7 @@ var FeishuBridgeRuntime = class {
           appSecret: secret,
           // `createLarkChannel` takes the Domain enum; `registerApp` takes a
           // host string. Do not mix the two shapes up.
-          domain: this.config.domain === "lark" ? import_node_sdk2.Domain.Lark : import_node_sdk2.Domain.Feishu,
+          domain: profile.domain === "lark" ? import_node_sdk2.Domain.Lark : import_node_sdk2.Domain.Feishu,
           transport: "websocket",
           source: "orca-feishu-bridge",
           resolveSenderNames: true,
@@ -141039,7 +141828,7 @@ var FeishuBridgeRuntime = class {
           logger: createRedactingLogger({ secrets: [secret, ...this.redactedSecrets] }),
           loggerLevel: 0
         });
-        this.attachChannelHandlers(channel);
+        this.attachChannelHandlers(instance, channel);
         await channel.connect();
         if (this.disposed) {
           await channel.disconnect().catch(() => {
@@ -141051,10 +141840,10 @@ var FeishuBridgeRuntime = class {
           await channel?.disconnect();
         } catch {
         }
-        return this.connectFailed(describeError2(error));
+        return this.connectFailed(instance, describeError2(error));
       }
-      this.channel = channel;
-      this.connectedAppId = appId;
+      instance.channel = channel;
+      instance.connectedAppId = appId;
       const port = {
         send: (chatId, input, options) => channel.send(chatId, input, options),
         updateCard: (messageId, card) => channel.updateCard(messageId, card),
@@ -141067,40 +141856,51 @@ var FeishuBridgeRuntime = class {
           await channel.removeReaction(messageId, reactionId);
         }
       };
-      this.bridge = new Bridge({
+      instance.bridge = new Bridge({
         gateway: cli,
         channel: port,
-        mappings: this.mappings,
-        getConfig: () => this.config,
-        log: (message) => this.log(message),
-        onRefused: (refused) => this.recordRefused(refused),
-        dedup: this.dedup,
+        mappings: instance.mappings,
+        getConfig: () => instance.profile,
+        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
+        onRefused: (refused) => this.recordRefused(instance, refused),
+        dedup: instance.dedup,
         references: new ReferenceExpander({
           fetchRawMessage: (messageId) => channel.fetchRawMessage(messageId)
         })
       });
-      this.setState("connected");
+      this.setInstanceState(instance, "connected");
       return { ok: true };
     };
-    const next = this.connectChain.then(run, run);
-    this.connectChain = next.catch(() => ({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" }));
+    const next = instance.connectChain.then(run, run);
+    instance.connectChain = next.catch(() => ({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" }));
     return next;
   }
-  disconnect() {
+  async disconnect(profileId) {
+    if (profileId) {
+      const instance = this.instanceFor(profileId);
+      if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      return this.disconnectInstance(instance);
+    }
+    const results = await Promise.all(
+      [...this.instances.values()].map((instance) => this.disconnectInstance(instance))
+    );
+    return results.find((result) => !result.ok) ?? { ok: true };
+  }
+  disconnectInstance(instance) {
     const run = async () => {
-      this.bridge?.stop();
-      this.bridge = null;
-      await this.closeChannel();
-      this.setState("disconnected");
+      instance.bridge?.stop();
+      instance.bridge = null;
+      await this.closeChannel(instance);
+      this.setInstanceState(instance, "disconnected");
       return { ok: true };
     };
-    const next = this.connectChain.then(run, run);
-    this.connectChain = next.catch(() => ({ ok: false, error: "\u65AD\u5F00\u5931\u8D25\u3002" }));
+    const next = instance.connectChain.then(run, run);
+    instance.connectChain = next.catch(() => ({ ok: false, error: "\u65AD\u5F00\u5931\u8D25\u3002" }));
     return next;
   }
-  async closeChannel() {
-    const channel = this.channel;
-    this.channel = null;
+  async closeChannel(instance) {
+    const channel = instance.channel;
+    instance.channel = null;
     if (!channel) return;
     try {
       await channel.disconnect();
@@ -141108,28 +141908,32 @@ var FeishuBridgeRuntime = class {
       this.log(`\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError2(error)}`);
     }
   }
-  connectFailed(error) {
+  connectFailed(instance, error) {
     const message = this.redactSecrets(sanitizeCliText(error)) || "\u8FDE\u63A5\u5931\u8D25\u3002";
-    this.setState("error", message);
+    this.setInstanceState(instance, "error", message);
     return { ok: false, error: message };
   }
-  attachChannelHandlers(channel) {
-    channel.on("message", (message) => this.onMessage(channel, message));
+  attachChannelHandlers(instance, channel) {
+    channel.on("message", (message) => this.onMessage(instance, channel, message));
     channel.on("error", (error) => {
       if (this.disposed) return;
-      this.setState("error", sanitizeCliText(error.message) || "Feishu \u8FDE\u63A5\u9519\u8BEF\u3002");
+      this.setInstanceState(
+        instance,
+        "error",
+        sanitizeCliText(error.message) || "Feishu \u8FDE\u63A5\u9519\u8BEF\u3002"
+      );
     });
     channel.on("reconnecting", () => {
       if (this.disposed) return;
-      this.setState("connecting");
+      this.setInstanceState(instance, "connecting");
     });
     channel.on("reconnected", () => {
       if (this.disposed) return;
-      this.setState("connected");
+      this.setInstanceState(instance, "connected");
     });
   }
-  onMessage(channel, message) {
-    if (this.disposed || !this.bridge) return;
+  onMessage(instance, channel, message) {
+    if (this.disposed || !instance.bridge) return;
     if (!message?.messageId || !message.chatId) return;
     try {
       const identity = channel.getBotIdentity();
@@ -141138,8 +141942,9 @@ var FeishuBridgeRuntime = class {
     }
     void (async () => {
       let chatName;
-      if (message.chatType === "group" && this.config.groupsEnabled && this.config.groupAllowlist.includes(message.chatId)) {
-        chatName = await this.resolveChatName(channel, message.chatId);
+      const config = instance.profile;
+      if (message.chatType === "group" && config.groupsEnabled && config.groupAllowlist.includes(message.chatId)) {
+        chatName = await this.resolveChatName(instance, channel, message.chatId);
       }
       const item = {
         messageId: message.messageId,
@@ -141161,14 +141966,14 @@ var FeishuBridgeRuntime = class {
         parentId: message.replyToMessageId,
         createTime: message.createTime
       };
-      const decision = await this.bridge?.handleMessage(item);
+      const decision = await instance.bridge?.handleMessage(item);
       if (decision && !decision.allowed && decision.reason !== "duplicate") {
         this.logDrop(decision.reason);
       }
     })().catch((error) => this.log(`\u6D88\u606F\u5904\u7406\u5F02\u5E38\uFF1A${describeError2(error)}`));
   }
-  async resolveChatName(channel, chatId) {
-    if (this.chatNames.has(chatId)) return this.chatNames.get(chatId);
+  async resolveChatName(instance, channel, chatId) {
+    if (instance.chatNames.has(chatId)) return instance.chatNames.get(chatId);
     let name;
     try {
       const info = await channel.getChatInfo(chatId);
@@ -141176,32 +141981,94 @@ var FeishuBridgeRuntime = class {
     } catch {
       name = void 0;
     }
-    if (this.chatNames.size >= 200) this.chatNames.clear();
-    this.chatNames.set(chatId, name);
+    if (instance.chatNames.size >= 200) instance.chatNames.clear();
+    instance.chatNames.set(chatId, name);
     return name;
+  }
+  async fetchChatName(instance, chatId) {
+    const channel = instance.channel;
+    if (!channel) return void 0;
+    try {
+      const info = await channel.getChatInfo(chatId);
+      return typeof info?.name === "string" ? info.name : void 0;
+    } catch {
+      return void 0;
+    }
   }
   /**
    * The panel helper is best-effort and unauthenticated: any Feishu user can
    * trigger a refusal. `RefusedRecorder` bounds storage writes and status
-   * pushes to once per conversation per window.
+   * pushes to once per conversation per window; the group-name lookup has its
+   * own 60 s window, cache, timeout and sanitisation.
    */
-  getRefusedRecorder() {
-    if (!this.refusedRecorder) {
-      this.refusedRecorder = new RefusedRecorder({
-        initial: this.lastRefused,
-        write: async (value) => {
-          await this.orca.storage.set(STORAGE_KEYS.lastRefused, value);
-        },
-        notify: (value) => {
-          this.lastRefused = value;
-          this.postStatus();
-        }
-      });
+  async recordRefused(instance, refused) {
+    let name;
+    if (refused.kind === "group") {
+      name = await instance.groupNames.resolve(refused.id);
     }
-    return this.refusedRecorder;
+    await instance.refusedRecorder.record(refused, name);
   }
-  async recordRefused(refused) {
-    await this.getRefusedRecorder().record(refused);
+  refusedList(profileId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    return { ok: true, entries: instance.refusedRecorder.entries };
+  }
+  async dismissRefused(profileId, kind, id) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    const entries = await instance.refusedRecorder.dismiss(kind, id);
+    return { ok: true, entries };
+  }
+  async clearRefused(profileId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    const entries = await instance.refusedRecorder.clear();
+    return { ok: true, entries };
+  }
+  exportBackupRpc() {
+    try {
+      const payload = exportBackup(this.apps);
+      const date = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      return {
+        ok: true,
+        json: serializeBackup(payload),
+        filename: `feishu-bridge-backup-${date}.json`
+      };
+    } catch (error) {
+      return { ok: false, error: sanitizeCliText(describeError2(error)) || "\u5BFC\u51FA\u914D\u7F6E\u5931\u8D25\u3002" };
+    }
+  }
+  async importBackupRpc(input) {
+    const parsed = parseBackup(input?.json);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    const merged = mergeBackupIntoProfiles(this.apps, parsed.apps);
+    if (!merged.ok) return { ok: false, error: merged.error };
+    const preview = {
+      added: merged.added.length,
+      updated: merged.updated.length,
+      addedNames: merged.added,
+      updatedNames: merged.updated
+    };
+    if (input?.dryRun === true) return { ok: true, dryRun: true, preview };
+    this.apps = merged.apps;
+    for (const app of this.apps) {
+      const instance = await this.materializeInstance(app);
+      if (!app.enabled) {
+        await this.disconnectInstance(instance);
+      } else if (instance.channel && app.appId.trim() !== "" && instance.connectedAppId !== app.appId.trim()) {
+        void this.connectInstance(instance).catch(() => {
+        });
+      }
+    }
+    try {
+      await this.persistApps();
+    } catch (error) {
+      return { ok: false, error: sanitizeCliText(describeError2(error)) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002" };
+    }
+    this.postConfig();
+    this.postStatus();
+    void this.applyStatusBar();
+    return { ok: true, preview, config: this.configView() };
   }
   logDrop(reason) {
     if (this.loggedDrop >= 50) return;
@@ -141210,16 +142077,11 @@ var FeishuBridgeRuntime = class {
   }
   /** Removes every secret seen this run from text shown in UI/log surfaces. */
   redactSecrets(text) {
-    if (!text) return text;
-    let redacted = text;
-    for (const secret of this.redactedSecrets) {
-      if (secret.length >= 4) redacted = redacted.split(secret).join("[\u5DF2\u9690\u85CF]");
-    }
-    return redacted;
+    return redactSecrets2(text, this.redactedSecrets);
   }
-  setState(state, error = null) {
-    this.state = state;
-    this.lastError = error === null ? null : this.redactSecrets(error);
+  setInstanceState(instance, state, error = null) {
+    instance.state = state;
+    instance.lastError = error === null ? null : this.redactSecrets(error);
     this.postStatus();
     void this.applyStatusBar();
   }
@@ -141230,20 +142092,42 @@ var FeishuBridgeRuntime = class {
     }
   }
   /**
-   * A live, single-line summary for the status-bar tooltip. It names the
-   * connection state, the selected bot and the last sanitized error, and never
-   * includes the App Secret or a raw allowlist id.
+   * A live, single-line summary for the status-bar tooltip. With one profile it
+   * is identical to v0.3.2. With several it names each app, never a raw
+   * allowlist id or a secret, and is capped at 180 characters.
    */
   statusBarTooltip() {
-    const bot = sanitizeCliText(this.config.botName).trim() || "\u672A\u9009\u62E9 Bot";
-    const error = this.lastError ? ` \xB7 \u9519\u8BEF\uFF1A${truncateUtf16(sanitizeCliText(this.lastError), 100)}` : "";
+    if (this.apps.length <= 1) {
+      const app = this.apps[0];
+      const instance = app ? this.instances.get(app.id) : void 0;
+      const bot = sanitizeCliText(app?.botName ?? "").trim() || "\u672A\u9009\u62E9 Bot";
+      const error = instance?.lastError ? ` \xB7 \u9519\u8BEF\uFF1A${truncateUtf16(sanitizeCliText(instance.lastError), 100)}` : "";
+      return truncateUtf16(
+        `Feishu Bridge \xB7 ${CONNECTION_LABEL[instance?.state ?? "disconnected"]} \xB7 Bot\uFF1A${bot}${error}`,
+        180
+      );
+    }
+    const status = this.statusView();
+    const names = this.apps.map((app) => {
+      const state = this.instances.get(app.id)?.state ?? "disconnected";
+      const name = truncateUtf16(sanitizeCliText(profileDisplayName(app)), 24);
+      return `${name}\uFF1A${CONNECTION_LABEL[state]}`;
+    }).join(" \xB7 ");
     return truncateUtf16(
-      `Feishu Bridge \xB7 ${CONNECTION_LABEL[this.state]} \xB7 Bot\uFF1A${bot}${error}`,
+      sanitizeCliText(
+        `Feishu Bridge \xB7 ${status.connectedCount}/${status.totalCount} \u5DF2\u8FDE\u63A5 \xB7 ${names}`
+      ),
       180
     );
   }
   async applyStatusBar() {
-    const entry = STATUS_BAR[this.state];
+    const states = this.apps.map(
+      (app) => this.instances.get(app.id)?.state ?? "disconnected"
+    );
+    const entry = this.apps.length <= 1 ? STATUS_BAR[states[0] ?? "disconnected"] : {
+      text: `Feishu ${this.statusView().connectedCount}/${this.apps.length} \u5DF2\u8FDE\u63A5`,
+      tone: aggregateTone(states)
+    };
     try {
       await this.orca.host.call("statusBar.update", {
         id: STATUS_BAR_ID,
