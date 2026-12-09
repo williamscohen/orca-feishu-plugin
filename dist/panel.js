@@ -753,21 +753,18 @@ ${value}` : value;
         return { ...draft, groupSenderAllowlist: text };
     }
   }
-  function buildDiscreteSaveInput(saved, draft) {
-    return {
-      appId: saved.appId,
-      domain: saved.domain,
-      botName: draft.botName.trim(),
-      dmAllowlist: [...saved.dmAllowlist],
-      groupsEnabled: draft.groupsEnabled,
-      groupAllowlist: [...saved.groupAllowlist],
-      groupSenderAllowlist: [...saved.groupSenderAllowlist],
-      groupReplyMode: draft.groupReplyMode,
-      routableBots: [...draft.routableBots],
-      onItReaction: draft.onItReaction,
-      showProgress: draft.showProgress,
-      replyTimeoutMinutes: draft.replyTimeoutMinutes
-    };
+  function buildDiscreteSaveInput(saved, patch) {
+    const merged = draftFromConfig(saved);
+    if (patch.botName !== void 0) merged.botName = patch.botName;
+    if (patch.groupsEnabled !== void 0) merged.groupsEnabled = patch.groupsEnabled;
+    if (patch.groupReplyMode !== void 0) merged.groupReplyMode = patch.groupReplyMode;
+    if (patch.routableBots !== void 0) merged.routableBots = [...patch.routableBots];
+    if (patch.onItReaction !== void 0) merged.onItReaction = patch.onItReaction;
+    if (patch.showProgress !== void 0) merged.showProgress = patch.showProgress;
+    if (patch.replyTimeoutMinutes !== void 0) {
+      merged.replyTimeoutMinutes = patch.replyTimeoutMinutes;
+    }
+    return draftToInput(merged);
   }
   function buildTextSaveInput(saved, draft) {
     return { ...draftToInput(draft), appId: saved.appId, domain: saved.domain };
@@ -796,22 +793,18 @@ ${value}` : value;
       groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
     };
   }
-  function mergeConfigIntoDraft(next, draft, previous) {
+  function mergeConfigIntoDraft(next, draft, previous, pendingDiscreteKeys = /* @__PURE__ */ new Set()) {
     const merged = draftFromConfig(next);
     for (const key of TEXT_DRAFT_KEYS) {
       if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key];
     }
-    if (draft.botName.trim() !== previous.botName.trim()) merged.botName = draft.botName;
-    if (draft.groupsEnabled !== previous.groupsEnabled) merged.groupsEnabled = draft.groupsEnabled;
-    if (draft.groupReplyMode !== previous.groupReplyMode) {
-      merged.groupReplyMode = draft.groupReplyMode;
-    }
-    if (!sameList(draft.routableBots, previous.routableBots)) {
-      merged.routableBots = [...draft.routableBots];
-    }
-    if (draft.onItReaction !== previous.onItReaction) merged.onItReaction = draft.onItReaction;
-    if (draft.showProgress !== previous.showProgress) merged.showProgress = draft.showProgress;
-    if (draft.replyTimeoutMinutes !== previous.replyTimeoutMinutes) {
+    if (pendingDiscreteKeys.has("botName")) merged.botName = draft.botName;
+    if (pendingDiscreteKeys.has("groupsEnabled")) merged.groupsEnabled = draft.groupsEnabled;
+    if (pendingDiscreteKeys.has("groupReplyMode")) merged.groupReplyMode = draft.groupReplyMode;
+    if (pendingDiscreteKeys.has("routableBots")) merged.routableBots = [...draft.routableBots];
+    if (pendingDiscreteKeys.has("onItReaction")) merged.onItReaction = draft.onItReaction;
+    if (pendingDiscreteKeys.has("showProgress")) merged.showProgress = draft.showProgress;
+    if (pendingDiscreteKeys.has("replyTimeoutMinutes")) {
       merged.replyTimeoutMinutes = draft.replyTimeoutMinutes;
     }
     return merged;
@@ -1184,10 +1177,12 @@ ${value}` : value;
     ] });
   }
   function AccessTab(props) {
-    const { draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props;
+    const { config, draft, onDraftChange, onAutoSave, status, onAllowRefused, busy } = props;
+    const [savingRefusedId, setSavingRefusedId] = d2(null);
     const refused = status?.lastRefused ?? null;
-    const refusedList = refused?.kind === "dm" ? draft.dmAllowlist : refused?.kind === "group-sender" ? draft.groupSenderAllowlist : draft.groupAllowlist;
-    const refusedPresent = refused ? parseIdLines(refusedList).includes(refused.id) : false;
+    const refusedList = refused?.kind === "dm" ? config.dmAllowlist : refused?.kind === "group-sender" ? config.groupSenderAllowlist : config.groupAllowlist;
+    const refusedPresent = refused ? refusedList.includes(refused.id) : false;
+    const refusedSaving = refused !== null && savingRefusedId === refused.id;
     const refusedBadge = refused?.kind === "dm" ? "badge-accent" : refused?.kind === "group-sender" ? "badge-warn" : "badge-neutral";
     const refusedKind = refused?.kind === "dm" ? "\u53D1\u9001\u8005 open_id" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005 open_id" : "\u7FA4 chat_id";
     const refusedTitle = refused?.kind === "dm" ? "DM" : refused?.kind === "group-sender" ? "\u7FA4\u53D1\u9001\u8005" : "\u7FA4\u804A";
@@ -1302,8 +1297,12 @@ ${value}` : value;
                 {
                   type: "button",
                   class: "btn btn-sm",
-                  disabled: refusedPresent,
-                  onClick: () => onAllowRefused(refused),
+                  disabled: refusedPresent || busy || refusedSaving,
+                  onClick: () => {
+                    if (refusedSaving) return;
+                    setSavingRefusedId(refused.id);
+                    void onAllowRefused(refused).finally(() => setSavingRefusedId(null));
+                  },
                   children: refusedPresent ? `\u5DF2\u5728\u5217\u8868` : refusedAddLabel
                 }
               ),
@@ -1667,6 +1666,7 @@ ${value}` : value;
     const [settingsTab, setSettingsTab] = d2("connect");
     const [settingsError, setSettingsError] = d2(null);
     const [busy, setBusy] = d2(false);
+    const [savingText, setSavingText] = d2(false);
     const [authMethod, setAuthMethod] = d2("\u672A\u914D\u7F6E");
     const [bots, setBots] = d2([]);
     const [botsError, setBotsError] = d2(null);
@@ -1680,6 +1680,8 @@ ${value}` : value;
     const configRef = A2(config);
     const draftRef = A2(draft);
     const saveChain = A2(Promise.resolve());
+    const savingTextRef = A2(false);
+    const pendingDiscreteRef = A2(/* @__PURE__ */ new Map());
     const hotkeyState = A2({
       textDirty: false,
       busy: false,
@@ -1734,7 +1736,8 @@ ${value}` : value;
     );
     const mergeFromServer = q2(
       (next) => {
-        const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current);
+        const pending = new Set(pendingDiscreteRef.current.keys());
+        const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current, pending);
         commitConfig(next);
         commitDraft(merged);
         setQrDomain(next.domain);
@@ -1827,11 +1830,33 @@ ${value}` : value;
       } catch {
       }
     }, []);
+    const runExclusive = q2((task) => {
+      const next = saveChain.current.then(task, task);
+      saveChain.current = next.then(
+        () => void 0,
+        () => void 0
+      );
+      return next;
+    }, []);
+    const releasePending = q2((keys) => {
+      for (const key of keys) {
+        const count = pendingDiscreteRef.current.get(key) ?? 0;
+        if (count <= 1) pendingDiscreteRef.current.delete(key);
+        else pendingDiscreteRef.current.set(key, count - 1);
+      }
+    }, []);
     const enqueueSave = q2(
       (input, options = {}) => {
-        const run = async () => {
+        return runExclusive(async () => {
+          let released = false;
+          const release = () => {
+            if (released) return;
+            released = true;
+            releasePending(options.pendingKeys ?? []);
+          };
           try {
             const saved = await request("config.save", typeof input === "function" ? input() : input);
+            release();
             if (!saved.ok) {
               const message = saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002";
               options.onFailure?.(message);
@@ -1843,27 +1868,25 @@ ${value}` : value;
             options.onSuccess?.();
             return true;
           } catch (error) {
+            release();
             options.onFailure?.(describeError(error));
             return false;
           }
-        };
-        const next = saveChain.current.then(run, run);
-        saveChain.current = next.then(
-          () => void 0,
-          () => void 0
-        );
-        return next;
+        });
       },
-      [refreshConfig, refreshStatus, showToast]
+      [refreshConfig, refreshStatus, releasePending, runExclusive, showToast]
     );
     const autoSave = q2(
       (patch) => {
         const keys = Object.keys(patch).filter(isDiscreteDraftKey);
-        const optimistic = { ...draftRef.current, ...patch };
-        commitDraft(optimistic);
+        for (const key of keys) {
+          pendingDiscreteRef.current.set(key, (pendingDiscreteRef.current.get(key) ?? 0) + 1);
+        }
+        commitDraft({ ...draftRef.current, ...patch });
         setSettingsError(null);
-        void enqueueSave(() => buildDiscreteSaveInput(configRef.current, optimistic), {
+        void enqueueSave(() => buildDiscreteSaveInput(configRef.current, patch), {
           successToast: "\u5DF2\u81EA\u52A8\u4FDD\u5B58",
+          pendingKeys: keys,
           onFailure: (message) => {
             commitDraft(rollbackDiscreteDraft(draftRef.current, patch, configRef.current, keys));
             setSettingsError(message);
@@ -1874,10 +1897,24 @@ ${value}` : value;
       [commitDraft, enqueueSave, showToast]
     );
     const saveText = q2(() => {
+      if (savingTextRef.current) return Promise.resolve(false);
+      savingTextRef.current = true;
+      setSavingText(true);
       setSettingsError(null);
-      return enqueueSave(() => buildTextSaveInput(configRef.current, draftRef.current), {
-        successToast: "\u5DF2\u4FDD\u5B58",
-        onFailure: (message) => setSettingsError(message)
+      const text = {
+        dmAllowlist: draftRef.current.dmAllowlist,
+        groupAllowlist: draftRef.current.groupAllowlist,
+        groupSenderAllowlist: draftRef.current.groupSenderAllowlist
+      };
+      return enqueueSave(
+        () => buildTextSaveInput(configRef.current, { ...draftFromConfig(configRef.current), ...text }),
+        {
+          successToast: "\u5DF2\u4FDD\u5B58",
+          onFailure: (message) => setSettingsError(message)
+        }
+      ).finally(() => {
+        savingTextRef.current = false;
+        setSavingText(false);
       });
     }, [enqueueSave]);
     const revertText = q2(() => {
@@ -1891,7 +1928,7 @@ ${value}` : value;
         const appended = nextDraft[field];
         commitDraft(nextDraft);
         setSettingsError(null);
-        void enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
+        return enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
           successToast: "\u5DF2\u52A0\u5165\u767D\u540D\u5355\u5E76\u7ACB\u5373\u751F\u6548",
           onFailure: (message) => {
             if (draftRef.current[field] === appended) {
@@ -2025,31 +2062,35 @@ ${value}` : value;
       setBusy(true);
       setSettingsError(null);
       try {
-        const saved = await request("config.save", {
-          ...draftToInput(draftRef.current),
-          skipReconnect: true
-        });
-        if (!saved.ok) {
-          setSettingsError(saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002");
-          return;
-        }
-        await refreshConfig();
-        const result = await request("bridge.connect");
-        if (!result.ok) {
-          setSettingsError(result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002");
-          showToast(result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002", "danger");
-        } else {
+        return await runExclusive(async () => {
+          const saved = await request("config.save", {
+            ...draftToInput(draftRef.current),
+            skipReconnect: true
+          });
+          if (!saved.ok) {
+            setSettingsError(saved.error ?? "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002");
+            return false;
+          }
+          await refreshConfig();
+          const result = await request("bridge.connect");
+          if (!result.ok) {
+            setSettingsError(result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002");
+            showToast(result.error ?? "\u8FDE\u63A5\u5931\u8D25\u3002", "danger");
+            return false;
+          }
           showToast("\u5DF2\u53D1\u8D77\u8FDE\u63A5\u3002", "success");
-        }
-        await refreshStatus();
+          await refreshStatus();
+          return true;
+        });
       } catch (error) {
         const message = describeError(error);
         setSettingsError(message);
         showToast(message, "danger");
+        return false;
       } finally {
         setBusy(false);
       }
-    }, [refreshConfig, refreshStatus, showToast]);
+    }, [refreshConfig, refreshStatus, runExclusive, showToast]);
     const disconnect = q2(async () => {
       setBusy(true);
       setSettingsError(null);
@@ -2098,9 +2139,10 @@ ${value}` : value;
     const confirmLeaveSaving = q2(async () => {
       const intent = pendingLeave;
       if (!intent) return;
+      const saved = intent === "connect" ? await connect() : await saveText();
       setPendingLeave(null);
-      if (await saveText()) performLeave(intent);
-    }, [pendingLeave, performLeave, saveText]);
+      if (saved && intent !== "connect") performLeave(intent);
+    }, [connect, pendingLeave, performLeave, saveText]);
     const confirmLeaveDiscarding = q2(() => {
       const intent = pendingLeave;
       if (!intent) return;
@@ -2108,7 +2150,8 @@ ${value}` : value;
       commitDraft(revertTextDraft(draftRef.current, configRef.current));
       performLeave(intent);
     }, [commitDraft, pendingLeave, performLeave]);
-    hotkeyState.current = { textDirty, busy, saveText };
+    const busyAny = busy || savingText;
+    hotkeyState.current = { textDirty, busy: busyAny, saveText };
     h2(() => {
       if (view !== "settings") return;
       const onKeyDown = (event) => {
@@ -2177,9 +2220,6 @@ ${value}` : value;
           onDraftChange: patchDraft,
           onAutoSave: autoSave,
           textDirty,
-          textDirtyGroups,
-          onSaveText: () => void saveText(),
-          onRevertText: revertText,
           bots,
           botsError,
           botsLoading,
@@ -2204,13 +2244,13 @@ ${value}` : value;
           " \u9879\u672A\u4FDD\u5B58\u66F4\u6539"
         ] }),
         /* @__PURE__ */ u3("div", { class: "save-bar-actions", children: [
-          /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: busy, onClick: revertText, children: "\u64A4\u9500" }),
+          /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled: busyAny, onClick: revertText, children: "\u64A4\u9500" }),
           /* @__PURE__ */ u3(
             "button",
             {
               type: "button",
               class: "btn btn-primary btn-sm",
-              disabled: busy,
+              disabled: busyAny,
               onClick: () => void saveText(),
               children: "\u4FDD\u5B58\u66F4\u6539"
             }
@@ -2223,7 +2263,7 @@ ${value}` : value;
           title: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539",
           confirmLabel: pendingLeave === "connect" && connected ? "\u4FDD\u5B58\u5E76\u91CD\u8FDE" : "\u4FDD\u5B58\u5E76\u7EE7\u7EED",
           secondaryLabel: "\u653E\u5F03\u66F4\u6539\u5E76\u7EE7\u7EED",
-          busy,
+          busy: busyAny,
           onCancel: () => setPendingLeave(null),
           onSecondary: confirmLeaveDiscarding,
           onConfirm: () => void confirmLeaveSaving(),

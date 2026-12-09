@@ -75,6 +75,7 @@ export function App(): JSX.Element {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('connect')
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [savingText, setSavingText] = useState(false)
   const [authMethod, setAuthMethod] = useState('未配置')
 
   const [bots, setBots] = useState<BotView[]>([])
@@ -91,6 +92,14 @@ export function App(): JSX.Element {
   const draftRef = useRef<DraftConfig>(draft)
   /** Saves run one at a time so rapid toggles cannot overwrite each other. */
   const saveChain = useRef<Promise<void>>(Promise.resolve())
+  /** Synchronous re-entry guard: state alone can lag behind a double click. */
+  const savingTextRef = useRef(false)
+  /**
+   * How many queued saves still carry each discrete key. Only these keep their
+   * optimistic value when a server config arrives; server normalization wins
+   * for every key that is not in flight.
+   */
+  const pendingDiscreteRef = useRef<Map<DiscreteDraftKey, number>>(new Map())
   const hotkeyState = useRef({
     textDirty: false,
     busy: false,
@@ -157,7 +166,8 @@ export function App(): JSX.Element {
    */
   const mergeFromServer = useCallback(
     (next: ConfigView): void => {
-      const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current)
+      const pending = new Set(pendingDiscreteRef.current.keys())
+      const merged = mergeConfigIntoDraft(next, draftRef.current, configRef.current, pending)
       commitConfig(next)
       commitDraft(merged)
       setQrDomain(next.domain)
@@ -260,10 +270,29 @@ export function App(): JSX.Element {
     }
   }, [])
 
+  /** Runs one task after every earlier queued task, never concurrently. */
+  const runExclusive = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const next = saveChain.current.then(task, task)
+    saveChain.current = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }, [])
+
+  /** Drops one reference for each discrete key the finished save carried. */
+  const releasePending = useCallback((keys: readonly DiscreteDraftKey[]): void => {
+    for (const key of keys) {
+      const count = pendingDiscreteRef.current.get(key) ?? 0
+      if (count <= 1) pendingDiscreteRef.current.delete(key)
+      else pendingDiscreteRef.current.set(key, count - 1)
+    }
+  }, [])
+
   /**
    * Queues one config.save after every earlier save. Inputs may be built when
    * the request actually runs, so they always merge onto the newest saved
-   * allowlists rather than a stale snapshot.
+   * snapshot rather than a stale one captured at click time.
    */
   const enqueueSave = useCallback(
     (
@@ -272,11 +301,22 @@ export function App(): JSX.Element {
         successToast?: string
         onSuccess?: () => void
         onFailure?: (message: string) => void
+        /** Discrete keys this save carries; released before the refresh. */
+        pendingKeys?: readonly DiscreteDraftKey[]
       } = {}
     ): Promise<boolean> => {
-      const run = async (): Promise<boolean> => {
+      return runExclusive(async (): Promise<boolean> => {
+        let released = false
+        const release = (): void => {
+          if (released) return
+          released = true
+          releasePending(options.pendingKeys ?? [])
+        }
         try {
           const saved = await request('config.save', typeof input === 'function' ? input() : input)
+          // The request is settled: later server reads must see the server's
+          // value, so the optimistic hold is dropped before the refresh.
+          release()
           if (!saved.ok) {
             const message = saved.error ?? '保存配置失败。'
             options.onFailure?.(message)
@@ -288,29 +328,29 @@ export function App(): JSX.Element {
           options.onSuccess?.()
           return true
         } catch (error) {
+          release()
           options.onFailure?.(describeError(error))
           return false
         }
-      }
-      const next = saveChain.current.then(run, run)
-      saveChain.current = next.then(
-        () => undefined,
-        () => undefined
-      )
-      return next
+      })
     },
-    [refreshConfig, refreshStatus, showToast]
+    [refreshConfig, refreshStatus, releasePending, runExclusive, showToast]
   )
 
   /** Optimistically applies a discrete control, then saves it in the queue. */
   const autoSave = useCallback(
     (patch: Partial<DraftConfig>): void => {
       const keys = Object.keys(patch).filter(isDiscreteDraftKey) as DiscreteDraftKey[]
-      const optimistic: DraftConfig = { ...draftRef.current, ...patch }
-      commitDraft(optimistic)
+      for (const key of keys) {
+        pendingDiscreteRef.current.set(key, (pendingDiscreteRef.current.get(key) ?? 0) + 1)
+      }
+      commitDraft({ ...draftRef.current, ...patch })
       setSettingsError(null)
-      void enqueueSave(() => buildDiscreteSaveInput(configRef.current, optimistic), {
+      // Only this patch is captured. The base config is read when the queued
+      // request runs, so an earlier failed field is never re-sent with it.
+      void enqueueSave(() => buildDiscreteSaveInput(configRef.current, patch), {
         successToast: '已自动保存',
+        pendingKeys: keys,
         onFailure: (message) => {
           commitDraft(rollbackDiscreteDraft(draftRef.current, patch, configRef.current, keys))
           setSettingsError(message)
@@ -321,12 +361,28 @@ export function App(): JSX.Element {
     [commitDraft, enqueueSave, showToast]
   )
 
-  /** Saves both discrete controls and the current whitelist text. */
+  /** Saves the three allowlist textareas; ignores re-entry while in flight. */
   const saveText = useCallback((): Promise<boolean> => {
+    if (savingTextRef.current) return Promise.resolve(false)
+    savingTextRef.current = true
+    setSavingText(true)
     setSettingsError(null)
-    return enqueueSave(() => buildTextSaveInput(configRef.current, draftRef.current), {
-      successToast: '已保存',
-      onFailure: (message) => setSettingsError(message)
+    // Snapshot the text at click time, then merge it onto the newest saved
+    // snapshot when the queued save runs so discrete auto-saves are included.
+    const text = {
+      dmAllowlist: draftRef.current.dmAllowlist,
+      groupAllowlist: draftRef.current.groupAllowlist,
+      groupSenderAllowlist: draftRef.current.groupSenderAllowlist
+    }
+    return enqueueSave(
+      () => buildTextSaveInput(configRef.current, { ...draftFromConfig(configRef.current), ...text }),
+      {
+        successToast: '已保存',
+        onFailure: (message) => setSettingsError(message)
+      }
+    ).finally(() => {
+      savingTextRef.current = false
+      setSavingText(false)
     })
   }, [enqueueSave])
 
@@ -340,14 +396,14 @@ export function App(): JSX.Element {
    * without committing anything else the user has typed.
    */
   const allowRefused = useCallback(
-    (refused: LastRefused): void => {
+    (refused: LastRefused): Promise<boolean> => {
       const field = textKeyForRefused(refused.kind)
       const before = draftRef.current[field]
       const nextDraft = appendRefusedToDraft(draftRef.current, refused.kind, refused.id)
       const appended = nextDraft[field]
       commitDraft(nextDraft)
       setSettingsError(null)
-      void enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
+      return enqueueSave(() => buildRefusedSaveInput(configRef.current, refused.kind, refused.id), {
         successToast: '已加入白名单并立即生效',
         onFailure: (message) => {
           if (draftRef.current[field] === appended) {
@@ -484,37 +540,42 @@ export function App(): JSX.Element {
     }
   }, [refreshConfig, showToast])
 
-  const connect = useCallback(async (): Promise<void> => {
+  const connect = useCallback(async (): Promise<boolean> => {
     setBusy(true)
     setSettingsError(null)
     try {
-      // Save first so the connection uses what is on screen. skipReconnect
-      // keeps the save from opening a second connection.
-      const saved = await request('config.save', {
-        ...draftToInput(draftRef.current),
-        skipReconnect: true
-      })
-      if (!saved.ok) {
-        setSettingsError(saved.error ?? '保存配置失败。')
-        return
-      }
-      await refreshConfig()
-      const result = await request('bridge.connect')
-      if (!result.ok) {
-        setSettingsError(result.error ?? '连接失败。')
-        showToast(result.error ?? '连接失败。', 'danger')
-      } else {
+      // Join the save queue so an in-flight auto-save cannot race this write.
+      return await runExclusive(async (): Promise<boolean> => {
+        // Save first so the connection uses what is on screen. skipReconnect
+        // keeps the save from opening a second connection.
+        const saved = await request('config.save', {
+          ...draftToInput(draftRef.current),
+          skipReconnect: true
+        })
+        if (!saved.ok) {
+          setSettingsError(saved.error ?? '保存配置失败。')
+          return false
+        }
+        await refreshConfig()
+        const result = await request('bridge.connect')
+        if (!result.ok) {
+          setSettingsError(result.error ?? '连接失败。')
+          showToast(result.error ?? '连接失败。', 'danger')
+          return false
+        }
         showToast('已发起连接。', 'success')
-      }
-      await refreshStatus()
+        await refreshStatus()
+        return true
+      })
     } catch (error) {
       const message = describeError(error)
       setSettingsError(message)
       showToast(message, 'danger')
+      return false
     } finally {
       setBusy(false)
     }
-  }, [refreshConfig, refreshStatus, showToast])
+  }, [refreshConfig, refreshStatus, runExclusive, showToast])
 
   const disconnect = useCallback(async (): Promise<void> => {
     setBusy(true)
@@ -568,9 +629,13 @@ export function App(): JSX.Element {
   const confirmLeaveSaving = useCallback(async (): Promise<void> => {
     const intent = pendingLeave
     if (!intent) return
+    // The modal stays open (and busy) until the save, and for connect the
+    // connection it triggers, has finished. connect() saves the whole draft
+    // once with skipReconnect and then connects, so it needs no saveText().
+    const saved = intent === 'connect' ? await connect() : await saveText()
     setPendingLeave(null)
-    if (await saveText()) performLeave(intent)
-  }, [pendingLeave, performLeave, saveText])
+    if (saved && intent !== 'connect') performLeave(intent)
+  }, [connect, pendingLeave, performLeave, saveText])
 
   const confirmLeaveDiscarding = useCallback((): void => {
     const intent = pendingLeave
@@ -580,8 +645,10 @@ export function App(): JSX.Element {
     performLeave(intent)
   }, [commitDraft, pendingLeave, performLeave])
 
+  const busyAny = busy || savingText
+
   // Ctrl/Cmd+S saves only the whitelist text, and only while it has edits.
-  hotkeyState.current = { textDirty, busy, saveText }
+  hotkeyState.current = { textDirty, busy: busyAny, saveText }
   useEffect(() => {
     if (view !== 'settings') return
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -667,9 +734,6 @@ export function App(): JSX.Element {
             onDraftChange={patchDraft}
             onAutoSave={autoSave}
             textDirty={textDirty}
-            textDirtyGroups={textDirtyGroups}
-            onSaveText={() => void saveText()}
-            onRevertText={revertText}
             bots={bots}
             botsError={botsError}
             botsLoading={botsLoading}
@@ -696,13 +760,13 @@ export function App(): JSX.Element {
               白名单有 {textDirtyGroups} 项未保存更改
             </span>
             <div class="save-bar-actions">
-              <button type="button" class="btn btn-sm" disabled={busy} onClick={revertText}>
+              <button type="button" class="btn btn-sm" disabled={busyAny} onClick={revertText}>
                 撤销
               </button>
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                disabled={busy}
+                disabled={busyAny}
                 onClick={() => void saveText()}
               >
                 保存更改
@@ -719,7 +783,7 @@ export function App(): JSX.Element {
             pendingLeave === 'connect' && connected ? '保存并重连' : '保存并继续'
           }
           secondaryLabel="放弃更改并继续"
-          busy={busy}
+          busy={busyAny}
           onCancel={() => setPendingLeave(null)}
           onSecondary={confirmLeaveDiscarding}
           onConfirm={() => void confirmLeaveSaving()}

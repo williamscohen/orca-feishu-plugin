@@ -214,25 +214,26 @@ export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: strin
 }
 
 /**
- * The request an auto-saved discrete control sends: its own fields from the
- * draft, but every allowlist from the last saved config. A half-written
- * textarea is deliberately never included.
+ * The request an auto-saved discrete control sends: only the fields in its own
+ * patch, merged onto the last saved config when the queued request actually
+ * runs. A half-written textarea is deliberately never included, and a patch
+ * from an earlier, failed save is never re-sent by a later one.
  */
-export function buildDiscreteSaveInput(saved: ConfigView, draft: DraftConfig): ConfigInput {
-  return {
-    appId: saved.appId,
-    domain: saved.domain,
-    botName: draft.botName.trim(),
-    dmAllowlist: [...saved.dmAllowlist],
-    groupsEnabled: draft.groupsEnabled,
-    groupAllowlist: [...saved.groupAllowlist],
-    groupSenderAllowlist: [...saved.groupSenderAllowlist],
-    groupReplyMode: draft.groupReplyMode,
-    routableBots: [...draft.routableBots],
-    onItReaction: draft.onItReaction,
-    showProgress: draft.showProgress,
-    replyTimeoutMinutes: draft.replyTimeoutMinutes
+export function buildDiscreteSaveInput(
+  saved: ConfigView,
+  patch: Partial<DraftConfig>
+): ConfigInput {
+  const merged = draftFromConfig(saved)
+  if (patch.botName !== undefined) merged.botName = patch.botName
+  if (patch.groupsEnabled !== undefined) merged.groupsEnabled = patch.groupsEnabled
+  if (patch.groupReplyMode !== undefined) merged.groupReplyMode = patch.groupReplyMode
+  if (patch.routableBots !== undefined) merged.routableBots = [...patch.routableBots]
+  if (patch.onItReaction !== undefined) merged.onItReaction = patch.onItReaction
+  if (patch.showProgress !== undefined) merged.showProgress = patch.showProgress
+  if (patch.replyTimeoutMinutes !== undefined) {
+    merged.replyTimeoutMinutes = patch.replyTimeoutMinutes
   }
+  return draftToInput(merged)
 }
 
 /** The explicit "save whitelist" request: everything the user sees, parsed. */
@@ -280,30 +281,28 @@ export function revertTextDraft(draft: DraftConfig, saved: ConfigView): DraftCon
 
 /**
  * Applies a server config while keeping work the user has not saved yet:
- * dirty allowlist textareas stay untouched, and discrete controls that differ
- * from the previous snapshot (a save still in flight) keep their optimistic
- * value. Everything else follows the server.
+ * dirty allowlist textareas stay untouched, and only discrete controls whose
+ * save is still in flight (`pendingDiscreteKeys`) keep their optimistic value.
+ * Every other discrete control follows the server, so a normalized or clipped
+ * value is never stuck behind a local draft that happens to match `previous`.
  */
 export function mergeConfigIntoDraft(
   next: ConfigView,
   draft: DraftConfig,
-  previous: ConfigView
+  previous: ConfigView,
+  pendingDiscreteKeys: ReadonlySet<DiscreteDraftKey> = new Set()
 ): DraftConfig {
   const merged = draftFromConfig(next)
   for (const key of TEXT_DRAFT_KEYS) {
     if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key]
   }
-  if (draft.botName.trim() !== previous.botName.trim()) merged.botName = draft.botName
-  if (draft.groupsEnabled !== previous.groupsEnabled) merged.groupsEnabled = draft.groupsEnabled
-  if (draft.groupReplyMode !== previous.groupReplyMode) {
-    merged.groupReplyMode = draft.groupReplyMode
-  }
-  if (!sameList(draft.routableBots, previous.routableBots)) {
-    merged.routableBots = [...draft.routableBots]
-  }
-  if (draft.onItReaction !== previous.onItReaction) merged.onItReaction = draft.onItReaction
-  if (draft.showProgress !== previous.showProgress) merged.showProgress = draft.showProgress
-  if (draft.replyTimeoutMinutes !== previous.replyTimeoutMinutes) {
+  if (pendingDiscreteKeys.has('botName')) merged.botName = draft.botName
+  if (pendingDiscreteKeys.has('groupsEnabled')) merged.groupsEnabled = draft.groupsEnabled
+  if (pendingDiscreteKeys.has('groupReplyMode')) merged.groupReplyMode = draft.groupReplyMode
+  if (pendingDiscreteKeys.has('routableBots')) merged.routableBots = [...draft.routableBots]
+  if (pendingDiscreteKeys.has('onItReaction')) merged.onItReaction = draft.onItReaction
+  if (pendingDiscreteKeys.has('showProgress')) merged.showProgress = draft.showProgress
+  if (pendingDiscreteKeys.has('replyTimeoutMinutes')) {
     merged.replyTimeoutMinutes = draft.replyTimeoutMinutes
   }
   return merged
