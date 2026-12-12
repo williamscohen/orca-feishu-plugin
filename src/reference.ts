@@ -330,9 +330,13 @@ export function scrubCardMentions(text: string): string {
   return text.replace(
     /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/at>/gi,
     (_match, inner: string) => {
+      // Strip angle brackets individually instead of parsing nested tags:
+      // removing every `<`/`>` is a complete sanitization and the output is
+      // plain handoff text, never HTML.
       const name = inner
-        .replace(/<[^>]*>/g, '')
+        .replace(/[<>]/g, '')
         .replace(/^@+/, '')
+        .replace(/\s+/g, ' ')
         .trim()
       return name ? `@${name}` : '@成员'
     }

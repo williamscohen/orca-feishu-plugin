@@ -140541,7 +140541,7 @@ function scrubCardMentions(text2) {
   return text2.replace(
     /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/at>/gi,
     (_match, inner) => {
-      const name = inner.replace(/<[^>]*>/g, "").replace(/^@+/, "").trim();
+      const name = inner.replace(/[<>]/g, "").replace(/^@+/, "").replace(/\s+/g, " ").trim();
       return name ? `@${name}` : "@\u6210\u5458";
     }
   );
