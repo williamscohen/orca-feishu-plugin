@@ -8,14 +8,14 @@ import {
   asyncPushStillAllowed,
   type AsyncWatchRegistration
 } from '../src/async-watch'
-import { Bridge, type BridgeGateway, type ChannelPort } from '../src/bridge'
+import { Bridge, HANDOFF_STATIC_PREFIX, type BridgeGateway, type ChannelPort } from '../src/bridge'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { MappingStore } from '../src/mapping'
 import type { TranscriptEntry } from '../src/replies'
 import { memoryStorage } from './helpers'
 
 function body(sender = 'user-1', text = 'hello', ref = 'm1'): string {
-  return `[Feishu DM] ${sender}: ${text}\n[ref: ${ref}]`
+  return `${HANDOFF_STATIC_PREFIX}[Feishu DM] ${sender}: ${text}\n[ref: ${ref}]`
 }
 
 function handoffEntry(
@@ -401,7 +401,12 @@ test('owner-dm async push goes to the sender and appends the group link', async 
     ctx.setReply({
       entries: [
         ...OLD,
-        handoffEntry('user-1', 'hello', 'm1', '[Feishu group] 群聊 / user-1: hello\n[ref: m1]'),
+        handoffEntry(
+          'user-1',
+          'hello',
+          'm1',
+          `${HANDOFF_STATIC_PREFIX}[Feishu group] 群聊 / user-1: hello\n[ref: m1]`
+        ),
         { kind: 'message', role: 'assistant', text: 'group answer' }
       ]
     })

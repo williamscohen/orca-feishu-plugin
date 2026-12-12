@@ -81,6 +81,10 @@ export interface DecisionCardInput {
   prompt: string
   options: readonly OrcaItemAskOption[]
   recommended: number | null
+  /** Number of questions in the ask; >1 means the card shows only the first. */
+  questionCount?: number
+  /** True when the question allows multiple selections (`multi: true`). */
+  multiSelect?: boolean
 }
 
 const FOOTER_WITH_OPTIONS =
@@ -135,6 +139,33 @@ export function buildDecisionCard(input: DecisionCardInput & { askEventId: strin
   const prompt = cardText(input.prompt, 200)
   if (prompt) {
     elements.push({ tag: 'div', text: { tag: 'plain_text', content: `问题：${prompt}` } })
+  }
+
+  // Never truncate silently: a multi-question ask shows only its first
+  // question, and a multi-select question cannot be answered by one button.
+  const questionCount = input.questionCount ?? 1
+  if (questionCount > 1) {
+    elements.push({
+      tag: 'note',
+      elements: [
+        {
+          tag: 'plain_text',
+          content: `该事项包含 ${questionCount} 个问题；卡片只显示第 1 个问题，其余请在 Orca 中查看或引用卡片回复文字。`
+        }
+      ]
+    })
+  }
+  if (input.multiSelect === true) {
+    elements.push({
+      tag: 'note',
+      elements: [
+        {
+          tag: 'plain_text',
+          content:
+            '该问题支持多选；请引用此卡片回复所选内容，或发送 /answer <编号> <内容>（多个选项用顿号分隔）。'
+        }
+      ]
+    })
   }
 
   const options = input.options.slice(0, MAX_DECISION_OPTIONS)

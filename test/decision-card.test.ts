@@ -160,3 +160,35 @@ test('the tracked-card registry is bounded and can forget one card', () => {
   // (item 6, ask e5) after the first five evictions.
   assert.equal(registry.findByItem(6, 'e5').length, 1)
 })
+
+test('a multi-question or multi-select ask is explained instead of silently truncated', () => {
+  const multiQuestion = buildDecisionCard({
+    profileId: 'default',
+    itemNumber: 5,
+    botName: 'TestBot',
+    title: 'T',
+    context: '',
+    prompt: 'Q1',
+    options: [{ label: 'Yes' }, { label: 'No' }],
+    recommended: null,
+    askEventId: 'e5',
+    questionCount: 3
+  })
+  assert.match(allText(multiQuestion), /包含 3 个问题/)
+  assert.match(allText(multiQuestion), /只显示第 1 个问题/)
+
+  const multiSelect = buildDecisionCard({
+    profileId: 'default',
+    itemNumber: 6,
+    botName: 'TestBot',
+    title: 'T',
+    context: '',
+    prompt: 'Pick',
+    options: [{ label: 'A' }, { label: 'B' }],
+    recommended: null,
+    askEventId: 'e6',
+    multiSelect: true
+  })
+  assert.match(allText(multiSelect), /支持多选/)
+  assert.match(allText(multiSelect), /顿号/)
+})

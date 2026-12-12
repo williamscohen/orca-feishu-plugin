@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isBuiltInCommand, mappingKey, resolveRoute } from '../src/route'
+import { isBuiltInCommand, mappingKey, resolveRoute, threadSessionKey } from '../src/route'
 
 const ROUTABLE = ['Claude', 'codex-review', 'Bot B']
 
@@ -199,4 +199,34 @@ test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/answer 1 yes'), false)
   assert.equal(isBuiltInCommand('/Claude hi'), false)
   assert.equal(isBuiltInCommand('hello'), false)
+})
+
+test('a thread key prioritizes root id, then message id, then topic id', () => {
+  // Turn 1 has no root yet: its own message id anchors the conversation.
+  assert.equal(threadSessionKey(undefined, 'om_1', undefined), 'om_1')
+  // Turn 2 carries Turn 1's message id as root: same key.
+  assert.equal(threadSessionKey('om_1', 'om_2', 'omt_1'), 'om_1')
+  // A native topic root without a root id still resolves to its message id;
+  // a reply carrying that root id converges on the same key.
+  assert.equal(threadSessionKey('', 'om_root', 'omt_1'), 'om_root')
+  // With neither root nor message id, the topic id is the last fallback.
+  assert.equal(threadSessionKey('', '', 'omt_1'), 'omt_1')
+  assert.equal(threadSessionKey('   ', '  om_root ', 'omt_1'), 'om_root')
+  assert.equal(threadSessionKey(undefined, undefined, undefined), '')
+})
+
+test('mappingKey adds a thread dimension only when one is supplied', () => {
+  // No thread key: byte-identical to the legacy per-chat/per-bot keys.
+  assert.equal(mappingKey('oc_1', 'Primary', 'Primary'), 'oc_1')
+  assert.equal(mappingKey('oc_1', 'Other', 'Primary'), 'oc_1\u0000Other')
+  // Threads isolate the primary bot and every routed bot independently.
+  assert.equal(mappingKey('oc_1', 'Primary', 'Primary', 'omt_a'), 'oc_1\u0000thread:omt_a')
+  assert.equal(mappingKey('oc_1', 'Primary', 'Primary', 'omt_b'), 'oc_1\u0000thread:omt_b')
+  assert.equal(
+    mappingKey('oc_1', 'Other', 'Primary', 'omt_a'),
+    'oc_1\u0000Other\u0000thread:omt_a'
+  )
+  // An empty/blank key is treated as "not threaded".
+  assert.equal(mappingKey('oc_1', 'Primary', 'Primary', ''), 'oc_1')
+  assert.equal(mappingKey('oc_1', 'Primary', 'Primary', '  '), 'oc_1')
 })

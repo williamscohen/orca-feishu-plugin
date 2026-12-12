@@ -1,20 +1,24 @@
 /** @jsxImportSource preact */
-import { useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import type { JSX } from 'preact'
 import { REPLY_TIMEOUT_MINUTES } from '../config'
 import type {
   AppProfileView,
   BotView,
+  ChatSummaryView,
   LastRefused,
   ProfileStatusView,
   RefusedEntry
 } from '../protocol'
-import { Alert, Card, Chevron, EmptyState, Field, StatusPill, Switch } from './components'
+import { describeError, request } from './api'
+import { Alert, Card, Chevron, EmptyState, Field, Modal, StatusPill, Switch } from './components'
 import {
   CONNECTION_LABEL,
   CONNECTION_TONE,
   DOMAIN_LABEL,
+  mergeGroupIds,
   parseIdLines,
+  RequestGeneration,
   profileLabel,
   type DraftConfig
 } from './state'
@@ -382,7 +386,87 @@ function ConnectionTab({
 function AccessTab(props: SettingsProps): JSX.Element {
   const { config, draft, onDraftChange, onAutoSave, profileStatus, onAllowRefused, busy } = props
   const [savingRefusedId, setSavingRefusedId] = useState<string | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [chats, setChats] = useState<ChatSummaryView[]>([])
+  const [chatsLoading, setChatsLoading] = useState(false)
+  const [chatsError, setChatsError] = useState<string | null>(null)
+  const [query, setQuery] = useState('')
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  /**
+   * Monotonic request generation. A response from a previous profile (or a
+   * previous open of the picker) is ignored, so it can never overwrite the
+   * current list or merge old-app groups into the new draft.
+   */
+  const requestGate = useRef(new RequestGeneration()).current
+  useEffect(() => {
+    requestGate.invalidate()
+    setPickerOpen(false)
+    setChats([])
+    setChatsError(null)
+    setChatsLoading(false)
+    setQuery('')
+    setSelected(new Set())
+  }, [config.id, requestGate])
   const history = profileStatus?.refusedHistory ?? []
+  const savedGroups = new Set(parseIdLines(draft.groupAllowlist))
+  const needle = query.trim().toLowerCase()
+  const visibleChats = chats.filter(
+    (chat) =>
+      !needle ||
+      chat.id.toLowerCase().includes(needle) ||
+      (chat.name ?? '').toLowerCase().includes(needle)
+  )
+
+  const openPicker = (): void => {
+    const seq = requestGate.next()
+    setPickerOpen(true)
+    setQuery('')
+    setSelected(new Set())
+    setChatsError(null)
+    setChatsLoading(true)
+    void (async () => {
+      try {
+        const result = await request(
+          'chats.list',
+          config.id ? { profileId: config.id } : undefined
+        )
+        if (!requestGate.isCurrent(seq)) return
+        if (!result.ok) {
+          setChats([])
+          setChatsError(result.error ?? '读取群聊列表失败。')
+          return
+        }
+        setChats(result.chats)
+      } catch (error) {
+        if (!requestGate.isCurrent(seq)) return
+        setChats([])
+        setChatsError(describeError(error))
+      } finally {
+        if (requestGate.isCurrent(seq)) setChatsLoading(false)
+      }
+    })()
+  }
+
+  const toggleSelected = (id: string, checked: boolean): void => {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (checked) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  const confirmPicker = (): void => {
+    if (selected.size === 0) {
+      setPickerOpen(false)
+      return
+    }
+    // Only the group allowlist textarea changes; every other unsaved textarea
+    // and the layered save state machine are left exactly as they were.
+    onDraftChange({ groupAllowlist: mergeGroupIds(draft.groupAllowlist, [...selected]) })
+    setPickerOpen(false)
+  }
+
   return (
     <>
       <Card
@@ -420,6 +504,19 @@ function AccessTab(props: SettingsProps): JSX.Element {
             disabled={!draft.groupsEnabled}
             onInput={(event) => onDraftChange({ groupAllowlist: event.currentTarget.value })}
           />
+          <div class="actions">
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={!draft.groupsEnabled || busy}
+              onClick={openPicker}
+            >
+              从已加入群中选择
+            </button>
+            <span class="field-hint">
+              勾选机器人已加入的群聊后并入上面的草稿；仍要保存白名单才会生效。
+            </span>
+          </div>
         </Field>
 
         <Field
@@ -460,6 +557,16 @@ function AccessTab(props: SettingsProps): JSX.Element {
             <Chevron />
           </div>
         </Field>
+
+        <div class="divider" />
+
+        <Switch
+          checked={draft.groupThreadMode}
+          onChange={(checked) => onAutoSave({ groupThreadMode: checked })}
+          disabled={!draft.groupsEnabled || busy}
+          label="每个话题串使用独立会话"
+          hint="开启后，同一群聊中不同话题串（thread / 根消息）各自映射到独立的 Orca 会话，回复也发在对应话题串内；关闭时保持按群共享一个会话。"
+        />
 
         <p class="field-hint">
           群聊至少需要两层白名单（群 chat_id + 发送者 open_id），并直接 @机器人；@所有人 不算直接提及。建议只加小范围可信群与可信成员。
@@ -540,6 +647,69 @@ function AccessTab(props: SettingsProps): JSX.Element {
           </div>
         )}
       </Card>
+
+      {pickerOpen ? (
+        <Modal
+          title="从已加入的群中选择"
+          confirmLabel={
+            chatsLoading
+              ? '正在读取…'
+              : selected.size > 0
+                ? `加入 ${selected.size} 个群`
+                : '关闭'
+          }
+          busy={chatsLoading}
+          onCancel={() => setPickerOpen(false)}
+          onConfirm={confirmPicker}
+        >
+          <p class="field-hint">
+            只列出机器人已加入的群。勾选后并入群 chat_id 白名单草稿；取消不会改动任何内容。
+          </p>
+          <input
+            class="input"
+            type="search"
+            value={query}
+            placeholder="搜索群名称或 chat_id"
+            disabled={chatsLoading}
+            onInput={(event) => setQuery(event.currentTarget.value)}
+          />
+          {chatsError ? <Alert tone="warning">{chatsError}</Alert> : null}
+          {chatsLoading ? (
+            <p class="field-hint">正在读取已加入的群…</p>
+          ) : chats.length === 0 && !chatsError ? (
+            <EmptyState
+              title="没有可选的群"
+              hint="机器人尚未加入任何群，或飞书应用缺少 im:chat:readonly 权限。"
+            />
+          ) : (
+            <div class="check-list modal-picker-list">
+              {visibleChats.length === 0 ? (
+                <p class="field-hint">没有匹配的群。</p>
+              ) : (
+                visibleChats.map((chat) => {
+                  const present = savedGroups.has(chat.id)
+                  return (
+                    <label class="check-row" key={chat.id}>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(chat.id)}
+                        disabled={present}
+                        onChange={(event) =>
+                          toggleSelected(chat.id, event.currentTarget.checked)
+                        }
+                      />
+                      <span class="check-label">{chat.name || chat.id}</span>
+                      <span class="field-hint mono">
+                        {chat.name ? `${chat.id}${present ? ' · 已在白名单' : ''}` : present ? '已在白名单' : ''}
+                      </span>
+                    </label>
+                  )
+                })
+              )}
+            </div>
+          )}
+        </Modal>
+      ) : null}
     </>
   )
 }

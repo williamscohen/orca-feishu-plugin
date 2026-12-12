@@ -42,6 +42,10 @@ export interface OrcaItemAsk {
   options: OrcaItemAskOption[]
   /** Zero-based index of the recommended option, or null. */
   recommended: number | null
+  /** Questions in this ask; >1 means only the first is shown on a card. */
+  questionCount?: number
+  /** True when the first question allows multi-select (`multi: true`). */
+  multiSelect?: boolean
 }
 
 /** `orca bot item show <n> --json`: the item plus its pending question. */
@@ -103,8 +107,10 @@ function parseAsk(event: Record<string, unknown>): OrcaItemAsk | null {
   const id = text(event.id)
   if (!id || !isRecord(event.data) || !isRecord(event.data.ask)) return null
   const ask = event.data.ask
-  const question =
-    Array.isArray(ask.questions) && isRecord(ask.questions[0]) ? ask.questions[0] : null
+  const questions = Array.isArray(ask.questions)
+    ? ask.questions.filter((raw): raw is Record<string, unknown> => isRecord(raw))
+    : []
+  const question = questions[0] ?? null
   if (!question) return null
   const options: OrcaItemAskOption[] = Array.isArray(question.options)
     ? question.options.flatMap((raw) => {
@@ -123,12 +129,16 @@ function parseAsk(event: Record<string, unknown>): OrcaItemAsk | null {
     recommendedRaw < options.length
       ? recommendedRaw
       : null
+  const multiSelect =
+    question.multi === true || question.multiSelect === true || question.multiple === true
   return {
     askEventId: id,
     context: text(ask.context),
     prompt: text(question.prompt),
     options,
-    recommended
+    recommended,
+    ...(questions.length > 1 ? { questionCount: questions.length } : {}),
+    ...(multiSelect ? { multiSelect: true } : {})
   }
 }
 

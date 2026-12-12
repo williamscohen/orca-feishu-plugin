@@ -54,6 +54,8 @@ export interface DraftConfig {
   groupAllowlist: string
   groupSenderAllowlist: string
   groupReplyMode: 'in-place' | 'owner-dm'
+  /** Isolate each group topic thread into its own Orca conversation. */
+  groupThreadMode: boolean
   /** Names ticked in the routing allowlist. */
   routableBots: string[]
   onItReaction: boolean
@@ -76,6 +78,7 @@ export type DiscreteDraftKey =
   | 'botName'
   | 'groupsEnabled'
   | 'groupReplyMode'
+  | 'groupThreadMode'
   | 'routableBots'
   | 'onItReaction'
   | 'showProgress'
@@ -95,6 +98,7 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'botName',
   'groupsEnabled',
   'groupReplyMode',
+  'groupThreadMode',
   'routableBots',
   'onItReaction',
   'showProgress',
@@ -119,6 +123,7 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     groupAllowlist: idsToText(config.groupAllowlist),
     groupSenderAllowlist: idsToText(config.groupSenderAllowlist),
     groupReplyMode: config.groupReplyMode,
+    groupThreadMode: config.groupThreadMode,
     routableBots: [...config.routableBots],
     onItReaction: config.onItReaction,
     showProgress: config.showProgress,
@@ -160,6 +165,48 @@ export function appendAllowedId(text: string, id: string): string {
   return kept ? `${kept}\n${value}` : value
 }
 
+/**
+ * Guards asynchronous panel reads against stale responses. Each request takes
+ * a generation token; switching profile (or opening the picker again) bumps the
+ * generation, so an older response can never overwrite the current list.
+ */
+export class RequestGeneration {
+  private generation = 0
+
+  /** Starts a new request and returns its token. */
+  next(): number {
+    this.generation += 1
+    return this.generation
+  }
+
+  /** Invalidates every in-flight response. */
+  invalidate(): void {
+    this.generation += 1
+  }
+
+  /** True only for the newest request. */
+  isCurrent(token: number): boolean {
+    return token === this.generation
+  }
+}
+
+/**
+ * Appends every selected `oc_…` group id to the group allowlist draft, keeping
+ * comments, blank lines and every other unsaved textarea untouched. Ids already
+ * present (or duplicated in `ids`) are ignored.
+ */
+export function mergeGroupIds(text: string, ids: readonly string[]): string {
+  let next = text
+  const seen = new Set(parseIdLines(next))
+  for (const raw of ids) {
+    const id = raw.trim()
+    if (!id || !id.startsWith('oc_') || seen.has(id)) continue
+    seen.add(id)
+    next = appendAllowedId(next, id)
+  }
+  return next
+}
+
 /** The draft from the settings view, in the shape `config.save` takes. */
 export function draftToInput(draft: DraftConfig): ConfigInput {
   return {
@@ -173,6 +220,7 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     groupAllowlist: parseIdLines(draft.groupAllowlist),
     groupSenderAllowlist: parseIdLines(draft.groupSenderAllowlist),
     groupReplyMode: draft.groupReplyMode,
+    groupThreadMode: draft.groupThreadMode,
     routableBots: draft.routableBots,
     onItReaction: draft.onItReaction,
     showProgress: draft.showProgress,
@@ -195,6 +243,7 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     !sameList(parseIdLines(draft.groupAllowlist), saved.groupAllowlist) ||
     !sameList(parseIdLines(draft.groupSenderAllowlist), saved.groupSenderAllowlist) ||
     draft.groupReplyMode !== saved.groupReplyMode ||
+    draft.groupThreadMode !== saved.groupThreadMode ||
     !sameList(draft.routableBots, saved.routableBots) ||
     draft.onItReaction !== saved.onItReaction ||
     draft.showProgress !== saved.showProgress ||
@@ -258,6 +307,7 @@ export function buildDiscreteSaveInput(
   if (patch.botName !== undefined) merged.botName = patch.botName
   if (patch.groupsEnabled !== undefined) merged.groupsEnabled = patch.groupsEnabled
   if (patch.groupReplyMode !== undefined) merged.groupReplyMode = patch.groupReplyMode
+  if (patch.groupThreadMode !== undefined) merged.groupThreadMode = patch.groupThreadMode
   if (patch.routableBots !== undefined) merged.routableBots = [...patch.routableBots]
   if (patch.onItReaction !== undefined) merged.onItReaction = patch.onItReaction
   if (patch.showProgress !== undefined) merged.showProgress = patch.showProgress
@@ -348,6 +398,7 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('botName')) merged.botName = draft.botName
   if (pendingDiscreteKeys.has('groupsEnabled')) merged.groupsEnabled = draft.groupsEnabled
   if (pendingDiscreteKeys.has('groupReplyMode')) merged.groupReplyMode = draft.groupReplyMode
+  if (pendingDiscreteKeys.has('groupThreadMode')) merged.groupThreadMode = draft.groupThreadMode
   if (pendingDiscreteKeys.has('routableBots')) merged.routableBots = [...draft.routableBots]
   if (pendingDiscreteKeys.has('onItReaction')) merged.onItReaction = draft.onItReaction
   if (pendingDiscreteKeys.has('showProgress')) merged.showProgress = draft.showProgress
@@ -379,6 +430,8 @@ function discreteValueMatches(
       return draft.groupsEnabled === values.groupsEnabled
     case 'groupReplyMode':
       return draft.groupReplyMode === values.groupReplyMode
+    case 'groupThreadMode':
+      return draft.groupThreadMode === values.groupThreadMode
     case 'routableBots':
       return sameList(draft.routableBots, values.routableBots ?? [])
     case 'onItReaction':
@@ -422,6 +475,9 @@ export function rollbackDiscreteDraft(
         break
       case 'groupReplyMode':
         next = { ...next, groupReplyMode: saved.groupReplyMode }
+        break
+      case 'groupThreadMode':
+        next = { ...next, groupThreadMode: saved.groupThreadMode }
         break
       case 'routableBots':
         next = { ...next, routableBots: [...saved.routableBots] }
@@ -654,14 +710,31 @@ export function isUnconfiguredProfile(
 }
 
 /**
+ * The Feishu / Lark hosts this plugin ever opens in the OS browser. Only the
+ * account (QR authorization) and official open-platform / AppLink hosts are
+ * listed; any other host is refused even when the URL is HTTPS.
+ */
+export const OFFICIAL_EXTERNAL_HOSTS: readonly string[] = [
+  'accounts.feishu.cn',
+  'accounts.larksuite.com',
+  'open.feishu.cn',
+  'open.larksuite.com',
+  'applink.feishu.cn',
+  'applink.larksuite.com'
+]
+
+/**
  * The auth URL is opened through the frame's `shell.openExternal`. Only HTTPS
- * links are allowed; a `javascript:`, `file:` or `http:` URL is refused before
- * the OS browser ever sees it.
+ * URLs on a listed Feishu / Lark official host are allowed; a `javascript:`,
+ * `file:`, `http:` URL or any third-party host is refused before the OS browser
+ * ever sees it.
  */
 export function isSafeExternalUrl(url: unknown): boolean {
   if (typeof url !== 'string' || !url.trim()) return false
   try {
-    return new URL(url).protocol === 'https:'
+    const parsed = new URL(url.trim())
+    if (parsed.protocol !== 'https:') return false
+    return OFFICIAL_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase())
   } catch {
     return false
   }

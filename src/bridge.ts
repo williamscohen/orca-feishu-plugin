@@ -17,6 +17,7 @@ import {
   type PolicyMessage
 } from './policy'
 import {
+  HANDOFF_STATIC_PREFIX,
   appendHandoffRef,
   emptyTranscriptSnapshot,
   handoffReplyText,
@@ -31,7 +32,9 @@ import {
 import { normalizeReplyTimeoutMinutes, type BridgeConfig } from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
-import { mappingKey, resolveRoute } from './route'
+import { mappingKey, resolveRoute, threadSessionKey } from './route'
+import { Delivery } from './delivery'
+import type { OwnMessageIds } from './own-message'
 import {
   AsyncWatchRegistry,
   asyncPushStillAllowed,
@@ -40,6 +43,7 @@ import {
 import {
   configuredBots,
   normalizeItemStatus,
+  owningConfiguredBot,
   type ItemAnswerResult,
   type OrcaItem,
   type OrcaItemDetail
@@ -54,6 +58,9 @@ import {
   type ProgressCardBinding
 } from './progress'
 import { JournalProgressReader, type JournalProgress } from './journal'
+
+// Re-exported because callers/tests treat it as part of the handoff contract.
+export { HANDOFF_STATIC_PREFIX }
 
 export interface BridgeGateway {
   listChats(bot: string): Promise<BotChatView[]>
@@ -73,7 +80,11 @@ export interface ChannelPort {
   send(
     chatId: string,
     input: { markdown: string } | { text: string } | { card: object },
-    options?: { replyTo?: string }
+    options?: {
+      replyTo?: string
+      /** Native Feishu topic reply; only used by `groupThreadMode`. */
+      replyInThread?: boolean
+    }
   ): Promise<{ messageId?: string } | unknown>
   /** In-place card update; must exist before the bridge posts a progress card. */
   updateCard?(messageId: string, card: object): Promise<void>
@@ -109,6 +120,8 @@ export interface ReplyTarget {
   /** Empty when a private reply cannot be addressed (no `ou_` open_id). */
   chatId: string
   replyTo?: string
+  /** True in a group topic when the profile enabled `groupThreadMode`. */
+  replyInThread?: boolean
   /** Appended to text replies; one-click jump back to the original group. */
   appendLink: string
   /** The group-triggered turn answers only in the sender's DM. */
@@ -242,7 +255,7 @@ export function buildBody(
   const readOnly =
     message.rawContentType === 'merge_forward' && text === '' ? `\n\n${NOTIFY.mergeForwardSummary}` : ''
   const references = reference && reference.text ? `\n\n${reference.text}` : ''
-  return `${headline}${readOnly}${references}`
+  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${references}`
 }
 
 /**
@@ -288,6 +301,8 @@ export interface BridgeDeps {
   references?: ReferencePort
   /** Orca item queries/answers; absent disables `/items`, `/answer` and cards. */
   items?: ItemsPort
+  /** Shared bounded set of this app's own card ids (reference-loop guard). */
+  ownMessages?: OwnMessageIds
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -326,6 +341,8 @@ export class Bridge {
   private readonly sleep: (ms: number) => Promise<void>
   private readonly references: ReferencePort | null
   private readonly items: ItemsPort | null
+  /** Every outbound send goes through this one seam. */
+  private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
   private journal: JournalProgressReader | null
   private journalResolved: boolean
@@ -362,6 +379,11 @@ export class Bridge {
     this.sleep = deps.sleep ?? defaultSleep
     this.references = deps.references ?? null
     this.items = deps.items ?? null
+    this.delivery = new Delivery(deps.channel, {
+      isStopped: () => this.stopped,
+      ownMessages: deps.ownMessages,
+      log: (message) => this.log(message)
+    })
     this.journal = deps.journal ?? null
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
@@ -612,7 +634,7 @@ export class Bridge {
         await this.notify(item, NOTIFY.noBot, false)
         return
       }
-      await this.resetMapping(item.chatId, bot, primaryBot)
+      await this.resetMapping(item, bot, primaryBot, config)
       if (!route.text) {
         await this.notify(item, NOTIFY.newChatStarted, false)
         return
@@ -658,7 +680,7 @@ export class Bridge {
     requestText: string,
     config: BridgeConfig
   ): Promise<void> {
-    const key = mappingKey(item.chatId, bot, primaryBot)
+    const key = this.sessionKey(item, bot, primaryBot, config)
     // A new foreground turn supersedes a background watch for this exact
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
@@ -798,19 +820,49 @@ export class Bridge {
       // for this same (Feishu chat, bot) pair, so a later turn cannot cause two
       // pushes, and `Bridge.stop()` drops every timer.
       this.asyncWatches.register({
-        key: mappingKey(item.chatId, bot, primaryBot),
+        key,
         bot,
         orcaChatId,
         item,
         body,
-        baseline
+        baseline,
+        // A timed-out card is updated to "done" when the late reply lands, but
+        // only after `deliverAsyncReply` re-checks stopped/switch/policy.
+        completeProgress: progress
+          ? async () => {
+              await progress.complete(lastBasic, lastDetail)
+            }
+          : undefined
       })
     }
   }
 
-  /** Cancels the background watch for one conversation and bot. */
-  private cancelAsyncWatch(chatId: string, bot: string, primaryBot: string): void {
-    this.asyncWatches.cancel(mappingKey(chatId, bot, primaryBot))
+  /**
+   * The session key for one message. `groupThreadMode` adds the Feishu topic
+   * dimension only for group messages; DMs and the default mode keep exactly
+   * the legacy per-chat key.
+   */
+  private sessionKey(
+    item: Pick<IncomingMessage, 'chatId' | 'chatType' | 'messageId' | 'threadId' | 'rootId'>,
+    bot: string,
+    primaryBot: string,
+    config: BridgeConfig
+  ): string {
+    const thread =
+      item.chatType === 'group' && config.groupThreadMode
+        ? threadSessionKey(item.rootId, item.messageId, item.threadId)
+        : ''
+    return mappingKey(item.chatId, bot, primaryBot, thread)
+  }
+
+  /** Cancels the background watch for one conversation (and topic) and bot. */
+  private cancelAsyncWatch(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    config: BridgeConfig
+  ): void {
+    this.asyncWatches.cancel(this.sessionKey(item, bot, primaryBot, config))
   }
 
   /** Pushes a late reply after re-checking the *current* access policy. */
@@ -839,18 +891,35 @@ export class Bridge {
           ? `\n\n回到原群：${target.appendLink}`
           : ''
       const text = `${index === 0 ? prefix : ''}${chunks[index]}${suffix}`
-      if (!(await this.sendWithFallback(target.chatId, text, target.replyTo))) {
+      if (
+        !(await this.sendWithFallback(target.chatId, text, target.replyTo, target.replyInThread))
+      ) {
         this.log('异步回推发送失败。')
         return
       }
     }
+    // The result arrived after the foreground wait timed out: turn the stale
+    // "timeout" progress card into a completed one. Only reached after the
+    // stopped/asyncPushEnabled/policy re-checks above and a successful send.
+    if (watch.completeProgress) {
+      try {
+        await watch.completeProgress()
+      } catch (error) {
+        this.log(`更新超时进度卡片失败：${describeError(error)}`)
+      }
+    }
   }
 
-  /** Forgets one (Feishu chat, bot) session mapping. */
-  private async resetMapping(chatId: string, bot: string, primaryBot: string): Promise<void> {
-    this.cancelAsyncWatch(chatId, bot, primaryBot)
+  /** Forgets one (Feishu chat, bot[, topic]) session mapping. */
+  private async resetMapping(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    config: BridgeConfig
+  ): Promise<void> {
+    this.cancelAsyncWatch(item, bot, primaryBot, config)
     try {
-      await this.mappings.remove(mappingKey(chatId, bot, primaryBot))
+      await this.mappings.remove(this.sessionKey(item, bot, primaryBot, config))
     } catch (error) {
       this.log(`重置会话映射失败：${describeError(error)}`)
     }
@@ -923,13 +992,20 @@ export class Bridge {
       return
     }
     const status = 'needs-you,in-progress,waiting,planned'
+    const allowed = configuredBots(config)
     const collected: Array<{ bot: string; item: OrcaItem }> = []
     for (const bot of bots) {
       try {
         const items = await this.items.listItems(bot, { status, limit: 15 })
         for (const entry of items) {
           if (collected.length >= 15) break
-          collected.push({ bot, item: entry })
+          // Secondary owner gate: the list call is scoped to `bot`, but the
+          // returned rows are re-checked case-insensitively so an item echoed
+          // by the CLI under the wrong owner can never leak to this app.
+          const owner = owningConfiguredBot(entry, allowed)
+          if (!owner) continue
+          if (requestedBot && owner.toLowerCase() !== requestedBot.toLowerCase()) continue
+          collected.push({ bot: owner, item: entry })
         }
       } catch (error) {
         this.log(`读取事项失败：${describeError(error)}`)
@@ -1006,7 +1082,7 @@ export class Bridge {
     }
     let mapped = false
     try {
-      mapped = (await this.mappings.get(mappingKey(item.chatId, bot, config.botName))) !== null
+      mapped = (await this.mappings.get(this.sessionKey(item, bot, config.botName, config))) !== null
     } catch {
       mapped = false
     }
@@ -1109,7 +1185,8 @@ export class Bridge {
       const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
         detail: true,
         context: detailContext(item),
-        label: '私聊细节卡'
+        label: '私聊细节卡',
+        dedupeKey: `progress:${item.messageId}:private`
       })
       if (detail) bindings.push({ card: detail, level: 'detail', primary: true })
       return bindings.length > 0 ? new ProgressCards(bindings) : null
@@ -1118,7 +1195,8 @@ export class Bridge {
     if (item.chatType === 'p2p') {
       const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
         detail: true,
-        replyTo: item.messageId
+        replyTo: item.messageId,
+        dedupeKey: `progress:${item.messageId}:dm`
       })
       if (card) bindings.push({ card, level: 'detail', primary: true })
       return bindings.length > 0 ? new ProgressCards(bindings) : null
@@ -1127,7 +1205,9 @@ export class Bridge {
     // Group chat: the whole chat sees this card, so it is basic only.
     const base = await this.sendProgressCard(item.chatId, bot, startedAt, {
       detail: false,
-      replyTo: item.messageId
+      replyTo: item.messageId,
+      replyInThread: config.groupThreadMode === true,
+      dedupeKey: `progress:${item.messageId}:group`
     })
     if (base) bindings.push({ card: base, level: 'basic', primary: true })
 
@@ -1137,7 +1217,8 @@ export class Bridge {
       const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
         detail: true,
         context: detailContext(item),
-        label: '私聊细节卡'
+        label: '私聊细节卡',
+        dedupeKey: `progress:${item.messageId}:detail`
       })
       if (detail) bindings.push({ card: detail, level: 'detail' })
     }
@@ -1150,10 +1231,17 @@ export class Bridge {
     chatId: string,
     bot: string,
     startedAt: number,
-    options: { detail: boolean; context?: string; replyTo?: string; label?: string }
+    options: {
+      detail: boolean
+      context?: string
+      replyTo?: string
+      replyInThread?: boolean
+      label?: string
+      dedupeKey?: string
+    }
   ): Promise<ProgressCard | null> {
     try {
-      const result = await this.channel.send(
+      const result = await this.delivery.send(
         chatId,
         {
           card: buildProgressCard({
@@ -1166,12 +1254,23 @@ export class Bridge {
             context: options.context
           })
         },
-        options.replyTo ? { replyTo: options.replyTo } : undefined
+        {
+          replyTo: options.replyTo,
+          replyInThread: options.replyInThread,
+          dedupeKey: options.dedupeKey
+        }
       )
-      const messageId =
-        result && typeof result === 'object' && 'messageId' in result
-          ? (result as { messageId?: unknown }).messageId
-          : undefined
+      if (!result.delivered) {
+        // `Delivery` already logged the platform error; keep the per-card
+        // label so a DM-specific failure remains recognizable in the log.
+        const label = options.label ?? '进度卡片'
+        this.log(`${label}发送失败。`)
+        if (label === '私聊细节卡') {
+          this.log('私聊细节卡不可用，仅保留群基础卡。')
+        }
+        return null
+      }
+      const messageId = result.messageId
       if (typeof messageId !== 'string' || !messageId) {
         this.log('进度卡片已发送但没有返回 messageId，跳过进度同步。')
         return null
@@ -1350,7 +1449,14 @@ export class Bridge {
         target.appendLink && index === chunks.length - 1
           ? `\n\n回到原群：${target.appendLink}`
           : ''
-      if (!(await this.sendWithFallback(target.chatId, chunks[index] + suffix, target.replyTo))) {
+      if (
+        !(await this.sendWithFallback(
+          target.chatId,
+          chunks[index] + suffix,
+          target.replyTo,
+          target.replyInThread
+        ))
+      ) {
         return false
       }
     }
@@ -1360,21 +1466,10 @@ export class Bridge {
   private async sendWithFallback(
     chatId: string,
     text: string,
-    replyTo?: string
+    replyTo?: string,
+    replyInThread?: boolean
   ): Promise<boolean> {
-    try {
-      await this.channel.send(chatId, { markdown: text }, replyTo ? { replyTo } : undefined)
-      return true
-    } catch (error) {
-      this.log(`markdown 发送失败，改用纯文本：${describeError(error)}`)
-    }
-    try {
-      await this.channel.send(chatId, { text }, replyTo ? { replyTo } : undefined)
-      return true
-    } catch (error) {
-      this.log(`纯文本发送失败：${describeError(error)}`)
-      return false
-    }
+    return this.delivery.sendWithFallback(chatId, text, { replyTo, replyInThread })
   }
 
   /** Sends one already-built message to an explicit target (status replies). */
@@ -1390,17 +1485,11 @@ export class Bridge {
       target.appendLink && 'text' in input
         ? { text: `${input.text}\n\n回到原群：${target.appendLink}` }
         : input
-    try {
-      await this.channel.send(
-        target.chatId,
-        withLink,
-        target.replyTo ? { replyTo: target.replyTo } : undefined
-      )
-      return true
-    } catch (error) {
-      this.log(`提示发送失败：${describeError(error)}`)
-      return false
-    }
+    const result = await this.delivery.send(target.chatId, withLink, {
+      replyTo: target.replyTo,
+      replyInThread: target.replyInThread
+    })
+    return result.delivered
   }
 
   private async notify(item: IncomingMessage, text: string, replyTo: boolean): Promise<void> {
@@ -1410,15 +1499,15 @@ export class Bridge {
       return
     }
     const body = target.appendLink ? `${text}\n\n回到原群：${target.appendLink}` : text
-    try {
-      await this.channel.send(
-        target.chatId,
-        { text: body },
-        replyTo && target.replyTo ? { replyTo: target.replyTo } : undefined
-      )
-    } catch (error) {
-      this.log(`提示发送失败：${describeError(error)}`)
-    }
+    // In a topic the command receipt must stay in the thread even when the
+    // caller asked not to quote the triggering message; a bare `message.create`
+    // would drop it into the group's main timeline.
+    const quote =
+      target.replyInThread === true ? target.replyTo : replyTo ? target.replyTo : undefined
+    await this.delivery.send(target.chatId, { text: body }, {
+      replyTo: quote,
+      replyInThread: target.replyInThread
+    })
   }
 
   /**
@@ -1442,6 +1531,9 @@ export class Bridge {
     return {
       chatId: item.chatId,
       replyTo: item.messageId,
+      // Topic groups get a native in-place thread reply; every other mode is
+      // byte-identical to the pre-`groupThreadMode` behavior.
+      replyInThread: item.chatType === 'group' && config.groupThreadMode === true,
       appendLink: '',
       privateMode: false
     }

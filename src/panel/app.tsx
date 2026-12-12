@@ -63,6 +63,7 @@ const EMPTY_PROFILE: AppProfileView = {
   groupAllowlist: [],
   groupSenderAllowlist: [],
   groupReplyMode: 'in-place',
+  groupThreadMode: false,
   routableBots: [],
   onItReaction: true,
   showProgress: false,

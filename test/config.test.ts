@@ -55,6 +55,7 @@ test('a valid config is normalised, including string textareas', () => {
       groupAllowlist: ['oc_1'],
       groupSenderAllowlist: ['ou_trusted'],
       groupReplyMode: 'in-place',
+      groupThreadMode: false,
       routableBots: [],
       onItReaction: true,
       showProgress: false,
@@ -311,6 +312,14 @@ test('the last-refused helper accepts only a source id', () => {
   assert.equal(normalizeRefused({ kind: 'other', id: 'x' }), null)
   assert.equal(normalizeRefused({ kind: 'dm', id: '  ' }), null)
   assert.equal(normalizeRefused(null), null)
+})
+
+test('group thread mode defaults off and only an explicit true enables it', () => {
+  assert.equal(DEFAULT_CONFIG.groupThreadMode, false)
+  assert.equal(normalizeConfig({}).groupThreadMode, false)
+  assert.equal(normalizeConfig({ groupThreadMode: true }).groupThreadMode, true)
+  assert.equal(normalizeConfig({ groupThreadMode: 'yes' }).groupThreadMode, false)
+  assert.equal(normalizeConfig({ groupThreadMode: 1 }).groupThreadMode, false)
 })
 
 test('async push and item cards default on; only an explicit false disables them', () => {

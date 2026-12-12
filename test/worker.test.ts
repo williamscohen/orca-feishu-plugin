@@ -17,9 +17,18 @@ interface QrOverrides {
 
 // A variable keeps TypeScript from statically resolving the untyped bundle.
 const bundlePath = '../dist/main.mjs'
+interface RuntimeOverrides {
+  channelFactory?: (options: unknown) => unknown
+  cli?: () => unknown
+}
+
 const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
   setQrRuntimeOverrides: (overrides: QrOverrides) => void
   resetQrRuntimeOverrides: () => void
+  setRuntimeOverrides: (overrides: RuntimeOverrides) => void
+  resetRuntimeOverrides: () => void
+  pollItemsOnceForTest: () => Promise<void>
+  dispatchCardActionForTest: (profileId: string, event: unknown) => Promise<unknown>
 }
 
 function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -52,6 +61,7 @@ const EMPTY_PROFILE = {
   groupAllowlist: [],
   groupSenderAllowlist: [],
   groupReplyMode: 'in-place',
+  groupThreadMode: false,
   routableBots: [],
   onItReaction: true,
   showProgress: false,
@@ -1321,6 +1331,340 @@ test('backup.import refuses local pushed-item history', async () => {
     assert.equal((await worker.request('config.get') as { apps: unknown[] }).apps.length, 1)
     assert.deepEqual(worker.refusals, [])
   } finally {
+    await worker.deactivate()
+  }
+})
+
+interface FakeChannelRecord {
+  chatId: string
+  input: { markdown?: string; text?: string; card?: object }
+  messageId: string
+}
+
+function fakeChannel(chats: Array<{ id: string; name: string }>): {
+  channel: Record<string, unknown>
+  sent: FakeChannelRecord[]
+  setChats: (next: Array<{ id: string; name: string }>) => void
+  failChats: (error: Error) => void
+} {
+  const sent: FakeChannelRecord[] = []
+  let nextChats = chats
+  let chatError: Error | null = null
+  let seq = 0
+  const handlers = new Map<string, Array<(...args: unknown[]) => void>>()
+  const channel: Record<string, unknown> = {
+    on(event: string, handler: (...args: unknown[]) => void) {
+      const list = handlers.get(event) ?? []
+      list.push(handler)
+      handlers.set(event, list)
+    },
+    getBotIdentity() {
+      return { openId: 'ou_bot', name: 'TestBot' }
+    },
+    async connect() {},
+    async disconnect() {},
+    async send(chatId: string, input: FakeChannelRecord['input']) {
+      seq += 1
+      const record = { chatId, input, messageId: `fake-${seq}` }
+      sent.push(record)
+      return { messageId: record.messageId }
+    },
+    async updateCard() {},
+    async recallMessage() {},
+    async addReaction() {
+      return 'reaction-1'
+    },
+    async removeReaction() {},
+    async fetchRawMessage() {
+      return []
+    },
+    async listChats() {
+      if (chatError) throw chatError
+      return nextChats
+    },
+    async getChatInfo() {
+      return { name: 'Group' }
+    }
+  }
+  return {
+    channel,
+    sent,
+    setChats(value) {
+      nextChats = value
+    },
+    failChats(error) {
+      chatError = error
+    }
+  }
+}
+
+function fakeCli(row: Record<string, unknown>, options: { questionCount?: number; multiSelect?: boolean } = {}) {
+  const calls = { listItems: 0, showItem: 0, handoffs: [] as Array<{ bot: string; subject: string; body: string }> }
+  const ask = {
+    askEventId: 'evt-1',
+    context: 'A release decision',
+    prompt: 'Ship it?',
+    options: [{ label: 'Yes' }, { label: 'No' }],
+    recommended: 0,
+    ...(options.questionCount && options.questionCount > 1
+      ? { questionCount: options.questionCount }
+      : {}),
+    ...(options.multiSelect ? { multiSelect: true } : {})
+  }
+  return {
+    calls,
+    cli: {
+      async listBots() {
+        return []
+      },
+      chatSubject(subject: string) {
+        return subject
+      },
+      async listItems() {
+        calls.listItems += 1
+        return [row]
+      },
+      async showItem() {
+        calls.showItem += 1
+        return { item: row, ask }
+      },
+      async sendHandoff(input: { bot: string; subject: string; body: string }) {
+        calls.handoffs.push(input)
+      },
+      async readReply() {
+        return { text: null, state: 'done', entries: [], limited: false }
+      }
+    }
+  }
+}
+
+async function connectedWorker(options: {
+  itemCards?: boolean
+  channel: ReturnType<typeof fakeChannel>
+  cli: ReturnType<typeof fakeCli>
+}) {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    channelFactory: () => options.channel.channel,
+    cli: () => options.cli.cli
+  })
+  await worker.request('config.save', {
+    appId: 'cli_worker_test',
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    itemCardsEnabled: options.itemCards !== false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  })
+  await worker.request('secret.set', { value: 'worker-secret-value' })
+  await worker.request('bridge.connect', { profileId: 'default' })
+  return { worker, host }
+}
+
+test('chats.list needs a connection and returns a sorted, deduped id/name list', async () => {
+  const channel = fakeChannel([
+    { id: 'oc_b', name: 'Beta' },
+    { id: 'oc_a', name: 'Alpha' },
+    { id: 'oc_b', name: 'Beta duplicate' }
+  ])
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship?',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 4,
+    lastEventId: 'evt-l',
+    updatedAt: 0
+  })
+  const { worker } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    const result = (await worker.request('chats.list')) as {
+      ok: boolean
+      error?: string
+      chats: Array<{ id: string; name?: string }>
+    }
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.chats, [
+      { id: 'oc_a', name: 'Alpha' },
+      { id: 'oc_b', name: 'Beta' }
+    ])
+
+    channel.failChats(new Error('permission denied: worker-secret-value leaked'))
+    const failed = (await worker.request('chats.list')) as { ok: boolean; error?: string; chats: unknown[] }
+    assert.equal(failed.ok, false)
+    assert.deepEqual(failed.chats, [])
+    assert.match(failed.error ?? '', /^读取群列表失败/)
+    assert.equal((failed.error ?? '').includes('worker-secret-value'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('the item scan pre-dedupes, pushes one card, and card actions answer once', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship the release?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const cli = fakeCli(row, { questionCount: 2, multiSelect: true })
+  const { worker } = await connectedWorker({ channel, cli })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    const cardJson = JSON.stringify(cardSend.input.card)
+    assert.match(cardJson, /包含 2 个问题/)
+    assert.match(cardJson, /支持多选/)
+    assert.equal(cli.calls.showItem, 1)
+
+    // Same version/lastEventId: `showItem` is skipped before the card pipeline.
+    await main.pollItemsOnceForTest()
+    assert.equal(cli.calls.showItem, 1)
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1)
+
+    const value = {
+      kind: 'orca_item_answer',
+      optionIndex: 0,
+      itemNumber: 42,
+      askEventId: 'evt-1',
+      profileId: 'default',
+      botName: 'TestBot'
+    }
+    const response = (await main.dispatchCardActionForTest('default', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(response?.toast?.type, 'success')
+    assert.equal(cli.calls.handoffs.length, 1)
+    assert.match(cli.calls.handoffs[0].body, /Yes/)
+
+    // A second click is stopped by the idempotence gate, not a thrown error.
+    const again = (await main.dispatchCardActionForTest('default', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(again?.toast?.type, 'error')
+    assert.equal(cli.calls.handoffs.length, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('card actions reject strangers, stale cards and malformed payloads without throwing', async () => {
+  const row = {
+    uid: 'u1',
+    number: 7,
+    owner: { name: 'TestBot' },
+    title: 'Q',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 2,
+    lastEventId: 'e7',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({ channel, cli })
+  try {
+    const value = {
+      kind: 'orca_item_answer',
+      optionIndex: 0,
+      itemNumber: 7,
+      askEventId: 'evt-1',
+      profileId: 'default',
+      botName: 'TestBot'
+    }
+    const stranger = (await main.dispatchCardActionForTest('default', {
+      messageId: 'unknown-card',
+      operator: { openId: 'ou_stranger' },
+      action: { value }
+    })) as { toast?: { type: string } } | undefined
+    assert.ok(stranger?.toast)
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    const malformed = (await main.dispatchCardActionForTest('default', {
+      messageId: 'unknown-card',
+      operator: { openId: 'ou_user' },
+      action: { value: { kind: 'something_else' } }
+    })) as { toast?: { type: string } } | void
+    assert.equal(malformed, undefined)
+
+    // A tracked card whose item/round no longer matches is stale.
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    const stale = (await main.dispatchCardActionForTest('default', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value: { ...value, askEventId: 'older-event' } }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(stale?.toast?.type, 'info')
+    assert.match(stale?.toast?.content ?? '', /已处理/)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('chats.list sanitizes names and puts unnamed groups last', async () => {
+  const channel = fakeChannel([
+    { id: 'oc_z', name: '  Beta\u0007  ' },
+    { id: 'oc_a', name: 'Alpha\nGroup' },
+    { id: 'oc_blank', name: ' \u0000 ' },
+    { id: 'oc_z', name: 'duplicate id' },
+    { id: 'oc_m', name: 'Alpha Group' }
+  ])
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship?',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 4,
+    lastEventId: 'evt-l',
+    updatedAt: 0
+  })
+  const { worker } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    const result = (await worker.request('chats.list')) as {
+      ok: boolean
+      chats: Array<{ id: string; name?: string }>
+    }
+    assert.equal(result.ok, true)
+    // Control characters and newlines are collapsed, duplicates are dropped,
+    // named groups sort first, and the unnamed group sorts last.
+    assert.deepEqual(result.chats, [
+      { id: 'oc_a', name: 'Alpha Group' },
+      { id: 'oc_m', name: 'Alpha Group' },
+      { id: 'oc_z', name: 'Beta' },
+      { id: 'oc_blank' }
+    ])
+  } finally {
+    main.resetRuntimeOverrides()
     await worker.deactivate()
   }
 })

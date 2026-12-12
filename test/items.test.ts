@@ -13,6 +13,7 @@ import {
   extractPendingAsk,
   isExplicitDmTarget,
   itemPushKey,
+  itemSnapshotKey,
   matchesConfiguredBot,
   normalizePushedItems,
   parseCardAnswerAction,
@@ -536,4 +537,35 @@ test('a delivered card is remembered even when the SDK omits messageId', async (
   )
   assert.equal(failed, false)
   assert.deepEqual(remembered, ['om_1'])
+})
+
+test('a multi-question ask reports its count and a multi-select flag', () => {
+  const ask = extractPendingAsk([
+    {
+      id: 'e-multi',
+      data: {
+        ask: {
+          context: 'ctx',
+          questions: [
+            { prompt: 'Pick many', multi: true, options: [{ label: 'A' }, { label: 'B' }] },
+            { prompt: 'Second', options: [{ label: 'C' }] }
+          ]
+        }
+      }
+    }
+  ])
+  assert.equal(ask?.questionCount, 2)
+  assert.equal(ask?.multiSelect, true)
+  // A single ordinary question carries neither extra flag.
+  const single = extractPendingAsk([askEvent('e1')])
+  assert.equal(single?.questionCount, undefined)
+  assert.equal(single?.multiSelect, undefined)
+})
+
+test('itemSnapshotKey is null without a version or event and stable otherwise', () => {
+  assert.equal(itemSnapshotKey({ version: 0, lastEventId: '' }), null)
+  assert.equal(itemSnapshotKey({ version: 0, lastEventId: '  ' }), null)
+  assert.equal(itemSnapshotKey({ version: 3, lastEventId: 'e9' }), '3:e9')
+  assert.equal(itemSnapshotKey({ version: 0, lastEventId: 'e9' }), '0:e9')
+  assert.equal(itemSnapshotKey({ version: 3, lastEventId: '' }), '3:')
 })
