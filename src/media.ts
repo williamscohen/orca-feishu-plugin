@@ -319,11 +319,13 @@ export class MediaStore {
           notes.push(DOWNLOAD_FAILED_NOTE)
           continue
         }
-        const info = await stat(downloaded)
-        if (info.size <= 0 || info.size > this.maxImageBytes) {
+        // `linked` is the same directory entry that was just checked, so use
+        // its size directly instead of a second `stat` that opens a TOCTOU
+        // window between validation and read.
+        if (linked.size <= 0 || linked.size > this.maxImageBytes) {
           await removeQuiet(downloaded)
           notes.push(
-            info.size > this.maxImageBytes
+            linked.size > this.maxImageBytes
               ? `图片超过 ${formatMiB(this.maxImageBytes)}，已跳过。`
               : '图片下载结果为空，已跳过。'
           )
@@ -340,7 +342,7 @@ export class MediaStore {
         await restrictFile(downloaded)
         const finalPath = join(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`)
         await rename(downloaded, finalPath)
-        if (magic === 'png' && info.size <= this.maxImageBytes) {
+        if (magic === 'png' && linked.size <= this.maxImageBytes) {
           const sliced = await this.maybeSlice(finalPath, magic)
           if (sliced) {
             paths.push(...sliced.paths)

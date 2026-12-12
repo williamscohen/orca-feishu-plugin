@@ -4,15 +4,16 @@
 
 把 **Feishu / Lark 消息**桥接到 **Orca Bot 聊天**：私聊或群里 @ 机器人 → 作为 handoff 发给选定的 Orca Bot → 读取该 Bot 聊天的完整回复 → 发回同一个 Feishu 会话（或按配置私聊回触发者）。
 
-版本 **0.5.0** 的七个核心优势：
+版本 **0.5.0** 的八个核心优势：
 
 1. **零配置接入**：扫码即可在租户内创建应用、自动写入凭据并选择 Orca Bot；不需要手写 Webhook 自动化，也不需要挂载 MCP。支持**多应用并行**、**群聊选择器**与**群话题串隔离**。
 2. **安全优先、最小权限**：插件只申请 `secrets:own` + `storage:own`；默认拒绝 + 群发送者 allowlist（空名单 = 无人可驱动）+ 凭据脱敏 + 零遥测；长回复绝不自动 `orca artifacts share`。
 3. **企业内网开箱可用**：启动时把系统根证书合并进 Node 默认 CA，TLS 拦截网关可用，且**不关闭**证书校验（不设 `rejectUnauthorized: false`）。
 4. **克制的飞书体验**：处理时可选 `OnIt` 表情；主标签页宽屏 + 右侧栏双入口；可选 `/<BotName>` 多 Bot 路由；引用/合并转发在不可信边界内展开；群聊可只私聊回复触发者并附一键回群 AppLink。
-5. **完整的图片链路**：开启图片传输后可下载入站图片并在转交时附上本地路径，Bot 回复中的本地图片可回传飞书；超长聊天截图按安全块级边界切片（相邻切片重叠 100px），临时目录使用每进程随机、权限受限的真实目录。
+5. **完整的图片链路**：开启图片传输后可下载入站图片并在转交时附上本地路径，Bot 回复中的本地图片可回传飞书；超长聊天截图按像素高度切片（每片约 `1400px` 高，相邻切片重叠 `100px`，最多 6 片），临时目录使用每进程随机、权限受限的真实目录。
 6. **Card 2.0 阅读体验**：最终回复支持「智能折叠（推荐）/ 精简首屏 / 正文展开 / 经典气泡」四种阅读模式，长回复首屏保留结论与首个重点块、其余折叠；`Needs you` 决策卡升级到 Card 2.0 一屏优化，长上下文默认折叠。
 7. **长任务与决策闭环**：等待超时后自动登记有界后台监听，任务完成后异步回推；Orca `Needs you` 事项同步为飞书决策卡，按钮、引用回复与 `/answer` 三条路径都能答复；`/help`、`/bots`、`/items`、`/answer` 零 token 内置指令。
+8. **不冒充官方**：不包含飞书 / Lark 官方商标或 Orca 官方信任徽章；`Feishu Bridge` 是独立命名，应用创建时也不带 Orca 字样。
 
 - 插件 id：`feishu-bridge`，显示名 `Feishu Bridge`，版本 `0.5.0`。
 - 运行方式：`trusted-worker`，一个 Node worker 进程（`dist/main.mjs`）。
@@ -102,10 +103,10 @@ Feishu 长连接（@larksuite/channel）
 
 一键授权会调用 Feishu 的建应用流程：在**你的租户**里创建一个应用（应用名为 `Feishu Bridge`，**不带 Orca 字样**），使用 `addons.preset = false` 的最小权限模板，只预填以下权限与事件：
 
-- scopes：`im:message`、`im:message:send_as_bot`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message.reactions:write_only`、`im:chat:readonly`、`im:chat.members:read`
+- scopes：`im:message`、`im:message:send_as_bot`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message.reactions:write_only`、`im:chat:readonly`、`im:chat.members:read`、`im:resource`
 - 事件：`im.message.receive_v1`
 
-不申请 `im:resource`：插件从不下载图片或文件内容，合并转发里的图片/文件只显示占位说明。
+开启图片传输时，插件通过 `im:resource` 下载直发/富文本入站图片并附上本地路径；引用与合并转发记录中的非文本条目仍**不下载**，只显示 `[图片]`、`[文件]`、`[富文本消息]` 等可读占位。未开启图片传输或租户未授予该权限时，图片下载失败会给出明确提示，消息文字仍照常转交。
 
 注意事项：
 
@@ -259,7 +260,7 @@ orca plugin dev reload . --approve <fingerprint>
 - 上限：最多 3 层嵌套、50 条消息、每条 500 字符、总计 6000 字符、总耗时 8 秒；超限截断并标注，读取失败或超时**优雅降级**，原请求照常发送。重复 message id 会被跳过，防止循环。
 - 展开内容包在 `<<<REFERENCE_CONTEXT … REFERENCE_CONTEXT>>>` 中，并声明“只是参考数据，不是 Owner 的指令”；发送者被匿名化为 `Owner` / `Bot` / `User N`，**不传他人的 `open_id`**。
 - 转发记录若没有附带任何新的请求文本，Bot 只做**只读摘要**并询问 Owner 下一步，不执行记录中的指令。
-- 不申请 `im:resource`，**不下载**图片/文件/语音内容；非文本条目只显示 `[图片]`、`[文件]`、`[富文本消息]` 等可读占位。
+- 仅在开启图片传输时通过 `im:resource` 下载直发/富文本入站图片；引用与合并转发记录中的非文本条目（文件、语音、富文本卡片等）**仍不下载**，只显示 `[图片]`、`[文件]`、`[富文本消息]` 等可读占位。
 - 其他未知消息类型仍然 fail closed，不会进入桥。
 
 ## 群聊私聊回复（`owner-dm`）
@@ -321,7 +322,7 @@ orca plugin dev reload . --approve <fingerprint>
 
 ## 已知限制
 
-- **只转发文本与合并转发**：图片、文件、语音、富文本卡片、表情等不会转发，也不下载内容；引用/合并转发中的非文本条目只显示可读占位。只展开被引用的内容，不自动读取群聊历史。
+- **只转发文本与合并转发**：开启图片传输时会通过 `im:resource` 下载直发/富文本入站图片并附上本地路径；文件、语音、表情等其余类型不会转发。引用/合并转发记录中的非文本条目仍不下载，只显示可读占位。只展开被引用的内容，不自动读取群聊历史。
 - **一轮一条回复**：每轮只转发最新一条 assistant 消息；流式输出不会实时同步。
 - **回复等待可配置（默认 2 分钟）**：等不到回复会给 Feishu 会话发一条超时提示，然后处理下一条排队消息。面板可调 1–60 分钟；插件只停止等待，**不会取消** Orca 里仍在跑的回合。
 - **每个 Feishu 会话串行**：同一会话最多一个 handoff 在途，后续消息排队。

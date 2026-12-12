@@ -191,6 +191,105 @@ test('every markdown element stays inside the element character budget', () => {
   }
 })
 
+function cardBytes(card: object): number {
+  return new TextEncoder().encode(JSON.stringify(card)).length
+}
+
+function tableCount(card: object): number {
+  return cardText(card).split('| --- |').length - 1
+}
+
+function assertCardBudgets(cards: object[], maxBytes: number, maxTables: number): void {
+  for (const card of cards) {
+    assert.ok(cardBytes(card) <= maxBytes, `card is ${cardBytes(card)} bytes`)
+    assert.ok(tableCount(card) <= maxTables, `card has ${tableCount(card)} tables`)
+  }
+}
+
+test('a folded panel never pushes a merged card past the table or byte budget', () => {
+  const table = (name: string): string =>
+    ['| 名称 | 值 |', '| --- | --- |', `| ${name} | 1 |`].join('\n')
+  const text = [
+    table('first'),
+    'A'.repeat(1_100),
+    table('second'),
+    table('third'),
+    table('fourth'),
+    table('fifth')
+  ].join('\n\n')
+  const plan = planReplyCards(text, { mode: 'smart' })
+  // The first screen table cannot share a card with four folded tables.
+  assert.ok(plan.cards.length >= 2)
+  assertCardBudgets(plan.cards, 24_000, 4)
+  assert.equal(panelsOf(plan.cards[0]!).length, 0)
+  assert.match(panelText(panelsOf(plan.cards[1]!)[0]!), /second/)
+})
+
+test('a near-limit Chinese reply plus footer keeps every card within 24 KB', () => {
+  const text = '中'.repeat(26_000)
+  const footer = '回到原群：https://applink.feishu.cn/client/chat/open?openId=ou_owner'
+  const plan = planReplyCards(text, { mode: 'smart', footer })
+  assert.ok(plan.cards.length >= 2)
+  assertCardBudgets(plan.cards, 24_000, 4)
+  // The first folded panel is numbered when the fold spans several cards.
+  const firstPanel = panelsOf(plan.cards[0]!)
+  if (firstPanel.length > 0) {
+    assert.match(
+      (firstPanel[0]!.header as { title: { content: string } }).title.content,
+      /1\/\d+，约 \d+ 字/
+    )
+  }
+  assert.match(cardText(plan.cards.at(-1)!), /回到原群：/)
+  assert.doesNotMatch(cardText(plan.cards[0]!), /回到原群：/)
+})
+
+test('a short reply that ends with a heading is shown without an empty fold', () => {
+  const plan = planReplyCards('已完成。\n\n### 备注')
+  assert.equal(plan.cards.length, 1)
+  assert.equal(panelsOf(plan.cards[0]!).length, 0)
+  assert.match(markdownOf(plan.cards[0]!).join('\n'), /### 备注/)
+})
+
+test('a leading heading keeps the first content block on the first screen', () => {
+  const rows = Array.from({ length: 120 }, (_, index) => `| row-${index} | ${'x'.repeat(40)} |`)
+  const table = ['| name | value |', '| --- | --- |', ...rows].join('\n')
+  const plan = planReplyCards(`## 结论\n\n${table}`, { mode: 'smart' })
+  const card = plan.cards[0]!
+  const expanded = markdownOf(card).join('\n')
+  assert.match(expanded, /## 结论/)
+  assert.match(expanded, /\| name \| value \|/)
+  assert.ok(panelsOf(card).length > 0)
+})
+
+test('a fence with one pathological line is hard-split and stays valid', () => {
+  const line = 'x'.repeat(10_000)
+  const plan = planReplyCards(['```json', line, '```'].join('\n'), {
+    mode: 'expanded',
+    maxElementChars: 500
+  })
+  assert.ok(plan.cards.length >= 1)
+  assert.ok(markdownOf(plan.cards[0]!).length > 1)
+  for (const card of plan.cards) {
+    for (const content of markdownOf(card)) {
+      assert.ok(content.length <= 500, `fence chunk is ${content.length} chars`)
+      assert.match(content, /^```json\n/)
+      assert.match(content, /\n```$/)
+    }
+  }
+})
+
+test('the single-segment byte fallback converges under a tiny byte budget', () => {
+  const plan = planReplyCards('中'.repeat(3_000), {
+    mode: 'expanded',
+    maxElementChars: 10_000,
+    maxBytes: 800
+  })
+  assert.ok(plan.cards.length > 1)
+  assertCardBudgets(plan.cards, 800, 4)
+  const all = plan.cards.map((card) => cardText(card)).join('')
+  assert.equal(all.includes('中'), true)
+})
+
 test('damaged input never throws and defaults are defensive', () => {
   assert.doesNotThrow(() => planReplyCards(null as unknown as string))
   assert.doesNotThrow(() => planReplyCards('text', { maxBytes: -1, maxTables: 0, maxElementChars: 0 }))

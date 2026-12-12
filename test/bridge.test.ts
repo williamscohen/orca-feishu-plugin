@@ -615,6 +615,28 @@ test('a rejected Card 2.0 reply falls back to markdown', async () => {
   }
 })
 
+test('a Card 2.0 fallback keeps the owner-dm group AppLink', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'Reply **one**' },
+    {
+      config: { groupReplyMode: 'owner-dm', replyCardMode: 'smart' },
+      failCardSend: true
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1', 'ou_stranger'))
+    await settle(ctx.bridge)
+    const reply = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(reply)
+    assert.match(
+      'markdown' in reply!.input ? reply!.input.markdown : '',
+      /回到原群：https:\/\/applink\.feishu\.cn/
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('a merge_forward never downloads its child images', async () => {
   let mediaCalls = 0
   const references: ReferencePort = {

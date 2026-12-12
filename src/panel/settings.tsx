@@ -929,8 +929,9 @@ function AppTab(props: SettingsProps): JSX.Element {
           <code>im:message</code>、<code>im:message:send_as_bot</code>、
           <code>im:message.p2p_msg:readonly</code>、<code>im:message.group_at_msg:readonly</code>、
           <code>im:message.reactions:write_only</code>、<code>im:chat:readonly</code>、
-          <code>im:chat.members:read</code>；事件 <code>im.message.receive_v1</code>。
-          不申请 <code>im:resource</code>，不下载图片或文件。
+          <code>im:chat.members:read</code>、<code>im:resource</code>；事件
+          <code>im.message.receive_v1</code>。仅在开启图片传输时通过
+          <code>im:resource</code> 下载直发/富文本入站图片；引用与合并转发中的非文本条目仍不下载。
         </p>
         <Alert tone="warning">
           预填的 addons 依赖平台灰度；未开启时会被静默忽略。创建后请在开放平台核对权限、事件订阅方式（选择「使用长连接接收事件」）等配置。

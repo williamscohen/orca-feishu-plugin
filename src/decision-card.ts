@@ -1,4 +1,9 @@
-// Feishu v1 decision cards and the in-memory card -> item mapping.
+// Feishu Card 2.0 decision cards and the in-memory card -> item mapping.
+//
+// `Needs you` cards render as Card 2.0 with the metadata, prompt and buttons
+// outside the fold and long context inside a collapsed panel. The answered
+// state is also Card 2.0, with a legacy Card 1.0 green card as a fallback for
+// cards created before this upgrade.
 //
 // Every value rendered here is untrusted (item titles, context, questions and
 // option labels come from Orca items that a bot wrote) and is rendered as
@@ -113,7 +118,7 @@ function contextPanel(context: string, chars: number): object {
     vertical_spacing: '8px',
     padding: '8px 12px 8px 12px',
     header: {
-      title: { tag: 'plain_text', content: `查看完整上下文（约 ${chars} 字）` },
+      title: { tag: 'plain_text', content: `查看上下文详情（约 ${chars} 字）` },
       vertical_align: 'center',
       icon: {
         tag: 'standard_icon',

@@ -12,6 +12,7 @@
 //
 // When host-authenticated reply routing (stablyai/orca#65543) lands, only this
 // class needs a new transport; bridge and panel callers stay unchanged.
+import { chunkText } from './chunk'
 import type { OwnMessageIds } from './own-message'
 import {
   normalizeReplyCardMode,
@@ -61,6 +62,8 @@ export interface ReplySendOptions extends DeliverySendOptions {
   summary?: string
   /** Shown outside the fold on the last card (owner-dm AppLink). */
   footer?: string
+  /** Maximum characters per chunk on the markdown/text fallback path. */
+  chunkLimit?: number
 }
 
 export interface DeliveryResult {
@@ -262,7 +265,7 @@ export class Delivery {
       footer: options?.footer
     })
     if (plan.cards.length === 0) {
-      return this.sendWithFallback(chatId, text, options)
+      return this.sendReplyFallback(chatId, text, options)
     }
     const dedupeKey = options?.dedupeKey
     if (this.wasDelivered(dedupeKey)) return true
@@ -288,12 +291,53 @@ export class Delivery {
       if (!result.delivered) {
         if (sent === 0) {
           this.log('回复卡片发送失败，降级为原消息格式。')
-          return this.sendWithFallback(target, text, options)
+          return this.sendReplyFallback(target, text, options)
         }
         this.log('回复卡片部分发送失败，已停止后续卡片。')
         return false
       }
       sent += 1
+    }
+    return true
+  }
+
+  /**
+   * The pre-Card 2.0 reply path: chunk long text at the caller's limit, append
+   * the owner-dm AppLink to the last chunk, and send every chunk through the
+   * markdown → plain-text fallback. The first chunk owns the logical dedupe key
+   * so a retried tick never posts the reply twice.
+   */
+  private async sendReplyFallback(
+    chatId: string,
+    text: string,
+    options?: ReplySendOptions
+  ): Promise<boolean> {
+    const target = typeof chatId === 'string' ? chatId.trim() : ''
+    if (!target) return false
+    const footer = typeof options?.footer === 'string' ? options.footer.trim() : ''
+    const limit =
+      typeof options?.chunkLimit === 'number' &&
+      Number.isFinite(options.chunkLimit) &&
+      options.chunkLimit > 0
+        ? Math.trunc(options.chunkLimit)
+        : 4_000
+    const chunks = text.trim() ? chunkText(text, limit) : []
+    // A pure-image reply can leave nothing but the AppLink; still send it.
+    if (chunks.length === 0) {
+      if (!footer) return false
+      chunks.push(footer)
+    }
+    const dedupeKey = options?.dedupeKey
+    for (const [index, chunk] of chunks.entries()) {
+      if (this.isStopped()) return false
+      const withFooter = footer && index === chunks.length - 1 ? `${chunk}\n\n${footer}` : chunk
+      const delivered = await this.sendWithFallback(target, withFooter, {
+        replyTo: options?.replyTo,
+        replyInThread: options?.replyInThread,
+        dedupeKey:
+          index === 0 ? dedupeKey : dedupeKey ? `${dedupeKey}:chunk:${index + 1}` : undefined
+      })
+      if (!delivered) return false
     }
     return true
   }

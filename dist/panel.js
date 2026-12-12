@@ -1993,11 +1993,13 @@ ${value}` : value;
           /* @__PURE__ */ u3("code", { children: "im:chat:readonly" }),
           "\u3001",
           /* @__PURE__ */ u3("code", { children: "im:chat.members:read" }),
-          "\uFF1B\u4E8B\u4EF6 ",
-          /* @__PURE__ */ u3("code", { children: "im.message.receive_v1" }),
-          "\u3002 \u4E0D\u7533\u8BF7 ",
+          "\u3001",
           /* @__PURE__ */ u3("code", { children: "im:resource" }),
-          "\uFF0C\u4E0D\u4E0B\u8F7D\u56FE\u7247\u6216\u6587\u4EF6\u3002"
+          "\uFF1B\u4E8B\u4EF6",
+          /* @__PURE__ */ u3("code", { children: "im.message.receive_v1" }),
+          "\u3002\u4EC5\u5728\u5F00\u542F\u56FE\u7247\u4F20\u8F93\u65F6\u901A\u8FC7",
+          /* @__PURE__ */ u3("code", { children: "im:resource" }),
+          " \u4E0B\u8F7D\u76F4\u53D1/\u5BCC\u6587\u672C\u5165\u7AD9\u56FE\u7247\uFF1B\u5F15\u7528\u4E0E\u5408\u5E76\u8F6C\u53D1\u4E2D\u7684\u975E\u6587\u672C\u6761\u76EE\u4ECD\u4E0D\u4E0B\u8F7D\u3002"
         ] }),
         /* @__PURE__ */ u3(Alert, { tone: "warning", children: "\u9884\u586B\u7684 addons \u4F9D\u8D56\u5E73\u53F0\u7070\u5EA6\uFF1B\u672A\u5F00\u542F\u65F6\u4F1A\u88AB\u9759\u9ED8\u5FFD\u7565\u3002\u521B\u5EFA\u540E\u8BF7\u5728\u5F00\u653E\u5E73\u53F0\u6838\u5BF9\u6743\u9650\u3001\u4E8B\u4EF6\u8BA2\u9605\u65B9\u5F0F\uFF08\u9009\u62E9\u300C\u4F7F\u7528\u957F\u8FDE\u63A5\u63A5\u6536\u4E8B\u4EF6\u300D\uFF09\u7B49\u914D\u7F6E\u3002" })
       ] })

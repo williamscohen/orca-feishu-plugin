@@ -138280,7 +138280,19 @@ function splitOversizedBlock(block, budget) {
       current2 = [];
       size2 = open3.length + 1;
     };
+    const innerBudget = Math.max(1, budget - open3.length - marker.length - 2);
     for (const line of inner) {
+      if (line.length > innerBudget) {
+        if (current2.length > 0) flush2();
+        for (const piece of hardSplit(line, innerBudget)) {
+          chunks2.push({
+            kind: "fence",
+            text: [open3, piece, marker].join("\n"),
+            lineCount: 2
+          });
+        }
+        continue;
+      }
       if (current2.length > 0 && size2 + line.length + 1 > budget) flush2();
       current2.push(line);
       size2 += line.length + 1;
@@ -138328,8 +138340,15 @@ function chooseFold(blocks, maxChars, maxLines, elementChars) {
   if (boundary === 0) boundary = 1;
   let lastContent = boundary - 1;
   while (lastContent >= 0 && trimmed2[lastContent].kind === "blank") lastContent -= 1;
-  if (lastContent > 0 && trimmed2[lastContent].kind === "heading") {
+  if (boundary < trimmed2.length && lastContent > 0 && trimmed2[lastContent].kind === "heading") {
     boundary = lastContent;
+  }
+  if (boundary > 0 && boundary < trimmed2.length && lastContent === 0 && trimmed2[0].kind === "heading") {
+    let contentIndex = boundary;
+    while (contentIndex < trimmed2.length && trimmed2[contentIndex].kind === "blank") {
+      contentIndex += 1;
+    }
+    if (contentIndex < trimmed2.length) boundary = contentIndex + 1;
   }
   const oversizedAt = trimmed2.findIndex(
     (block, index) => index < boundary && block.text.length > elementChars
@@ -138408,11 +138427,39 @@ function hardSplit(content, limit) {
   if (rest) out.push(rest);
   return out;
 }
-function packSegments(segments, maxTables, maxBytes, summary, makeElements) {
+function splitSegmentToFit(content, budget, summary, makeElements) {
+  const pieces = [];
+  let rest = content;
+  while (rest.length > 0) {
+    const fits = (value) => cardByteLength(makeElements([{ content: value, tables: 0 }]), summary) <= budget;
+    if (fits(rest)) {
+      pieces.push(rest);
+      break;
+    }
+    let low = 1;
+    let high = rest.length - 1;
+    let best = 0;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      if (fits(rest.slice(0, middle))) {
+        best = middle;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    const cut = best > 0 ? best : 1;
+    pieces.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  return pieces.map((piece) => ({ content: piece, tables: 0 }));
+}
+function packSegments(segments, maxTables, maxBytes, summary, makeElements, reserveBytes = 0) {
   const groups = [];
+  const budget = Math.max(1, maxBytes - reserveBytes);
   let current = [];
   let tables = 0;
-  const fits = (candidate, nextTables) => nextTables <= maxTables && cardByteLength(makeElements(candidate), summary) <= maxBytes;
+  const fits = (candidate, nextTables) => nextTables <= maxTables && cardByteLength(makeElements(candidate), summary) <= budget;
   const flush = () => {
     if (current.length === 0) return;
     groups.push(current);
@@ -138424,8 +138471,8 @@ function packSegments(segments, maxTables, maxBytes, summary, makeElements) {
       flush();
     }
     if (current.length === 0 && !fits([segment], segment.tables)) {
-      for (const piece of hardSplit(segment.content, Math.max(1, Math.floor(maxBytes / 4)))) {
-        groups.push([{ content: piece, tables: 0 }]);
+      for (const piece of splitSegmentToFit(segment.content, budget, summary, makeElements)) {
+        groups.push([piece]);
       }
       continue;
     }
@@ -138463,14 +138510,81 @@ function summarize(text2) {
   }
   return "\u56DE\u590D";
 }
-function foldGroups(segments, maxTables, maxBytes, summary) {
-  return packSegments(
-    segments,
-    maxTables,
-    Math.max(1, maxBytes - 1e3),
-    summary,
-    (group) => group.map((segment) => markdownElement(segment.content))
+var CARD_DECORATION_RESERVE = 160;
+function decorationReserve(footer) {
+  return CARD_DECORATION_RESERVE + (footer ? utf8Length(JSON.stringify(notationElement(footer))) + 2 : 0);
+}
+function markdownElements(segments) {
+  return segments.map((segment) => markdownElement(segment.content));
+}
+function panelMarkdown(segments) {
+  return [panelElement(segments, "\u5C55\u5F00\u5269\u4F59\u5185\u5BB9")];
+}
+function countTables(segments) {
+  return segments.reduce((sum, segment) => sum + segment.tables, 0);
+}
+function panelTitleFor(index, groups, chars) {
+  return groups > 1 ? `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08${index + 1}/${groups}\uFF0C\u7EA6 ${chars} \u5B57\uFF09` : `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08\u7EA6 ${chars} \u5B57\uFF09`;
+}
+function decoratedElements(chunk2, index, totalCards, footer) {
+  const elements = [];
+  if (totalCards > 1) elements.push(notationElement(`(${index + 1}/${totalCards})`));
+  for (const segment of chunk2.expanded) elements.push(markdownElement(segment.content));
+  if (chunk2.folded.length > 0) {
+    const chars = chunk2.folded.reduce((sum, segment) => sum + segment.content.length, 0);
+    elements.push(panelElement(chunk2.folded, chunk2.panelTitle ?? panelTitleFor(0, 1, chars)));
+  }
+  if (footer && index === totalCards - 1) elements.push(notationElement(footer));
+  return elements;
+}
+function cardFits(chunk2, index, totalCards, footer, maxBytes, summary) {
+  return cardByteLength(decoratedElements(chunk2, index, totalCards, footer), summary) <= maxBytes;
+}
+function splitOversizedCard(chunks, index, footer, maxBytes, summary) {
+  const chunk2 = chunks[index];
+  if (chunk2.expanded.length > 0 && chunk2.folded.length > 0) {
+    const folded = chunk2.folded;
+    chunk2.folded = [];
+    chunk2.panelTitle = void 0;
+    chunks.splice(index + 1, 0, { expanded: [], folded, panelTitle: void 0 });
+    return;
+  }
+  if (chunk2.expanded.length > 1) {
+    const moved = chunk2.expanded.pop();
+    chunks.splice(index + 1, 0, { expanded: [moved], folded: [] });
+    return;
+  }
+  if (chunk2.folded.length > 1) {
+    const moved = chunk2.folded.pop();
+    chunk2.panelTitle = void 0;
+    chunks.splice(index + 1, 0, { expanded: [], folded: [moved], panelTitle: void 0 });
+    return;
+  }
+  const segment = chunk2.expanded[0] ?? chunk2.folded[0];
+  if (!segment) return;
+  const budget = Math.max(1, maxBytes - decorationReserve(footer));
+  const makeElements = chunk2.expanded.length > 0 ? markdownElements : panelMarkdown;
+  const pieces = splitSegmentToFit(segment.content, budget, summary, makeElements);
+  if (pieces.length <= 1) return;
+  const replacements = pieces.map(
+    (piece) => chunk2.expanded.length > 0 ? { expanded: [piece], folded: [] } : { expanded: [], folded: [piece], panelTitle: void 0 }
   );
+  chunks.splice(index, 1, ...replacements);
+}
+function finalizeChunks(chunks, footer, maxBytes, summary) {
+  for (let guard = 0; guard < 1e4; guard += 1) {
+    let offending = -1;
+    for (let index = 0; index < chunks.length; index += 1) {
+      if (!cardFits(chunks[index], index, chunks.length, footer, maxBytes, summary)) {
+        offending = index;
+        break;
+      }
+    }
+    if (offending < 0) return;
+    const before = chunks.length;
+    splitOversizedCard(chunks, offending, footer, maxBytes, summary);
+    if (chunks.length === before) return;
+  }
 }
 function planReplyCards(input, options = {}) {
   const mode = normalizeReplyCardMode(options.mode);
@@ -138481,6 +138595,7 @@ function planReplyCards(input, options = {}) {
   const elementChars = positive(options.maxElementChars, REPLY_CARD_MAX_ELEMENT_CHARS);
   const summary = summarize(options.summary ?? text2);
   const footer = typeof options.footer === "string" ? options.footer.trim() : "";
+  const decoration = decorationReserve(footer);
   const blocks = splitMarkdownBlocks(text2);
   const chunks = [];
   if (mode === "expanded") {
@@ -138490,7 +138605,8 @@ function planReplyCards(input, options = {}) {
       maxTables,
       maxBytes,
       summary,
-      (items) => items.map((segment) => markdownElement(segment.content))
+      markdownElements,
+      decoration
     )) {
       chunks.push({ expanded: group, folded: [] });
     }
@@ -138505,39 +138621,62 @@ function planReplyCards(input, options = {}) {
       maxTables,
       maxBytes,
       summary,
-      (items) => items.map((segment) => markdownElement(segment.content))
+      markdownElements,
+      decoration
     );
     for (const group of expandedGroups) chunks.push({ expanded: group, folded: [] });
     if (restSegments.length > 0) {
-      const groups = foldGroups(restSegments, maxTables, maxBytes, summary);
-      const remainingTotal = restSegments.reduce(
-        (sum, segment) => sum + segment.content.length,
-        0
+      const groups = packSegments(
+        restSegments,
+        maxTables,
+        maxBytes,
+        summary,
+        panelMarkdown,
+        decoration
       );
-      for (const [index, group] of groups.entries()) {
-        const groupChars = group.reduce((sum, segment) => sum + segment.content.length, 0);
-        const title = index === 0 ? `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08\u7EA6 ${remainingTotal} \u5B57\uFF09` : `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08\u7EED ${index + 1}/${groups.length}\uFF0C\u7EA6 ${groupChars} \u5B57\uFF09`;
-        if (index === 0 && chunks.length > 0) {
-          chunks[chunks.length - 1].folded = group;
-          chunks[chunks.length - 1].panelTitle = title;
-        } else {
-          chunks.push({ expanded: [], folded: group, panelTitle: title });
+      let start = 0;
+      if (groups.length > 0 && chunks.length > 0) {
+        const firstGroup = groups[0];
+        const target = chunks[chunks.length - 1];
+        const groupChars = firstGroup.reduce((sum, segment) => sum + segment.content.length, 0);
+        const title = panelTitleFor(0, groups.length, groupChars);
+        const candidate = {
+          expanded: target.expanded,
+          folded: firstGroup,
+          panelTitle: title
+        };
+        if (countTables(target.expanded) + countTables(firstGroup) <= maxTables && cardFits(
+          candidate,
+          chunks.length - 1,
+          chunks.length + groups.length,
+          footer,
+          maxBytes,
+          summary
+        )) {
+          target.folded = firstGroup;
+          target.panelTitle = title;
+          start = 1;
         }
+      }
+      for (let index = start; index < groups.length; index += 1) {
+        const group = groups[index];
+        const groupChars = group.reduce((sum, segment) => sum + segment.content.length, 0);
+        chunks.push({
+          expanded: [],
+          folded: group,
+          panelTitle: panelTitleFor(index, groups.length, groupChars)
+        });
       }
     }
   }
-  const cards = chunks.map((chunk2, index) => {
-    const elements = [];
-    if (chunks.length > 1) elements.push(notationElement(`(${index + 1}/${chunks.length})`));
-    for (const segment of chunk2.expanded) elements.push(markdownElement(segment.content));
-    if (chunk2.folded.length > 0) {
-      const title = chunk2.panelTitle ?? `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08\u7EA6 ${chunk2.folded.reduce((sum, segment) => sum + segment.content.length, 0)} \u5B57\uFF09`;
-      elements.push(panelElement(chunk2.folded, title));
-    }
-    if (footer && index === chunks.length - 1) elements.push(notationElement(footer));
-    return makeCard(elements, summary);
-  });
+  finalizeChunks(chunks, footer, maxBytes, summary);
+  const cards = chunks.map(
+    (chunk2, index) => makeCard(decoratedElements(chunk2, index, chunks.length, footer), summary)
+  );
   return { mode, cards, text: text2 };
+}
+function usesReplyCard(mode, text2) {
+  return mode !== "classic" && typeof text2 === "string" && text2.trim() !== "";
 }
 
 // src/config.ts
@@ -139896,7 +140035,7 @@ var Delivery = class {
       footer: options?.footer
     });
     if (plan.cards.length === 0) {
-      return this.sendWithFallback(chatId, text2, options);
+      return this.sendReplyFallback(chatId, text2, options);
     }
     const dedupeKey = options?.dedupeKey;
     if (this.wasDelivered(dedupeKey)) return true;
@@ -139921,12 +140060,43 @@ var Delivery = class {
       if (!result.delivered) {
         if (sent === 0) {
           this.log("\u56DE\u590D\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u539F\u6D88\u606F\u683C\u5F0F\u3002");
-          return this.sendWithFallback(target, text2, options);
+          return this.sendReplyFallback(target, text2, options);
         }
         this.log("\u56DE\u590D\u5361\u7247\u90E8\u5206\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u5361\u7247\u3002");
         return false;
       }
       sent += 1;
+    }
+    return true;
+  }
+  /**
+   * The pre-Card 2.0 reply path: chunk long text at the caller's limit, append
+   * the owner-dm AppLink to the last chunk, and send every chunk through the
+   * markdown → plain-text fallback. The first chunk owns the logical dedupe key
+   * so a retried tick never posts the reply twice.
+   */
+  async sendReplyFallback(chatId, text2, options) {
+    const target = typeof chatId === "string" ? chatId.trim() : "";
+    if (!target) return false;
+    const footer = typeof options?.footer === "string" ? options.footer.trim() : "";
+    const limit = typeof options?.chunkLimit === "number" && Number.isFinite(options.chunkLimit) && options.chunkLimit > 0 ? Math.trunc(options.chunkLimit) : 4e3;
+    const chunks = text2.trim() ? chunkText(text2, limit) : [];
+    if (chunks.length === 0) {
+      if (!footer) return false;
+      chunks.push(footer);
+    }
+    const dedupeKey = options?.dedupeKey;
+    for (const [index, chunk2] of chunks.entries()) {
+      if (this.isStopped()) return false;
+      const withFooter = footer && index === chunks.length - 1 ? `${chunk2}
+
+${footer}` : chunk2;
+      const delivered = await this.sendWithFallback(target, withFooter, {
+        replyTo: options?.replyTo,
+        replyInThread: options?.replyInThread,
+        dedupeKey: index === 0 ? dedupeKey : dedupeKey ? `${dedupeKey}:chunk:${index + 1}` : void 0
+      });
+      if (!delivered) return false;
     }
     return true;
   }
@@ -140489,7 +140659,7 @@ function contextPanel(context, chars) {
     vertical_spacing: "8px",
     padding: "8px 12px 8px 12px",
     header: {
-      title: { tag: "plain_text", content: `\u67E5\u770B\u5B8C\u6574\u4E0A\u4E0B\u6587\uFF08\u7EA6 ${chars} \u5B57\uFF09` },
+      title: { tag: "plain_text", content: `\u67E5\u770B\u4E0A\u4E0B\u6587\u8BE6\u60C5\uFF08\u7EA6 ${chars} \u5B57\uFF09` },
       vertical_align: "center",
       icon: {
         tag: "standard_icon",
@@ -142776,12 +142946,13 @@ var Bridge = class {
       return false;
     }
     const footer = target.appendLink ? `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : void 0;
-    if (mode !== "classic") {
+    if (usesReplyCard(mode, text2)) {
       return this.delivery.sendReply(target.chatId, text2, {
         replyTo: target.replyTo,
         replyInThread: target.replyInThread,
         mode,
-        footer
+        footer,
+        chunkLimit: this.chunkLimit
       });
     }
     const chunks = chunkText(text2, this.chunkLimit);
@@ -143530,11 +143701,10 @@ var MediaStore = class {
           notes.push(DOWNLOAD_FAILED_NOTE);
           continue;
         }
-        const info = await stat2(downloaded);
-        if (info.size <= 0 || info.size > this.maxImageBytes) {
+        if (linked.size <= 0 || linked.size > this.maxImageBytes) {
           await removeQuiet(downloaded);
           notes.push(
-            info.size > this.maxImageBytes ? `\u56FE\u7247\u8D85\u8FC7 ${formatMiB(this.maxImageBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002` : "\u56FE\u7247\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u3002"
+            linked.size > this.maxImageBytes ? `\u56FE\u7247\u8D85\u8FC7 ${formatMiB(this.maxImageBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002` : "\u56FE\u7247\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u3002"
           );
           continue;
         }
@@ -143547,7 +143717,7 @@ var MediaStore = class {
         await restrictFile(downloaded);
         const finalPath = join3(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`);
         await rename(downloaded, finalPath);
-        if (magic === "png" && info.size <= this.maxImageBytes) {
+        if (magic === "png" && linked.size <= this.maxImageBytes) {
           const sliced = await this.maybeSlice(finalPath, magic);
           if (sliced) {
             paths.push(...sliced.paths);

@@ -343,7 +343,22 @@ function splitOversizedBlock(block: Block, budget: number): Block[] {
       current = []
       size = open.length + 1
     }
+    const innerBudget = Math.max(1, budget - open.length - marker.length - 2)
     for (const line of inner) {
+      if (line.length > innerBudget) {
+        // A single pathological line (for example minified JSON) must still be
+        // split inside the fence, with the fence closed and reopened around
+        // every piece so the Markdown stays valid.
+        if (current.length > 0) flush()
+        for (const piece of hardSplit(line, innerBudget)) {
+          chunks.push({
+            kind: 'fence',
+            text: [open, piece, marker].join('\n'),
+            lineCount: 2
+          })
+        }
+        continue
+      }
       if (current.length > 0 && size + line.length + 1 > budget) flush()
       current.push(line)
       size += line.length + 1
@@ -409,11 +424,27 @@ function chooseFold(
   if (boundary === 0) boundary = 1
   // A heading at the end of the first screen would be stranded above content
   // the reader must expand, so it moves into the folded remainder. Trailing
-  // blank separators must not hide it from this check.
+  // blank separators must not hide it from this check, and a reply that ends
+  // with a heading is shown in full rather than forking an empty fold.
   let lastContent = boundary - 1
   while (lastContent >= 0 && trimmed[lastContent]!.kind === 'blank') lastContent -= 1
-  if (lastContent > 0 && trimmed[lastContent]!.kind === 'heading') {
+  if (boundary < trimmed.length && lastContent > 0 && trimmed[lastContent]!.kind === 'heading') {
     boundary = lastContent
+  }
+  // A leading heading followed by a block too tall for the line budget would
+  // otherwise leave the heading alone on the first screen. Pull the next
+  // non-blank block in; an oversized block is split by the logic below.
+  if (
+    boundary > 0 &&
+    boundary < trimmed.length &&
+    lastContent === 0 &&
+    trimmed[0]!.kind === 'heading'
+  ) {
+    let contentIndex = boundary
+    while (contentIndex < trimmed.length && trimmed[contentIndex]!.kind === 'blank') {
+      contentIndex += 1
+    }
+    if (contentIndex < trimmed.length) boundary = contentIndex + 1
   }
 
   // A single block larger than one element is split only as a last resort. The
@@ -510,23 +541,68 @@ function hardSplit(content: string, limit: number): string[] {
 }
 
 /**
+ * Splits one segment until every resulting card fits the byte budget. The
+ * splitter is byte-aware (Chinese is three bytes per character and JSON
+ * escaping can grow a string), not character-count based, so the returned
+ * pieces really satisfy `cardByteLength(...) <= budget`.
+ */
+function splitSegmentToFit(
+  content: string,
+  budget: number,
+  summary: string,
+  makeElements: (segments: Segment[]) => object[]
+): Segment[] {
+  const pieces: string[] = []
+  let rest = content
+  while (rest.length > 0) {
+    const fits = (value: string): boolean =>
+      cardByteLength(makeElements([{ content: value, tables: 0 }]), summary) <= budget
+    if (fits(rest)) {
+      pieces.push(rest)
+      break
+    }
+    let low = 1
+    let high = rest.length - 1
+    let best = 0
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2)
+      if (fits(rest.slice(0, middle))) {
+        best = middle
+        low = middle + 1
+      } else {
+        high = middle - 1
+      }
+    }
+    // Always make progress; a budget smaller than one character cannot be met
+    // but must not loop forever.
+    const cut = best > 0 ? best : 1
+    pieces.push(rest.slice(0, cut))
+    rest = rest.slice(cut)
+  }
+  return pieces.map((piece) => ({ content: piece, tables: 0 }))
+}
+
+/**
  * Packs segments into cards. Each card respects the table and byte budgets;
- * a segment larger than a whole card is split defensively (unreachable with the
- * documented element limit, but it keeps the function total).
+ * `reserveBytes` accounts for card decorations (the `(i/N)` notation and the
+ * owner-dm footer) that the caller adds after packing. A segment larger than a
+ * whole card is split defensively with the same byte check.
  */
 function packSegments(
   segments: readonly Segment[],
   maxTables: number,
   maxBytes: number,
   summary: string,
-  makeElements: (segments: Segment[]) => object[]
+  makeElements: (segments: Segment[]) => object[],
+  reserveBytes = 0
 ): Segment[][] {
   const groups: Segment[][] = []
+  const budget = Math.max(1, maxBytes - reserveBytes)
   let current: Segment[] = []
   let tables = 0
   const fits = (candidate: Segment[], nextTables: number): boolean =>
     nextTables <= maxTables &&
-    cardByteLength(makeElements(candidate), summary) <= maxBytes
+    cardByteLength(makeElements(candidate), summary) <= budget
   const flush = (): void => {
     if (current.length === 0) return
     groups.push(current)
@@ -538,10 +614,12 @@ function packSegments(
       flush()
     }
     if (current.length === 0 && !fits([segment], segment.tables)) {
-      // A single segment does not fit: split its content on character
-      // boundaries. This only happens with a tiny custom byte budget.
-      for (const piece of hardSplit(segment.content, Math.max(1, Math.floor(maxBytes / 4)))) {
-        groups.push([{ content: piece, tables: 0 }])
+      // A single segment does not fit: split its content on byte boundaries.
+      // Each piece becomes its own card; the table counter is undercounted but
+      // never allows more tables than the original segment, which already
+      // respected `maxTables`.
+      for (const piece of splitSegmentToFit(segment.content, budget, summary, makeElements)) {
+        groups.push([piece])
       }
       continue
     }
@@ -589,20 +667,129 @@ function summarize(text: string): string {
   return '回复'
 }
 
-function foldGroups(
-  segments: readonly Segment[],
-  maxTables: number,
+/** Conservative bytes for the `(i/N)` notation plus JSON element overhead. */
+const CARD_DECORATION_RESERVE = 160
+
+function decorationReserve(footer: string): number {
+  return (
+    CARD_DECORATION_RESERVE +
+    (footer ? utf8Length(JSON.stringify(notationElement(footer))) + 2 : 0)
+  )
+}
+
+function markdownElements(segments: readonly Segment[]): object[] {
+  return segments.map((segment) => markdownElement(segment.content))
+}
+
+function panelMarkdown(segments: readonly Segment[]): object[] {
+  // A placeholder title keeps the packing conservative; the real title is
+  // applied (and re-checked) when the card is assembled.
+  return [panelElement(segments, '展开剩余内容')]
+}
+
+function countTables(segments: readonly Segment[]): number {
+  return segments.reduce((sum, segment) => sum + segment.tables, 0)
+}
+
+function panelTitleFor(index: number, groups: number, chars: number): string {
+  return groups > 1
+    ? `展开剩余内容（${index + 1}/${groups}，约 ${chars} 字）`
+    : `展开剩余内容（约 ${chars} 字）`
+}
+
+function decoratedElements(
+  chunk: CardChunk,
+  index: number,
+  totalCards: number,
+  footer: string
+): object[] {
+  const elements: object[] = []
+  if (totalCards > 1) elements.push(notationElement(`(${index + 1}/${totalCards})`))
+  for (const segment of chunk.expanded) elements.push(markdownElement(segment.content))
+  if (chunk.folded.length > 0) {
+    const chars = chunk.folded.reduce((sum, segment) => sum + segment.content.length, 0)
+    elements.push(panelElement(chunk.folded, chunk.panelTitle ?? panelTitleFor(0, 1, chars)))
+  }
+  if (footer && index === totalCards - 1) elements.push(notationElement(footer))
+  return elements
+}
+
+function cardFits(
+  chunk: CardChunk,
+  index: number,
+  totalCards: number,
+  footer: string,
   maxBytes: number,
   summary: string
-): Segment[][] {
-  // Reserve room for the panel chrome (header, icon, border) before packing.
-  return packSegments(
-    segments,
-    maxTables,
-    Math.max(1, maxBytes - 1_000),
-    summary,
-    (group) => group.map((segment) => markdownElement(segment.content))
+): boolean {
+  return cardByteLength(decoratedElements(chunk, index, totalCards, footer), summary) <= maxBytes
+}
+
+/**
+ * Splits one packed card that still exceeds the byte budget. The folded panel
+ * leaves the card first; then trailing segments move to a new card; a single
+ * oversized segment is split on a real byte boundary.
+ */
+function splitOversizedCard(
+  chunks: CardChunk[],
+  index: number,
+  footer: string,
+  maxBytes: number,
+  summary: string
+): void {
+  const chunk = chunks[index]!
+  if (chunk.expanded.length > 0 && chunk.folded.length > 0) {
+    const folded = chunk.folded
+    chunk.folded = []
+    chunk.panelTitle = undefined
+    chunks.splice(index + 1, 0, { expanded: [], folded, panelTitle: undefined })
+    return
+  }
+  if (chunk.expanded.length > 1) {
+    const moved = chunk.expanded.pop()!
+    chunks.splice(index + 1, 0, { expanded: [moved], folded: [] })
+    return
+  }
+  if (chunk.folded.length > 1) {
+    const moved = chunk.folded.pop()!
+    chunk.panelTitle = undefined
+    chunks.splice(index + 1, 0, { expanded: [], folded: [moved], panelTitle: undefined })
+    return
+  }
+  const segment = chunk.expanded[0] ?? chunk.folded[0]
+  if (!segment) return
+  const budget = Math.max(1, maxBytes - decorationReserve(footer))
+  const makeElements = chunk.expanded.length > 0 ? markdownElements : panelMarkdown
+  const pieces = splitSegmentToFit(segment.content, budget, summary, makeElements)
+  if (pieces.length <= 1) return
+  const replacements: CardChunk[] = pieces.map((piece) =>
+    chunk.expanded.length > 0
+      ? { expanded: [piece], folded: [] }
+      : { expanded: [], folded: [piece], panelTitle: undefined }
   )
+  chunks.splice(index, 1, ...replacements)
+}
+
+/** Shrinks cards until every assembled card fits the byte budget exactly. */
+function finalizeChunks(
+  chunks: CardChunk[],
+  footer: string,
+  maxBytes: number,
+  summary: string
+): void {
+  for (let guard = 0; guard < 10_000; guard += 1) {
+    let offending = -1
+    for (let index = 0; index < chunks.length; index += 1) {
+      if (!cardFits(chunks[index]!, index, chunks.length, footer, maxBytes, summary)) {
+        offending = index
+        break
+      }
+    }
+    if (offending < 0) return
+    const before = chunks.length
+    splitOversizedCard(chunks, offending, footer, maxBytes, summary)
+    if (chunks.length === before) return
+  }
 }
 
 /**
@@ -621,6 +808,7 @@ export function planReplyCards(input: string, options: ReplyCardOptions = {}): R
   const elementChars = positive(options.maxElementChars, REPLY_CARD_MAX_ELEMENT_CHARS)
   const summary = summarize(options.summary ?? text)
   const footer = typeof options.footer === 'string' ? options.footer.trim() : ''
+  const decoration = decorationReserve(footer)
 
   const blocks = splitMarkdownBlocks(text)
   const chunks: CardChunk[] = []
@@ -632,7 +820,8 @@ export function planReplyCards(input: string, options: ReplyCardOptions = {}): R
       maxTables,
       maxBytes,
       summary,
-      (items) => items.map((segment) => markdownElement(segment.content))
+      markdownElements,
+      decoration
     )) {
       chunks.push({ expanded: group, folded: [] })
     }
@@ -648,46 +837,66 @@ export function planReplyCards(input: string, options: ReplyCardOptions = {}): R
       maxTables,
       maxBytes,
       summary,
-      (items) => items.map((segment) => markdownElement(segment.content))
+      markdownElements,
+      decoration
     )
     for (const group of expandedGroups) chunks.push({ expanded: group, folded: [] })
 
     if (restSegments.length > 0) {
-      const groups = foldGroups(restSegments, maxTables, maxBytes, summary)
-      const remainingTotal = restSegments.reduce(
-        (sum, segment) => sum + segment.content.length,
-        0
+      const groups = packSegments(
+        restSegments,
+        maxTables,
+        maxBytes,
+        summary,
+        panelMarkdown,
+        decoration
       )
-      for (const [index, group] of groups.entries()) {
-        const groupChars = group.reduce((sum, segment) => sum + segment.content.length, 0)
-        const title =
-          index === 0
-            ? `展开剩余内容（约 ${remainingTotal} 字）`
-            : `展开剩余内容（续 ${index + 1}/${groups.length}，约 ${groupChars} 字）`
-        if (index === 0 && chunks.length > 0) {
-          // Keep the first screen and the first panel on the same card.
-          chunks[chunks.length - 1]!.folded = group
-          chunks[chunks.length - 1]!.panelTitle = title
-        } else {
-          chunks.push({ expanded: [], folded: group, panelTitle: title })
+      let start = 0
+      if (groups.length > 0 && chunks.length > 0) {
+        const firstGroup = groups[0]!
+        const target = chunks[chunks.length - 1]!
+        const groupChars = firstGroup.reduce((sum, segment) => sum + segment.content.length, 0)
+        const title = panelTitleFor(0, groups.length, groupChars)
+        const candidate: CardChunk = {
+          expanded: target.expanded,
+          folded: firstGroup,
+          panelTitle: title
         }
+        // The first panel may share the last first-screen card only when the
+        // combined table count and the fully decorated card both fit.
+        if (
+          countTables(target.expanded) + countTables(firstGroup) <= maxTables &&
+          cardFits(
+            candidate,
+            chunks.length - 1,
+            chunks.length + groups.length,
+            footer,
+            maxBytes,
+            summary
+          )
+        ) {
+          target.folded = firstGroup
+          target.panelTitle = title
+          start = 1
+        }
+      }
+      for (let index = start; index < groups.length; index += 1) {
+        const group = groups[index]!
+        const groupChars = group.reduce((sum, segment) => sum + segment.content.length, 0)
+        chunks.push({
+          expanded: [],
+          folded: group,
+          panelTitle: panelTitleFor(index, groups.length, groupChars)
+        })
       }
     }
   }
 
-  const cards = chunks.map((chunk, index) => {
-    const elements: object[] = []
-    if (chunks.length > 1) elements.push(notationElement(`(${index + 1}/${chunks.length})`))
-    for (const segment of chunk.expanded) elements.push(markdownElement(segment.content))
-    if (chunk.folded.length > 0) {
-      const title =
-        chunk.panelTitle ??
-        `展开剩余内容（约 ${chunk.folded.reduce((sum, segment) => sum + segment.content.length, 0)} 字）`
-      elements.push(panelElement(chunk.folded, title))
-    }
-    if (footer && index === chunks.length - 1) elements.push(notationElement(footer))
-    return makeCard(elements, summary)
-  })
+  finalizeChunks(chunks, footer, maxBytes, summary)
+
+  const cards = chunks.map((chunk, index) =>
+    makeCard(decoratedElements(chunk, index, chunks.length, footer), summary)
+  )
 
   return { mode, cards, text }
 }

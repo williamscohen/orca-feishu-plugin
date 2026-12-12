@@ -93,7 +93,7 @@ test('long or multi-line context folds into a collapsed panel', () => {
   assert.equal(longPanel!.expanded, false)
   assert.match(
     (longPanel!.header as { title: { content: string } }).title.content,
-    /查看完整上下文（约 161 字）/
+    /查看上下文详情（约 161 字）/
   )
   assert.match((longPanel!.elements![0] as { text: { content: string } }).text.content, /上下文：/)
 

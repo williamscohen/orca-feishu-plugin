@@ -39,6 +39,7 @@ import { Delivery } from './delivery'
 import {
   normalizeReplyCardMode,
   REPLY_CARD_MODE_LABELS,
+  usesReplyCard,
   type ReplyCardMode
 } from './reply-card'
 import type { OwnMessageIds } from './own-message'
@@ -1578,12 +1579,13 @@ export class Bridge {
       return false
     }
     const footer = target.appendLink ? `回到原群：${target.appendLink}` : undefined
-    if (mode !== 'classic') {
+    if (usesReplyCard(mode, text)) {
       return this.delivery.sendReply(target.chatId, text, {
         replyTo: target.replyTo,
         replyInThread: target.replyInThread,
         mode,
-        footer
+        footer,
+        chunkLimit: this.chunkLimit
       })
     }
     const chunks = chunkText(text, this.chunkLimit)

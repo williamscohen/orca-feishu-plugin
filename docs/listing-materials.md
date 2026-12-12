@@ -9,7 +9,8 @@ must come from a real, de-identified Orca + Feishu run.
 - **Image transfer both ways**: with 「传输图片」 enabled, inbound images are
   downloaded to a private temporary directory and their local paths are passed
   to the agent; local images in a bot reply are uploaded back to Feishu. Long
-  chat screenshots are sliced at safe block boundaries with a 100 px overlap.
+  chat screenshots are sliced by pixel height (about 1400 px per slice, with a
+  100 px overlap and at most 6 slices).
 - **Card 2.0 replies**: final answers render as Feishu Card 2.0 with four
   reading modes — 智能折叠（推荐）/ 精简首屏 / 正文展开 / 经典气泡 — selected in
   the panel's new 「消息与交互」 section. Long answers keep the conclusion and
