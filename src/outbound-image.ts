@@ -8,9 +8,10 @@
 // file, a whitelisted extension, 1 B–10 MiB, and a real PNG/JPEG/GIF/WebP magic
 // number. A rejected image never blocks the reply: its Markdown is replaced by
 // a short readable notice and the rest of the text is still delivered.
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { extname, isAbsolute, join, relative, sep } from 'node:path'
+import { constants } from 'node:fs'
+import { open, readdir, realpath } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { detectImageMagic, MEDIA_MAX_IMAGE_BYTES, type ImageKind } from './media'
 
@@ -77,18 +78,25 @@ export interface OutboundImagePort {
   collect(text: string): Promise<OutboundCollection>
 }
 
-const MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^()\s]+)\)/g
+// Allow spaces in the destination: CommonMark's `<...>` form and real local
+// paths (macOS `Application Support`, Windows user names, screenshot names)
+// both need them. Remote URLs with spaces are still rejected by the scheme
+// check below, and relative targets fail the absolute-path check.
+const MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
 
 /** Converts one Markdown target to a local path, or null when it is not local. */
 function localPathOf(target: string): string | null {
-  const value = target.trim()
+  let value = target.trim()
+  if (value.startsWith('<') && value.endsWith('>')) value = value.slice(1, -1).trim()
   if (!value) return null
   // `C:\…` and `C:/…` are Windows drive paths, not URI schemes.
   if (/^[a-zA-Z]:[\\/]/.test(value)) return value
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)) {
     if (!/^file:/i.test(value)) return null
     try {
-      return fileURLToPath(value)
+      // `fileURLToPath` handles `%20`; literal spaces are encoded first so the
+      // same path works whether the agent wrote it as a URI or a URL.
+      return fileURLToPath(value.replace(/ /g, '%20'))
     } catch {
       return null
     }
@@ -97,11 +105,12 @@ function localPathOf(target: string): string | null {
 }
 
 /**
- * Extracts explicit local image refs, in order, deduplicated by path. Remote
- * URLs, bare paths and relative paths are ignored on purpose.
+ * Extracts every explicit local image ref in order. Duplicates are kept: the
+ * collector must strip *all* occurrences of a path (different alt text, or a
+ * `file://` and plain-path mix) so no local path can leak in a second marker.
+ * Remote URLs, bare paths and relative paths are ignored on purpose.
  */
 export function extractLocalImageRefs(text: string): LocalImageRef[] {
-  const seen = new Set<string>()
   const out: LocalImageRef[] = []
   for (const match of text.matchAll(MARKDOWN_IMAGE)) {
     const raw = match[0]
@@ -109,8 +118,6 @@ export function extractLocalImageRefs(text: string): LocalImageRef[] {
     const target = match[2] ?? ''
     const path = localPathOf(target)
     if (!path || !isAbsolute(path)) continue
-    if (seen.has(path)) continue
-    seen.add(path)
     out.push({ raw, alt, path })
   }
   return out
@@ -149,21 +156,43 @@ function isInsideRoot(root: string, target: string): boolean {
  * holds config, caches and credentials) is never allowed.
  */
 export async function defaultOutboundImageRoots(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  options: { platform?: NodeJS.Platform; home?: string } = {}
 ): Promise<string[]> {
   const roots = [tmpdir()]
-  const userData = (env.ORCA_USER_DATA_PATH ?? '').trim()
-  if (!userData) return roots
-  const sessions = join(userData, 'agy-sessions')
-  try {
-    for (const entry of await readdir(sessions, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
-      roots.push(join(sessions, entry.name, 'brain'))
-      roots.push(join(sessions, entry.name, 'artifacts'))
-    }
-  } catch {
-    // No session directory yet: the temp dir remains the only allowed root.
+  const platform = options.platform ?? process.platform
+  const home = options.home ?? homedir()
+  const candidates: string[] = []
+  const push = (dir: string | undefined): void => {
+    const value = typeof dir === 'string' ? dir.trim() : ''
+    if (value && !candidates.includes(value)) candidates.push(value)
   }
+  // Mirror the journal's discovery so the desktop app (which usually does not
+  // export an env var) can still forward a session screenshot.
+  push(env.ORCA_USER_DATA_PATH)
+  push(env.ORCA_DEV_USER_DATA_PATH)
+  if (platform === 'win32') {
+    push(env.APPDATA ? join(env.APPDATA, 'orca') : undefined)
+  } else if (platform === 'darwin') {
+    push(join(home, 'Library', 'Application Support', 'orca'))
+  } else {
+    push(join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'orca'))
+  }
+  for (const userData of candidates) {
+    const sessions = join(userData, 'agy-sessions')
+    try {
+      for (const entry of await readdir(sessions, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        for (const leaf of ['brain', 'artifacts']) {
+          const root = join(sessions, entry.name, leaf)
+          if (!roots.includes(root)) roots.push(root)
+        }
+      }
+    } catch {
+      // No session directory yet for this candidate; try the next one.
+    }
+  }
+  // The user-data root itself (config, caches, credentials) is never allowed.
   return roots
 }
 
@@ -174,6 +203,8 @@ export type ValidateResult =
 /**
  * Runs every outbound guard for one candidate path. `realpath` is resolved
  * first, so a symlink inside an allowed root cannot point at a secret outside.
+ * Stat and read go through one file handle, so the bytes validated are the
+ * bytes uploaded; the read itself is capped at `maxBytes + 1`.
  */
 export async function validateOutboundImage(
   path: string,
@@ -202,28 +233,44 @@ export async function validateOutboundImage(
   )
   const inside = roots.some((root) => isInsideRoot(root, resolved))
   if (!inside) return { ok: false, reason: 'outside-root' }
-  let info
-  try {
-    info = await stat(resolved)
-  } catch {
-    return { ok: false, reason: 'missing' }
+  if (!ALLOWED_EXTENSIONS.has(extname(resolved).toLowerCase())) {
+    return { ok: false, reason: 'extension' }
   }
-  if (!info.isFile()) return { ok: false, reason: 'not-file' }
-  if (info.size <= 0) return { ok: false, reason: 'empty' }
   const maxBytes = options.maxBytes ?? MEDIA_MAX_IMAGE_BYTES
-  if (info.size > maxBytes) return { ok: false, reason: 'too-large' }
-  const extension = extname(resolved).toLowerCase()
-  if (!ALLOWED_EXTENSIONS.has(extension)) return { ok: false, reason: 'extension' }
-  let buffer: Buffer
+  let handle
   try {
-    buffer = await readFile(resolved)
+    // O_NOFOLLOW closes the last realpath→open swap on POSIX; Windows does not
+    // expose the flag, but the handle still makes stat and read one object.
+    const flags =
+      process.platform === 'win32'
+        ? 'r'
+        : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    handle = await open(resolved, flags)
   } catch {
     return { ok: false, reason: 'missing' }
   }
-  if (buffer.length > maxBytes) return { ok: false, reason: 'too-large' }
-  const kind = detectImageMagic(buffer.subarray(0, 16))
-  if (!kind) return { ok: false, reason: 'magic' }
-  return { ok: true, path: resolved, buffer, kind }
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) return { ok: false, reason: 'not-file' }
+    if (info.size <= 0) return { ok: false, reason: 'empty' }
+    if (info.size > maxBytes) return { ok: false, reason: 'too-large' }
+    const buffer = Buffer.alloc(maxBytes + 1)
+    let total = 0
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total)
+      if (bytesRead === 0) break
+      total += bytesRead
+    }
+    if (total > maxBytes) return { ok: false, reason: 'too-large' }
+    const data = buffer.subarray(0, total)
+    const kind = detectImageMagic(data.subarray(0, 16))
+    if (!kind) return { ok: false, reason: 'magic' }
+    return { ok: true, path: resolved, buffer: data, kind }
+  } catch {
+    return { ok: false, reason: 'missing' }
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
 }
 
 /**
@@ -249,27 +296,37 @@ export class OutboundImageCollector implements OutboundImagePort {
     const source = typeof input === 'string' ? input : ''
     const refs = extractLocalImageRefs(source)
     if (refs.length === 0) return { text: source, images: [] }
-    const notified = new Set<string>()
-    const images: OutboundImage[] = []
-    let text = source
+    // Group equivalent spellings (`file:///…` vs a plain path, case on
+    // Windows) so one file is validated and uploaded at most once, while every
+    // marker in the group is still stripped from the outgoing text.
+    const groups = new Map<string, LocalImageRef[]>()
     for (const ref of refs) {
+      const key = normalizeRefKey(ref.path)
+      const group = groups.get(key)
+      if (group) group.push(ref)
+      else groups.set(key, [ref])
+    }
+    const images: OutboundImage[] = []
+    const uploaded = new Set<string>()
+    let text = source
+    const strip = (group: readonly LocalImageRef[], replacement: string): void => {
+      for (const ref of group) text = text.split(ref.raw).join(replacement)
+    }
+    for (const group of groups.values()) {
       if (images.length >= this.maxImages) {
-        text = text.split(ref.raw).join(this.notice(ref, '图片数量超过 4 张，已省略'))
+        strip(group, this.notice(group[0]!, '图片数量超过 4 张，已省略'))
         continue
       }
-      // A path repeated by a second marker is already handled: remove the dup.
-      if (notified.has(ref.path)) {
-        text = text.split(ref.raw).join('')
-        continue
-      }
-      notified.add(ref.path)
-      const result = await this.validate(ref.path)
+      const result = await this.validate(group[0]!.path)
       if (!result.ok) {
-        text = text.split(ref.raw).join(this.notice(ref, REJECT_TEXT[result.reason]))
+        strip(group, this.notice(group[0]!, REJECT_TEXT[result.reason]))
         continue
       }
-      images.push({ source: result.buffer, kind: result.kind })
-      text = text.split(ref.raw).join('')
+      if (!uploaded.has(result.path)) {
+        uploaded.add(result.path)
+        images.push({ source: result.buffer, kind: result.kind })
+      }
+      strip(group, '')
     }
     return { text: tidyText(text), images }
   }
@@ -283,6 +340,12 @@ export class OutboundImageCollector implements OutboundImagePort {
     const label = ref.alt.trim() ? `：${ref.alt.trim()}` : ''
     return `[图片${label}]（未发送：${reason}）`
   }
+}
+
+/** Stable key for equivalent path spellings; Windows is case-insensitive. */
+function normalizeRefKey(path: string): string {
+  const absolute = resolve(path)
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
 }
 
 function positive(value: number | undefined, fallback: number): number {

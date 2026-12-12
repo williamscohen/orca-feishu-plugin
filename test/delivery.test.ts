@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Delivery, type DeliveryChannel, type DeliveryInput } from '../src/delivery'
+import {
+  Delivery,
+  shouldRetryWithoutThread,
+  type DeliveryChannel,
+  type DeliveryInput
+} from '../src/delivery'
 import { OwnMessageIds } from '../src/own-message'
 
 interface Sent {
@@ -138,6 +143,56 @@ test('the topic fallback respects isStopped and still surfaces the error', async
   assert.equal(failed.delivered, false)
   // The first (threaded) call fails; a stopped bridge must not retry.
   assert.equal(calls, 1)
+})
+
+test('transient, permission and network errors never trigger a thread fallback', async () => {
+  for (const code of [
+    'send_timeout',
+    'rate_limited',
+    'permission_denied',
+    'not_connected',
+    'auth_failed',
+    'upload_failed',
+    'ssrf_blocked',
+    'format_error'
+  ]) {
+    let calls = 0
+    const port: DeliveryChannel = {
+      async send() {
+        calls += 1
+        throw Object.assign(new Error(code), { code })
+      }
+    }
+    const delivery = new Delivery(port)
+    const result = await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
+    assert.equal(result.delivered, false, code)
+    assert.equal(calls, 1, `${code} must be attempted exactly once`)
+  }
+})
+
+test('HTTP auth and throttling status codes are not retried', async () => {
+  for (const status of [401, 403, 429]) {
+    let calls = 0
+    const port: DeliveryChannel = {
+      async send() {
+        calls += 1
+        throw Object.assign(new Error('platform rejected'), { status })
+      }
+    }
+    const delivery = new Delivery(port)
+    await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
+    assert.equal(calls, 1, `HTTP ${status}`)
+  }
+})
+
+test('only thread/reply incompatibility errors are retried', () => {
+  assert.equal(shouldRetryWithoutThread(new Error('thread not supported')), true)
+  assert.equal(shouldRetryWithoutThread(new Error('replyInThread rejected')), true)
+  assert.equal(shouldRetryWithoutThread(new Error('send_timeout')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('rate limited')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('permission denied')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('upload failed')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('mystery failure')), false)
 })
 
 test('markdown-with-thread failures still fall back to text', async () => {

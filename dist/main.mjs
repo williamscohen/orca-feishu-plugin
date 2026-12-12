@@ -10071,12 +10071,12 @@ var require_form_data = __commonJS({
         if (value.end != void 0 && value.end != Infinity && value.start != void 0) {
           callback(null, value.end + 1 - (value.start ? value.start : 0));
         } else {
-          fs2.stat(value.path, function(err, stat4) {
+          fs2.stat(value.path, function(err, stat3) {
             if (err) {
               callback(err);
               return;
             }
-            var fileSize = stat4.size - (value.start ? value.start : 0);
+            var fileSize = stat3.size - (value.start ? value.start : 0);
             callback(null, fileSize);
           });
         }
@@ -10968,12 +10968,12 @@ var require_promisify = __commonJS({
     Object.defineProperty(exports, "__esModule", { value: true });
     function promisify(fn) {
       return function(req, opts) {
-        return new Promise((resolve, reject) => {
+        return new Promise((resolve2, reject) => {
           fn.call(this, req, opts, (err, rtn) => {
             if (err) {
               reject(err);
             } else {
-              resolve(rtn);
+              resolve2(rtn);
             }
           });
         });
@@ -11177,7 +11177,7 @@ var require_parse_proxy_response = __commonJS({
     var debug_1 = __importDefault(require_src());
     var debug3 = debug_1.default("https-proxy-agent:parse-proxy-response");
     function parseProxyResponse2(socket) {
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve2, reject) => {
         let buffersLength = 0;
         const buffers = [];
         function read() {
@@ -11217,7 +11217,7 @@ var require_parse_proxy_response = __commonJS({
           const firstLine2 = buffered.toString("ascii", 0, buffered.indexOf("\r\n"));
           const statusCode = +firstLine2.split(" ")[1];
           debug3("got proxy server response: %o", firstLine2);
-          resolve({
+          resolve2({
             statusCode,
             buffered
           });
@@ -11238,11 +11238,11 @@ var require_agent = __commonJS({
     "use strict";
     var __awaiter = exports && exports.__awaiter || function(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve) {
-          resolve(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -11258,7 +11258,7 @@ var require_agent = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -13767,10 +13767,10 @@ var require_axios = __commonJS({
         this.__CANCEL__ = true;
       }
     };
-    function settle(resolve, reject, response) {
+    function settle(resolve2, reject, response) {
       const validateStatus = response.config.validateStatus;
       if (!response.status || !validateStatus || validateStatus(response.status)) {
-        resolve(response);
+        resolve2(response);
       } else {
         reject(new AxiosError("Request failed with status code " + response.status, response.status >= 400 && response.status < 500 ? AxiosError.ERR_BAD_REQUEST : AxiosError.ERR_BAD_RESPONSE, response.config, response.request, response));
       }
@@ -15130,7 +15130,7 @@ var require_axios = __commonJS({
     }
     var isHttpAdapterSupported = typeof process !== "undefined" && utils$1.kindOf(process) === "process";
     var wrapAsync = (asyncExecutor) => {
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve2, reject) => {
         let onDone;
         let isDone;
         const done = (value, isRejected) => {
@@ -15140,7 +15140,7 @@ var require_axios = __commonJS({
         };
         const _resolve = (value) => {
           done(value);
-          resolve(value);
+          resolve2(value);
         };
         const _reject = (reason) => {
           done(reason, true);
@@ -15225,7 +15225,7 @@ var require_axios = __commonJS({
       }
     };
     var httpAdapter = isHttpAdapterSupported && function httpAdapter2(config) {
-      return wrapAsync(async function dispatchHttpRequest(resolve, reject, onDone) {
+      return wrapAsync(async function dispatchHttpRequest(resolve2, reject, onDone) {
         const own2 = (key) => utils$1.getSafeProp(config, key);
         const transitional = own2("transitional") || transitionalDefaults;
         let data = own2("data");
@@ -15338,7 +15338,7 @@ var require_axios = __commonJS({
           }
           let convertedData;
           if (method !== "GET") {
-            return settle(resolve, reject, {
+            return settle(resolve2, reject, {
               status: 405,
               statusText: "method not allowed",
               headers: {},
@@ -15363,7 +15363,7 @@ var require_axios = __commonJS({
           } else if (responseType === "stream") {
             convertedData = stream.Readable.from(convertedData);
           }
-          return settle(resolve, reject, {
+          return settle(resolve2, reject, {
             data: convertedData,
             status: 200,
             statusText: "OK",
@@ -15659,7 +15659,7 @@ var require_axios = __commonJS({
               });
             }
             response.data = responseStream;
-            settle(resolve, reject, response);
+            settle(resolve2, reject, response);
           } else {
             const responseBuffer = [];
             let totalResponseBytes = 0;
@@ -15697,7 +15697,7 @@ var require_axios = __commonJS({
               } catch (err) {
                 return reject(AxiosError.from(err, null, config, response.request, response));
               }
-              settle(resolve, reject, response);
+              settle(resolve2, reject, response);
             });
           }
           abortEmitter.once("abort", (err) => {
@@ -16158,7 +16158,7 @@ var require_axios = __commonJS({
     }
     var isXHRAdapterSupported = typeof XMLHttpRequest !== "undefined";
     var xhrAdapter = isXHRAdapterSupported && function(config) {
-      return new Promise(function dispatchXhrRequest(resolve, reject) {
+      return new Promise(function dispatchXhrRequest(resolve2, reject) {
         let useAsyncXsrf;
         try {
           const store = platform.hasStandardBrowserEnv && typeof window !== "undefined" && window.cookieStore;
@@ -16245,7 +16245,7 @@ var require_axios = __commonJS({
             request
           };
           settle(function _resolve(value) {
-            resolve(value);
+            resolve2(value);
             done();
           }, function _reject(err) {
             reject(err);
@@ -16958,8 +16958,8 @@ var require_axios = __commonJS({
             }
           }
           !isStreamResponse && unsubscribe && unsubscribe();
-          return await new Promise((resolve, reject) => {
-            settle(resolve, reject, {
+          return await new Promise((resolve2, reject) => {
+            settle(resolve2, reject, {
               data: responseData,
               headers: AxiosHeaders.from(response.headers),
               status: response.status,
@@ -17436,8 +17436,8 @@ var require_axios = __commonJS({
           throw new TypeError("executor must be a function.");
         }
         let resolvePromise;
-        this.promise = new Promise(function promiseExecutor(resolve) {
-          resolvePromise = resolve;
+        this.promise = new Promise(function promiseExecutor(resolve2) {
+          resolvePromise = resolve2;
         });
         const token = this;
         this.promise.then((cancel) => {
@@ -17450,9 +17450,9 @@ var require_axios = __commonJS({
         });
         this.promise.then = (onfulfilled) => {
           let _resolve;
-          const promise = new Promise((resolve) => {
-            token.subscribe(resolve);
-            _resolve = resolve;
+          const promise = new Promise((resolve2) => {
+            token.subscribe(resolve2);
+            _resolve = resolve2;
           }).then(onfulfilled);
           promise.cancel = function reject() {
             token.unsubscribe(_resolve);
@@ -19892,11 +19892,11 @@ var require_parse = __commonJS({
         segments[segments.length] = parent;
       }
       var n = key.length;
-      var open = first;
+      var open3 = first;
       var collected = 0;
-      while (open >= 0 && collected < options.depth) {
+      while (open3 >= 0 && collected < options.depth) {
         var level = 1;
-        var i = open + 1;
+        var i = open3 + 1;
         var close = -1;
         while (i < n && close < 0) {
           var cu = key.charCodeAt(i);
@@ -19911,23 +19911,23 @@ var require_parse = __commonJS({
           i += 1;
         }
         if (close < 0) {
-          segments[segments.length] = "[" + key.slice(open) + "]";
+          segments[segments.length] = "[" + key.slice(open3) + "]";
           return segments;
         }
-        var seg = key.slice(open, close + 1);
+        var seg = key.slice(open3, close + 1);
         var content = seg.slice(1, -1);
         if (!options.plainObjects && has.call(Object.prototype, content) && !options.allowPrototypes) {
           return;
         }
         segments[segments.length] = seg;
         collected += 1;
-        open = key.indexOf("[", close + 1);
+        open3 = key.indexOf("[", close + 1);
       }
-      if (open >= 0) {
+      if (open3 >= 0) {
         if (options.strictDepth === true) {
           throw new RangeError("Input depth exceeded depth option of " + options.depth + " and strictDepth is true");
         }
-        segments[segments.length] = "[" + key.slice(open) + "]";
+        segments[segments.length] = "[" + key.slice(open3) + "]";
       }
       return segments;
     };
@@ -24894,7 +24894,7 @@ var require_stream = __commonJS({
       };
       duplex._final = function(callback) {
         if (ws.readyState === ws.CONNECTING) {
-          ws.once("open", function open() {
+          ws.once("open", function open3() {
             duplex._final(callback);
           });
           return;
@@ -24915,7 +24915,7 @@ var require_stream = __commonJS({
       };
       duplex._write = function(chunk2, encoding, callback) {
         if (ws.readyState === ws.CONNECTING) {
-          ws.once("open", function open() {
+          ws.once("open", function open3() {
             duplex._write(chunk2, encoding, callback);
           });
           return;
@@ -25413,7 +25413,7 @@ var require_aspromise = __commonJS({
       var params = new Array(arguments.length - 1), offset = 0, index = 2, pending = true;
       while (index < arguments.length)
         params[offset++] = arguments[index++];
-      return new Promise(function executor(resolve, reject) {
+      return new Promise(function executor(resolve2, reject) {
         params[offset] = function callback(err) {
           if (pending) {
             pending = false;
@@ -25423,7 +25423,7 @@ var require_aspromise = __commonJS({
               var params2 = new Array(arguments.length - 1), offset2 = 0;
               while (offset2 < params2.length)
                 params2[offset2++] = arguments[offset2];
-              resolve.apply(null, params2);
+              resolve2.apply(null, params2);
             }
           }
         };
@@ -27855,11 +27855,11 @@ var require_lib2 = __commonJS({
     }
     function __awaiter(thisArg, _arguments, P, generator) {
       function adopt(value) {
-        return value instanceof P ? value : new P(function(resolve) {
-          resolve(value);
+        return value instanceof P ? value : new P(function(resolve2) {
+          resolve2(value);
         });
       }
-      return new (P || (P = Promise))(function(resolve, reject) {
+      return new (P || (P = Promise))(function(resolve2, reject) {
         function fulfilled(value) {
           try {
             step(generator.next(value));
@@ -27875,7 +27875,7 @@ var require_lib2 = __commonJS({
           }
         }
         function step(result) {
-          result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected);
+          result.done ? resolve2(result.value) : adopt(result.value).then(fulfilled, rejected);
         }
         step((generator = generator.apply(thisArg, _arguments || [])).next());
       });
@@ -27935,14 +27935,14 @@ var require_lib2 = __commonJS({
       }, i);
       function verb(n) {
         i[n] = o[n] && function(v) {
-          return new Promise(function(resolve, reject) {
-            v = o[n](v), settle(resolve, reject, v.done, v.value);
+          return new Promise(function(resolve2, reject) {
+            v = o[n](v), settle(resolve2, reject, v.done, v.value);
           });
         };
       }
-      function settle(resolve, reject, d, v) {
+      function settle(resolve2, reject, d, v) {
         Promise.resolve(v).then(function(v2) {
-          resolve({ value: v2, done: d });
+          resolve2({ value: v2, done: d });
         }, reject);
       }
     }
@@ -28296,10 +28296,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -28479,10 +28479,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -28815,10 +28815,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -29000,10 +29000,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -37843,10 +37843,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -39025,10 +39025,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -41231,10 +41231,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -41757,10 +41757,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -45778,10 +45778,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -56751,10 +56751,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -59508,10 +59508,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -62947,10 +62947,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -69572,10 +69572,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -69824,10 +69824,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -70445,10 +70445,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -71391,10 +71391,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -71643,10 +71643,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -72270,10 +72270,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -73109,10 +73109,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -73245,10 +73245,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -74080,10 +74080,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -74478,10 +74478,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -75518,10 +75518,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -75920,10 +75920,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -90619,10 +90619,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -90857,10 +90857,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -90942,10 +90942,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -92764,10 +92764,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -93004,10 +93004,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -93089,10 +93089,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -93594,10 +93594,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -100768,10 +100768,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -115431,10 +115431,10 @@ var require_lib2 = __commonJS({
               return {
                 writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                   checkIsReadable();
-                  return new Promise((resolve, reject) => {
+                  return new Promise((resolve2, reject) => {
                     const writableStream = fs__default["default"].createWriteStream(filePath);
                     writableStream.on("finish", () => {
-                      resolve(filePath);
+                      resolve2(filePath);
                     });
                     writableStream.on("error", (e) => {
                       reject(e);
@@ -118762,10 +118762,10 @@ var require_lib2 = __commonJS({
                 return {
                   writeFile: (filePath) => __awaiter(this, void 0, void 0, function* () {
                     checkIsReadable();
-                    return new Promise((resolve, reject) => {
+                    return new Promise((resolve2, reject) => {
                       const writableStream = fs__default["default"].createWriteStream(filePath);
                       writableStream.on("finish", () => {
-                        resolve(filePath);
+                        resolve2(filePath);
                       });
                       writableStream.on("error", (e) => {
                         reject(e);
@@ -121851,7 +121851,7 @@ var require_lib2 = __commonJS({
         });
       }
     };
-    var pickRequestData = (req) => new Promise((resolve) => {
+    var pickRequestData = (req) => new Promise((resolve2) => {
       let chunks = "";
       req.on("data", (chunk2) => {
         chunks += chunk2;
@@ -121859,9 +121859,9 @@ var require_lib2 = __commonJS({
       req.on("end", () => {
         try {
           const data = JSON.parse(chunks);
-          resolve(data);
+          resolve2(data);
         } catch (e) {
-          resolve("");
+          resolve2("");
         }
       });
     });
@@ -122921,7 +122921,7 @@ var require_lib2 = __commonJS({
         if (!wsInstance) {
           return Promise.resolve(false);
         }
-        return new Promise((resolve) => {
+        return new Promise((resolve2) => {
           let settled = false;
           let timer;
           const settleOnce = (ok) => {
@@ -122930,7 +122930,7 @@ var require_lib2 = __commonJS({
             settled = true;
             if (timer)
               clearTimeout(timer);
-            resolve(ok);
+            resolve2(ok);
           };
           if (this.handshakeTimeoutMs && this.handshakeTimeoutMs > 0) {
             timer = setTimeout(() => {
@@ -123402,7 +123402,7 @@ var require_lib2 = __commonJS({
             throw EExecStatus.ERROR;
           }
           const polling = () => __awaiter(this, void 0, void 0, function* () {
-            return new Promise((resolve) => {
+            return new Promise((resolve2) => {
               setTimeout(() => __awaiter(this, void 0, void 0, function* () {
                 var _a2, _b2;
                 const runStatusInfo = yield this.client.aily.v1.ailySessionRun.get({
@@ -123412,7 +123412,7 @@ var require_lib2 = __commonJS({
                   }
                 }, options);
                 if (!(runStatusInfo.code === 0 && runStatusInfo.data)) {
-                  resolve(3);
+                  resolve2(3);
                   return;
                 }
                 const status = (_b2 = (_a2 = runStatusInfo.data) === null || _a2 === void 0 ? void 0 : _a2.run) === null || _b2 === void 0 ? void 0 : _b2.status;
@@ -123421,18 +123421,18 @@ var require_lib2 = __commonJS({
                   case "IN_PROGRESS":
                     yield (() => __awaiter(this, void 0, void 0, function* () {
                       const ret = yield polling();
-                      resolve(ret);
+                      resolve2(ret);
                     }))();
                   case "COMPLETED":
-                    resolve(EExecStatus.SUCCESS);
+                    resolve2(EExecStatus.SUCCESS);
                   case "EXPIRED":
-                    resolve(EExecStatus.EXPIRED);
+                    resolve2(EExecStatus.EXPIRED);
                   case "CANCELLED":
-                    resolve(EExecStatus.CANCELLED);
+                    resolve2(EExecStatus.CANCELLED);
                   case "FAILED":
-                    resolve(EExecStatus.FAILED);
+                    resolve2(EExecStatus.FAILED);
                   default:
-                    resolve(EExecStatus.OTHER);
+                    resolve2(EExecStatus.OTHER);
                 }
               }), 500);
             });
@@ -123703,7 +123703,7 @@ var require_lib2 = __commonJS({
       });
     }
     function startPolling(ctx) {
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve2, reject) => {
         var _a, _b;
         let { baseUrl, interval } = ctx;
         let domainSwitched = false;
@@ -123728,7 +123728,7 @@ var require_lib2 = __commonJS({
           }
           settled = true;
           cleanup();
-          resolve(result);
+          resolve2(result);
         };
         const fail = (err) => {
           if (settled) {
@@ -126650,7 +126650,7 @@ ${lines.join("\n")}
        * corresponding public events.
        */
       connectWebSocket(timeoutMs) {
-        return new Promise((resolve, reject) => {
+        return new Promise((resolve2, reject) => {
           var _a;
           let settled = false;
           const timer = setTimeout(() => {
@@ -126677,7 +126677,7 @@ ${lines.join("\n")}
                 return;
               settled = true;
               clearTimeout(timer);
-              resolve();
+              resolve2();
             },
             onError: (err) => {
               if (settled)
@@ -127070,12 +127070,12 @@ ${lines.join("\n")}
       });
     }
     function readableToBuffer2(stream) {
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve2, reject) => {
         const chunks = [];
         stream.on("data", (chunk2) => {
           chunks.push(Buffer.isBuffer(chunk2) ? chunk2 : Buffer.from(chunk2));
         });
-        stream.on("end", () => resolve(Buffer.concat(chunks)));
+        stream.on("end", () => resolve2(Buffer.concat(chunks)));
         stream.on("error", reject);
       });
     }
@@ -128405,11 +128405,11 @@ var require_dijkstra = __commonJS({
         var predecessors = {};
         var costs = {};
         costs[s] = 0;
-        var open = dijkstra.PriorityQueue.make();
-        open.push(s, 0);
+        var open3 = dijkstra.PriorityQueue.make();
+        open3.push(s, 0);
         var closest, u, v, cost_of_s_to_u, adjacent_nodes, cost_of_e, cost_of_s_to_u_plus_cost_of_e, cost_of_s_to_v, first_visit;
-        while (!open.empty()) {
-          closest = open.pop();
+        while (!open3.empty()) {
+          closest = open3.pop();
           u = closest.value;
           cost_of_s_to_u = closest.cost;
           adjacent_nodes = graph[u] || {};
@@ -128421,7 +128421,7 @@ var require_dijkstra = __commonJS({
               first_visit = typeof costs[v] === "undefined";
               if (first_visit || cost_of_s_to_v > cost_of_s_to_u_plus_cost_of_e) {
                 costs[v] = cost_of_s_to_u_plus_cost_of_e;
-                open.push(v, cost_of_s_to_u_plus_cost_of_e);
+                open3.push(v, cost_of_s_to_u_plus_cost_of_e);
                 predecessors[v] = u;
               }
             }
@@ -129431,7 +129431,7 @@ var require_crc = __commonJS({
 var require_parser = __commonJS({
   "node_modules/pngjs/lib/parser.js"(exports, module) {
     "use strict";
-    var constants = require_constants2();
+    var constants2 = require_constants2();
     var CrcCalculator = require_crc();
     var Parser = module.exports = function(options, dependencies) {
       this._options = options;
@@ -129442,12 +129442,12 @@ var require_parser = __commonJS({
       this._palette = [];
       this._colorType = 0;
       this._chunks = {};
-      this._chunks[constants.TYPE_IHDR] = this._handleIHDR.bind(this);
-      this._chunks[constants.TYPE_IEND] = this._handleIEND.bind(this);
-      this._chunks[constants.TYPE_IDAT] = this._handleIDAT.bind(this);
-      this._chunks[constants.TYPE_PLTE] = this._handlePLTE.bind(this);
-      this._chunks[constants.TYPE_tRNS] = this._handleTRNS.bind(this);
-      this._chunks[constants.TYPE_gAMA] = this._handleGAMA.bind(this);
+      this._chunks[constants2.TYPE_IHDR] = this._handleIHDR.bind(this);
+      this._chunks[constants2.TYPE_IEND] = this._handleIEND.bind(this);
+      this._chunks[constants2.TYPE_IDAT] = this._handleIDAT.bind(this);
+      this._chunks[constants2.TYPE_PLTE] = this._handlePLTE.bind(this);
+      this._chunks[constants2.TYPE_tRNS] = this._handleTRNS.bind(this);
+      this._chunks[constants2.TYPE_gAMA] = this._handleGAMA.bind(this);
       this.read = dependencies.read;
       this.error = dependencies.error;
       this.metadata = dependencies.metadata;
@@ -129462,10 +129462,10 @@ var require_parser = __commonJS({
       };
     };
     Parser.prototype.start = function() {
-      this.read(constants.PNG_SIGNATURE.length, this._parseSignature.bind(this));
+      this.read(constants2.PNG_SIGNATURE.length, this._parseSignature.bind(this));
     };
     Parser.prototype._parseSignature = function(data) {
-      let signature = constants.PNG_SIGNATURE;
+      let signature = constants2.PNG_SIGNATURE;
       for (let i = 0; i < signature.length; i++) {
         if (data[i] !== signature[i]) {
           this.error(new Error("Invalid file signature"));
@@ -129482,7 +129482,7 @@ var require_parser = __commonJS({
         name += String.fromCharCode(data[i]);
       }
       let ancillary = Boolean(data[4] & 32);
-      if (!this._hasIHDR && type !== constants.TYPE_IHDR) {
+      if (!this._hasIHDR && type !== constants2.TYPE_IHDR) {
         this.error(new Error("Expected IHDR on beggining"));
         return;
       }
@@ -129530,7 +129530,7 @@ var require_parser = __commonJS({
         this.error(new Error("Unsupported bit depth " + depth));
         return;
       }
-      if (!(colorType in constants.COLORTYPE_TO_BPP_MAP)) {
+      if (!(colorType in constants2.COLORTYPE_TO_BPP_MAP)) {
         this.error(new Error("Unsupported color type"));
         return;
       }
@@ -129547,16 +129547,16 @@ var require_parser = __commonJS({
         return;
       }
       this._colorType = colorType;
-      let bpp = constants.COLORTYPE_TO_BPP_MAP[this._colorType];
+      let bpp = constants2.COLORTYPE_TO_BPP_MAP[this._colorType];
       this._hasIHDR = true;
       this.metadata({
         width,
         height,
         depth,
         interlace: Boolean(interlace),
-        palette: Boolean(colorType & constants.COLORTYPE_PALETTE),
-        color: Boolean(colorType & constants.COLORTYPE_COLOR),
-        alpha: Boolean(colorType & constants.COLORTYPE_ALPHA),
+        palette: Boolean(colorType & constants2.COLORTYPE_PALETTE),
+        color: Boolean(colorType & constants2.COLORTYPE_COLOR),
+        alpha: Boolean(colorType & constants2.COLORTYPE_ALPHA),
         bpp,
         colorType
       });
@@ -129580,7 +129580,7 @@ var require_parser = __commonJS({
     };
     Parser.prototype._parseTRNS = function(data) {
       this._crc.write(data);
-      if (this._colorType === constants.COLORTYPE_PALETTE_COLOR) {
+      if (this._colorType === constants2.COLORTYPE_PALETTE_COLOR) {
         if (this._palette.length === 0) {
           this.error(new Error("Transparency chunk must be after palette"));
           return;
@@ -129594,10 +129594,10 @@ var require_parser = __commonJS({
         }
         this.palette(this._palette);
       }
-      if (this._colorType === constants.COLORTYPE_GRAYSCALE) {
+      if (this._colorType === constants2.COLORTYPE_GRAYSCALE) {
         this.transColor([data.readUInt16BE(0)]);
       }
-      if (this._colorType === constants.COLORTYPE_COLOR) {
+      if (this._colorType === constants2.COLORTYPE_COLOR) {
         this.transColor([
           data.readUInt16BE(0),
           data.readUInt16BE(2),
@@ -129611,7 +129611,7 @@ var require_parser = __commonJS({
     };
     Parser.prototype._parseGAMA = function(data) {
       this._crc.write(data);
-      this.gamma(data.readUInt32BE(0) / constants.GAMMA_DIVISION);
+      this.gamma(data.readUInt32BE(0) / constants2.GAMMA_DIVISION);
       this._handleChunkEnd();
     };
     Parser.prototype._handleIDAT = function(length) {
@@ -129623,7 +129623,7 @@ var require_parser = __commonJS({
     };
     Parser.prototype._parseIDAT = function(length, data) {
       this._crc.write(data);
-      if (this._colorType === constants.COLORTYPE_PALETTE_COLOR && this._palette.length === 0) {
+      if (this._colorType === constants2.COLORTYPE_PALETTE_COLOR && this._palette.length === 0) {
         throw new Error("Expected palette not found");
       }
       this.inflateData(data);
@@ -130107,9 +130107,9 @@ var require_parser_async = __commonJS({
 var require_bitpacker = __commonJS({
   "node_modules/pngjs/lib/bitpacker.js"(exports, module) {
     "use strict";
-    var constants = require_constants2();
+    var constants2 = require_constants2();
     module.exports = function(dataIn, width, height, options) {
-      let outHasAlpha = [constants.COLORTYPE_COLOR_ALPHA, constants.COLORTYPE_ALPHA].indexOf(
+      let outHasAlpha = [constants2.COLORTYPE_COLOR_ALPHA, constants2.COLORTYPE_ALPHA].indexOf(
         options.colorType
       ) !== -1;
       if (options.colorType === options.inputColorType) {
@@ -130129,11 +130129,11 @@ var require_bitpacker = __commonJS({
       }
       let data = options.bitDepth !== 16 ? dataIn : new Uint16Array(dataIn.buffer);
       let maxValue = 255;
-      let inBpp = constants.COLORTYPE_TO_BPP_MAP[options.inputColorType];
+      let inBpp = constants2.COLORTYPE_TO_BPP_MAP[options.inputColorType];
       if (inBpp === 4 && !options.inputHasAlpha) {
         inBpp = 3;
       }
-      let outBpp = constants.COLORTYPE_TO_BPP_MAP[options.colorType];
+      let outBpp = constants2.COLORTYPE_TO_BPP_MAP[options.colorType];
       if (options.bitDepth === 16) {
         maxValue = 65535;
         outBpp *= 2;
@@ -130157,24 +130157,24 @@ var require_bitpacker = __commonJS({
         let blue;
         let alpha = maxValue;
         switch (options.inputColorType) {
-          case constants.COLORTYPE_COLOR_ALPHA:
+          case constants2.COLORTYPE_COLOR_ALPHA:
             alpha = data[inIndex + 3];
             red = data[inIndex];
             green = data[inIndex + 1];
             blue = data[inIndex + 2];
             break;
-          case constants.COLORTYPE_COLOR:
+          case constants2.COLORTYPE_COLOR:
             red = data[inIndex];
             green = data[inIndex + 1];
             blue = data[inIndex + 2];
             break;
-          case constants.COLORTYPE_ALPHA:
+          case constants2.COLORTYPE_ALPHA:
             alpha = data[inIndex + 1];
             red = data[inIndex];
             green = red;
             blue = red;
             break;
-          case constants.COLORTYPE_GRAYSCALE:
+          case constants2.COLORTYPE_GRAYSCALE:
             red = data[inIndex];
             green = red;
             blue = red;
@@ -130207,8 +130207,8 @@ var require_bitpacker = __commonJS({
         for (let x = 0; x < width; x++) {
           let rgba = getRGBA(data, inIndex);
           switch (options.colorType) {
-            case constants.COLORTYPE_COLOR_ALPHA:
-            case constants.COLORTYPE_COLOR:
+            case constants2.COLORTYPE_COLOR_ALPHA:
+            case constants2.COLORTYPE_COLOR:
               if (options.bitDepth === 8) {
                 outData[outIndex] = rgba.red;
                 outData[outIndex + 1] = rgba.green;
@@ -130225,8 +130225,8 @@ var require_bitpacker = __commonJS({
                 }
               }
               break;
-            case constants.COLORTYPE_ALPHA:
-            case constants.COLORTYPE_GRAYSCALE: {
+            case constants2.COLORTYPE_ALPHA:
+            case constants2.COLORTYPE_GRAYSCALE: {
               let grayscale = (rgba.red + rgba.green + rgba.blue) / 3;
               if (options.bitDepth === 8) {
                 outData[outIndex] = grayscale;
@@ -130399,7 +130399,7 @@ var require_filter_pack = __commonJS({
 var require_packer = __commonJS({
   "node_modules/pngjs/lib/packer.js"(exports, module) {
     "use strict";
-    var constants = require_constants2();
+    var constants2 = require_constants2();
     var CrcStream = require_crc();
     var bitPacker = require_bitpacker();
     var filter = require_filter_pack();
@@ -130412,23 +130412,23 @@ var require_packer = __commonJS({
       options.inputHasAlpha = options.inputHasAlpha != null ? options.inputHasAlpha : true;
       options.deflateFactory = options.deflateFactory || zlib.createDeflate;
       options.bitDepth = options.bitDepth || 8;
-      options.colorType = typeof options.colorType === "number" ? options.colorType : constants.COLORTYPE_COLOR_ALPHA;
-      options.inputColorType = typeof options.inputColorType === "number" ? options.inputColorType : constants.COLORTYPE_COLOR_ALPHA;
+      options.colorType = typeof options.colorType === "number" ? options.colorType : constants2.COLORTYPE_COLOR_ALPHA;
+      options.inputColorType = typeof options.inputColorType === "number" ? options.inputColorType : constants2.COLORTYPE_COLOR_ALPHA;
       if ([
-        constants.COLORTYPE_GRAYSCALE,
-        constants.COLORTYPE_COLOR,
-        constants.COLORTYPE_COLOR_ALPHA,
-        constants.COLORTYPE_ALPHA
+        constants2.COLORTYPE_GRAYSCALE,
+        constants2.COLORTYPE_COLOR,
+        constants2.COLORTYPE_COLOR_ALPHA,
+        constants2.COLORTYPE_ALPHA
       ].indexOf(options.colorType) === -1) {
         throw new Error(
           "option color type:" + options.colorType + " is not supported at present"
         );
       }
       if ([
-        constants.COLORTYPE_GRAYSCALE,
-        constants.COLORTYPE_COLOR,
-        constants.COLORTYPE_COLOR_ALPHA,
-        constants.COLORTYPE_ALPHA
+        constants2.COLORTYPE_GRAYSCALE,
+        constants2.COLORTYPE_COLOR,
+        constants2.COLORTYPE_COLOR_ALPHA,
+        constants2.COLORTYPE_ALPHA
       ].indexOf(options.inputColorType) === -1) {
         throw new Error(
           "option input color type:" + options.inputColorType + " is not supported at present"
@@ -130452,7 +130452,7 @@ var require_packer = __commonJS({
     };
     Packer.prototype.filterData = function(data, width, height) {
       let packedData = bitPacker(data, width, height, this._options);
-      let bpp = constants.COLORTYPE_TO_BPP_MAP[this._options.colorType];
+      let bpp = constants2.COLORTYPE_TO_BPP_MAP[this._options.colorType];
       let filteredData = filter(packedData, width, height, this._options, bpp);
       return filteredData;
     };
@@ -130472,8 +130472,8 @@ var require_packer = __commonJS({
     };
     Packer.prototype.packGAMA = function(gamma) {
       let buf = Buffer.alloc(4);
-      buf.writeUInt32BE(Math.floor(gamma * constants.GAMMA_DIVISION), 0);
-      return this._packChunk(constants.TYPE_gAMA, buf);
+      buf.writeUInt32BE(Math.floor(gamma * constants2.GAMMA_DIVISION), 0);
+      return this._packChunk(constants2.TYPE_gAMA, buf);
     };
     Packer.prototype.packIHDR = function(width, height) {
       let buf = Buffer.alloc(13);
@@ -130484,13 +130484,13 @@ var require_packer = __commonJS({
       buf[10] = 0;
       buf[11] = 0;
       buf[12] = 0;
-      return this._packChunk(constants.TYPE_IHDR, buf);
+      return this._packChunk(constants2.TYPE_IHDR, buf);
     };
     Packer.prototype.packIDAT = function(data) {
-      return this._packChunk(constants.TYPE_IDAT, data);
+      return this._packChunk(constants2.TYPE_IDAT, data);
     };
     Packer.prototype.packIEND = function() {
-      return this._packChunk(constants.TYPE_IEND, null);
+      return this._packChunk(constants2.TYPE_IEND, null);
     };
   }
 });
@@ -130501,7 +130501,7 @@ var require_packer_async = __commonJS({
     "use strict";
     var util = __require("util");
     var Stream = __require("stream");
-    var constants = require_constants2();
+    var constants2 = require_constants2();
     var Packer = require_packer();
     var PackerAsync = module.exports = function(opt) {
       Stream.call(this);
@@ -130512,7 +130512,7 @@ var require_packer_async = __commonJS({
     };
     util.inherits(PackerAsync, Stream);
     PackerAsync.prototype.pack = function(data, width, height, gamma) {
-      this.emit("data", Buffer.from(constants.PNG_SIGNATURE));
+      this.emit("data", Buffer.from(constants2.PNG_SIGNATURE));
       this.emit("data", this._packer.packIHDR(width, height));
       if (gamma) {
         this.emit("data", this._packer.packGAMA(gamma));
@@ -130836,7 +130836,7 @@ var require_packer_sync = __commonJS({
     if (!zlib.deflateSync) {
       hasSyncZlib = false;
     }
-    var constants = require_constants2();
+    var constants2 = require_constants2();
     var Packer = require_packer();
     module.exports = function(metaData, opt) {
       if (!hasSyncZlib) {
@@ -130847,7 +130847,7 @@ var require_packer_sync = __commonJS({
       let options = opt || {};
       let packer = new Packer(options);
       let chunks = [];
-      chunks.push(Buffer.from(constants.PNG_SIGNATURE));
+      chunks.push(Buffer.from(constants2.PNG_SIGNATURE));
       chunks.push(packer.packIHDR(metaData.width, metaData.height));
       if (metaData.gamma) {
         chunks.push(packer.packGAMA(metaData.gamma));
@@ -131508,10 +131508,10 @@ var require_browser2 = __commonJS({
           text2 = canvas;
           canvas = void 0;
         }
-        return new Promise(function(resolve, reject) {
+        return new Promise(function(resolve2, reject) {
           try {
             const data = QRCode.create(text2, opts);
-            resolve(renderFunc(data, canvas, opts));
+            resolve2(renderFunc(data, canvas, opts));
           } catch (e) {
             reject(e);
           }
@@ -131592,11 +131592,11 @@ var require_server = __commonJS({
     }
     function render(renderFunc, text2, params) {
       if (!params.cb) {
-        return new Promise(function(resolve, reject) {
+        return new Promise(function(resolve2, reject) {
           try {
             const data = QRCode.create(text2, params.opts);
             return renderFunc(data, params.opts, function(err, data2) {
-              return err ? reject(err) : resolve(data2);
+              return err ? reject(err) : resolve2(data2);
             });
           } catch (e) {
             reject(e);
@@ -131796,7 +131796,7 @@ import { URL as URL2 } from "url";
 var import_debug = __toESM(require_src(), 1);
 var debug = (0, import_debug.default)("https-proxy-agent:parse-proxy-response");
 function parseProxyResponse(socket) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     let buffersLength = 0;
     const buffers = [];
     function read() {
@@ -131862,7 +131862,7 @@ function parseProxyResponse(socket) {
       }
       debug("got proxy server response: %o %o", firstLine2, headers);
       cleanup();
-      resolve({
+      resolve2({
         connect: {
           statusCode,
           statusText,
@@ -136803,7 +136803,7 @@ var LarkChannel = class {
   * corresponding public events.
   */
   connectWebSocket(timeoutMs) {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve2, reject) => {
       let settled = false;
       let attemptClient;
       const timer = setTimeout(() => {
@@ -136832,7 +136832,7 @@ var LarkChannel = class {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          resolve();
+          resolve2();
         },
         onError: (err) => {
           if (settled) return;
@@ -137675,12 +137675,12 @@ async function bufferFromStream(raw) {
   throw new LarkChannelError("unknown", "unexpected download response type");
 }
 function readableToBuffer(stream) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     const chunks = [];
     stream.on("data", (chunk2) => {
       chunks.push(Buffer.isBuffer(chunk2) ? chunk2 : Buffer.from(chunk2));
     });
-    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    stream.on("end", () => resolve2(Buffer.concat(chunks)));
     stream.on("error", reject);
   });
 }
@@ -137902,13 +137902,13 @@ var RefusedRecorder = class {
   }
 };
 function withTimeout(promise, timeoutMs) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     const timer = setTimeout(() => reject(new Error("group name lookup timed out")), timeoutMs);
     timer.unref?.();
     promise.then(
       (value) => {
         clearTimeout(timer);
-        resolve(value);
+        resolve2(value);
       },
       (error) => {
         clearTimeout(timer);
@@ -139013,7 +139013,7 @@ var OrcaCli = class {
       file = this.resolved.command;
       finalArgs = args;
     }
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve2, reject) => {
       execFile(
         file,
         finalArgs,
@@ -139048,14 +139048,14 @@ var OrcaCli = class {
               );
               return;
             }
-            resolve({
+            resolve2({
               stdout: String(stdout ?? ""),
               stderr: String(stderr ?? ""),
               code: typeof failure.code === "number" ? failure.code : 1
             });
             return;
           }
-          resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), code: 0 });
+          resolve2({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), code: 0 });
         }
       );
     });
@@ -139271,6 +139271,44 @@ function describeError(error) {
   if (error instanceof Error) return error.message;
   return String(error);
 }
+function errorCodeOf(error) {
+  if (!error || typeof error !== "object") return void 0;
+  const record = error;
+  for (const value of [record.code, record.status, record.statusCode]) {
+    if (typeof value === "string" || typeof value === "number") return value;
+  }
+  return void 0;
+}
+var NO_THREAD_RETRY_CODES = /* @__PURE__ */ new Set([
+  "send_timeout",
+  "rate_limited",
+  "permission_denied",
+  "not_connected",
+  "auth_failed",
+  "upload_failed",
+  "ssrf_blocked",
+  "format_error"
+]);
+function shouldRetryWithoutThread(error) {
+  const code = errorCodeOf(error);
+  if (typeof code === "number" && [401, 403, 408, 429].includes(code)) return false;
+  if (typeof code === "string" && NO_THREAD_RETRY_CODES.has(code)) return false;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/\b(401|403|408|429)\b/.test(message)) return false;
+  if (/send_timeout|rate.?limit|permission|forbidden|auth|not_connected|network|connect|timeout|upload|ssrf|format/i.test(
+    message
+  )) {
+    return false;
+  }
+  const detail = `${typeof code === "string" ? code : ""} ${message}`;
+  return /thread|topic|replyInThread|话题|回复/i.test(detail) && /support|unsupported|not support|incompatible|invalid|reject|失败/i.test(detail);
+}
+function isPermissionFailure(error) {
+  const code = errorCodeOf(error);
+  if (code === 403 || code === "permission_denied" || code === 99991672) return true;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /permission|forbidden|im:resource|\bscope\b/i.test(message);
+}
 function optionsFor(options) {
   if (!options) return void 0;
   const replyTo = typeof options.replyTo === "string" ? options.replyTo.trim() : "";
@@ -139318,7 +139356,7 @@ var Delivery = class {
       return messageId ? { delivered: true, messageId } : { delivered: true };
     } catch (error) {
       this.log(`\u5916\u53D1\u6D88\u606F\u5931\u8D25\uFF1A${describeError(error)}`);
-      return { delivered: false };
+      return { delivered: false, permissionDenied: isPermissionFailure(error) };
     }
   }
   /**
@@ -139358,7 +139396,9 @@ var Delivery = class {
     try {
       return await this.channel.send(target, input, options);
     } catch (error) {
-      if (options?.replyInThread !== true || this.isStopped()) throw error;
+      if (options?.replyInThread !== true || this.isStopped() || !shouldRetryWithoutThread(error)) {
+        throw error;
+      }
       this.log(`\u8BDD\u9898\u56DE\u590D\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u666E\u901A\u56DE\u590D\uFF1A${describeError(error)}`);
       return await this.channel.send(
         target,
@@ -140756,10 +140796,10 @@ var ReferenceExpander = class {
     let timedOut = false;
     const work = this.build(request);
     let timer;
-    const timeout = new Promise((resolve) => {
+    const timeout = new Promise((resolve2) => {
       timer = setTimeout(() => {
         timedOut = true;
-        resolve({ ...EMPTY, timedOut: true });
+        resolve2({ ...EMPTY, timedOut: true });
       }, this.limits.timeoutMs);
     });
     try {
@@ -141196,7 +141236,7 @@ function detailContext(message) {
   return `\u7FA4\uFF1A${group}
 \u539F\u6D88\u606F\uFF1A${summary}`;
 }
-var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var defaultSleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
 var Bridge = class {
   gateway;
   channel;
@@ -141340,7 +141380,7 @@ var Bridge = class {
     if ([...this.queues.values()].every((queue) => !queue.running && queue.items.length === 0)) {
       return Promise.resolve();
     }
-    return new Promise((resolve) => this.idleWaiters.push(resolve));
+    return new Promise((resolve2) => this.idleWaiters.push(resolve2));
   }
   /**
    * Bounds a chat's backlog and each sender's burst rate before queueing:
@@ -141488,8 +141528,9 @@ var Bridge = class {
       return;
     }
     const mergeForward = item.rawContentType === "merge_forward";
-    const hasImages = config.imageTransferEnabled && imageResourcesOf(item).length > 0;
-    if (!requestText.trim() && !mergeForward && !hasImages) {
+    const imageResources = imageResourcesOf(item);
+    const hasImages = config.imageTransferEnabled && imageResources.length > 0;
+    if (!requestText.trim() && !mergeForward && !hasImages && imageResources.length === 0) {
       await this.notify(
         item,
         route.kind === "route" ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
@@ -141497,9 +141538,10 @@ var Bridge = class {
       );
       return;
     }
+    const turnText = !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled ? "[\u56FE\u7247]" : requestText;
     const reaction = await this.beginReaction(item, config);
     try {
-      await this.runTurn(item, bot, primaryBot, requestText, config);
+      await this.runTurn(item, bot, primaryBot, turnText, config);
     } finally {
       await this.endReaction(item, reaction);
     }
@@ -141679,7 +141721,7 @@ var Bridge = class {
         return;
       }
     }
-    await this.sendImages(target, prepared.images, `async:${watch.key}`);
+    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`);
     if (watch.completeProgress) {
       try {
         await watch.completeProgress();
@@ -142133,6 +142175,14 @@ var Bridge = class {
       prepared.images,
       `forward:${item.messageId}`
     );
+    if (chunks.length === 0 && prepared.images.length > 0 && target.appendLink && !this.stopped) {
+      await this.sendWithFallback(
+        target.chatId,
+        `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
+        target.replyTo,
+        target.replyInThread
+      );
+    }
     return chunks.length === 0 ? imagesOk : textOk;
   }
   /** Extracts and reads local image Markdown; any failure keeps the text. */
@@ -142152,6 +142202,7 @@ var Bridge = class {
   /** Uploads up to four already-validated images; each failure is isolated. */
   async sendImages(target, images, dedupeBase) {
     let allSent = true;
+    let permissionDenied = false;
     for (let index = 0; index < images.length; index += 1) {
       const result = await this.delivery.send(
         target.chatId,
@@ -142164,8 +142215,17 @@ var Bridge = class {
       );
       if (!result.delivered) {
         allSent = false;
+        permissionDenied ||= result.permissionDenied === true;
         this.log("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
       }
+    }
+    if (!allSent && !this.stopped) {
+      const hint = permissionDenied ? "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:image-failed`
+      });
     }
     return allSent;
   }
@@ -142235,7 +142295,7 @@ var Bridge = class {
       return;
     }
     const waiters = this.idleWaiters.splice(0);
-    for (const resolve of waiters) resolve();
+    for (const resolve2 of waiters) resolve2();
   }
 };
 function textStartsWithSlash(value) {
@@ -142452,6 +142512,7 @@ function prune(all) {
 import {
   chmod,
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
@@ -142518,11 +142579,12 @@ function readHeader(buffer) {
   const compression = buffer[26];
   const filter = buffer[27];
   const interlace = buffer[28];
+  if (width <= 0 || height <= 0 || compression !== 0 || filter !== 0) return null;
   const channels = channelsFor(colorType);
-  if (width <= 0 || height <= 0 || bitDepth !== 8 || channels === null || compression !== 0 || filter !== 0 || interlace !== 0) {
-    return null;
+  if (bitDepth !== 8 || channels === null || interlace !== 0) {
+    return { width, height, header: null };
   }
-  return { width, height, bitDepth, colorType, interlace, channels };
+  return { width, height, header: { width, height, bitDepth, colorType, interlace, channels } };
 }
 function parseChunks(buffer, header) {
   const idat = [];
@@ -142655,15 +142717,19 @@ function planSlices(height) {
   return plan;
 }
 function slicePng(buffer) {
-  const header = readHeader(buffer);
-  if (!header) {
+  const head = readHeader(buffer);
+  if (!head) {
     return { sliced: false, width: 0, height: 0, slices: [], reason: "not-png" };
   }
   const base = {
-    width: header.width,
-    height: header.height,
+    width: head.width,
+    height: head.height,
     slices: []
   };
+  if (!head.header) {
+    return { ...base, sliced: false, reason: "unsupported" };
+  }
+  const header = head.header;
   if (!shouldSlicePng(header.width, header.height)) {
     return { ...base, sliced: false, reason: "not-long" };
   }
@@ -142743,10 +142809,10 @@ function inboundTextFor(content, resources, transferEnabled) {
   });
   return transferEnabled ? replaced.replace(/[ \t]+\n/g, "\n").trim() : replaced;
 }
-function attachmentBlock(paths, notes) {
+function attachmentBlock(paths, notes, labels = /* @__PURE__ */ new Map()) {
   if (paths.length === 0 && notes.length === 0) return "";
   const lines = ["[Feishu \u9644\u4EF6\u56FE\u7247]"];
-  for (const path2 of paths) lines.push(`- ${path2}`);
+  for (const path2 of paths) lines.push(`- ${labels.get(path2) ?? path2}`);
   for (const note of notes) lines.push(`- ${note}`);
   return lines.join("\n");
 }
@@ -142805,6 +142871,7 @@ var MediaStore = class {
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] };
     }
     const paths = [];
+    const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
     for (const [index, resource] of unique.entries()) {
       const fileKey = resource.fileKey.trim();
@@ -142821,8 +142888,7 @@ var MediaStore = class {
           );
           continue;
         }
-        const head = await readFile(downloaded);
-        magic = detectImageMagic(head.subarray(0, 16));
+        magic = detectImageMagic(await readImageHeader(downloaded));
         if (!magic) {
           await removeQuiet(downloaded);
           notes.push("\u56FE\u7247\u683C\u5F0F\u4E0D\u53D7\u652F\u6301\uFF08\u4EC5\u652F\u6301 PNG / JPEG / GIF / WebP\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u3002");
@@ -142834,23 +142900,24 @@ var MediaStore = class {
         if (magic === "png" && info.size <= this.maxImageBytes) {
           const sliced = await this.maybeSlice(finalPath, magic);
           if (sliced) {
-            paths.push(...sliced);
+            paths.push(...sliced.paths);
+            for (const [path2, label] of sliced.labels) labels.set(path2, label);
             continue;
           }
         }
         paths.push(finalPath);
       } catch (error) {
         await removeQuiet(downloaded);
-        if (isPermissionFailure(error)) notes.push(MISSING_SCOPE_NOTE);
+        if (isPermissionFailure2(error)) notes.push(MISSING_SCOPE_NOTE);
         else notes.push(DOWNLOAD_FAILED_NOTE);
         this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`);
       }
     }
     await this.prune();
-    const text2 = attachmentBlock(paths, notes);
+    const text2 = attachmentBlock(paths, notes, labels);
     return { text: text2, paths, notes };
   }
-  /** Slices one long PNG in place; returns the slice paths, or null to keep it. */
+  /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
   async maybeSlice(path2, kind) {
     if (kind !== "png") return null;
     let buffer;
@@ -142863,21 +142930,24 @@ var MediaStore = class {
     if (!result.sliced || result.slices.length === 0) return null;
     const prefix = path2.replace(/\.png$/i, "");
     const paths = [];
+    const labels = /* @__PURE__ */ new Map();
     try {
       for (let index = 0; index < result.slices.length; index += 1) {
         const slicePath = `${prefix}-slice-${index + 1}-of-${result.slices.length}.png`;
         await writeFile3(slicePath, result.slices[index], { mode: 384 });
-        paths.push(
+        paths.push(slicePath);
+        labels.set(
+          slicePath,
           `${slicePath}\uFF08\u957F\u56FE\u5207\u7247 ${index + 1}/${result.slices.length}\uFF0C\u76F8\u90BB\u5207\u7247\u91CD\u53E0 ${PNG_SLICE_OVERLAP}px\uFF09`
         );
       }
     } catch (error) {
       this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`);
-      for (const slicePath of paths) await removeQuiet(slicePath.split("\uFF08")[0]);
+      for (const slicePath of paths) await removeQuiet(slicePath);
       return null;
     }
     await removeQuiet(path2);
-    return paths;
+    return { paths, labels };
   }
   /** Applies the TTL and per-profile file/byte bounds. Best effort. */
   async prune() {
@@ -142935,6 +143005,16 @@ function safeMessageId(messageId) {
 function formatMiB(bytes) {
   return `${Math.round(bytes / (1024 * 1024) * 10) / 10} MB`;
 }
+async function readImageHeader(path2) {
+  const handle = await open(path2, "r");
+  try {
+    const buffer = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
 async function restrictFile(path2) {
   try {
     await chmod(path2, 384);
@@ -142947,7 +143027,7 @@ async function removeQuiet(path2) {
   } catch {
   }
 }
-function isPermissionFailure(error) {
+function isPermissionFailure2(error) {
   const code = error?.code;
   if (code === "permission_denied" || code === 99991672 || code === 403) return true;
   const message = error instanceof Error ? error.message : "";
@@ -142959,9 +143039,10 @@ function describeFailure2(error) {
 }
 
 // src/outbound-image.ts
-import { readdir as readdir2, readFile as readFile2, realpath, stat as stat3 } from "node:fs/promises";
-import { tmpdir as tmpdir3 } from "node:os";
-import { extname as extname2, isAbsolute, join as join4, relative, sep } from "node:path";
+import { constants } from "node:fs";
+import { open as open2, readdir as readdir2, realpath } from "node:fs/promises";
+import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
+import { extname as extname2, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 var OUTBOUND_MAX_IMAGES = 4;
 var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -142977,15 +143058,16 @@ var REJECT_TEXT = {
   extension: "\u4EC5\u652F\u6301 png/jpg/jpeg/webp/gif",
   magic: "\u6587\u4EF6\u5185\u5BB9\u4E0D\u662F\u53D7\u652F\u6301\u7684\u56FE\u7247"
 };
-var MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^()\s]+)\)/g;
+var MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g;
 function localPathOf(target) {
-  const value = target.trim();
+  let value = target.trim();
+  if (value.startsWith("<") && value.endsWith(">")) value = value.slice(1, -1).trim();
   if (!value) return null;
   if (/^[a-zA-Z]:[\\/]/.test(value)) return value;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)) {
     if (!/^file:/i.test(value)) return null;
     try {
-      return fileURLToPath(value);
+      return fileURLToPath(value.replace(/ /g, "%20"));
     } catch {
       return null;
     }
@@ -142993,7 +143075,6 @@ function localPathOf(target) {
   return value;
 }
 function extractLocalImageRefs(text2) {
-  const seen = /* @__PURE__ */ new Set();
   const out = [];
   for (const match of text2.matchAll(MARKDOWN_IMAGE)) {
     const raw = match[0];
@@ -143001,8 +143082,6 @@ function extractLocalImageRefs(text2) {
     const target = match[2] ?? "";
     const path2 = localPathOf(target);
     if (!path2 || !isAbsolute(path2)) continue;
-    if (seen.has(path2)) continue;
-    seen.add(path2);
     out.push({ raw, alt, path: path2 });
   }
   return out;
@@ -143028,18 +143107,36 @@ function isInsideRoot(root, target) {
   if (isAbsolute(rel)) return false;
   return rel !== ".." && !rel.startsWith(`..${sep}`);
 }
-async function defaultOutboundImageRoots(env = process.env) {
+async function defaultOutboundImageRoots(env = process.env, options = {}) {
   const roots = [tmpdir3()];
-  const userData = (env.ORCA_USER_DATA_PATH ?? "").trim();
-  if (!userData) return roots;
-  const sessions = join4(userData, "agy-sessions");
-  try {
-    for (const entry of await readdir2(sessions, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      roots.push(join4(sessions, entry.name, "brain"));
-      roots.push(join4(sessions, entry.name, "artifacts"));
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir2();
+  const candidates = [];
+  const push = (dir) => {
+    const value = typeof dir === "string" ? dir.trim() : "";
+    if (value && !candidates.includes(value)) candidates.push(value);
+  };
+  push(env.ORCA_USER_DATA_PATH);
+  push(env.ORCA_DEV_USER_DATA_PATH);
+  if (platform === "win32") {
+    push(env.APPDATA ? join4(env.APPDATA, "orca") : void 0);
+  } else if (platform === "darwin") {
+    push(join4(home, "Library", "Application Support", "orca"));
+  } else {
+    push(join4(env.XDG_CONFIG_HOME?.trim() || join4(home, ".config"), "orca"));
+  }
+  for (const userData of candidates) {
+    const sessions = join4(userData, "agy-sessions");
+    try {
+      for (const entry of await readdir2(sessions, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        for (const leaf of ["brain", "artifacts"]) {
+          const root = join4(sessions, entry.name, leaf);
+          if (!roots.includes(root)) roots.push(root);
+        }
+      }
+    } catch {
     }
-  } catch {
   }
   return roots;
 }
@@ -143064,28 +143161,39 @@ async function validateOutboundImage(path2, options) {
   );
   const inside = roots.some((root) => isInsideRoot(root, resolved));
   if (!inside) return { ok: false, reason: "outside-root" };
-  let info;
-  try {
-    info = await stat3(resolved);
-  } catch {
-    return { ok: false, reason: "missing" };
+  if (!ALLOWED_EXTENSIONS.has(extname2(resolved).toLowerCase())) {
+    return { ok: false, reason: "extension" };
   }
-  if (!info.isFile()) return { ok: false, reason: "not-file" };
-  if (info.size <= 0) return { ok: false, reason: "empty" };
   const maxBytes = options.maxBytes ?? MEDIA_MAX_IMAGE_BYTES;
-  if (info.size > maxBytes) return { ok: false, reason: "too-large" };
-  const extension = extname2(resolved).toLowerCase();
-  if (!ALLOWED_EXTENSIONS.has(extension)) return { ok: false, reason: "extension" };
-  let buffer;
+  let handle;
   try {
-    buffer = await readFile2(resolved);
+    const flags = process.platform === "win32" ? "r" : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    handle = await open2(resolved, flags);
   } catch {
     return { ok: false, reason: "missing" };
   }
-  if (buffer.length > maxBytes) return { ok: false, reason: "too-large" };
-  const kind = detectImageMagic(buffer.subarray(0, 16));
-  if (!kind) return { ok: false, reason: "magic" };
-  return { ok: true, path: resolved, buffer, kind };
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, reason: "not-file" };
+    if (info.size <= 0) return { ok: false, reason: "empty" };
+    if (info.size > maxBytes) return { ok: false, reason: "too-large" };
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return { ok: false, reason: "too-large" };
+    const data = buffer.subarray(0, total);
+    const kind = detectImageMagic(data.subarray(0, 16));
+    if (!kind) return { ok: false, reason: "magic" };
+    return { ok: true, path: resolved, buffer: data, kind };
+  } catch {
+    return { ok: false, reason: "missing" };
+  } finally {
+    await handle.close().catch(() => void 0);
+  }
 }
 var OutboundImageCollector = class {
   roots;
@@ -143103,26 +143211,34 @@ var OutboundImageCollector = class {
     const source = typeof input === "string" ? input : "";
     const refs = extractLocalImageRefs(source);
     if (refs.length === 0) return { text: source, images: [] };
-    const notified = /* @__PURE__ */ new Set();
-    const images = [];
-    let text2 = source;
+    const groups = /* @__PURE__ */ new Map();
     for (const ref of refs) {
+      const key = normalizeRefKey(ref.path);
+      const group = groups.get(key);
+      if (group) group.push(ref);
+      else groups.set(key, [ref]);
+    }
+    const images = [];
+    const uploaded = /* @__PURE__ */ new Set();
+    let text2 = source;
+    const strip = (group, replacement) => {
+      for (const ref of group) text2 = text2.split(ref.raw).join(replacement);
+    };
+    for (const group of groups.values()) {
       if (images.length >= this.maxImages) {
-        text2 = text2.split(ref.raw).join(this.notice(ref, "\u56FE\u7247\u6570\u91CF\u8D85\u8FC7 4 \u5F20\uFF0C\u5DF2\u7701\u7565"));
+        strip(group, this.notice(group[0], "\u56FE\u7247\u6570\u91CF\u8D85\u8FC7 4 \u5F20\uFF0C\u5DF2\u7701\u7565"));
         continue;
       }
-      if (notified.has(ref.path)) {
-        text2 = text2.split(ref.raw).join("");
-        continue;
-      }
-      notified.add(ref.path);
-      const result = await this.validate(ref.path);
+      const result = await this.validate(group[0].path);
       if (!result.ok) {
-        text2 = text2.split(ref.raw).join(this.notice(ref, REJECT_TEXT[result.reason]));
+        strip(group, this.notice(group[0], REJECT_TEXT[result.reason]));
         continue;
       }
-      images.push({ source: result.buffer, kind: result.kind });
-      text2 = text2.split(ref.raw).join("");
+      if (!uploaded.has(result.path)) {
+        uploaded.add(result.path);
+        images.push({ source: result.buffer, kind: result.kind });
+      }
+      strip(group, "");
     }
     return { text: tidyText(text2), images };
   }
@@ -143135,6 +143251,10 @@ var OutboundImageCollector = class {
     return `[\u56FE\u7247${label}]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09`;
   }
 };
+function normalizeRefKey(path2) {
+  const absolute = resolve(path2);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
 function positive2(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 }
@@ -143182,7 +143302,7 @@ function readField2(value, key) {
     return void 0;
   }
 }
-function errorCodeOf(error) {
+function errorCodeOf2(error) {
   const code = readField2(error, "code");
   return typeof code === "string" ? code : "";
 }
@@ -143193,12 +143313,12 @@ function errorDescriptionOf(error) {
   return "";
 }
 function isTlsTrustFailure(error) {
-  if (errorCodeOf(error) === "SELF_SIGNED_CERT_IN_CHAIN") return true;
+  if (errorCodeOf2(error) === "SELF_SIGNED_CERT_IN_CHAIN") return true;
   const description = errorDescriptionOf(error).toLowerCase();
   return TLS_TRUST_MARKERS.some((marker) => description.includes(marker));
 }
 function describeQrError(error) {
-  const code = errorCodeOf(error);
+  const code = errorCodeOf2(error);
   if (code === "abort") return null;
   if (code === "access_denied") return "\u7528\u6237\u53D6\u6D88\u6388\u6743\u3002";
   if (code === "expired_token") return "\u6388\u6743\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210\u3002";
@@ -143247,8 +143367,8 @@ var QrAuthManager = class {
     const profileId = typeof input?.profileId === "string" && input.profileId ? input.profileId : void 0;
     let resolveStart = () => {
     };
-    const start = new Promise((resolve) => {
-      resolveStart = resolve;
+    const start = new Promise((resolve2) => {
+      resolveStart = resolve2;
     });
     const session = {
       id: this.createSessionId(),

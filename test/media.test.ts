@@ -81,7 +81,9 @@ test('a long PNG is sliced and the original file is removed', async () => {
     const names = await readdir(store.directory)
     assert.equal(names.includes('om_2-1.png'), false, 'the unsliced original is deleted')
     for (const path of result.paths) {
-      const bytes = await readFile(path.split('（')[0]!)
+      // The contract is a pure absolute path: annotations stay in `text`.
+      assert.equal(path.includes('（'), false)
+      const bytes = await readFile(path)
       assert.equal(detectImageMagic(bytes), 'png')
     }
   })
@@ -218,4 +220,8 @@ test('the attachment block is empty without paths or notes', () => {
   assert.equal(attachmentBlock([], []), '')
   assert.equal(attachmentBlock(['/tmp/a.png'], []), '[Feishu 附件图片]\n- /tmp/a.png')
   assert.match(attachmentBlock([], ['降级']), /降级/)
+  assert.equal(
+    attachmentBlock(['/tmp/a.png'], [], new Map([['/tmp/a.png', '/tmp/a.png（切片）']])),
+    '[Feishu 附件图片]\n- /tmp/a.png（切片）'
+  )
 })

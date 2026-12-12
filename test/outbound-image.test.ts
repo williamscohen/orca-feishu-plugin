@@ -44,9 +44,27 @@ test('only explicit absolute local Markdown images are extracted', () => {
       '![dup](/tmp/one.png)'
     ].join('\n')
   )
-  assert.equal(refs.length, 2)
+  // Duplicates stay in the extraction: the collector strips every marker,
+  // including a second one with different alt text.
+  assert.equal(refs.length, 3)
   assert.equal(refs[0]!.alt, 'ok')
   assert.equal(refs[1]!.alt, 'file')
+  assert.equal(refs[2]!.alt, 'dup')
+})
+
+test('spaced paths work in angle brackets, bare form and file URIs', () => {
+  const spaced = join(tmpdir(), 'orca shots', 'long screenshot.png')
+  const fileUrl = pathToFileURL(spaced).href
+  const refs = extractLocalImageRefs(
+    [
+      `![angle](<${spaced}>)`,
+      `![bare](${spaced})`,
+      `![encoded](${fileUrl})`,
+      `![literal](${fileUrl.replace(/%20/g, ' ')})`
+    ].join('\n')
+  )
+  assert.equal(refs.length, 4)
+  for (const ref of refs) assert.equal(ref.path, spaced)
 })
 
 test('UNC, device and virtual filesystem paths are denied outright', () => {
@@ -130,6 +148,36 @@ test('a symlink inside the root cannot escape to an outside file', async (t) => 
   })
 })
 
+test('the same path with different alt text is uploaded once and fully stripped', async () => {
+  await withRoot(async (root) => {
+    const path = join(root, 'same.png')
+    await writePng(path)
+    const fileUrl = pathToFileURL(path).href
+    const collector = new OutboundImageCollector({ allowedRoots: [root] })
+    const result = await collector.collect(
+      `before ![one](${path}) middle ![two](<${path}>) ![three](${fileUrl}) after`
+    )
+    assert.equal(result.images.length, 1)
+    assert.equal(result.text.includes(path), false)
+    assert.equal(result.text.includes('!['), false)
+    assert.match(result.text, /before/)
+    assert.match(result.text, /after/)
+  })
+})
+
+test('the collector reads a real path containing spaces', async () => {
+  await withRoot(async (root) => {
+    const dir = join(root, 'folder with spaces')
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, 'long screenshot.png')
+    await writePng(path)
+    const collector = new OutboundImageCollector({ allowedRoots: [root] })
+    const result = await collector.collect(`before ![shot](<${path}>) after`)
+    assert.equal(result.images.length, 1)
+    assert.equal(result.text.includes(path), false)
+  })
+})
+
 test('the collector uploads valid images and leaves remote Markdown alone', async () => {
   await withRoot(async (root) => {
     const path = join(root, 'shot.png')
@@ -175,18 +223,70 @@ test('at most four images are uploaded; the rest become a notice', async () => {
   })
 })
 
-test('default roots include the temp dir and Orca session brain/artifacts dirs', async () => {
-  const userData = await mkdtemp(join(tmpdir(), 'orca-user-data-'))
+async function makeSessions(userData: string): Promise<void> {
+  await mkdir(join(userData, 'agy-sessions', 'abc', 'brain'), { recursive: true })
+  await mkdir(join(userData, 'agy-sessions', 'abc', 'artifacts'), { recursive: true })
+}
+
+function assertSessionRoots(roots: readonly string[], userData: string): void {
+  assert.equal(roots.includes(tmpdir()), true)
+  assert.equal(roots.includes(join(userData, 'agy-sessions', 'abc', 'brain')), true)
+  assert.equal(roots.includes(join(userData, 'agy-sessions', 'abc', 'artifacts')), true)
+  // The user-data root itself (config, caches, credentials) is never allowed.
+  assert.equal(roots.includes(userData), false)
+}
+
+test('default roots discover both env vars and platform Orca directories', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-user-data-'))
   try {
-    await mkdir(join(userData, 'agy-sessions', 'abc', 'brain'), { recursive: true })
-    await mkdir(join(userData, 'agy-sessions', 'abc', 'artifacts'), { recursive: true })
-    const roots = await defaultOutboundImageRoots({ ORCA_USER_DATA_PATH: userData })
-    assert.equal(roots.includes(tmpdir()), true)
-    assert.equal(roots.includes(join(userData, 'agy-sessions', 'abc', 'brain')), true)
-    assert.equal(roots.includes(join(userData, 'agy-sessions', 'abc', 'artifacts')), true)
-    // The user-data root itself (config, caches, credentials) is never allowed.
-    assert.equal(roots.includes(userData), false)
+    const explicit = join(root, 'explicit')
+    const dev = join(root, 'dev')
+    const appData = join(root, 'appdata')
+    const home = join(root, 'home')
+    const xdg = join(root, 'xdg')
+    await makeSessions(explicit)
+    await makeSessions(dev)
+    await makeSessions(join(appData, 'orca'))
+    await makeSessions(join(home, 'Library', 'Application Support', 'orca'))
+    await makeSessions(join(home, '.config', 'orca'))
+    await makeSessions(join(xdg, 'orca'))
+    assertSessionRoots(
+      await defaultOutboundImageRoots({ ORCA_USER_DATA_PATH: explicit }),
+      explicit
+    )
+    assertSessionRoots(
+      await defaultOutboundImageRoots({ ORCA_DEV_USER_DATA_PATH: dev }),
+      dev
+    )
+    assertSessionRoots(
+      await defaultOutboundImageRoots(
+        { APPDATA: appData },
+        { platform: 'win32' }
+      ),
+      join(appData, 'orca')
+    )
+    assertSessionRoots(
+      await defaultOutboundImageRoots(
+        {},
+        { platform: 'darwin', home }
+      ),
+      join(home, 'Library', 'Application Support', 'orca')
+    )
+    assertSessionRoots(
+      await defaultOutboundImageRoots(
+        {},
+        { platform: 'linux', home }
+      ),
+      join(home, '.config', 'orca')
+    )
+    assertSessionRoots(
+      await defaultOutboundImageRoots(
+        { XDG_CONFIG_HOME: xdg },
+        { platform: 'linux', home }
+      ),
+      join(xdg, 'orca')
+    )
   } finally {
-    await rm(userData, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true })
   }
 })

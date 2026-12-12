@@ -14,6 +14,7 @@
 import {
   chmod,
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
@@ -155,14 +156,18 @@ export function inboundTextFor(
   return transferEnabled ? replaced.replace(/[ \t]+\n/g, '\n').trim() : replaced
 }
 
-/** The handoff block listing kept files and degradations. */
+/**
+ * The handoff block listing kept files and degradations. `labels` only
+ * changes the rendered line (for slice numbering); `paths` stays pure.
+ */
 export function attachmentBlock(
   paths: readonly string[],
-  notes: readonly string[]
+  notes: readonly string[],
+  labels: ReadonlyMap<string, string> = new Map()
 ): string {
   if (paths.length === 0 && notes.length === 0) return ''
   const lines = ['[Feishu 附件图片]']
-  for (const path of paths) lines.push(`- ${path}`)
+  for (const path of paths) lines.push(`- ${labels.get(path) ?? path}`)
   for (const note of notes) lines.push(`- ${note}`)
   return lines.join('\n')
 }
@@ -243,6 +248,7 @@ export class MediaStore {
     }
 
     const paths: string[] = []
+    const labels = new Map<string, string>()
     const base = safeMessageId(messageId)
     for (const [index, resource] of unique.entries()) {
       const fileKey = (resource.fileKey as string).trim()
@@ -261,8 +267,9 @@ export class MediaStore {
           )
           continue
         }
-        const head = await readFile(downloaded)
-        magic = detectImageMagic(head.subarray(0, 16))
+        // Only the leading bytes are needed for magic detection; a non-PNG is
+        // never read in full. A PNG is read once later for slicing.
+        magic = detectImageMagic(await readImageHeader(downloaded))
         if (!magic) {
           await removeQuiet(downloaded)
           notes.push('图片格式不受支持（仅支持 PNG / JPEG / GIF / WebP），已跳过。')
@@ -274,7 +281,8 @@ export class MediaStore {
         if (magic === 'png' && info.size <= this.maxImageBytes) {
           const sliced = await this.maybeSlice(finalPath, magic)
           if (sliced) {
-            paths.push(...sliced)
+            paths.push(...sliced.paths)
+            for (const [path, label] of sliced.labels) labels.set(path, label)
             continue
           }
         }
@@ -288,12 +296,17 @@ export class MediaStore {
     }
 
     await this.prune()
-    const text = attachmentBlock(paths, notes)
+    // `paths` stays a pure absolute-path list; slice numbering is a display
+    // label only.
+    const text = attachmentBlock(paths, notes, labels)
     return { text, paths, notes }
   }
 
-  /** Slices one long PNG in place; returns the slice paths, or null to keep it. */
-  private async maybeSlice(path: string, kind: ImageKind): Promise<string[] | null> {
+  /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
+  private async maybeSlice(
+    path: string,
+    kind: ImageKind
+  ): Promise<{ paths: string[]; labels: Map<string, string> } | null> {
     if (kind !== 'png') return null
     let buffer: Buffer
     try {
@@ -305,21 +318,24 @@ export class MediaStore {
     if (!result.sliced || result.slices.length === 0) return null
     const prefix = path.replace(/\.png$/i, '')
     const paths: string[] = []
+    const labels = new Map<string, string>()
     try {
       for (let index = 0; index < result.slices.length; index += 1) {
         const slicePath = `${prefix}-slice-${index + 1}-of-${result.slices.length}.png`
         await writeFile(slicePath, result.slices[index]!, { mode: 0o600 })
-        paths.push(
+        paths.push(slicePath)
+        labels.set(
+          slicePath,
           `${slicePath}（长图切片 ${index + 1}/${result.slices.length}，相邻切片重叠 ${PNG_SLICE_OVERLAP}px）`
         )
       }
     } catch (error) {
       this.log(`写入图片切片失败：${describeFailure(error)}`)
-      for (const slicePath of paths) await removeQuiet(slicePath.split('（')[0]!)
+      for (const slicePath of paths) await removeQuiet(slicePath)
       return null
     }
     await removeQuiet(path)
-    return paths
+    return { paths, labels }
   }
 
   /** Applies the TTL and per-profile file/byte bounds. Best effort. */
@@ -383,6 +399,18 @@ function safeMessageId(messageId: string): string {
 
 function formatMiB(bytes: number): string {
   return `${Math.round((bytes / (1024 * 1024)) * 10) / 10} MB`
+}
+
+/** Reads only the 16 bytes magic detection needs, not the whole file. */
+async function readImageHeader(path: string): Promise<Buffer> {
+  const handle = await open(path, 'r')
+  try {
+    const buffer = Buffer.alloc(16)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    return buffer.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
 }
 
 async function restrictFile(path: string): Promise<void> {

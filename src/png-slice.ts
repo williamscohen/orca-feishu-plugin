@@ -92,8 +92,19 @@ function channelsFor(colorType: number): number | null {
   }
 }
 
-/** Reads and validates the PNG signature and IHDR. Null means "not a PNG". */
-function readHeader(buffer: Buffer): PngHeader | null {
+interface HeaderResult {
+  width: number
+  height: number
+  /** Null when the PNG is valid but uses a format this slicer does not handle. */
+  header: PngHeader | null
+}
+
+/**
+ * Reads the PNG signature and IHDR. `null` means "not a PNG" or a structurally
+ * invalid header; a valid PNG in an unsupported format (16-bit, indexed color,
+ * interlaced) still reports its real dimensions with `header: null`.
+ */
+function readHeader(buffer: Buffer): HeaderResult | null {
   if (buffer.length < 33) return null
   if (!buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return null
   const length = buffer.readUInt32BE(8)
@@ -106,21 +117,14 @@ function readHeader(buffer: Buffer): PngHeader | null {
   const compression = buffer[26]!
   const filter = buffer[27]!
   const interlace = buffer[28]!
+  // Compression and filter methods other than 0 are invalid PNGs, not merely
+  // unsupported variants.
+  if (width <= 0 || height <= 0 || compression !== 0 || filter !== 0) return null
   const channels = channelsFor(colorType)
-  // Only the common 8-bit, deflate-compressed, non-interlaced variants are
-  // handled. Everything else is returned to the caller untouched.
-  if (
-    width <= 0 ||
-    height <= 0 ||
-    bitDepth !== 8 ||
-    channels === null ||
-    compression !== 0 ||
-    filter !== 0 ||
-    interlace !== 0
-  ) {
-    return null
+  if (bitDepth !== 8 || channels === null || interlace !== 0) {
+    return { width, height, header: null }
   }
-  return { width, height, bitDepth, colorType, interlace, channels }
+  return { width, height, header: { width, height, bitDepth, colorType, interlace, channels } }
 }
 
 interface ParsedPng {
@@ -290,15 +294,19 @@ export function planSlices(height: number): SlicePlan[] {
  * with a reason and no buffers, so the caller keeps the original file.
  */
 export function slicePng(buffer: Buffer): PngSliceResult {
-  const header = readHeader(buffer)
-  if (!header) {
+  const head = readHeader(buffer)
+  if (!head) {
     return { sliced: false, width: 0, height: 0, slices: [], reason: 'not-png' }
   }
   const base = {
-    width: header.width,
-    height: header.height,
+    width: head.width,
+    height: head.height,
     slices: [] as Buffer[]
   }
+  if (!head.header) {
+    return { ...base, sliced: false, reason: 'unsupported' }
+  }
+  const header = head.header
   if (!shouldSlicePng(header.width, header.height)) {
     return { ...base, sliced: false, reason: 'not-long' }
   }

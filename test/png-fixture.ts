@@ -69,7 +69,7 @@ function chunk(type: string, data: Buffer): Buffer {
 export interface PngFixtureOptions {
   width: number
   height: number
-  colorType?: 0 | 2 | 4 | 6
+  colorType?: 0 | 2 | 3 | 4 | 6
   interlace?: number
   bitDepth?: number
   filterFor?: (row: number) => number

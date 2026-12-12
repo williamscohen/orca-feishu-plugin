@@ -694,9 +694,9 @@ export class Bridge {
     // but its downloaded paths become the attachment block. Any other empty
     // request is refused plainly.
     const mergeForward = item.rawContentType === 'merge_forward'
-    const hasImages =
-      config.imageTransferEnabled && imageResourcesOf(item).length > 0
-    if (!requestText.trim() && !mergeForward && !hasImages) {
+    const imageResources = imageResourcesOf(item)
+    const hasImages = config.imageTransferEnabled && imageResources.length > 0
+    if (!requestText.trim() && !mergeForward && !hasImages && imageResources.length === 0) {
       await this.notify(
         item,
         route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
@@ -704,12 +704,18 @@ export class Bridge {
       )
       return
     }
+    // With image transfer off an image-only message has no text and no
+    // attachment block; keep a readable placeholder instead of an empty turn.
+    const turnText =
+      !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
+        ? '[图片]'
+        : requestText
 
     // The reaction marks only a real turn, not commands or refusals. It is
     // best-effort: a tenant that rejects the emoji never blocks the turn.
     const reaction = await this.beginReaction(item, config)
     try {
-      await this.runTurn(item, bot, primaryBot, requestText, config)
+      await this.runTurn(item, bot, primaryBot, turnText, config)
     } finally {
       await this.endReaction(item, reaction)
     }
@@ -965,7 +971,9 @@ export class Bridge {
         return
       }
     }
-    await this.sendImages(target, prepared.images, `async:${watch.key}`)
+    // Message-level key: `watch.key` is conversation-level, so reusing it
+    // would silently drop every later async image in the same chat.
+    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`)
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
     // stopped/asyncPushEnabled/policy re-checks above and a successful send.
@@ -1541,9 +1549,25 @@ export class Bridge {
       prepared.images,
       `forward:${item.messageId}`
     )
+    // A pure-image reply has no text chunk to carry the owner-dm AppLink, so
+    // send it as its own short message after the pictures.
+    if (
+      chunks.length === 0 &&
+      prepared.images.length > 0 &&
+      target.appendLink &&
+      !this.stopped
+    ) {
+      await this.sendWithFallback(
+        target.chatId,
+        `回到原群：${target.appendLink}`,
+        target.replyTo,
+        target.replyInThread
+      )
+    }
     // Text is the primary payload: an image upload failure is already logged
-    // and must not turn a delivered reply into "转发失败". An image-only reply
-    // has nothing else to fall back on, so its upload result is the result.
+    // (and reported to the user by sendImages) and must not turn a delivered
+    // reply into "转发失败". An image-only reply has nothing else to fall back
+    // on, so its upload result is the result.
     return chunks.length === 0 ? imagesOk : textOk
   }
 
@@ -1571,6 +1595,7 @@ export class Bridge {
     dedupeBase: string
   ): Promise<boolean> {
     let allSent = true
+    let permissionDenied = false
     for (let index = 0; index < images.length; index += 1) {
       const result = await this.delivery.send(
         target.chatId,
@@ -1583,8 +1608,21 @@ export class Bridge {
       )
       if (!result.delivered) {
         allSent = false
+        permissionDenied ||= result.permissionDenied === true
         this.log('图片上传失败，已保留文字回复。')
       }
+    }
+    if (!allSent && !this.stopped) {
+      // The image marker was already removed from the text, so without this
+      // the Feishu user would see neither the picture nor any explanation.
+      const hint = permissionDenied
+        ? '图片发送失败：应用缺少 im:resource 权限，请在飞书开发者后台开通后重新发布应用。'
+        : '图片发送失败，已保留文字回复。请稍后重试。'
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:image-failed`
+      })
     }
     return allSent
   }

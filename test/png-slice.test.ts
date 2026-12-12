@@ -113,9 +113,19 @@ test('unsupported, damaged and non-long inputs keep the original untouched', () 
     { sliced: slicePng(Buffer.from('not a png')).sliced, reason: slicePng(Buffer.from('not a png')).reason },
     { sliced: false, reason: 'not-png' }
   )
-  // Interlaced and non-8-bit inputs are unsupported by design.
-  assert.equal(slicePng(makePng({ width: 8, height: 2300, interlace: 1 })).sliced, false)
-  assert.equal(slicePng(makePng({ width: 8, height: 2300, bitDepth: 16 })).sliced, false)
+  // Valid PNGs in formats the slicer does not handle report `unsupported`
+  // with their real dimensions, not a generic `not-png`.
+  for (const png of [
+    makePng({ width: 8, height: 2300, interlace: 1 }),
+    makePng({ width: 8, height: 2300, bitDepth: 16 }),
+    makePng({ width: 8, height: 2300, colorType: 3 })
+  ]) {
+    const result = slicePng(png)
+    assert.equal(result.sliced, false)
+    assert.equal(result.reason, 'unsupported')
+    assert.equal(result.width, 8)
+    assert.equal(result.height, 2300)
+  }
   // A CRC mismatch is treated as corrupt.
   const corrupt = slicePng(makePng({ width: 8, height: 2300, corruptCrc: true }))
   assert.equal(corrupt.sliced, false)

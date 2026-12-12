@@ -48,6 +48,8 @@ export interface DeliveryResult {
   messageId?: string
   /** True when the dedupe key was already delivered by an earlier call. */
   deduped?: boolean
+  /** True when the failure was a missing permission/scope, for a user hint. */
+  permissionDenied?: boolean
 }
 
 export interface DeliveryOptions {
@@ -65,6 +67,57 @@ const DEFAULT_MAX_DEDUPE_KEYS = 500
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+function errorCodeOf(error: unknown): string | number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const record = error as { code?: unknown; status?: unknown; statusCode?: unknown }
+  for (const value of [record.code, record.status, record.statusCode]) {
+    if (typeof value === 'string' || typeof value === 'number') return value
+  }
+  return undefined
+}
+
+const NO_THREAD_RETRY_CODES = new Set([
+  'send_timeout',
+  'rate_limited',
+  'permission_denied',
+  'not_connected',
+  'auth_failed',
+  'upload_failed',
+  'ssrf_blocked',
+  'format_error'
+])
+
+/**
+ * A topic reply can be retried without `replyInThread` only when the platform
+ * rejected the thread/reply itself. Timeouts, throttling, permissions, auth,
+ * network and upload failures may already have delivered the message, so a
+ * blind retry would duplicate it (or the upload) and amplify throttling.
+ */
+export function shouldRetryWithoutThread(error: unknown): boolean {
+  const code = errorCodeOf(error)
+  if (typeof code === 'number' && [401, 403, 408, 429].includes(code)) return false
+  if (typeof code === 'string' && NO_THREAD_RETRY_CODES.has(code)) return false
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  if (/\b(401|403|408|429)\b/.test(message)) return false
+  if (
+    /send_timeout|rate.?limit|permission|forbidden|auth|not_connected|network|connect|timeout|upload|ssrf|format/i.test(
+      message
+    )
+  ) {
+    return false
+  }
+  const detail = `${typeof code === 'string' ? code : ''} ${message}`
+  return /thread|topic|replyInThread|话题|回复/i.test(detail) &&
+    /support|unsupported|not support|incompatible|invalid|reject|失败/i.test(detail)
+}
+
+function isPermissionFailure(error: unknown): boolean {
+  const code = errorCodeOf(error)
+  if (code === 403 || code === 'permission_denied' || code === 99991672) return true
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return /permission|forbidden|im:resource|\bscope\b/i.test(message)
 }
 
 function optionsFor(options: DeliverySendOptions | undefined): { replyTo?: string; replyInThread?: boolean } | undefined {
@@ -128,7 +181,7 @@ export class Delivery {
       return messageId ? { delivered: true, messageId } : { delivered: true }
     } catch (error) {
       this.log(`外发消息失败：${describeError(error)}`)
-      return { delivered: false }
+      return { delivered: false, permissionDenied: isPermissionFailure(error) }
     }
   }
 
@@ -178,7 +231,13 @@ export class Delivery {
     try {
       return await this.channel.send(target, input, options)
     } catch (error) {
-      if (options?.replyInThread !== true || this.isStopped()) throw error
+      if (
+        options?.replyInThread !== true ||
+        this.isStopped() ||
+        !shouldRetryWithoutThread(error)
+      ) {
+        throw error
+      }
       this.log(`话题回复失败，降级为普通回复：${describeError(error)}`)
       return await this.channel.send(
         target,
