@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   Bridge,
+  HANDOFF_STATIC_PREFIX,
   buildSubject,
   groupAppLink,
   sanitizeLabel,
@@ -49,7 +50,7 @@ const FAST = {
 interface SentRecord {
   chatId: string
   input: { markdown: string } | { text: string } | { card: object }
-  options?: { replyTo?: string }
+  options?: { replyTo?: string; replyInThread?: boolean }
 }
 
 interface CardUpdate {
@@ -246,7 +247,10 @@ function dm(messageId: string, content = 'hello'): IncomingMessage {
  * must carry the same id as the Feishu message it answers.
  */
 function handoffEntry(body: string, sender = 'user-1', ref?: string): Record<string, string> {
-  const payload = ref ? `${body}\n[ref: ${ref}]` : body
+  // Every handoff body starts with the stable instruction prefix; tests pass
+  // only the dynamic part so their assertions stay readable.
+  const full = `${HANDOFF_STATIC_PREFIX}${body}`
+  const payload = ref ? `${full}\n[ref: ${ref}]` : full
   return {
     kind: 'message',
     role: 'user',
@@ -437,7 +441,10 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(after.sent.length, 1)
     assert.equal(after.sent[0].chat, 'new')
-    assert.equal(after.sent[0].body, '[Feishu DM] user-1: hello\n[ref: m1]')
+    assert.equal(
+      after.sent[0].body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: hello\n[ref: m1]`
+    )
     assert.equal(after.sent[0].subject, 'Feishu: user-1')
 
     assert.equal(ctx.sent.length, 1)
@@ -940,7 +947,7 @@ test('group messages need a direct @-mention and are not recorded when they lack
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(
       after.sent[0].body,
-      '[Feishu group] group-1 / user-1: hi group\n[ref: g2]'
+      `${HANDOFF_STATIC_PREFIX}[Feishu group] group-1 / user-1: hi group\n[ref: g2]`
     )
   } finally {
     ctx.stateFile.cleanup()
@@ -1048,7 +1055,11 @@ const GROUP_TRANSCRIPT = {
   entries: [
     { kind: 'message', role: 'user', text: 'earlier' },
     { kind: 'message', role: 'assistant', text: 'old reply' },
-    { kind: 'message', role: 'user', text: '[Feishu group] security-group / group-user: hello group\n[ref: g1]' },
+    {
+      kind: 'message',
+      role: 'user',
+      text: `${HANDOFF_STATIC_PREFIX}[Feishu group] security-group / group-user: hello group\n[ref: g1]`
+    },
     { kind: 'tool', name: 'Bash', state: 'completed' },
     { kind: 'approval', text: 'Allow Edit /etc/passwd?', pending: true },
     { kind: 'error', text: 'ENOENT /home/user/secret' }
@@ -1087,7 +1098,7 @@ function groupReadingState(finalReply: string) {
             {
               kind: 'message',
               role: 'user',
-              text: '[Feishu group] security-group / group-user: hello group\n[ref: g1]'
+              text: `${HANDOFF_STATIC_PREFIX}[Feishu group] security-group / group-user: hello group\n[ref: g1]`
             },
             { kind: 'tool', name: 'Bash', state: 'completed' },
             { kind: 'message', role: 'assistant', text: finalReply }
@@ -2236,7 +2247,10 @@ test('a lone surrogate is removed so the written body matches the matched body',
     assert.equal(after.sent.length, 1)
     // The same string the bridge wrote is the one the transcript carries, so
     // the reply was matched and forwarded instead of timing out.
-    assert.equal(after.sent[0].body, '[Feishu DM] user-1: abc\n[ref: m1]')
+    assert.equal(
+      after.sent[0].body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: abc\n[ref: m1]`
+    )
     assert.deepEqual(ctx.sent.map((record) => ('markdown' in record.input ? record.input.markdown : null)).filter(Boolean), [
       'ok'
     ])
@@ -2403,7 +2417,10 @@ test('/BotName routes to that bot with its own mapping', async () => {
     // The slash prefix is removed from the request the bot sees.
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(after.sent[0].bot, 'OtherBot')
-    assert.equal(after.sent[0].body, '[Feishu DM] user-1: summarize\n[ref: m1]')
+    assert.equal(
+      after.sent[0].body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: summarize\n[ref: m1]`
+    )
     // The routed bot's mapping lives in its own namespace.
     assert.ok(await ctx.mappings.get('oc_dm_1\u0000OtherBot'))
     assert.equal(await ctx.mappings.get('oc_dm_1'), null)
@@ -2440,7 +2457,10 @@ test('a non-routable /Name is ordinary text for the primary bot', async () => {
     await settle(ctx.bridge)
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(after.sent[0].bot, 'TestBot')
-    assert.equal(after.sent[0].body, '[Feishu DM] user-1: /OtherBot summarize\n[ref: m1]')
+    assert.equal(
+      after.sent[0].body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: /OtherBot summarize\n[ref: m1]`
+    )
   } finally {
     ctx.stateFile.cleanup()
   }
@@ -2462,7 +2482,7 @@ test('quoted and forwarded references are appended inside the untrusted boundary
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.equal(
       after.sent[0].body,
-      '[Feishu DM] user-1: hello\n\n<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>\n[ref: m1]'
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: hello\n\n<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>\n[ref: m1]`
     )
   } finally {
     ctx.stateFile.cleanup()
@@ -2692,6 +2712,218 @@ test('a quoted decision card is answered as item text in a DM', async () => {
     await settle(ctx.bridge)
     assert.deepEqual(answered, [{ messageId: 'om_card', text: 'ship it today' }])
     assert.match(textOf(ctx.sent.at(-1)!) ?? '', /已回复事项 #42/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+function groupMsg(
+  messageId: string,
+  threadId?: string,
+  rootId?: string,
+  content = 'hi group'
+): IncomingMessage {
+  return {
+    messageId,
+    chatId: 'oc_group',
+    chatType: 'group',
+    senderId: 'ou_user',
+    senderName: 'user-1',
+    chatName: 'group-1',
+    content,
+    senderType: 'user',
+    rawContentType: 'text',
+    mentionedBot: true,
+    threadId,
+    rootId,
+    createTime: Date.now()
+  }
+}
+
+test('groupThreadMode keeps a first top-level turn and its threaded follow-up together', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { config: { groupThreadMode: true } })
+  try {
+    // Turn 1: a plain top-level @message has no root/thread id; its own id is
+    // the stable conversation anchor.
+    await ctx.bridge.handleMessage(groupMsg('m1'))
+    await settle(ctx.bridge)
+    const first = await ctx.mappings.get('oc_group\u0000thread:m1')
+    assert.ok(first)
+
+    // Turn 2: the bot's threaded reply makes the follow-up carry rootId=m1.
+    await ctx.bridge.handleMessage(groupMsg('m1-follow', 'omt_a', 'm1'))
+    await settle(ctx.bridge)
+    const follow = await ctx.mappings.get('oc_group\u0000thread:m1')
+    assert.ok(follow)
+    // The follow-up reuses the same Orca chat instead of creating a new one.
+    assert.equal(follow?.orcaChatId, first?.orcaChatId)
+
+    // A different top-level conversation stays isolated.
+    await ctx.bridge.handleMessage(groupMsg('m2'))
+    await settle(ctx.bridge)
+    const other = await ctx.mappings.get('oc_group\u0000thread:m2')
+    assert.ok(other)
+    assert.notEqual(other?.orcaChatId, first?.orcaChatId)
+
+    // A native topic root and its reply converge on the root message id.
+    await ctx.bridge.handleMessage(groupMsg('mroot', 'omt_root'))
+    await settle(ctx.bridge)
+    const rootBefore = await ctx.mappings.get('oc_group\u0000thread:mroot')
+    assert.ok(rootBefore)
+    await ctx.bridge.handleMessage(groupMsg('mreply', 'omt_root', 'mroot'))
+    await settle(ctx.bridge)
+    const rootAfter = await ctx.mappings.get('oc_group\u0000thread:mroot')
+    assert.equal(rootAfter?.orcaChatId, rootBefore?.orcaChatId)
+    assert.equal(await ctx.mappings.get('oc_group'), null)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('groupThreadMode replies and progress cards inside the topic', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { config: { groupThreadMode: true }, progress: true }
+  )
+  try {
+    await ctx.bridge.handleMessage(groupMsg('m1', 'omt_a'))
+    await settle(ctx.bridge)
+    const textReply = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(textReply)
+    assert.deepEqual(textReply.options, { replyTo: 'm1', replyInThread: true })
+
+    const progress = ctx.sent.find((record) => 'card' in record.input)
+    assert.ok(progress)
+    assert.deepEqual(progress.options, { replyTo: 'm1', replyInThread: true })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('groupThreadMode off keeps the legacy key and non-threaded replies', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { progress: true })
+  try {
+    await ctx.bridge.handleMessage(groupMsg('m1', 'omt_a'))
+    await settle(ctx.bridge)
+    // The default mode ignores `threadId` entirely.
+    assert.ok(await ctx.mappings.get('oc_group'))
+    assert.equal(await ctx.mappings.get('oc_group\u0000thread:m1'), null)
+    const textReply = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(textReply)
+    assert.deepEqual(textReply.options, { replyTo: 'm1' })
+    const progress = ctx.sent.find((record) => 'card' in record.input)
+    assert.ok(progress)
+    assert.deepEqual(progress.options, { replyTo: 'm1' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/items filters a row by its owning configured bot, case-insensitively', async () => {
+  const bots = ['Nova', 'Other']
+  const items: ItemsPort = {
+    async listItems() {
+      return [
+        { uid: 'u1', number: 1, owner: { name: 'nova' }, title: 'ok', status: 'needs_you', chat: null, question: null, version: 1, lastEventId: 'e1', updatedAt: 0 },
+        { uid: 'u2', number: 2, owner: { name: 'Other' }, title: 'other', status: 'needs_you', chat: null, question: null, version: 1, lastEventId: 'e2', updatedAt: 0 },
+        { uid: 'u3', number: 3, owner: { name: 'Stranger' }, title: 'leak', status: 'needs_you', chat: null, question: null, version: 1, lastEventId: 'e3', updatedAt: 0 }
+      ]
+    },
+    async showItem() {
+      return null
+    },
+    cardFor: () => null,
+    async answerFromCard() {
+      return { ok: false, message: 'no' }
+    },
+    async answerByNumber() {
+      return { ok: false, message: 'no' }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { config: { botName: 'Nova', routableBots: bots }, items }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/items'))
+    await settle(ctx.bridge)
+    const reply = ctx.sent.find((record) => 'text' in record.input)
+    assert.ok(reply && 'text' in reply.input)
+    assert.match(reply.input.text, /#1 ok/)
+    assert.equal(reply.input.text.includes('#3 leak'), false)
+    assert.equal(reply.input.text.includes('Stranger'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a late async result turns the timed-out progress card into done', async () => {
+  let handoffBody = ''
+  let released = false
+  let entries: TranscriptEntry[] = []
+  let state = 'working'
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return released
+        ? [{ id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }]
+        : []
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+      released = true
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, progress: true, options: { replyTimeoutMs: 30 } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    const timeoutCard = ctx.updates.at(-1)
+    assert.ok(timeoutCard)
+    assert.match(cardHeader(timeoutCard.card).title.content, /等待超时/)
+
+    const dynamic = handoffBody
+      .replace(HANDOFF_STATIC_PREFIX, '')
+      .replace(/\n\[ref: m1\]$/, '')
+    entries = [handoffEntry(dynamic, 'user-1', 'm1'), { kind: 'message', role: 'assistant', text: 'late answer' }]
+    state = 'done'
+    await ctx.bridge.asyncWatcher.pollOnce()
+
+    // The push is delivered and only then the stale card becomes "done".
+    const push = ctx.sent.at(-1)
+    assert.ok(push && 'markdown' in push.input)
+    assert.match(push.input.markdown, /late answer/)
+    const doneCard = ctx.updates.at(-1)
+    assert.ok(doneCard)
+    assert.match(cardHeader(doneCard.card).title.content, /已完成/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('groupThreadMode keeps command receipts inside the topic', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { config: { groupThreadMode: true } })
+  try {
+    await ctx.bridge.handleMessage(groupMsg('cmd-help', undefined, undefined, '/help'))
+    await settle(ctx.bridge)
+    const help = ctx.sent.at(-1)
+    assert.ok(help && 'text' in help.input)
+    assert.match(help.input.text, /Bridge 指令/)
+    assert.deepEqual(help.options, { replyTo: 'cmd-help', replyInThread: true })
+
+    await ctx.bridge.handleMessage(groupMsg('cmd-new', undefined, undefined, '/new'))
+    await settle(ctx.bridge)
+    const reset = ctx.sent.at(-1)
+    assert.ok(reset && 'text' in reset.input)
+    assert.match(reset.input.text, /已重置当前会话映射/)
+    // A command asked not to quote the trigger, but a thread receipt still must
+    // carry replyTo or it would fall into the group's main timeline.
+    assert.deepEqual(reset.options, { replyTo: 'cmd-new', replyInThread: true })
   } finally {
     ctx.stateFile.cleanup()
   }

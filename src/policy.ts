@@ -59,6 +59,10 @@ export interface PolicyMessage {
   content?: string
   /** `parent_id` of a quoted reply; expanded as untrusted reference context. */
   parentId?: string
+  /** Feishu topic-thread id, when the message belongs to one. */
+  threadId?: string
+  /** Root message id of a topic thread (used when `threadId` is absent). */
+  rootId?: string
   createTime?: number
 }
 

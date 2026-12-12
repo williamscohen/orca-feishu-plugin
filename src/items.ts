@@ -96,6 +96,20 @@ export function itemPushKey(itemNumber: number, askEventId: string): string {
 }
 
 /**
+ * A cheap fingerprint of one list row. `null` means the row carries neither a
+ * version nor a last event id, so the caller must not pre-dedupe it. This only
+ * avoids a `showItem` call; the persistent `pushedItems` gate still decides
+ * whether a card is sent.
+ */
+export function itemSnapshotKey(item: Pick<OrcaItem, 'version' | 'lastEventId'>): string | null {
+  const version =
+    typeof item.version === 'number' && Number.isFinite(item.version) ? item.version : 0
+  const event = typeof item.lastEventId === 'string' ? item.lastEventId.trim() : ''
+  if (version <= 0 && !event) return null
+  return `${version}:${event}`
+}
+
+/**
  * True when `name` is one of the app's configured bots. Matching ignores case,
  * exactly like `configuredBots`/`owningConfiguredBot`: Orca items echo the
  * bot's canonical spelling (`Nova`) while the panel may store `nova`, and a

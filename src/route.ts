@@ -124,15 +124,50 @@ export function resolveRoute(
 }
 
 /**
+ * The conversation dimension for `groupThreadMode`.
+ *
+ * Priority is `rootId || messageId || threadId`. A first top-level message has
+ * neither `rootId` nor `threadId`, so its own `messageId` becomes the key; the
+ * bot's threaded reply then makes the next turn carry that id as `rootId`, and
+ * both turns land on the same key. Native topic roots and their replies also
+ * converge on the root message id. Empty means "not threaded", keeping the
+ * legacy per-chat key byte-identical.
+ */
+export function threadSessionKey(
+  rootId?: string,
+  messageId?: string,
+  threadId?: string
+): string {
+  const root = typeof rootId === 'string' ? rootId.trim() : ''
+  if (root) return root
+  const message = typeof messageId === 'string' ? messageId.trim() : ''
+  if (message) return message
+  return typeof threadId === 'string' ? threadId.trim() : ''
+}
+
+/**
  * The per-(Feishu chat, bot) mapping key. The primary bot keeps the plain
  * chat id so existing installations keep their mapped Orca chats; every other
  * bot gets its own namespace. With no primary configured, the bot is always
  * part of the key so two routed bots never share one chat id.
+ *
+ * `threadKey` is only supplied when the owner enabled `groupThreadMode` for a
+ * group, so default installations keep exactly the old keys. Different topics
+ * in one group then map to different Orca chats and are fully isolated.
  */
-export function mappingKey(chatId: string, bot: string, primaryBot: string): string {
+export function mappingKey(
+  chatId: string,
+  bot: string,
+  primaryBot: string,
+  threadKey?: string
+): string {
   const primary = primaryBot.trim()
-  if (primary && bot.trim().toLowerCase() === primary.toLowerCase()) return chatId
-  return `${chatId}\u0000${bot.trim()}`
+  const thread = typeof threadKey === 'string' ? threadKey.trim() : ''
+  const base =
+    primary && bot.trim().toLowerCase() === primary.toLowerCase()
+      ? chatId
+      : `${chatId}\u0000${bot.trim()}`
+  return thread ? `${base}\u0000thread:${thread}` : base
 }
 
 /** `true` when the text is exactly one of the built-ins (no bot prefix). */

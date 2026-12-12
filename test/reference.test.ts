@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  extractCardText,
   neutralizeReferenceBoundary,
   ReferenceExpander,
   REFERENCE_LIMITS,
@@ -260,4 +261,230 @@ test('non-text items degrade to placeholders; no resource is downloaded', () => 
 
 test('a text item with a damaged body becomes a placeholder, not raw JSON', () => {
   assert.equal(referenceItemText('text', 'not-json', 100), '[不支持的消息类型：text]')
+})
+
+test('a Card v1 body yields title, visible text and button labels, never callback values', () => {
+  const card = {
+    header: { title: { tag: 'plain_text', content: '部署结果' } },
+    elements: [
+      { tag: 'div', text: { tag: 'lark_md', content: '**成功** [日志](https://example.test/log)' } },
+      { tag: 'div', fields: [{ text: { tag: 'plain_text', content: '环境：生产' } }] },
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '确认发布' },
+            value: { callback: 'hidden-callback-token', action: 'deploy' }
+          }
+        ]
+      },
+      { tag: 'note', elements: [{ tag: 'plain_text', content: '仅 Owner 可见' }] }
+    ]
+  }
+  const text = extractCardText(card, 800)
+  assert.match(text, /^\[卡片\] 部署结果/)
+  assert.match(text, /成功/)
+  assert.match(text, /环境：生产/)
+  assert.match(text, /确认发布/)
+  assert.match(text, /仅 Owner 可见/)
+  assert.match(text, /链接：https:\/\/example\.test\/log$/)
+  // Hidden callback payloads are never echoed.
+  assert.equal(text.includes('hidden-callback-token'), false)
+  assert.equal(text.includes('deploy'), false)
+})
+
+test('a Card 2.0 body supports markdown, column_set and envelope wrapping', () => {
+  const card = {
+    schema: '2.0',
+    header: { title: { tag: 'plain_text', content: '周报' } },
+    body: {
+      elements: [
+        { tag: 'markdown', content: '本周完成 **3** 项，见 [看板](https://open.feishu.cn/docx/x)' },
+        {
+          tag: 'column_set',
+          columns: [
+            { tag: 'column', elements: [{ tag: 'div', text: { tag: 'plain_text', content: '列一' } }] }
+          ]
+        }
+      ]
+    }
+  }
+  const text = extractCardText({ card }, 800)
+  assert.match(text, /\[卡片\] 周报/)
+  assert.match(text, /本周完成 \*\*3\*\* 项/)
+  assert.match(text, /列一/)
+  assert.match(text, /链接：https:\/\/open\.feishu\.cn/)
+})
+
+test('damaged card JSON and non-http links degrade safely', () => {
+  assert.equal(referenceItemText('interactive', '{"header":', 500), '[卡片消息]')
+  assert.equal(referenceItemText('card', '{"elements":[]}', 500), '[卡片消息]')
+  const text = extractCardText(
+    {
+      elements: [
+        { tag: 'div', text: { tag: 'plain_text', content: '点这里 javascript:alert(1) 或 file:///C:/x' } }
+      ]
+    },
+    500
+  )
+  assert.equal(text.includes('javascript:'), true)
+  assert.equal(text.includes('链接：'), false)
+})
+
+test('a card message is expanded inline instead of collapsing to [卡片消息]', async () => {
+  const source = sourceOf({
+    om_root: [
+      { message_id: 'om_root', msg_type: 'merge_forward', sender: { id: 'ou_owner' } },
+      {
+        message_id: 'om_card',
+        upper_message_id: 'om_root',
+        msg_type: 'interactive',
+        body: {
+          content: JSON.stringify({
+            header: { title: { tag: 'plain_text', content: '构建状态' } },
+            elements: [{ tag: 'div', text: { tag: 'plain_text', content: '全部通过' } }]
+          })
+        },
+        sender: { id: 'ou_bot', sender_type: 'bot' }
+      }
+    ]
+  })
+  const result = await new ReferenceExpander(source, LIMITS).expand({
+    messageId: 'om_root',
+    mergeForward: true,
+    senderId: 'ou_owner'
+  })
+  assert.match(result.text, /Bot: \[卡片\] 构建状态/)
+  assert.match(result.text, /全部通过/)
+  assert.equal(result.text.includes('[卡片消息]'), false)
+})
+
+test('own card message ids are skipped so a quoted card cannot grow the chain', async () => {
+  const source = sourceOf({
+    om_root: [
+      { message_id: 'om_root', msg_type: 'merge_forward', sender: { id: 'ou_owner' } },
+      {
+        message_id: 'om_own',
+        upper_message_id: 'om_root',
+        msg_type: 'interactive',
+        body: { content: JSON.stringify({ elements: [{ tag: 'div', text: { tag: 'plain_text', content: '我自己的进度卡' } }] }) },
+        sender: { id: 'ou_bot', sender_type: 'bot' }
+      },
+      textItem('om_user', '真正的内容', 'ou_alice')
+    ]
+  })
+  const result = await new ReferenceExpander(source, LIMITS, {
+    isOwnMessage: (id) => id === 'om_own'
+  }).expand({ messageId: 'om_root', mergeForward: true, senderId: 'ou_owner' })
+  assert.equal(result.itemCount, 1)
+  assert.match(result.text, /User 1: 真正的内容/)
+  assert.equal(result.text.includes('我自己的进度卡'), false)
+})
+
+test('a degraded card falls back to its top-level title and flattens nested rows', () => {
+  const card = {
+    title: '系统提醒',
+    elements: [
+      [
+        { tag: 'text', text: { tag: 'plain_text', content: '第一格' } },
+        {
+          tag: 'a',
+          text: { tag: 'plain_text', content: '打开详情' },
+          href: 'https://example.test/detail'
+        },
+        { tag: 'at', user_name: '张三', open_id: 'ou_should_not_leak' }
+      ]
+    ]
+  }
+  const text = extractCardText(card, 800)
+  assert.match(text, /^\[卡片\] 系统提醒/)
+  assert.match(text, /第一格 打开详情 @张三/)
+  assert.match(text, /链接：https:\/\/example\.test\/detail/)
+  assert.equal(text.includes('ou_should_not_leak'), false)
+})
+
+test('button and multi_url targets become links while button.value stays hidden', () => {
+  const card = {
+    header: { title: { tag: 'plain_text', content: '发布' } },
+    elements: [
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '打开主站' },
+            url: 'https://example.test/main',
+            value: { callback: 'hidden-value-token' }
+          },
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '移动端' },
+            multi_url: {
+              url: 'https://example.test/mobile',
+              pc_url: 'https://example.test/pc',
+              android_url: 'https://example.test/android'
+            }
+          }
+        ]
+      }
+    ]
+  }
+  const text = extractCardText(card, 800)
+  assert.match(text, /打开主站/)
+  assert.match(text, /移动端/)
+  assert.match(text, /https:\/\/example\.test\/main/)
+  assert.match(text, /https:\/\/example\.test\/mobile/)
+  assert.match(text, /https:\/\/example\.test\/pc/)
+  // `android_url` is not a documented visible target for this walker.
+  assert.equal(text.includes('android'), false)
+  assert.equal(text.includes('hidden-value-token'), false)
+})
+
+test('a collapsible panel exposes its header title and body', () => {
+  const card = {
+    header: { title: { tag: 'plain_text', content: '构建结果' } },
+    elements: [
+      {
+        tag: 'collapsible_panel',
+        header: { title: { tag: 'plain_text', content: '更多细节' } },
+        elements: [
+          { tag: 'div', text: { tag: 'plain_text', content: '内部日志已截断' } }
+        ]
+      }
+    ]
+  }
+  const text = extractCardText(card, 800)
+  assert.match(text, /^\[卡片\] 构建结果/)
+  assert.match(text, /更多细节/)
+  assert.match(text, /内部日志已截断/)
+})
+
+test('javascript: targets are rejected for both anchors and buttons', () => {
+  const card = {
+    header: { title: { tag: 'plain_text', content: '危险链接' } },
+    elements: [
+      {
+        tag: 'a',
+        text: { tag: 'plain_text', content: '点我' },
+        href: 'javascript:alert(1)'
+      },
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '也别点' },
+            url: 'javascript:alert(2)',
+            value: { secret: 'button-callback-secret' }
+          }
+        ]
+      }
+    ]
+  }
+  const text = extractCardText(card, 800)
+  assert.match(text, /点我/)
+  assert.match(text, /也别点/)
+  assert.equal(text.includes('链接：'), false)
+  assert.equal(text.includes('hidden-button-value'), false)
 })

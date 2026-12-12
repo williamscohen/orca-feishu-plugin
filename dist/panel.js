@@ -630,6 +630,7 @@
     groupAllowlist: [],
     groupSenderAllowlist: [],
     groupReplyMode: "in-place",
+    groupThreadMode: false,
     routableBots: [],
     onItReaction: true,
     showProgress: false,
@@ -669,6 +670,7 @@
     "botName",
     "groupsEnabled",
     "groupReplyMode",
+    "groupThreadMode",
     "routableBots",
     "onItReaction",
     "showProgress",
@@ -691,6 +693,7 @@
       groupAllowlist: idsToText(config.groupAllowlist),
       groupSenderAllowlist: idsToText(config.groupSenderAllowlist),
       groupReplyMode: config.groupReplyMode,
+      groupThreadMode: config.groupThreadMode,
       routableBots: [...config.routableBots],
       onItReaction: config.onItReaction,
       showProgress: config.showProgress,
@@ -723,6 +726,33 @@
     return kept ? `${kept}
 ${value}` : value;
   }
+  var RequestGeneration = class {
+    generation = 0;
+    /** Starts a new request and returns its token. */
+    next() {
+      this.generation += 1;
+      return this.generation;
+    }
+    /** Invalidates every in-flight response. */
+    invalidate() {
+      this.generation += 1;
+    }
+    /** True only for the newest request. */
+    isCurrent(token) {
+      return token === this.generation;
+    }
+  };
+  function mergeGroupIds(text, ids) {
+    let next = text;
+    const seen = new Set(parseIdLines(next));
+    for (const raw of ids) {
+      const id = raw.trim();
+      if (!id || !id.startsWith("oc_") || seen.has(id)) continue;
+      seen.add(id);
+      next = appendAllowedId(next, id);
+    }
+    return next;
+  }
   function draftToInput(draft) {
     return {
       name: draft.name.trim(),
@@ -735,6 +765,7 @@ ${value}` : value;
       groupAllowlist: parseIdLines(draft.groupAllowlist),
       groupSenderAllowlist: parseIdLines(draft.groupSenderAllowlist),
       groupReplyMode: draft.groupReplyMode,
+      groupThreadMode: draft.groupThreadMode,
       routableBots: draft.routableBots,
       onItReaction: draft.onItReaction,
       showProgress: draft.showProgress,
@@ -774,6 +805,7 @@ ${value}` : value;
     if (patch.botName !== void 0) merged.botName = patch.botName;
     if (patch.groupsEnabled !== void 0) merged.groupsEnabled = patch.groupsEnabled;
     if (patch.groupReplyMode !== void 0) merged.groupReplyMode = patch.groupReplyMode;
+    if (patch.groupThreadMode !== void 0) merged.groupThreadMode = patch.groupThreadMode;
     if (patch.routableBots !== void 0) merged.routableBots = [...patch.routableBots];
     if (patch.onItReaction !== void 0) merged.onItReaction = patch.onItReaction;
     if (patch.showProgress !== void 0) merged.showProgress = patch.showProgress;
@@ -829,6 +861,7 @@ ${value}` : value;
     if (pendingDiscreteKeys.has("botName")) merged.botName = draft.botName;
     if (pendingDiscreteKeys.has("groupsEnabled")) merged.groupsEnabled = draft.groupsEnabled;
     if (pendingDiscreteKeys.has("groupReplyMode")) merged.groupReplyMode = draft.groupReplyMode;
+    if (pendingDiscreteKeys.has("groupThreadMode")) merged.groupThreadMode = draft.groupThreadMode;
     if (pendingDiscreteKeys.has("routableBots")) merged.routableBots = [...draft.routableBots];
     if (pendingDiscreteKeys.has("onItReaction")) merged.onItReaction = draft.onItReaction;
     if (pendingDiscreteKeys.has("showProgress")) merged.showProgress = draft.showProgress;
@@ -855,6 +888,8 @@ ${value}` : value;
         return draft.groupsEnabled === values.groupsEnabled;
       case "groupReplyMode":
         return draft.groupReplyMode === values.groupReplyMode;
+      case "groupThreadMode":
+        return draft.groupThreadMode === values.groupThreadMode;
       case "routableBots":
         return sameList(draft.routableBots, values.routableBots ?? []);
       case "onItReaction":
@@ -888,6 +923,9 @@ ${value}` : value;
           break;
         case "groupReplyMode":
           next = { ...next, groupReplyMode: saved.groupReplyMode };
+          break;
+        case "groupThreadMode":
+          next = { ...next, groupThreadMode: saved.groupThreadMode };
           break;
         case "routableBots":
           next = { ...next, routableBots: [...saved.routableBots] };
@@ -1038,10 +1076,20 @@ ${value}` : value;
   function isUnconfiguredProfile(app) {
     return Boolean(app) && app.appId.trim() === "" && app.hasSecret !== true;
   }
+  var OFFICIAL_EXTERNAL_HOSTS = [
+    "accounts.feishu.cn",
+    "accounts.larksuite.com",
+    "open.feishu.cn",
+    "open.larksuite.com",
+    "applink.feishu.cn",
+    "applink.larksuite.com"
+  ];
   function isSafeExternalUrl(url) {
     if (typeof url !== "string" || !url.trim()) return false;
     try {
-      return new URL(url).protocol === "https:";
+      const parsed = new URL(url.trim());
+      if (parsed.protocol !== "https:") return false;
+      return OFFICIAL_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase());
     } catch {
       return false;
     }
@@ -1359,7 +1407,73 @@ ${value}` : value;
   function AccessTab(props) {
     const { config, draft, onDraftChange, onAutoSave, profileStatus, onAllowRefused, busy } = props;
     const [savingRefusedId, setSavingRefusedId] = d2(null);
+    const [pickerOpen, setPickerOpen] = d2(false);
+    const [chats, setChats] = d2([]);
+    const [chatsLoading, setChatsLoading] = d2(false);
+    const [chatsError, setChatsError] = d2(null);
+    const [query, setQuery] = d2("");
+    const [selected, setSelected] = d2(/* @__PURE__ */ new Set());
+    const requestGate = A2(new RequestGeneration()).current;
+    h2(() => {
+      requestGate.invalidate();
+      setPickerOpen(false);
+      setChats([]);
+      setChatsError(null);
+      setChatsLoading(false);
+      setQuery("");
+      setSelected(/* @__PURE__ */ new Set());
+    }, [config.id, requestGate]);
     const history = profileStatus?.refusedHistory ?? [];
+    const savedGroups = new Set(parseIdLines(draft.groupAllowlist));
+    const needle = query.trim().toLowerCase();
+    const visibleChats = chats.filter(
+      (chat) => !needle || chat.id.toLowerCase().includes(needle) || (chat.name ?? "").toLowerCase().includes(needle)
+    );
+    const openPicker = () => {
+      const seq = requestGate.next();
+      setPickerOpen(true);
+      setQuery("");
+      setSelected(/* @__PURE__ */ new Set());
+      setChatsError(null);
+      setChatsLoading(true);
+      void (async () => {
+        try {
+          const result = await request(
+            "chats.list",
+            config.id ? { profileId: config.id } : void 0
+          );
+          if (!requestGate.isCurrent(seq)) return;
+          if (!result.ok) {
+            setChats([]);
+            setChatsError(result.error ?? "\u8BFB\u53D6\u7FA4\u804A\u5217\u8868\u5931\u8D25\u3002");
+            return;
+          }
+          setChats(result.chats);
+        } catch (error) {
+          if (!requestGate.isCurrent(seq)) return;
+          setChats([]);
+          setChatsError(describeError(error));
+        } finally {
+          if (requestGate.isCurrent(seq)) setChatsLoading(false);
+        }
+      })();
+    };
+    const toggleSelected = (id, checked) => {
+      setSelected((current) => {
+        const next = new Set(current);
+        if (checked) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    };
+    const confirmPicker = () => {
+      if (selected.size === 0) {
+        setPickerOpen(false);
+        return;
+      }
+      onDraftChange({ groupAllowlist: mergeGroupIds(draft.groupAllowlist, [...selected]) });
+      setPickerOpen(false);
+    };
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3(
         Card,
@@ -1394,17 +1508,32 @@ ${value}` : value;
                 hint: "\u5173\u95ED\u540E\u7FA4\u6D88\u606F\u4E00\u5F8B\u62D2\u7EDD\uFF1B\u5F00\u542F\u540E\u4ECD\u8981\u6C42 chat_id \u5728\u767D\u540D\u5355\u5185\u4E14\u6D88\u606F\u76F4\u63A5 @\u673A\u5668\u4EBA\u3002"
               }
             ),
-            /* @__PURE__ */ u3(Field, { label: "\u7FA4 chat_id \u767D\u540D\u5355", hint: "\u6BCF\u884C\u4E00\u4E2A\uFF1B\u5173\u95ED\u7FA4\u804A\u65F6\u4E0D\u53EF\u7F16\u8F91\u3002", children: /* @__PURE__ */ u3(
-              "textarea",
-              {
-                class: "textarea",
-                rows: 4,
-                value: draft.groupAllowlist,
-                placeholder: "oc_xxxxxxxxxxxxxxxx",
-                disabled: !draft.groupsEnabled,
-                onInput: (event) => onDraftChange({ groupAllowlist: event.currentTarget.value })
-              }
-            ) }),
+            /* @__PURE__ */ u3(Field, { label: "\u7FA4 chat_id \u767D\u540D\u5355", hint: "\u6BCF\u884C\u4E00\u4E2A\uFF1B\u5173\u95ED\u7FA4\u804A\u65F6\u4E0D\u53EF\u7F16\u8F91\u3002", children: [
+              /* @__PURE__ */ u3(
+                "textarea",
+                {
+                  class: "textarea",
+                  rows: 4,
+                  value: draft.groupAllowlist,
+                  placeholder: "oc_xxxxxxxxxxxxxxxx",
+                  disabled: !draft.groupsEnabled,
+                  onInput: (event) => onDraftChange({ groupAllowlist: event.currentTarget.value })
+                }
+              ),
+              /* @__PURE__ */ u3("div", { class: "actions", children: [
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: !draft.groupsEnabled || busy,
+                    onClick: openPicker,
+                    children: "\u4ECE\u5DF2\u52A0\u5165\u7FA4\u4E2D\u9009\u62E9"
+                  }
+                ),
+                /* @__PURE__ */ u3("span", { class: "field-hint", children: "\u52FE\u9009\u673A\u5668\u4EBA\u5DF2\u52A0\u5165\u7684\u7FA4\u804A\u540E\u5E76\u5165\u4E0A\u9762\u7684\u8349\u7A3F\uFF1B\u4ECD\u8981\u4FDD\u5B58\u767D\u540D\u5355\u624D\u4F1A\u751F\u6548\u3002" })
+              ] })
+            ] }),
             /* @__PURE__ */ u3(
               Field,
               {
@@ -1446,6 +1575,17 @@ ${value}` : value;
                   ),
                   /* @__PURE__ */ u3(Chevron, {})
                 ] })
+              }
+            ),
+            /* @__PURE__ */ u3("div", { class: "divider" }),
+            /* @__PURE__ */ u3(
+              Switch,
+              {
+                checked: draft.groupThreadMode,
+                onChange: (checked) => onAutoSave({ groupThreadMode: checked }),
+                disabled: !draft.groupsEnabled || busy,
+                label: "\u6BCF\u4E2A\u8BDD\u9898\u4E32\u4F7F\u7528\u72EC\u7ACB\u4F1A\u8BDD",
+                hint: "\u5F00\u542F\u540E\uFF0C\u540C\u4E00\u7FA4\u804A\u4E2D\u4E0D\u540C\u8BDD\u9898\u4E32\uFF08thread / \u6839\u6D88\u606F\uFF09\u5404\u81EA\u6620\u5C04\u5230\u72EC\u7ACB\u7684 Orca \u4F1A\u8BDD\uFF0C\u56DE\u590D\u4E5F\u53D1\u5728\u5BF9\u5E94\u8BDD\u9898\u4E32\u5185\uFF1B\u5173\u95ED\u65F6\u4FDD\u6301\u6309\u7FA4\u5171\u4EAB\u4E00\u4E2A\u4F1A\u8BDD\u3002"
               }
             ),
             /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u7FA4\u804A\u81F3\u5C11\u9700\u8981\u4E24\u5C42\u767D\u540D\u5355\uFF08\u7FA4 chat_id + \u53D1\u9001\u8005 open_id\uFF09\uFF0C\u5E76\u76F4\u63A5 @\u673A\u5668\u4EBA\uFF1B@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u4E0E\u53EF\u4FE1\u6210\u5458\u3002" })
@@ -1523,7 +1663,54 @@ ${value}` : value;
             ] }, key);
           }) })
         }
-      )
+      ),
+      pickerOpen ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: "\u4ECE\u5DF2\u52A0\u5165\u7684\u7FA4\u4E2D\u9009\u62E9",
+          confirmLabel: chatsLoading ? "\u6B63\u5728\u8BFB\u53D6\u2026" : selected.size > 0 ? `\u52A0\u5165 ${selected.size} \u4E2A\u7FA4` : "\u5173\u95ED",
+          busy: chatsLoading,
+          onCancel: () => setPickerOpen(false),
+          onConfirm: confirmPicker,
+          children: [
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u53EA\u5217\u51FA\u673A\u5668\u4EBA\u5DF2\u52A0\u5165\u7684\u7FA4\u3002\u52FE\u9009\u540E\u5E76\u5165\u7FA4 chat_id \u767D\u540D\u5355\u8349\u7A3F\uFF1B\u53D6\u6D88\u4E0D\u4F1A\u6539\u52A8\u4EFB\u4F55\u5185\u5BB9\u3002" }),
+            /* @__PURE__ */ u3(
+              "input",
+              {
+                class: "input",
+                type: "search",
+                value: query,
+                placeholder: "\u641C\u7D22\u7FA4\u540D\u79F0\u6216 chat_id",
+                disabled: chatsLoading,
+                onInput: (event) => setQuery(event.currentTarget.value)
+              }
+            ),
+            chatsError ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: chatsError }) : null,
+            chatsLoading ? /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u6B63\u5728\u8BFB\u53D6\u5DF2\u52A0\u5165\u7684\u7FA4\u2026" }) : chats.length === 0 && !chatsError ? /* @__PURE__ */ u3(
+              EmptyState,
+              {
+                title: "\u6CA1\u6709\u53EF\u9009\u7684\u7FA4",
+                hint: "\u673A\u5668\u4EBA\u5C1A\u672A\u52A0\u5165\u4EFB\u4F55\u7FA4\uFF0C\u6216\u98DE\u4E66\u5E94\u7528\u7F3A\u5C11 im:chat:readonly \u6743\u9650\u3002"
+              }
+            ) : /* @__PURE__ */ u3("div", { class: "check-list modal-picker-list", children: visibleChats.length === 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u6CA1\u6709\u5339\u914D\u7684\u7FA4\u3002" }) : visibleChats.map((chat) => {
+              const present = savedGroups.has(chat.id);
+              return /* @__PURE__ */ u3("label", { class: "check-row", children: [
+                /* @__PURE__ */ u3(
+                  "input",
+                  {
+                    type: "checkbox",
+                    checked: selected.has(chat.id),
+                    disabled: present,
+                    onChange: (event) => toggleSelected(chat.id, event.currentTarget.checked)
+                  }
+                ),
+                /* @__PURE__ */ u3("span", { class: "check-label", children: chat.name || chat.id }),
+                /* @__PURE__ */ u3("span", { class: "field-hint mono", children: chat.name ? `${chat.id}${present ? " \xB7 \u5DF2\u5728\u767D\u540D\u5355" : ""}` : present ? "\u5DF2\u5728\u767D\u540D\u5355" : "" })
+              ] }, chat.id);
+            }) })
+          ]
+        }
+      ) : null
     ] });
   }
   function AppTab(props) {
@@ -1985,6 +2172,7 @@ ${value}` : value;
     groupAllowlist: [],
     groupSenderAllowlist: [],
     groupReplyMode: "in-place",
+    groupThreadMode: false,
     routableBots: [],
     onItReaction: true,
     showProgress: false,

@@ -276,13 +276,25 @@ export class ProgressCard {
     const now = this.now()
     if (now - this.lastAttemptAt < this.minIntervalMs) return Promise.resolve()
     this.lastAttemptAt = now
-    return this.enqueue(status, view, summary).then(() => undefined)
+    return this.enqueue(status, view, summary, false).then(() => undefined)
   }
 
   /** A forced terminal update; resolves to whether the card was written. */
   async finish(status: ProgressStatus, view: ProgressView): Promise<boolean> {
     if (this.stopped) return false
-    const written = await this.enqueue(status, view, this.summary(status, view))
+    const written = await this.enqueue(status, view, this.summary(status, view), false)
+    this.stopped = true
+    return written
+  }
+
+  /**
+   * A late terminal update for a card that already finished as `timeout`.
+   * Async results arrive after `finish`, so this bypasses the stopped gate but
+   * still respects a recalled card and the single writer chain.
+   */
+  async complete(view: ProgressView): Promise<boolean> {
+    if (this.recalled) return false
+    const written = await this.enqueue('done', view, this.summary('done', view), true)
     this.stopped = true
     return written
   }
@@ -309,10 +321,15 @@ export class ProgressCard {
     ])
   }
 
-  private enqueue(status: ProgressStatus, view: ProgressView, summary: string): Promise<boolean> {
+  private enqueue(
+    status: ProgressStatus,
+    view: ProgressView,
+    summary: string,
+    force: boolean
+  ): Promise<boolean> {
     const run = this.chain.then(
-      () => this.apply(status, view, summary),
-      () => this.apply(status, view, summary)
+      () => this.apply(status, view, summary, force),
+      () => this.apply(status, view, summary, force)
     )
     this.chain = run.then(
       () => undefined,
@@ -324,9 +341,11 @@ export class ProgressCard {
   private async apply(
     status: ProgressStatus,
     view: ProgressView,
-    summary: string
+    summary: string,
+    force: boolean
   ): Promise<boolean> {
-    if (this.stopped) return false
+    if (this.stopped && !force) return false
+    if (this.recalled) return false
     const updateCard = this.channel.updateCard
     if (typeof updateCard !== 'function') {
       this.stopped = true
@@ -423,6 +442,21 @@ export class ProgressCards {
       this.bindings.map(async (binding) => ({
         primary: binding.primary === true,
         written: await binding.card.finish(status, this.viewFor(binding, basic, detail))
+      }))
+    )
+    const primary = results.find((result) => result.primary)
+    return primary ? primary.written : false
+  }
+
+  /**
+   * Updates every card to `done` after a late async result. Mirrors `finish`:
+   * returns whether the primary (conversation) card was written.
+   */
+  async complete(basic: ProgressView, detail: ProgressView | null): Promise<boolean> {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.complete(this.viewFor(binding, basic, detail))
       }))
     )
     const primary = results.find((result) => result.primary)

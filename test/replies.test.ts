@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  HANDOFF_STATIC_PREFIX,
   emptyTranscriptSnapshot,
   handoffEntryIndex,
+  handoffPrefix,
   handoffReplyText,
   newestAssistantText,
   progressView,
@@ -321,4 +323,19 @@ test('the progress view sanitizes and truncates pending and error text', () => {
   assert.equal(view.pending, 'red')
   assert.equal(view.error?.length, 201)
   assert.match(view.error ?? '', /…$/)
+})
+
+test('the static prefix is stripped so a ref-less body anchors on its own turn', () => {
+  const first = `${HANDOFF_STATIC_PREFIX}[Feishu group] 发送者: 第一轮消息`
+  const second = `${HANDOFF_STATIC_PREFIX}[Feishu group] 发送者: 第二轮消息`
+
+  // The 120-char window now starts on the dynamic line, not on the shared
+  // 169-char boilerplate.
+  assert.equal(handoffPrefix(first), '[Feishu group] 发送者: 第一轮消息')
+  assert.notEqual(handoffPrefix(first), handoffPrefix(second))
+
+  const entries = [{ kind: 'message', role: 'user', text: first }]
+  assert.equal(handoffEntryIndex(entries, first), 0)
+  // No `[ref: …]`: the distinct dynamic prefix is the only discriminator.
+  assert.equal(handoffEntryIndex(entries, second), -1)
 })

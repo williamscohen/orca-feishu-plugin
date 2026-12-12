@@ -53,6 +53,15 @@ export const REFERENCE_LIMITS: ReferenceLimits = {
   timeoutMs: 8000
 }
 
+export interface ReferenceExpanderOptions {
+  /**
+   * True when a message id belongs to a card this bot sent. Own cards are
+   * skipped, so a bot's own progress/decision card quoted back into a thread
+   * cannot be re-read as new input and grow the reference chain without bound.
+   */
+  isOwnMessage?: (messageId: string) => boolean
+}
+
 export interface ReferenceRequest {
   /** The message being handled; a forwarded record expands this message's own children. */
   messageId: string
@@ -126,7 +135,17 @@ export function neutralizeReferenceBoundary(text: string): string {
     .replace(/REFERENCE_CONTEXT>>>/gi, '[REFERENCE_CONTEXT_CLOSE]')
 }
 
-/** Extracts plain text from a Feishu `body.content` JSON string. */
+/** Card message types whose JSON body carries readable content. */
+const CARD_TYPES = new Set(['interactive', 'card'])
+
+/**
+ * Extracts readable text from a Feishu `body.content` JSON string.
+ *
+ * Text messages yield their `text`; card messages are flattened by
+ * `extractCardText` (title, visible Markdown/plain body, key fields and safe
+ * links) instead of collapsing to `[卡片消息]`. Anything else degrades to a
+ * placeholder. Damaged JSON never becomes raw JSON in the handoff.
+ */
 export function referenceItemText(msgType: string, rawContent: unknown, maxLength: number): string {
   const type = msgType.trim().toLowerCase()
   let text = ''
@@ -134,6 +153,8 @@ export function referenceItemText(msgType: string, rawContent: unknown, maxLengt
     const parsed = parseJson(rawContent)
     const value = parsed && typeof parsed === 'object' ? (parsed as { text?: unknown }).text : undefined
     if (typeof value === 'string') text = value
+  } else if (CARD_TYPES.has(type)) {
+    text = extractCardText(parseJson(rawContent), maxLength)
   } else {
     text = placeholderFor(type)
   }
@@ -144,6 +165,244 @@ export function referenceItemText(msgType: string, rawContent: unknown, maxLengt
   return truncateUtf16(cleaned, maxLength)
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Pushes the visible text of a card text node (`content`, `text` or a nested node). */
+function pushTextNode(out: string[], node: unknown, depth: number): void {
+  if (depth > 10) return
+  if (typeof node === 'string') {
+    if (node.trim()) out.push(node)
+    return
+  }
+  if (!isRecord(node)) return
+  if (typeof node.content === 'string') {
+    if (node.content.trim()) out.push(node.content)
+    return
+  }
+  if (typeof node.text === 'string') {
+    if (node.text.trim()) out.push(node.text)
+    return
+  }
+  if (isRecord(node.text)) pushTextNode(out, node.text, depth + 1)
+}
+
+/** Appends one already-validated link, bounded and deduplicated. */
+function pushCardLink(out: string[], has: Set<string>, raw: unknown): void {
+  if (typeof raw !== 'string' || out.length >= 5) return
+  const link = safeCardLink(raw)
+  if (!link || has.has(link)) return
+  has.add(link)
+  out.push(link)
+}
+
+/** The visible text of an `at` node: the display name, never the open_id. */
+function atLabel(node: Record<string, unknown>): string {
+  for (const candidate of [node.user_name, node.text, node.name]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      const value = candidate.trim()
+      return value.startsWith('@') ? value : `@${value}`
+    }
+  }
+  return ''
+}
+
+/**
+ * Walks only the visible, documented card elements. It deliberately ignores
+ * `value`, `behaviors` and every form subtree: those carry hidden callback
+ * payloads and form fields that must never reach a bot as "content".
+ *
+ * A nested array is a table/list row (`elements: [[…], […]]`); its visible
+ * cells are joined into one line and bounded so a huge row cannot consume the
+ * whole per-item budget.
+ */
+function collectCardElements(
+  out: string[],
+  links: string[],
+  has: Set<string>,
+  node: unknown,
+  depth: number
+): void {
+  if (depth > 10) return
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (Array.isArray(item)) {
+        const row: string[] = []
+        collectCardElements(row, links, has, item, depth + 1)
+        const line = row.join(' ').trim()
+        if (line) out.push(truncateUtf16(line, 300))
+      } else {
+        collectCardElements(out, links, has, item, depth + 1)
+      }
+    }
+    return
+  }
+  if (!isRecord(node)) return
+  const tag = typeof node.tag === 'string' ? node.tag.trim().toLowerCase() : ''
+  switch (tag) {
+    case 'div':
+      pushTextNode(out, node.text, depth + 1)
+      if (Array.isArray(node.fields)) {
+        for (const field of node.fields) {
+          if (isRecord(field)) pushTextNode(out, field.text, depth + 1)
+        }
+      }
+      break
+    case 'markdown':
+    case 'plain_text':
+    case 'lark_md':
+    case 'text':
+      pushTextNode(out, node, depth + 1)
+      break
+    case 'note':
+      collectCardElements(out, links, has, node.elements, depth + 1)
+      break
+    case 'column_set':
+      collectCardElements(out, links, has, node.columns, depth + 1)
+      break
+    case 'column':
+    case 'body':
+      collectCardElements(out, links, has, node.elements, depth + 1)
+      break
+    case 'header':
+      pushTextNode(out, node.title, depth + 1)
+      break
+    // A hyperlink's label is visible; only an http(s) href is kept.
+    case 'a':
+      pushTextNode(out, node.text, depth + 1)
+      pushCardLink(links, has, node.href)
+      break
+    // `at` renders a person's display name; the open_id stays hidden.
+    case 'at': {
+      const label = atLabel(node)
+      if (label) out.push(label)
+      break
+    }
+    // Card 2.0 collapsible section: its header title and body are visible.
+    case 'collapsible_panel':
+      if (isRecord(node.header)) pushTextNode(out, node.header.title, depth + 1)
+      collectCardElements(out, links, has, node.elements, depth + 1)
+      break
+    // A button's *label* and target URL are visible; its `value` / `behaviors`
+    // payload is callback data and stays out.
+    case 'action':
+      collectCardElements(out, links, has, node.actions, depth + 1)
+      break
+    case 'button':
+      pushTextNode(out, node.text, depth + 1)
+      pushCardLink(links, has, node.url)
+      if (isRecord(node.multi_url)) {
+        pushCardLink(links, has, node.multi_url.url)
+        pushCardLink(links, has, node.multi_url.pc_url)
+      }
+      break
+    // Images, forms, inputs and other interactive controls are skipped: their
+    // `value`/`form_value` payloads are callback data, not readable body.
+    case 'img':
+    case 'image':
+    case 'hr':
+    case 'form':
+    case 'input':
+    case 'select_static':
+    case 'multi_select_static':
+    case 'date_picker':
+    case 'picker_time':
+    case 'picker_datetime':
+    case 'overflow':
+    case 'interactive':
+      break
+    default:
+      // A tag-less wrapper (some Card 2.0 envelopes) may still carry elements.
+      if (Array.isArray(node.elements)) {
+        collectCardElements(out, links, has, node.elements, depth + 1)
+      }
+  }
+}
+
+/** A safe http(s) link, or '' for anything else (javascript:, data:, file:, …). */
+function safeCardLink(raw: string): string {
+  const value = raw.trim().replace(/[),.;!?，。；！？]+$/, '')
+  if (!value) return ''
+  try {
+    const parsed = new URL(value)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    return parsed.toString()
+  } catch {
+    return ''
+  }
+}
+
+/** Collects http(s) links from visible card text and markdown link syntax. */
+function collectLinks(texts: readonly string[], has: Set<string>, out: string[]): void {
+  for (const text of texts) {
+    for (const match of text.matchAll(/\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/gi)) {
+      const link = safeCardLink(match[1])
+      if (link && !has.has(link) && out.length < 5) {
+        has.add(link)
+        out.push(link)
+      }
+    }
+    for (const match of text.matchAll(/https?:\/\/[^\s<>"'）)】]+/gi)) {
+      const link = safeCardLink(match[0])
+      if (link && !has.has(link) && out.length < 5) {
+        has.add(link)
+        out.push(link)
+      }
+    }
+  }
+}
+
+/**
+ * Flattens one interactive card (Card v1 and Card 2.0 shapes) into a compact,
+ * readable block. Only visible text is read; hidden callback values, form
+ * fields and metadata are ignored. Returns '' when nothing readable exists so
+ * the caller can fall back to `[卡片消息]`.
+ */
+export function extractCardText(raw: unknown, maxLength: number): string {
+  let card = raw
+  // A few envelopes wrap the real card one level down.
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (!isRecord(card)) break
+    if (isRecord(card.card)) {
+      card = card.card
+      continue
+    }
+    if (typeof card.card === 'string') {
+      card = parseJson(card.card)
+      continue
+    }
+    break
+  }
+  if (!isRecord(card)) return ''
+
+  // Degraded/user-facing cards often put the title at the top level.
+  const headerTitle = isRecord(card.header) ? card.header.title : undefined
+  const titleNode = headerTitle ?? card.title
+  const titleOut: string[] = []
+  pushTextNode(titleOut, titleNode, 0)
+  const title = sanitizeHandoffText(titleOut.join(' ')).replace(/\s+/g, ' ').trim()
+
+  const body = isRecord(card.body) ? card.body : card
+  const texts: string[] = []
+  const links: string[] = []
+  const hasLink = new Set<string>()
+  collectCardElements(texts, links, hasLink, body.elements, 0)
+  if (body !== card) collectCardElements(texts, links, hasLink, card.elements, 0)
+  const bodyText = sanitizeHandoffText(texts.join('\n')).replace(/\r\n?/g, '\n').trim()
+
+  // Markdown/plain URLs in visible text are added after explicit
+  // `href`/`url`/`multi_url` targets, all through the same safe-link gate.
+  collectLinks([title, ...texts], hasLink, links)
+
+  const lines: string[] = []
+  lines.push(title ? `[卡片] ${title}` : '[卡片]')
+  if (bodyText) lines.push(bodyText)
+  if (links.length > 0) lines.push(`链接：${links.join(' ')}`)
+  if (lines.length === 1) return ''
+  return truncateUtf16(lines.join('\n'), maxLength)
+}
+
 function parseJson(raw: unknown): unknown {
   if (typeof raw === 'string') {
     try {
@@ -152,7 +411,8 @@ function parseJson(raw: unknown): unknown {
       return null
     }
   }
-  return null
+  // Already-decoded payloads (some `fetchRawMessage` shapes) pass through.
+  return raw && typeof raw === 'object' ? raw : null
 }
 
 function timeOf(item: RawReferenceItem): number {
@@ -197,6 +457,8 @@ interface BuildState {
   visited: Set<string>
   labels: SenderLabels
   limits: ReferenceLimits
+  /** Message ids this bot itself sent; never treated as reference material. */
+  isOwnMessage: (messageId: string) => boolean
 }
 
 /** Appends one rendered item, stopping at the item/character budget. */
@@ -247,6 +509,7 @@ function renderChildren(
   }
   for (const item of childrenOf(items, parentId)) {
     const id = typeof item.message_id === 'string' ? item.message_id : ''
+    if (id && state.isOwnMessage(id)) continue
     if (id) {
       if (state.visited.has(id)) continue
       state.visited.add(id)
@@ -276,6 +539,7 @@ function renderChildren(
 function renderSingle(state: BuildState, item: RawReferenceItem): void {
   const id = typeof item.message_id === 'string' ? item.message_id : ''
   const type = typeof item.msg_type === 'string' ? item.msg_type : ''
+  if (id && state.isOwnMessage(id)) return
   if (item.deleted === true) {
     if (id) {
       if (state.visited.has(id)) return
@@ -321,10 +585,15 @@ export const READ_ONLY_SUMMARY_INSTRUCTION =
  * an empty result) so the actual request still reaches the bot.
  */
 export class ReferenceExpander {
+  private readonly isOwnMessage: (messageId: string) => boolean
+
   constructor(
     private readonly source: ReferenceSource,
-    private readonly limits: ReferenceLimits = REFERENCE_LIMITS
-  ) {}
+    private readonly limits: ReferenceLimits = REFERENCE_LIMITS,
+    options: ReferenceExpanderOptions = {}
+  ) {
+    this.isOwnMessage = options.isOwnMessage ?? (() => false)
+  }
 
   async expand(request: ReferenceRequest): Promise<ReferenceContext> {
     const hasParent = typeof request.parentId === 'string' && request.parentId.trim() !== ''
@@ -364,7 +633,8 @@ export class ReferenceExpander {
       truncated: false,
       visited: new Set<string>(),
       labels: new SenderLabels(request.senderId),
-      limits: this.limits
+      limits: this.limits,
+      isOwnMessage: this.isOwnMessage
     }
     let failed = false
 

@@ -47,6 +47,11 @@ export interface AsyncWatchRegistration {
   body: string
   /** The transcript fingerprint taken before the handoff was sent. */
   baseline: TranscriptSnapshot
+  /**
+   * Marks the turn's timed-out progress card as completed after the late reply
+   * is delivered. Called only after the stopped/switch/policy re-checks.
+   */
+  completeProgress?: () => Promise<void>
 }
 
 export interface AsyncWatch extends AsyncWatchRegistration {

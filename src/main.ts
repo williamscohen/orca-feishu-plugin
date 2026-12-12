@@ -4,6 +4,7 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLarkChannel,
+  LarkChannelError,
   type CardActionResponse,
   type CardActionEvent,
   type LarkChannel,
@@ -37,6 +38,8 @@ import {
   explicitDmTargets,
   isNeedsYou,
   itemPushKey,
+  itemSnapshotKey,
+  owningConfiguredBot,
   ITEM_POLL_INTERVAL_MS,
   parseCardAnswerAction,
   sendDecisionCard,
@@ -73,6 +76,7 @@ import {
   RefusedRecorder
 } from './refused'
 import { ReferenceExpander } from './reference'
+import { OwnMessageIds } from './own-message'
 import { installSystemCaTrust } from './system-ca'
 import type {
   ActionResult,
@@ -80,6 +84,8 @@ import type {
   BackupImportResult,
   BackupPreview,
   BotView,
+  ChatListResult,
+  ChatSummaryView,
   ConfigInput,
   ConfigView,
   ConnectionState,
@@ -133,6 +139,40 @@ export function resetQrRuntimeOverrides(): void {
   qrRuntimeOverrides = {}
 }
 
+/**
+ * Test-only seams for the worker's long-lived runtime. The SDK channel and the
+ * local CLI are the two outside edges a unit test cannot reach through
+ * `mockHost`; replacing them lets `test/worker.test.ts` drive card actions and
+ * one item scan without a network or a real `orca` binary.
+ */
+interface RuntimeOverrides {
+  channelFactory?: (options: Parameters<typeof createLarkChannel>[0]) => LarkChannel
+  cli?: () => OrcaCli
+}
+
+let runtimeOverrides: RuntimeOverrides = {}
+
+export function setRuntimeOverrides(overrides: RuntimeOverrides): void {
+  runtimeOverrides = overrides
+}
+
+export function resetRuntimeOverrides(): void {
+  runtimeOverrides = {}
+}
+
+/** Advances the 20-second item scan once, without waiting for the timer. */
+export async function pollItemsOnceForTest(): Promise<void> {
+  await runtime?.pollItemsNow()
+}
+
+/** Feeds one cardAction event into the same handler the SDK calls. */
+export async function dispatchCardActionForTest(
+  profileId: string,
+  event: CardActionEvent
+): Promise<CardActionResponse | void> {
+  return runtime?.dispatchCardAction(profileId, event)
+}
+
 /** All per-profile connection state; nothing is shared between two apps. */
 interface AppInstance {
   profile: AppProfileConfig
@@ -158,6 +198,16 @@ interface AppInstance {
   itemAnswers: ItemAnswerService
   /** Persistent dedupe of pushed `(itemNumber, askEventId)` rounds. */
   pushedItems: PushedItemsTracker
+  /**
+   * Bounded set of card ids this app sent (progress/decision cards). Reference
+   * expansion skips them so quoting our own card never grows the reference chain.
+   */
+  ownMessages: OwnMessageIds
+  /**
+   * Last-seen `version`/`lastEventId` per `needs-you` item number, used to skip
+   * `showItem`/card work before the persistent `pushedItems` gate is reached.
+   */
+  itemSnapshots: Map<string, string>
 }
 
 function aggregateState(states: readonly ConnectionState[]): ConnectionState {
@@ -215,6 +265,7 @@ class FeishuBridgeRuntime {
     )
     orca.panels.handle('secret.clear', async (input) => this.clearSecret(input?.profileId))
     orca.panels.handle('bots.list', async () => this.listBots())
+    orca.panels.handle('chats.list', async (input) => this.listChats(input?.profileId))
     orca.panels.handle('status.get', async () => this.statusView())
     orca.panels.handle('bridge.connect', async (input) => this.connect(input?.profileId))
     orca.panels.handle('bridge.disconnect', async (input) =>
@@ -255,8 +306,25 @@ class FeishuBridgeRuntime {
 
   /** Resolved lazily: a missing CLI should not stop the worker or the panel from opening. */
   private get cli(): OrcaCli {
-    if (!this.cliInstance) this.cliInstance = createOrcaCli()
+    if (!this.cliInstance) {
+      this.cliInstance = runtimeOverrides.cli ? runtimeOverrides.cli() : createOrcaCli()
+    }
     return this.cliInstance
+  }
+
+  /** Test seam: runs the 20-second item scan once. */
+  async pollItemsNow(): Promise<void> {
+    await this.pollItems()
+  }
+
+  /** Test seam: dispatches one card action through the production handler. */
+  async dispatchCardAction(
+    profileId: string,
+    event: CardActionEvent
+  ): Promise<CardActionResponse | void> {
+    const instance = this.instances.get(profileId)
+    if (!instance) return
+    return this.onCardAction(instance, event)
   }
 
   async init(): Promise<void> {
@@ -292,6 +360,7 @@ class FeishuBridgeRuntime {
       instance.bridge?.stop()
       instance.bridge = null
       instance.itemAnswers.dispose()
+      instance.ownMessages.clear()
       await this.closeChannel(instance)
       instance.state = 'disconnected'
     }
@@ -400,7 +469,9 @@ class FeishuBridgeRuntime {
         allowedBots: () => configuredBots(instance.profile),
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
       }),
-      pushedItems: new PushedItemsTracker(this.storage, profile.id)
+      pushedItems: new PushedItemsTracker(this.storage, profile.id),
+      ownMessages: new OwnMessageIds(),
+      itemSnapshots: new Map<string, string>()
     }
     this.instances.set(profile.id, instance)
     return instance
@@ -547,6 +618,16 @@ class FeishuBridgeRuntime {
       }
       for (const listed of items) {
         if (!isNeedsYou(listed)) continue
+        // Secondary owner gate, mirroring `/items`: a row echoed under another
+        // bot's name is never treated as this app's item.
+        if (!owningConfiguredBot(listed, bots)) continue
+        const snapshot = itemSnapshotKey(listed)
+        // Cheap pre-dedupe: the row is byte-identical to the previous scan, so
+        // skip `showItem` and the whole card pipeline. The persistent
+        // `pushedItems` gate below still guards a first-ever scan.
+        if (snapshot !== null && instance.itemSnapshots.get(String(listed.number)) === snapshot) {
+          continue
+        }
         let detail
         try {
           detail = await this.cli.showItem(listed.number)
@@ -554,9 +635,15 @@ class FeishuBridgeRuntime {
           this.log(`读取事项 #${listed.number} 失败：${describeError(error)}`)
           continue
         }
-        if (!detail?.ask) continue
+        if (!detail?.ask) {
+          this.rememberItemSnapshot(instance, listed.number, snapshot)
+          continue
+        }
         const key = itemPushKey(detail.item.number, detail.ask.askEventId)
-        if (instance.pushedItems.has(key)) continue
+        if (instance.pushedItems.has(key)) {
+          this.rememberItemSnapshot(instance, detail.item.number, snapshot)
+          continue
+        }
         const botName = detail.item.owner?.name || bot
         const card = buildDecisionCard({
           profileId: config.id,
@@ -567,6 +654,8 @@ class FeishuBridgeRuntime {
           prompt: detail.ask.prompt,
           options: detail.ask.options,
           recommended: detail.ask.recommended,
+          questionCount: detail.ask.questionCount,
+          multiSelect: detail.ask.multiSelect,
           askEventId: detail.ask.askEventId
         })
         const record: Omit<TrackedDecisionCard, 'createdAt'> = {
@@ -582,12 +671,16 @@ class FeishuBridgeRuntime {
           (target) => channel.send(target, { card }),
           (messageId) => {
             instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
+            instance.ownMessages.add(messageId)
           },
           (message) => this.log(`发送决策卡失败：${describeError(message)}`)
         )
         // Remember only after a card actually went out: a transient send
         // failure should retry on the next tick, not silently lose the item.
         if (delivered) {
+          // Only a real delivery updates the in-memory fingerprint: a failed
+          // send must retry on the next tick instead of being skipped forever.
+          this.rememberItemSnapshot(instance, detail.item.number, snapshot)
           try {
             await instance.pushedItems.remember([key])
           } catch (error) {
@@ -596,6 +689,17 @@ class FeishuBridgeRuntime {
         }
       }
     }
+  }
+
+  /** Records one item's list fingerprint; bounded so a long run cannot grow. */
+  private rememberItemSnapshot(
+    instance: AppInstance,
+    itemNumber: number,
+    snapshot: string | null
+  ): void {
+    if (snapshot === null) return
+    if (instance.itemSnapshots.size >= 500) instance.itemSnapshots.clear()
+    instance.itemSnapshots.set(String(itemNumber), snapshot)
   }
 
   /**
@@ -678,6 +782,7 @@ class FeishuBridgeRuntime {
         groupAllowlist: normalizeStringList(payload.groupAllowlist),
         groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
         groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
+        groupThreadMode: payload.groupThreadMode ?? target?.groupThreadMode,
         routableBots: normalizeStringList(payload.routableBots),
         onItReaction: payload.onItReaction ?? target?.onItReaction,
         showProgress: payload.showProgress ?? target?.showProgress,
@@ -798,6 +903,9 @@ class FeishuBridgeRuntime {
       await this.disconnectInstance(instance)
       instance.itemAnswers.dispose()
       instance.decisionCards.clear()
+      // The state is about to be discarded; keeping any own-card ids would leak
+      // memory and could make a new profile skip a legitimate reference.
+      instance.ownMessages.clear()
     }
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
@@ -1037,6 +1145,50 @@ class FeishuBridgeRuntime {
     }
   }
 
+  /**
+   * The panel's "从已加入群中选择" source. Reads the connected bot's chat list
+   * through the SDK's paginated `listChats` (bounded by `maxPages`) and returns
+   * only `{id,name}`. Errors never echo a raw platform payload: they are
+   * redacted, sanitized and mapped to a Chinese hint the owner can act on.
+   */
+  private async listChats(profileId?: string): Promise<ChatListResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', chats: [] }
+    const channel = instance.channel
+    if (!channel || instance.state !== 'connected') {
+      return { ok: false, error: '应用尚未连接，请先连接后再选择群。', chats: [] }
+    }
+    try {
+      const chats = await channel.listChats({ pageSize: 100, maxPages: 10 })
+      const seen = new Set<string>()
+      const out: ChatSummaryView[] = []
+      for (const chat of chats ?? []) {
+        const id = typeof chat?.id === 'string' ? chat.id.trim() : ''
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        const name =
+          typeof chat.name === 'string' ? sanitizeCliText(chat.name, 120) : ''
+        out.push(name ? { id, name } : { id })
+      }
+      // Named groups first, then by name and id, so an unnamed group never
+      // sorts ahead of a real name.
+      out.sort((left, right) => {
+        const leftName = left.name ?? ''
+        const rightName = right.name ?? ''
+        if (leftName && !rightName) return -1
+        if (!leftName && rightName) return 1
+        return leftName.localeCompare(rightName) || left.id.localeCompare(right.id)
+      })
+      return { ok: true, chats: out }
+    } catch (error) {
+      return {
+        ok: false,
+        error: describeChatListError(error, this.redactedSecrets),
+        chats: []
+      }
+    }
+  }
+
   /** Reconnects one named profile, or every enabled profile when none is named. */
   private async connect(profileId?: string): Promise<ActionResult> {
     if (profileId) {
@@ -1102,7 +1254,7 @@ class FeishuBridgeRuntime {
 
       let channel: LarkChannel | null = null
       try {
-        channel = createLarkChannel({
+        const channelOptions: Parameters<typeof createLarkChannel>[0] = {
           appId,
           appSecret: secret,
           // `createLarkChannel` takes the Domain enum; `registerApp` takes a
@@ -1124,7 +1276,8 @@ class FeishuBridgeRuntime {
           // inner Client falls back to info for 0, so the logger still matters.
           logger: createRedactingLogger({ secrets: [secret, ...this.redactedSecrets] }),
           loggerLevel: 0 as never
-        })
+        }
+        channel = (runtimeOverrides.channelFactory ?? createLarkChannel)(channelOptions)
         this.attachChannelHandlers(instance, channel)
         await channel.connect()
         if (this.disposed) {
@@ -1163,16 +1316,19 @@ class FeishuBridgeRuntime {
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
         onRefused: (refused) => this.recordRefused(instance, refused),
         dedup: instance.dedup,
-        references: new ReferenceExpander({
-          fetchRawMessage: (messageId) => channel!.fetchRawMessage(messageId)
-        }),
+        references: new ReferenceExpander(
+          { fetchRawMessage: (messageId) => channel!.fetchRawMessage(messageId) },
+          undefined,
+          { isOwnMessage: (messageId) => instance.ownMessages.has(messageId) }
+        ),
         items: {
           listItems: (bot, options) => cli.listItems(bot, options),
           showItem: (itemNumber) => cli.showItem(itemNumber),
           cardFor: (messageId) => instance.decisionCards.get(messageId),
           answerFromCard: (messageId, text) => instance.itemAnswers.answerFromCard(messageId, text),
           answerByNumber: (itemNumber, text) => instance.itemAnswers.answerByNumber(itemNumber, text)
-        }
+        },
+        ownMessages: instance.ownMessages
       })
       this.setInstanceState(instance, 'connected')
       return { ok: true }
@@ -1199,6 +1355,7 @@ class FeishuBridgeRuntime {
     const run = async (): Promise<ActionResult> => {
       instance.bridge?.stop()
       instance.bridge = null
+      instance.ownMessages.clear()
       await this.closeChannel(instance)
       this.setInstanceState(instance, 'disconnected')
       return { ok: true }
@@ -1292,6 +1449,9 @@ class FeishuBridgeRuntime {
         mentionAll: message.mentionAll === true,
         senderIsBot: message.senderIsBot === true,
         parentId: message.replyToMessageId,
+        // Topic isolation for `groupThreadMode`; unused when the setting is off.
+        threadId: message.threadId,
+        rootId: message.rootId,
         createTime: message.createTime
       }
       const decision = await instance.bridge?.handleMessage(item)
@@ -1531,6 +1691,29 @@ class FeishuBridgeRuntime {
       // Logging must never break the bridge.
     }
   }
+}
+
+/**
+ * Maps a `listChats` failure to a short, actionable Chinese hint. The raw
+ * message is still redacted/sanitized and appended, but never trusted to be
+ * display-safe on its own.
+ */
+function describeChatListError(error: unknown, secrets: Iterable<string>): string {
+  if (error instanceof LarkChannelError) {
+    switch (error.code) {
+      case 'permission_denied':
+        return '读取群列表失败：应用缺少读取群信息的权限（im:chat:readonly），请在开发者后台添加权限并重新发布应用。'
+      case 'rate_limited':
+        return '读取群列表失败：请求过于频繁，请稍后重试。'
+      case 'not_connected':
+      case 'send_timeout':
+        return '读取群列表失败：网络或长连接暂时不可用，请稍后重试。'
+      default:
+        break
+    }
+  }
+  const detail = sanitizeCliText(redactSecrets(describeError(error), secrets), 200)
+  return detail ? `读取群列表失败：${detail}` : '读取群列表失败，请稍后重试。'
 }
 
 let runtime: FeishuBridgeRuntime | null = null

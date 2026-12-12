@@ -8,6 +8,18 @@ export interface BotView {
   paused: boolean
 }
 
+/** One group chat the bot has joined, for the panel's group picker. */
+export interface ChatSummaryView {
+  /** The Feishu `chat_id` (`oc_…`) the group allowlist stores. */
+  id: string
+  /** A sanitized display name when the platform returned one. */
+  name?: string
+}
+
+export interface ChatListResult extends ActionResult {
+  chats: ChatSummaryView[]
+}
+
 export type RefusedKind = 'dm' | 'group' | 'group-sender'
 
 export interface LastRefused {
@@ -49,6 +61,7 @@ export interface AppProfileView {
   groupAllowlist: string[]
   groupSenderAllowlist: string[]
   groupReplyMode: 'in-place' | 'owner-dm'
+  groupThreadMode: boolean
   routableBots: string[]
   onItReaction: boolean
   showProgress: boolean
@@ -81,6 +94,7 @@ export interface ConfigInput {
   groupAllowlist: string[]
   groupSenderAllowlist: string[]
   groupReplyMode?: 'in-place' | 'owner-dm'
+  groupThreadMode?: boolean
   routableBots?: string[]
   onItReaction?: boolean
   showProgress: boolean
@@ -208,6 +222,7 @@ declare module 'orca' {
     'secret.set': { input: { value: string; profileId?: string }; output: ActionResult }
     'secret.clear': { input: { profileId?: string } | undefined; output: ActionResult }
     'bots.list': { output: { bots: BotView[]; error?: string } }
+    'chats.list': { input: { profileId?: string } | undefined; output: ChatListResult }
     'status.get': { output: StatusView }
     'bridge.connect': { input: { profileId?: string } | undefined; output: ActionResult }
     'bridge.disconnect': { input: { profileId?: string } | undefined; output: ActionResult }

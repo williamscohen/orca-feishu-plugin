@@ -21,6 +21,7 @@ import {
   mergeConfigIntoDraft,
   parseIdLines,
   PendingDiscreteTracker,
+  RequestGeneration,
   profileById,
   profileLabel,
   qrReducer,
@@ -48,6 +49,7 @@ const CONFIG: AppProfileView = {
   groupAllowlist: ['oc_a'],
   groupSenderAllowlist: ['ou_group'],
   groupReplyMode: 'in-place',
+  groupThreadMode: false,
   routableBots: [],
   onItReaction: true,
   showProgress: false,
@@ -95,6 +97,7 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     groupAllowlist: ['oc_a'],
     groupSenderAllowlist: ['ou_group'],
     groupReplyMode: 'in-place',
+    groupThreadMode: false,
     routableBots: [],
     onItReaction: true,
     showProgress: false,
@@ -708,10 +711,16 @@ test('a failed switch rollback restores only the failed keys', () => {
   assert.equal(rolledBack.showProgress, true)
 })
 
-test('only absolute https authorization URLs may be opened externally', () => {
+test('only official Feishu/Lark https URLs may be opened externally', () => {
   assert.equal(isSafeExternalUrl('https://accounts.feishu.cn/open-apis/authen/v1/index?x=1'), true)
-  assert.equal(isSafeExternalUrl('  https://example.test/path  '), true)
-  assert.equal(isSafeExternalUrl('http://example.test/path'), false)
+  assert.equal(isSafeExternalUrl('  https://open.feishu.cn/app  '), true)
+  assert.equal(isSafeExternalUrl('https://open.larksuite.com/app'), true)
+  assert.equal(isSafeExternalUrl('https://applink.feishu.cn/client/chat/open'), true)
+  // Any other host is rejected, including look-alike subdomains.
+  assert.equal(isSafeExternalUrl('https://example.test/path'), false)
+  assert.equal(isSafeExternalUrl('https://accounts.feishu.cn.evil.test/x'), false)
+  assert.equal(isSafeExternalUrl('https://evil.feishu.cn/x'), false)
+  assert.equal(isSafeExternalUrl('http://open.feishu.cn/app'), false)
   assert.equal(isSafeExternalUrl('file:///C:/Windows/System32/calc.exe'), false)
   assert.equal(isSafeExternalUrl('javascript:alert(1)'), false)
   assert.equal(isSafeExternalUrl('data:text/html,<script>alert(1)</script>'), false)
@@ -729,4 +738,20 @@ test('an unconfigured profile needs both an empty App ID and no stored secret', 
   assert.equal(isUnconfiguredProfile({ appId: '', hasSecret: true }), false)
   assert.equal(isUnconfiguredProfile(null), false)
   assert.equal(isUnconfiguredProfile(undefined), false)
+})
+
+test('RequestGeneration drops every response older than the newest request', () => {
+  const gate = new RequestGeneration()
+  const first = gate.next()
+  assert.equal(gate.isCurrent(first), true)
+  const second = gate.next()
+  // The first (slow) response is now stale, the newest one is current.
+  assert.equal(gate.isCurrent(first), false)
+  assert.equal(gate.isCurrent(second), true)
+  // Switching app invalidates in-flight work without starting a new request.
+  gate.invalidate()
+  assert.equal(gate.isCurrent(second), false)
+  const third = gate.next()
+  assert.equal(gate.isCurrent(third), true)
+  assert.equal(gate.isCurrent(second), false)
 })

@@ -33,6 +33,13 @@ export interface BridgeConfig {
    */
   groupReplyMode: GroupReplyMode
   /**
+   * Keep one Orca conversation per group topic thread. When on, a group
+   * message's mapping key adds the thread id (or the root message id) so two
+   * threads in the same group never share context, and replies stay in their
+   * thread. When off, group mapping is exactly the pre-0.5.0 per-chat behavior.
+   */
+  groupThreadMode: boolean
+  /**
    * Other local Orca bots a Feishu message may route to with `/<BotName>`.
    * Empty disables routing; the primary `botName` always works without a
    * prefix. Names are matched case-insensitively and exactly.
@@ -182,6 +189,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   groupAllowlist: [],
   groupSenderAllowlist: [],
   groupReplyMode: 'in-place',
+  groupThreadMode: false,
   routableBots: [],
   onItReaction: true,
   showProgress: false,
@@ -231,6 +239,9 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     groupSenderAllowlist: normalizeStringList(value.groupSenderAllowlist),
     // Only the explicit private mode is distinct; anything else replies in place.
     groupReplyMode: value.groupReplyMode === 'owner-dm' ? 'owner-dm' : 'in-place',
+    // Off by default: only an explicit `true` enables per-thread isolation, so
+    // an older config keeps the exact pre-0.5.0 group mapping.
+    groupThreadMode: value.groupThreadMode === true,
     routableBots: normalizeStringList(value.routableBots).slice(0, MAX_ROUTABLE_BOTS),
     // On by default. Only an explicit `false` turns the reaction off; an older
     // config (field absent) gets the new default, and a damaged value stays on.
