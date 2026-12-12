@@ -176,6 +176,9 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     // group tests use so those tests still exercise the mention and card
     // rules. Strict-mode behaviour has its own policy tests.
     groupSenderAllowlist: ['ou_user', 'ou_stranger', 'ou_trusted', 'u_group_user'],
+    // Most tests assert the pre-0.5.0 chunked Markdown reply; Card 2.0 reply
+    // rendering has its own tests that opt into a card mode.
+    replyCardMode: 'classic',
     // Progress is off by default now; tests that provide updateCard opt in
     // unless they explicitly pass showProgress.
     ...(overrides.progress ? { showProgress: true } : {}),
@@ -572,6 +575,131 @@ test('an image-only message with transfer off becomes a [图片] placeholder', a
     )
     assert.equal(mediaCalls, 0)
     // The turn is a normal reply, not the "no bot" / empty-message notice.
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a smart-mode reply is sent as Card 2.0', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: '## 结论\n\n已处理完成。' },
+    { config: { replyCardMode: 'smart' } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    const card = ctx.sent.find((record) => 'card' in record.input)
+    assert.ok(card)
+    const value = card!.input as { card: { schema: string; body: { elements: Array<Record<string, unknown>> } } }
+    assert.equal(value.card.schema, '2.0')
+    assert.match(JSON.stringify(value.card), /结论/)
+    assert.match(JSON.stringify(value.card), /已处理完成/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a rejected Card 2.0 reply falls back to markdown', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'Reply **one**' },
+    { config: { replyCardMode: 'smart' }, failCardSend: true }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'Reply **one**' })
+    assert.ok(ctx.logs.some((line) => line.includes('降级')))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a Card 2.0 fallback keeps the owner-dm group AppLink', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'Reply **one**' },
+    {
+      config: { groupReplyMode: 'owner-dm', replyCardMode: 'smart' },
+      failCardSend: true
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1', 'ou_stranger'))
+    await settle(ctx.bridge)
+    const reply = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(reply)
+    assert.match(
+      'markdown' in reply!.input ? reply!.input.markdown : '',
+      /回到原群：https:\/\/applink\.feishu\.cn/
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a merge_forward never downloads its child images', async () => {
+  let mediaCalls = 0
+  const references: ReferencePort = {
+    expand: async () => ({
+      text: '<<<REFERENCE_CONTEXT\n- record\nREFERENCE_CONTEXT>>>',
+      itemCount: 1,
+      truncated: false,
+      timedOut: false,
+      failed: false
+    })
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      references,
+      media: {
+        async prepare() {
+          mediaCalls += 1
+          return { text: '[Feishu 附件图片]' }
+        }
+      }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('m1', ''),
+      rawContentType: 'merge_forward',
+      resources: [{ type: 'image', fileKey: 'img_merge' }]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(mediaCalls, 0)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    // The forwarded record is summarized read-only; its child image is not
+    // attached, and the empty request keeps a readable placeholder.
+    assert.match(after.sent[0]!.body, /\[图片\]/)
+    assert.doesNotMatch(after.sent[0]!.body, /\[Feishu 附件图片\]/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an image-only message whose download fails still gets a [图片] placeholder', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      media: {
+        async prepare() {
+          throw new Error('download failed')
+        }
+      }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('m-img', ''),
+      rawContentType: 'image',
+      resources: [{ type: 'image', fileKey: 'img_v2_1' }]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.match(after.sent[0]!.body, /\[图片\]/)
     assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
   } finally {
     ctx.stateFile.cleanup()
@@ -2625,9 +2753,21 @@ test('/status answers in place without sending a handoff', async () => {
     assert.match(text, /Feishu Bridge 状态/)
     assert.match(text, /Bot：TestBot/)
     assert.match(text, /已连接/)
+    assert.match(text, /回复阅读模式：经典气泡/)
     assert.equal(text.includes('appSecret'), false)
     const after = ctx.stateFile.read<{ sent?: unknown[] }>()
     assert.equal(after.sent?.length, undefined)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/status reflects the configured reply reading mode', async () => {
+  const ctx = setup({ bots: [], chats: [] }, { config: { replyCardMode: 'compact' } })
+  try {
+    await ctx.bridge.handleMessage(dm('m1', '/status'))
+    await settle(ctx.bridge)
+    assert.match(textOf(ctx.sent[0]) ?? '', /回复阅读模式：精简首屏/)
   } finally {
     ctx.stateFile.cleanup()
   }

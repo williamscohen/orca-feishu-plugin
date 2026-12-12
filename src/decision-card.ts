@@ -1,4 +1,9 @@
-// Feishu v1 decision cards and the in-memory card -> item mapping.
+// Feishu Card 2.0 decision cards and the in-memory card -> item mapping.
+//
+// `Needs you` cards render as Card 2.0 with the metadata, prompt and buttons
+// outside the fold and long context inside a collapsed panel. The answered
+// state is also Card 2.0, with a legacy Card 1.0 green card as a fallback for
+// cards created before this upgrade.
 //
 // Every value rendered here is untrusted (item titles, context, questions and
 // option labels come from Orca items that a bot wrote) and is rendered as
@@ -90,6 +95,42 @@ export interface DecisionCardInput {
 const FOOTER_WITH_OPTIONS =
   '点击按钮答复，或引用此卡片回复文字，或私聊发送 /answer <编号> <内容>'
 const FOOTER_TEXT_ONLY = '引用此卡片回复文字，或私聊发送 /answer <编号> <内容>'
+/** Context longer than this many characters (or lines) folds into a panel. */
+const CONTEXT_FOLD_CHARS = 160
+const CONTEXT_FOLD_LINES = 3
+
+/** A Card 2.0 `div` whose body is untrusted plain text (never Markdown). */
+function plainDiv(content: string): object {
+  return { tag: 'div', text: { tag: 'plain_text', content } }
+}
+
+/** A Card 2.0 markdown element used for fixed, trusted copy only. */
+function notationMarkdown(content: string): object {
+  return { tag: 'markdown', content, text_size: 'notation' }
+}
+
+/** A folded, collapsed panel for long untrusted context. */
+function contextPanel(context: string, chars: number): object {
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    border: { color: 'grey', corner_radius: '5px' },
+    vertical_spacing: '8px',
+    padding: '8px 12px 8px 12px',
+    header: {
+      title: { tag: 'plain_text', content: `查看上下文详情（约 ${chars} 字）` },
+      vertical_align: 'center',
+      icon: {
+        tag: 'standard_icon',
+        token: 'down-small-ccm_outlined',
+        size: '16px 16px'
+      },
+      icon_position: 'right',
+      icon_expanded_angle: -180
+    },
+    elements: [plainDiv(`上下文：${context}`)]
+  }
+}
 
 function answerButton(
   input: DecisionCardInput,
@@ -104,109 +145,92 @@ function answerButton(
     // is re-read with `showItem` before anything is sent to the bot, so a
     // forged callback value can never become an answer.
     type: input.recommended === index ? 'primary' : 'default',
-    // Order matters: `@larksuite/channel` keys card-action dedupe on
-    // `JSON.stringify(value).slice(0, 128)`. `optionIndex`, `itemNumber` and
-    // `askEventId` are short and come first, so two buttons can never collapse
-    // onto one dedupe key even when `profileId` (48) and `botName` (60) are maxed.
-    value: {
-      kind: 'orca_item_answer',
-      optionIndex: index,
-      itemNumber: input.itemNumber,
-      askEventId,
-      profileId: input.profileId,
-      botName: input.botName
-    }
+    // Card 2.0 callback shape. Order matters: `@larksuite/channel` keys
+    // card-action dedupe on `JSON.stringify(value).slice(0, 128)`.
+    // `optionIndex`, `itemNumber` and `askEventId` are short and come first,
+    // so two buttons can never collapse onto one dedupe key even when
+    // `profileId` (48) and `botName` (60) are maxed.
+    behaviors: [
+      {
+        type: 'callback',
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: index,
+          itemNumber: input.itemNumber,
+          askEventId,
+          profileId: input.profileId,
+          botName: input.botName
+        }
+      }
+    ]
   }
 }
 
-/** Builds the "Needs you" card. `askEventId` is filled by the caller below. */
+/**
+ * Builds the "Needs you" Card 2.0 message. Metadata, the prompt and every
+ * option button stay outside the fold so a phone shows them on one screen; only
+ * long context collapses into a panel. `askEventId` is filled by the caller.
+ */
 export function buildDecisionCard(input: DecisionCardInput & { askEventId: string }): object {
   const elements: object[] = [
-    {
-      tag: 'div',
-      text: {
-        tag: 'plain_text',
-        content: `编号：#${input.itemNumber}\nBot：${cardText(input.botName, 60) || '（未命名）'}\n标题：${
-          cardText(input.title, 120) || '（无标题）'
-        }`
-      }
-    }
+    plainDiv(
+      `编号：#${input.itemNumber}\nBot：${cardText(input.botName, 60) || '（未命名）'}\n标题：${
+        cardText(input.title, 120) || '（无标题）'
+      }`
+    )
   ]
   const context = cardText(input.context, 600)
   if (context) {
-    elements.push({ tag: 'div', text: { tag: 'plain_text', content: `上下文：${context}` } })
+    // Count lines from the raw context: `cardText` collapses whitespace to one
+    // line, so the sanitized copy cannot reveal a multi-line context.
+    const lineCount = String(input.context ?? '').split(/\r\n?|\n/).length
+    if (context.length > CONTEXT_FOLD_CHARS || lineCount > CONTEXT_FOLD_LINES) {
+      elements.push(contextPanel(context, context.length))
+    } else {
+      elements.push(plainDiv(`上下文：${context}`))
+    }
   }
   const prompt = cardText(input.prompt, 200)
   if (prompt) {
-    elements.push({ tag: 'div', text: { tag: 'plain_text', content: `问题：${prompt}` } })
+    elements.push(plainDiv(`问题：${prompt}`))
   }
 
   // Never truncate silently: a multi-question ask shows only its first
   // question, and a multi-select question cannot be answered by one button.
   const questionCount = input.questionCount ?? 1
   if (questionCount > 1) {
-    elements.push({
-      tag: 'note',
-      elements: [
-        {
-          tag: 'plain_text',
-          content: `该事项包含 ${questionCount} 个问题；卡片只显示第 1 个问题，其余请在 Orca 中查看或引用卡片回复文字。`
-        }
-      ]
-    })
+    elements.push(
+      notationMarkdown(
+        `该事项包含 ${questionCount} 个问题；卡片只显示第 1 个问题，其余请在 Orca 中查看或引用卡片回复文字。`
+      )
+    )
   }
   if (input.multiSelect === true) {
-    elements.push({
-      tag: 'note',
-      elements: [
-        {
-          tag: 'plain_text',
-          content:
-            '该问题支持多选；请引用此卡片回复所选内容，或发送 /answer <编号> <内容>（多个选项用顿号分隔）。'
-        }
-      ]
-    })
-  }
-
-  const options = input.options.slice(0, MAX_DECISION_OPTIONS)
-  if (options.length > 0) {
-    elements.push({
-      tag: 'action',
-      actions: options.map((option, index) =>
-        answerButton(input, input.askEventId, option, index)
+    elements.push(
+      notationMarkdown(
+        '该问题支持多选；请引用此卡片回复所选内容，或发送 /answer <编号> <内容>（多个选项用顿号分隔）。'
       )
-    })
-    if (input.options.length > options.length) {
-      elements.push({
-        tag: 'note',
-        elements: [
-          {
-            tag: 'plain_text',
-            content: `还有 ${input.options.length - options.length} 个选项，未在卡片中显示。`
-          }
-        ]
-      })
-    }
+    )
   }
 
-  elements.push({
-    tag: 'note',
-    elements: [
-      {
-        tag: 'plain_text',
-        content: options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY
-      }
-    ]
-  })
-
-  return {
-    config: { wide_screen_mode: true },
-    header: {
-      template: 'orange',
-      title: { tag: 'plain_text', content: `🙋 Needs you · #${input.itemNumber}` }
-    },
-    elements
+  // A Card 2.0 button is a direct body element; the v1 `action` container is
+  // gone. Duplicate option labels are kept as-is: each button still carries its
+  // own index, so a repeated label is unambiguous.
+  const options = input.options.slice(0, MAX_DECISION_OPTIONS)
+  for (const [index, option] of options.entries()) {
+    elements.push(answerButton(input, input.askEventId, option, index))
   }
+  if (input.options.length > options.length) {
+    elements.push(
+      notationMarkdown(`还有 ${input.options.length - options.length} 个选项，未在卡片中显示。`)
+    )
+  }
+
+  elements.push(
+    notationMarkdown(options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY)
+  )
+
+  return makeCard2('orange', `🙋 Needs you · #${input.itemNumber}`, elements)
 }
 
 export interface AnsweredDecisionCardInput {
@@ -216,8 +240,44 @@ export interface AnsweredDecisionCardInput {
   answer: string
 }
 
+function makeCard2(template: 'orange' | 'green', title: string, elements: object[]): object {
+  return {
+    schema: '2.0',
+    config: {
+      width_mode: 'fill',
+      update_multi: true,
+      summary: { content: title }
+    },
+    header: {
+      template,
+      title: { tag: 'plain_text', content: title }
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 12px 12px',
+      elements
+    }
+  }
+}
+
 /** The green terminal state: no buttons, the selected answer in plain text. */
 export function buildAnsweredDecisionCard(input: AnsweredDecisionCardInput): object {
+  return makeCard2('green', `✅ 已回复 · #${input.itemNumber}`, [
+    plainDiv(
+      `Bot：${cardText(input.botName, 60) || '（未命名）'}\n事项：${
+        cardText(input.title, 120) || '（无标题）'
+      }\n答复：${cardText(input.answer, 300) || '（空）'}`
+    ),
+    notationMarkdown('已通过飞书完成答复。')
+  ])
+}
+
+/**
+ * The pre-0.5.0 Card 1.0 green card. `ItemAnswerService` retries this once when
+ * patching a card that was created before the Card 2.0 upgrade (the platform
+ * rejects a version mismatch), so an older card still turns green.
+ */
+export function buildLegacyAnsweredDecisionCard(input: AnsweredDecisionCardInput): object {
   return {
     config: { wide_screen_mode: true },
     header: {

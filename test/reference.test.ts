@@ -329,6 +329,20 @@ test('Card 2.0 markdown mentions never leak an open_id', () => {
   const plain = '<at>不是提及</at>'
   assert.equal(scrubCardMentions(plain), plain)
 
+  // Nested mentions are rewritten innermost first, so no open_id survives.
+  assert.equal(
+    scrubCardMentions('<at id=ou_outer><at id=ou_inner>内层</at></at>'),
+    '@内层'
+  )
+  // Self-closing and unclosed mention tags carry no label; the tag is dropped.
+  assert.equal(scrubCardMentions('请 <at id=ou_self/> 查看'), '请  查看')
+  assert.equal(scrubCardMentions('请 <at user_id="ou_open"> 查看'), '请  查看')
+  assert.doesNotMatch(scrubCardMentions('请 <at id=ou_self/> 查看'), /ou_self/)
+  // A stray closing tag is residual only when no literal `<at>` remains.
+  assert.equal(scrubCardMentions('普通 </at> 文本'), '普通  文本')
+  // A literal `<at>` remains, so the closing tag is part of that text.
+  assert.equal(scrubCardMentions('字面 <at> 与 </at>'), '字面 <at> 与 </at>')
+
   const card = {
     body: {
       elements: [

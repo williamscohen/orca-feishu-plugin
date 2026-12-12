@@ -178,6 +178,27 @@ test('the collector reads a real path containing spaces', async () => {
   })
 })
 
+test('the allowed roots are resolved once per collect, not once per image', async () => {
+  await withRoot(async (root) => {
+    const first = join(root, 'first.png')
+    const second = join(root, 'second.png')
+    await writePng(first)
+    await writePng(second)
+    let calls = 0
+    const collector = new OutboundImageCollector({
+      rootsProvider: async () => {
+        calls += 1
+        return [root]
+      }
+    })
+    const result = await collector.collect(
+      `![a](${first})\n![b](${second})\n![missing](${join(root, 'missing.png')})`
+    )
+    assert.equal(result.images.length, 2)
+    assert.equal(calls, 1)
+  })
+})
+
 test('the collector uploads valid images and leaves remote Markdown alone', async () => {
   await withRoot(async (root) => {
     const path = join(root, 'shot.png')

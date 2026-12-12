@@ -333,6 +333,40 @@ test('group thread mode and image transfer survive an export/import round-trip',
   assert.equal(legacy.apps[0].imageTransferEnabled, true)
 })
 
+test('the reply reading mode survives an export/import round-trip', () => {
+  const exported = exportBackup(
+    [profile('default', 'cli_1', { replyCardMode: 'expanded' })],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].replyCardMode, 'expanded')
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].replyCardMode, 'expanded')
+
+  const merged = mergeBackupIntoProfiles(
+    [profile('default', 'cli_1')],
+    parsed.apps,
+    () => 'app_generated'
+  )
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].replyCardMode, 'expanded')
+
+  // An older backup without the field imports with the recommended default.
+  const legacy = parseBackup(payload([{ appId: 'cli_2' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].replyCardMode, 'smart')
+
+  // A damaged value is normalized instead of failing the whole import.
+  const damaged = parseBackup(payload([{ appId: 'cli_3', replyCardMode: 'wide' }]))
+  assert.equal(damaged.ok, true)
+  if (!damaged.ok) return
+  assert.equal(damaged.apps[0].replyCardMode, 'smart')
+})
+
 test('local pushed-item history is never exported or accepted from a backup', () => {
   const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
   app.pushedItems = ['42:e9']

@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inflateSync } from 'node:zlib'
+import { deflateSync, inflateSync } from 'node:zlib'
 import {
+  crc32,
   PNG_LONG_HEIGHT,
+  PNG_MAX_RAW_BYTES,
   PNG_MAX_SLICES,
   PNG_NARROW_LONG_HEIGHT,
   PNG_SLICE_HEIGHT,
@@ -134,6 +136,46 @@ test('unsupported, damaged and non-long inputs keep the original untouched', () 
   const short = slicePng(makePng({ width: 900, height: 1200 }))
   assert.equal(short.sliced, false)
   assert.equal(short.reason, 'not-long')
+})
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBuffer = Buffer.from(type, 'ascii')
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])), 0)
+  return Buffer.concat([length, typeBuffer, data, crc])
+}
+
+function pngWithIdat(width: number, height: number, idat: Buffer): Buffer {
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = 6
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0))
+  ])
+}
+
+test('a damaged deflate stream is corrupt, not too-large', () => {
+  // Correct chunk CRCs but bytes that are not a valid deflate stream.
+  const corrupt = slicePng(pngWithIdat(8, 2300, Buffer.from([0xff, 0xff, 0xff, 0xff])))
+  assert.equal(corrupt.sliced, false)
+  assert.equal(corrupt.reason, 'corrupt')
+})
+
+test('a decompression bomb is reported as too-large, not corrupt', () => {
+  // The IHDR fits every pre-inflate bound; only inflating past the output cap
+  // reveals the bomb, so the zlib catch must map it to `too-large`.
+  const bomb = slicePng(
+    pngWithIdat(8, 2300, deflateSync(Buffer.alloc(PNG_MAX_RAW_BYTES + 1)))
+  )
+  assert.equal(bomb.sliced, false)
+  assert.equal(bomb.reason, 'too-large')
 })
 
 test('the decompression bounds abort before allocating unbounded memory', () => {

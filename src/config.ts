@@ -4,6 +4,9 @@ import type { LastRefused, QrDomain } from './protocol'
 import { REFUSED_ID_MAX_LENGTH } from './refused'
 import { collapseInlineUnrenderable } from './text'
 import { truncateUtf16 } from './chunk'
+import { normalizeReplyCardMode, type ReplyCardMode } from './reply-card'
+
+export type { ReplyCardMode } from './reply-card'
 
 export type GroupReplyMode = 'in-place' | 'owner-dm'
 
@@ -79,6 +82,13 @@ export interface BridgeConfig {
    * outbound local-image parsing/upload. On by default.
    */
   imageTransferEnabled: boolean
+  /**
+   * How a forwarded bot reply is rendered. `smart` folds long replies into a
+   * Card 2.0 panel, `compact` keeps a tighter first screen, `expanded` shows
+   * the whole body without folding, and `classic` sends chunked markdown/plain
+   * text (the pre-0.5.0 behavior). Changing it never reconnects.
+   */
+  replyCardMode: ReplyCardMode
 }
 
 export const STORAGE_KEYS = {
@@ -203,7 +213,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
   asyncPushEnabled: true,
   itemCardsEnabled: true,
-  imageTransferEnabled: true
+  imageTransferEnabled: true,
+  replyCardMode: 'smart'
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -265,7 +276,10 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     itemCardsEnabled: value.itemCardsEnabled !== false,
     // On by default: only an explicit `false` opts out, so an older config
     // keeps the new image capability without any migration.
-    imageTransferEnabled: value.imageTransferEnabled !== false
+    imageTransferEnabled: value.imageTransferEnabled !== false,
+    // An older config (field absent) or a damaged value reads as the
+    // recommended `smart` mode; a plain setting change never reconnects.
+    replyCardMode: normalizeReplyCardMode(value.replyCardMode)
   }
 }
 

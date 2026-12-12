@@ -123989,9 +123989,9 @@ var require_lib2 = __commonJS({
       for (const line of lines) {
         const m = line.match(/^```(\w*)$/);
         const lineLen = line.length + (buf.length > 0 ? 1 : 0);
-        const isHeading = /^#{1,6}\s/.test(line);
+        const isHeading2 = /^#{1,6}\s/.test(line);
         const nearFull = bufLen > limit * 0.75;
-        if (bufLen + lineLen > limit || isHeading && nearFull && buf.length > 0) {
+        if (bufLen + lineLen > limit || isHeading2 && nearFull && buf.length > 0) {
           flush();
         }
         buf.push(line);
@@ -134858,9 +134858,9 @@ function splitWithCodeFences(text2, limit) {
   for (const line of lines) {
     const m = line.match(/^```(\w*)$/);
     const lineLen = line.length + (buf.length > 0 ? 1 : 0);
-    const isHeading = /^#{1,6}\s/.test(line);
+    const isHeading2 = /^#{1,6}\s/.test(line);
     const nearFull = bufLen > limit * 0.75;
-    if (bufLen + lineLen > limit || isHeading && nearFull && buf.length > 0) flush();
+    if (bufLen + lineLen > limit || isHeading2 && nearFull && buf.length > 0) flush();
     buf.push(line);
     bufLen += lineLen;
     if (m) fenceLang = fenceLang === null ? m[1] || "" : null;
@@ -138056,6 +138056,635 @@ function chunkText(input, limit = 4e3) {
   return nonEmpty.map((part, index) => `(${index + 1}/${nonEmpty.length}) ${part}`);
 }
 
+// src/reply-card.ts
+var REPLY_CARD_MODES = ["smart", "compact", "expanded", "classic"];
+var REPLY_CARD_MODE_LABELS = {
+  smart: "\u667A\u80FD\u6298\u53E0\uFF08\u63A8\u8350\uFF09",
+  compact: "\u7CBE\u7B80\u9996\u5C4F",
+  expanded: "\u6B63\u6587\u5C55\u5F00",
+  classic: "\u7ECF\u5178\u6C14\u6CE1"
+};
+function isReplyCardMode(value) {
+  return typeof value === "string" && REPLY_CARD_MODES.includes(value);
+}
+function normalizeReplyCardMode(value) {
+  return isReplyCardMode(value) ? value : "smart";
+}
+var REPLY_CARD_MAX_BYTES = 24e3;
+var REPLY_CARD_MAX_TABLES = 4;
+var REPLY_CARD_MAX_ELEMENT_CHARS = 3800;
+var SMART_FIRST_CHARS = 1e3;
+var SMART_FIRST_LINES = 20;
+var COMPACT_FIRST_CHARS = 600;
+var COMPACT_FIRST_LINES = 12;
+function utf8Length(text2) {
+  return new TextEncoder().encode(text2).length;
+}
+function positive(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+function fenceStart(line) {
+  const match = /^\s{0,3}(`{3,}|~{3,})\s*(.*)$/.exec(line);
+  if (!match) return null;
+  return { marker: match[1], info: match[2] ?? "" };
+}
+function isTableSeparator(line) {
+  const trimmed2 = line.trim();
+  if (!trimmed2.includes("-")) return false;
+  const cells = trimmed2.replace(/^\|/, "").replace(/\|$/, "").split("|");
+  if (cells.length === 0) return false;
+  return cells.every((cell) => /^\s*:?-{1,}:?\s*$/.test(cell));
+}
+function isTableRow(line) {
+  return line.includes("|") && line.trim() !== "";
+}
+function isListItem(line) {
+  return /^\s*(?:[-*+]|\d{1,9}[.)])\s+/.test(line);
+}
+function isHeading(line) {
+  return /^\s{0,3}#{1,6}\s+\S/.test(line);
+}
+function isHr(line) {
+  return /^\s{0,3}(?:-\s*){3,}$/.test(line) || /^\s{0,3}(?:\*\s*){3,}$/.test(line) || /^\s{0,3}(?:_\s*){3,}$/.test(line);
+}
+function isQuote(line) {
+  return /^\s{0,3}>/.test(line);
+}
+function splitMarkdownBlocks(input) {
+  const text2 = typeof input === "string" ? input.replace(/\r\n?/g, "\n") : "";
+  if (!text2) return [];
+  const lines = text2.split("\n");
+  const blocks = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      blocks.push({ kind: "blank", text: line, lineCount: 1 });
+      index += 1;
+      continue;
+    }
+    const fence = fenceStart(line);
+    if (fence) {
+      const start2 = index;
+      const marker = fence.marker[0];
+      const length = fence.marker.length;
+      index += 1;
+      let closed = false;
+      while (index < lines.length) {
+        const candidate = lines[index];
+        const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(candidate);
+        if (close && close[1][0] === marker && close[1].length >= length) {
+          index += 1;
+          closed = true;
+          break;
+        }
+        index += 1;
+      }
+      const body = lines.slice(start2, index).join("\n");
+      blocks.push({
+        kind: "fence",
+        text: closed ? body : `${body}
+${fence.marker}`,
+        lineCount: index - start2 + (closed ? 0 : 1)
+      });
+      continue;
+    }
+    if (isTableRow(line) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+      const start2 = index;
+      index += 2;
+      while (index < lines.length && isTableRow(lines[index])) index += 1;
+      blocks.push({
+        kind: "table",
+        text: lines.slice(start2, index).join("\n"),
+        lineCount: index - start2
+      });
+      continue;
+    }
+    if (isListItem(line)) {
+      const start2 = index;
+      index += 1;
+      while (index < lines.length) {
+        const candidate = lines[index];
+        if (candidate.trim() === "") {
+          const next = lines[index + 1];
+          if (next !== void 0 && isListItem(next)) {
+            index += 1;
+            continue;
+          }
+          break;
+        }
+        if (isListItem(candidate) || /^\s{2,}\S/.test(candidate)) {
+          index += 1;
+          continue;
+        }
+        break;
+      }
+      blocks.push({
+        kind: "list",
+        text: lines.slice(start2, index).join("\n"),
+        lineCount: index - start2
+      });
+      continue;
+    }
+    if (isHeading(line)) {
+      blocks.push({ kind: "heading", text: line, lineCount: 1 });
+      index += 1;
+      continue;
+    }
+    if (isHr(line)) {
+      blocks.push({ kind: "hr", text: line, lineCount: 1 });
+      index += 1;
+      continue;
+    }
+    if (isQuote(line)) {
+      const start2 = index;
+      index += 1;
+      while (index < lines.length && isQuote(lines[index])) index += 1;
+      blocks.push({
+        kind: "quote",
+        text: lines.slice(start2, index).join("\n"),
+        lineCount: index - start2
+      });
+      continue;
+    }
+    const start = index;
+    index += 1;
+    while (index < lines.length) {
+      const candidate = lines[index];
+      if (candidate.trim() === "" || fenceStart(candidate) || isHeading(candidate) || isListItem(candidate) || isHr(candidate) || isQuote(candidate)) {
+        break;
+      }
+      if (isTableRow(candidate) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+        break;
+      }
+      index += 1;
+    }
+    blocks.push({
+      kind: "paragraph",
+      text: lines.slice(start, index).join("\n"),
+      lineCount: index - start
+    });
+  }
+  return blocks;
+}
+function trimBlocks(blocks) {
+  let start = 0;
+  let end = blocks.length;
+  while (start < end && blocks[start].kind === "blank") start += 1;
+  while (end > start && blocks[end - 1].kind === "blank") end -= 1;
+  return blocks.slice(start, end);
+}
+function splitOversizedBlock(block, budget) {
+  if (block.text.length <= budget) return [block];
+  const lines = block.text.split("\n");
+  if (block.kind === "table" && lines.length >= 2) {
+    const header = lines.slice(0, 2);
+    const headerText = header.join("\n");
+    const chunks2 = [];
+    let rows = [];
+    let size2 = headerText.length;
+    const flush2 = () => {
+      if (rows.length === 0) return;
+      chunks2.push({
+        kind: "table",
+        text: [...header, ...rows].join("\n"),
+        lineCount: header.length + rows.length
+      });
+      rows = [];
+      size2 = headerText.length;
+    };
+    for (const row of lines.slice(2)) {
+      if (rows.length > 0 && size2 + row.length + 1 > budget) flush2();
+      rows.push(row);
+      size2 += row.length + 1;
+    }
+    flush2();
+    return chunks2.length > 0 ? chunks2 : [block];
+  }
+  if (block.kind === "fence" && lines.length >= 2) {
+    const open3 = lines[0];
+    const last = lines[lines.length - 1];
+    const closed = /^\s{0,3}(`{3,}|~{3,})\s*$/.test(last);
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(open3)?.[1] ?? "```";
+    const inner = closed ? lines.slice(1, -1) : lines.slice(1);
+    const chunks2 = [];
+    let current2 = [];
+    let size2 = open3.length + 1;
+    const flush2 = () => {
+      if (current2.length === 0) return;
+      chunks2.push({
+        kind: "fence",
+        text: [open3, ...current2, marker].join("\n"),
+        lineCount: current2.length + 2
+      });
+      current2 = [];
+      size2 = open3.length + 1;
+    };
+    const innerBudget = Math.max(1, budget - open3.length - marker.length - 2);
+    for (const line of inner) {
+      if (line.length > innerBudget) {
+        if (current2.length > 0) flush2();
+        for (const piece of hardSplit(line, innerBudget)) {
+          chunks2.push({
+            kind: "fence",
+            text: [open3, piece, marker].join("\n"),
+            lineCount: 3
+          });
+        }
+        continue;
+      }
+      if (current2.length > 0 && size2 + line.length + 1 > budget) flush2();
+      current2.push(line);
+      size2 += line.length + 1;
+    }
+    flush2();
+    return chunks2.length > 0 ? chunks2 : [block];
+  }
+  const chunks = [];
+  let current = [];
+  let size = 0;
+  const flush = () => {
+    if (current.length === 0) return;
+    chunks.push({ kind: block.kind, text: current.join("\n"), lineCount: current.length });
+    current = [];
+    size = 0;
+  };
+  for (const line of lines) {
+    if (current.length > 0 && size + line.length + 1 > budget) flush();
+    if (line.length > budget) {
+      for (const piece of hardSplit(line, budget)) {
+        chunks.push({ kind: block.kind, text: piece, lineCount: 1 });
+      }
+      continue;
+    }
+    current.push(line);
+    size += line.length + 1;
+  }
+  flush();
+  return chunks.length > 0 ? chunks : [block];
+}
+function chooseFold(blocks, maxChars, maxLines, elementChars) {
+  const trimmed2 = trimBlocks(blocks);
+  if (trimmed2.length === 0) return { first: [], rest: [] };
+  let chars = 0;
+  let lines = 0;
+  let boundary = 0;
+  for (; boundary < trimmed2.length; boundary += 1) {
+    const block = trimmed2[boundary];
+    const nextChars = chars + block.text.length + (boundary > 0 ? 1 : 0);
+    const nextLines = lines + block.lineCount;
+    if (boundary > 0 && (nextChars > maxChars || nextLines > maxLines)) break;
+    chars = nextChars;
+    lines = nextLines;
+  }
+  if (boundary === 0) boundary = 1;
+  let lastContent = boundary - 1;
+  while (lastContent >= 0 && trimmed2[lastContent].kind === "blank") lastContent -= 1;
+  if (boundary < trimmed2.length && lastContent > 0 && trimmed2[lastContent].kind === "heading") {
+    boundary = lastContent;
+  }
+  if (boundary > 0 && boundary < trimmed2.length && lastContent === 0 && trimmed2[0].kind === "heading") {
+    let contentIndex = boundary;
+    while (contentIndex < trimmed2.length && trimmed2[contentIndex].kind === "blank") {
+      contentIndex += 1;
+    }
+    if (contentIndex < trimmed2.length) boundary = contentIndex + 1;
+  }
+  const oversizedAt = trimmed2.findIndex(
+    (block, index) => index < boundary && block.text.length > elementChars
+  );
+  if (oversizedAt >= 0) {
+    const pieces = splitOversizedBlock(trimmed2[oversizedAt], elementChars);
+    return {
+      first: [...trimmed2.slice(0, oversizedAt), pieces[0]],
+      rest: [...pieces.slice(1), ...trimmed2.slice(oversizedAt + 1)]
+    };
+  }
+  return {
+    first: trimmed2.slice(0, boundary),
+    rest: trimmed2.slice(boundary)
+  };
+}
+function toSegments(blocks, maxChars, maxTables = Number.POSITIVE_INFINITY) {
+  const segments = [];
+  let current = "";
+  let tables = 0;
+  const flush = () => {
+    const content = current.trim();
+    if (content) segments.push({ content, tables });
+    current = "";
+    tables = 0;
+  };
+  for (const block of blocks) {
+    const pieces = block.text.length > maxChars ? splitOversizedBlock(block, maxChars) : [block];
+    for (const piece of pieces) {
+      if (piece.kind === "table" && current && tables >= maxTables) flush();
+      const addition = current ? `
+${piece.text}` : piece.text;
+      if (current && current.length + addition.length > maxChars) flush();
+      current += current ? `
+${piece.text}` : piece.text;
+      if (piece.kind === "table") tables += 1;
+    }
+  }
+  flush();
+  return segments;
+}
+function markdownElement(content) {
+  return { tag: "markdown", content };
+}
+function notationElement(content) {
+  return { tag: "markdown", content, text_size: "notation" };
+}
+function makeCard(elements, summary) {
+  return {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      update_multi: true,
+      summary: { content: summary }
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 12px 12px",
+      elements
+    }
+  };
+}
+function cardByteLength(elements, summary) {
+  return utf8Length(JSON.stringify(makeCard(elements, summary)));
+}
+function hardSplit(content, limit) {
+  const out = [];
+  let rest = content;
+  while (rest.length > limit) {
+    let cut = limit;
+    const code = rest.charCodeAt(cut - 1);
+    if (code >= 55296 && code <= 56319) cut -= 1;
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+function splitSegmentToFit(content, budget, summary, makeElements) {
+  const pieces = [];
+  let rest = content;
+  while (rest.length > 0) {
+    const fits = (value) => cardByteLength(makeElements([{ content: value, tables: 0 }]), summary) <= budget;
+    if (fits(rest)) {
+      pieces.push(rest);
+      break;
+    }
+    let low = 1;
+    let high = rest.length - 1;
+    let best = 0;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      if (fits(rest.slice(0, middle))) {
+        best = middle;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    let cut = best > 0 ? best : 1;
+    const after = rest.charCodeAt(cut - 1);
+    if (cut > 1 && after >= 55296 && after <= 56319) {
+      cut -= 1;
+    } else if (cut === 1 && rest.length > 1 && rest.charCodeAt(0) >= 55296 && rest.charCodeAt(0) <= 56319 && rest.charCodeAt(1) >= 56320 && rest.charCodeAt(1) <= 57343) {
+      cut = 2;
+    }
+    pieces.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  return pieces.map((piece) => ({ content: piece, tables: 0 }));
+}
+function packSegments(segments, maxTables, maxBytes, summary, makeElements, reserveBytes = 0) {
+  const groups = [];
+  const budget = Math.max(1, maxBytes - reserveBytes);
+  let current = [];
+  let tables = 0;
+  const fits = (candidate, nextTables) => nextTables <= maxTables && cardByteLength(makeElements(candidate), summary) <= budget;
+  const flush = () => {
+    if (current.length === 0) return;
+    groups.push(current);
+    current = [];
+    tables = 0;
+  };
+  for (const segment of segments) {
+    if (current.length > 0 && !fits([...current, segment], tables + segment.tables)) {
+      flush();
+    }
+    if (current.length === 0 && !fits([segment], segment.tables)) {
+      for (const piece of splitSegmentToFit(segment.content, budget, summary, makeElements)) {
+        groups.push([piece]);
+      }
+      continue;
+    }
+    current.push(segment);
+    tables += segment.tables;
+  }
+  flush();
+  return groups;
+}
+function panelElement(segments, title) {
+  return {
+    tag: "collapsible_panel",
+    expanded: false,
+    border: { color: "grey", corner_radius: "5px" },
+    vertical_spacing: "8px",
+    padding: "8px 12px 8px 12px",
+    header: {
+      title: { tag: "plain_text", content: title },
+      vertical_align: "center",
+      icon: {
+        tag: "standard_icon",
+        token: "down-small-ccm_outlined",
+        size: "16px 16px"
+      },
+      icon_position: "right",
+      icon_expanded_angle: -180
+    },
+    elements: segments.map((segment) => markdownElement(segment.content))
+  };
+}
+function summarize(text2) {
+  for (const line of text2.split("\n")) {
+    const cleaned = line.replace(/^\s{0,3}#{1,6}\s+/, "").replace(/^\s*(?:[-*+]|\d{1,9}[.)])\s+/, "").replace(/[`*_~>|]/g, "").trim();
+    if (cleaned) return cleaned.length > 60 ? `${cleaned.slice(0, 60)}\u2026` : cleaned;
+  }
+  return "\u56DE\u590D";
+}
+var CARD_DECORATION_RESERVE = 160;
+function decorationReserve(footer) {
+  return CARD_DECORATION_RESERVE + (footer ? utf8Length(JSON.stringify(notationElement(footer))) + 2 : 0);
+}
+function markdownElements(segments) {
+  return segments.map((segment) => markdownElement(segment.content));
+}
+function panelMarkdown(segments) {
+  return [panelElement(segments, "\u5C55\u5F00\u5269\u4F59\u5185\u5BB9")];
+}
+function countTables(segments) {
+  return segments.reduce((sum, segment) => sum + segment.tables, 0);
+}
+function panelTitleFor(index, groups, chars) {
+  return groups > 1 ? `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08${index + 1}/${groups}\uFF0C\u7EA6 ${chars} \u5B57\uFF09` : `\u5C55\u5F00\u5269\u4F59\u5185\u5BB9\uFF08\u7EA6 ${chars} \u5B57\uFF09`;
+}
+function decoratedElements(chunk2, index, totalCards, footer) {
+  const elements = [];
+  if (totalCards > 1) elements.push(notationElement(`(${index + 1}/${totalCards})`));
+  for (const segment of chunk2.expanded) elements.push(markdownElement(segment.content));
+  if (chunk2.folded.length > 0) {
+    const chars = chunk2.folded.reduce((sum, segment) => sum + segment.content.length, 0);
+    elements.push(panelElement(chunk2.folded, chunk2.panelTitle ?? panelTitleFor(0, 1, chars)));
+  }
+  if (footer && index === totalCards - 1) elements.push(notationElement(footer));
+  return elements;
+}
+function cardFits(chunk2, index, totalCards, footer, maxBytes, summary) {
+  return cardByteLength(decoratedElements(chunk2, index, totalCards, footer), summary) <= maxBytes;
+}
+function splitOversizedCard(chunks, index, footer, maxBytes, summary) {
+  const chunk2 = chunks[index];
+  if (chunk2.expanded.length > 0 && chunk2.folded.length > 0) {
+    const folded = chunk2.folded;
+    chunk2.folded = [];
+    chunk2.panelTitle = void 0;
+    chunks.splice(index + 1, 0, { expanded: [], folded, panelTitle: void 0 });
+    return;
+  }
+  if (chunk2.expanded.length > 1) {
+    const moved = chunk2.expanded.pop();
+    chunks.splice(index + 1, 0, { expanded: [moved], folded: [] });
+    return;
+  }
+  if (chunk2.folded.length > 1) {
+    const moved = chunk2.folded.pop();
+    chunk2.panelTitle = void 0;
+    chunks.splice(index + 1, 0, { expanded: [], folded: [moved], panelTitle: void 0 });
+    return;
+  }
+  const segment = chunk2.expanded[0] ?? chunk2.folded[0];
+  if (!segment) return;
+  const budget = Math.max(1, maxBytes - decorationReserve(footer));
+  const makeElements = chunk2.expanded.length > 0 ? markdownElements : panelMarkdown;
+  const pieces = splitSegmentToFit(segment.content, budget, summary, makeElements);
+  if (pieces.length <= 1) return;
+  const replacements = pieces.map(
+    (piece) => chunk2.expanded.length > 0 ? { expanded: [piece], folded: [] } : { expanded: [], folded: [piece], panelTitle: void 0 }
+  );
+  chunks.splice(index, 1, ...replacements);
+}
+function finalizeChunks(chunks, footer, maxBytes, summary) {
+  for (let guard = 0; guard < 1e4; guard += 1) {
+    let offending = -1;
+    for (let index = 0; index < chunks.length; index += 1) {
+      if (!cardFits(chunks[index], index, chunks.length, footer, maxBytes, summary)) {
+        offending = index;
+        break;
+      }
+    }
+    if (offending < 0) return;
+    const before = chunks.length;
+    splitOversizedCard(chunks, offending, footer, maxBytes, summary);
+    if (chunks.length === before) return;
+  }
+}
+function planReplyCards(input, options = {}) {
+  const mode = normalizeReplyCardMode(options.mode);
+  const text2 = typeof input === "string" ? input.replace(/\r\n?/g, "\n") : "";
+  if (mode === "classic" || !text2.trim()) return { mode, cards: [], text: text2 };
+  const maxBytes = positive(options.maxBytes, REPLY_CARD_MAX_BYTES);
+  const maxTables = positive(options.maxTables, REPLY_CARD_MAX_TABLES);
+  const elementChars = positive(options.maxElementChars, REPLY_CARD_MAX_ELEMENT_CHARS);
+  const summary = summarize(options.summary ?? text2);
+  const footer = typeof options.footer === "string" ? options.footer.trim() : "";
+  const decoration = decorationReserve(footer);
+  const blocks = splitMarkdownBlocks(text2);
+  const chunks = [];
+  if (mode === "expanded") {
+    const segments = toSegments(trimBlocks(blocks), elementChars, maxTables);
+    for (const group of packSegments(
+      segments,
+      maxTables,
+      maxBytes,
+      summary,
+      markdownElements,
+      decoration
+    )) {
+      chunks.push({ expanded: group, folded: [] });
+    }
+  } else {
+    const maxChars = mode === "compact" ? COMPACT_FIRST_CHARS : SMART_FIRST_CHARS;
+    const maxLines = mode === "compact" ? COMPACT_FIRST_LINES : SMART_FIRST_LINES;
+    const { first, rest } = chooseFold(blocks, maxChars, maxLines, elementChars);
+    const firstSegments = toSegments(first, elementChars, maxTables);
+    const restSegments = toSegments(rest, elementChars, maxTables);
+    const expandedGroups = packSegments(
+      firstSegments,
+      maxTables,
+      maxBytes,
+      summary,
+      markdownElements,
+      decoration
+    );
+    for (const group of expandedGroups) chunks.push({ expanded: group, folded: [] });
+    if (restSegments.length > 0) {
+      const groups = packSegments(
+        restSegments,
+        maxTables,
+        maxBytes,
+        summary,
+        panelMarkdown,
+        decoration
+      );
+      let start = 0;
+      if (groups.length > 0 && chunks.length > 0) {
+        const firstGroup = groups[0];
+        const target = chunks[chunks.length - 1];
+        const groupChars = firstGroup.reduce((sum, segment) => sum + segment.content.length, 0);
+        const title = panelTitleFor(0, groups.length, groupChars);
+        const candidate = {
+          expanded: target.expanded,
+          folded: firstGroup,
+          panelTitle: title
+        };
+        if (countTables(target.expanded) + countTables(firstGroup) <= maxTables && cardFits(
+          candidate,
+          chunks.length - 1,
+          chunks.length + groups.length,
+          footer,
+          maxBytes,
+          summary
+        )) {
+          target.folded = firstGroup;
+          target.panelTitle = title;
+          start = 1;
+        }
+      }
+      for (let index = start; index < groups.length; index += 1) {
+        const group = groups[index];
+        const groupChars = group.reduce((sum, segment) => sum + segment.content.length, 0);
+        chunks.push({
+          expanded: [],
+          folded: group,
+          panelTitle: panelTitleFor(index, groups.length, groupChars)
+        });
+      }
+    }
+  }
+  finalizeChunks(chunks, footer, maxBytes, summary);
+  const cards = chunks.map(
+    (chunk2, index) => makeCard(decoratedElements(chunk2, index, chunks.length, footer), summary)
+  );
+  return { mode, cards, text: text2 };
+}
+function usesReplyCard(mode, text2) {
+  return mode !== "classic" && typeof text2 === "string" && text2.trim() !== "";
+}
+
 // src/config.ts
 var STORAGE_KEYS = {
   config: "config",
@@ -138111,7 +138740,8 @@ var DEFAULT_CONFIG = {
   replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
   asyncPushEnabled: true,
   itemCardsEnabled: true,
-  imageTransferEnabled: true
+  imageTransferEnabled: true,
+  replyCardMode: "smart"
 };
 function normalizeStringList(raw) {
   if (typeof raw === "string") return normalizeStringList([raw]);
@@ -138168,7 +138798,10 @@ function normalizeConfig(raw) {
     itemCardsEnabled: value.itemCardsEnabled !== false,
     // On by default: only an explicit `false` opts out, so an older config
     // keeps the new image capability without any migration.
-    imageTransferEnabled: value.imageTransferEnabled !== false
+    imageTransferEnabled: value.imageTransferEnabled !== false,
+    // An older config (field absent) or a damaged value reads as the
+    // recommended `smart` mode; a plain setting change never reconnects.
+    replyCardMode: normalizeReplyCardMode(value.replyCardMode)
   };
 }
 var DEFAULT_APP_NAME = "Feishu App";
@@ -138280,7 +138913,8 @@ var APP_FIELDS = [
   "replyTimeoutMinutes",
   "asyncPushEnabled",
   "itemCardsEnabled",
-  "imageTransferEnabled"
+  "imageTransferEnabled",
+  "replyCardMode"
 ];
 var TOP_LEVEL_FIELDS = ["schemaVersion", "exportedAt", "apps"];
 var FORBIDDEN_FIELDS = [
@@ -138318,7 +138952,8 @@ function exportApp(app) {
     replyTimeoutMinutes: app.replyTimeoutMinutes,
     asyncPushEnabled: app.asyncPushEnabled,
     itemCardsEnabled: app.itemCardsEnabled,
-    imageTransferEnabled: app.imageTransferEnabled
+    imageTransferEnabled: app.imageTransferEnabled,
+    replyCardMode: app.replyCardMode
   };
 }
 function exportBackup(apps, now = Date.now()) {
@@ -139351,7 +139986,9 @@ var Delivery = class {
     try {
       const result = await this.sendWithThreadFallback(target, input, optionsFor(options));
       const messageId = result && typeof result === "object" && typeof result.messageId === "string" ? result.messageId : void 0;
-      if ("card" in input) this.ownMessages?.add(messageId);
+      if ("card" in input && options?.recordOwnCard !== false) {
+        this.ownMessages?.add(messageId);
+      }
       this.remember(dedupeKey);
       return messageId ? { delivered: true, messageId } : { delivered: true };
     } catch (error) {
@@ -139386,6 +140023,92 @@ var Delivery = class {
       this.log(`\u7EAF\u6587\u672C\u53D1\u9001\u5931\u8D25\uFF1A${describeError(error)}`);
       return false;
     }
+  }
+  /**
+   * Sends one bot reply using the configured reading mode.
+   *
+   * Card 2.0 first. A tenant that rejects it degrades transparently to the
+   * pre-0.5.0 markdown (`post`) → plain-text path. The fallback is attempted
+   * only when no card has gone out yet, so a partial multi-card send never
+   * duplicates the first card's content. `classic` (or an empty reply) takes
+   * the existing chunked text path directly.
+   */
+  async sendReply(chatId, text2, options) {
+    const mode = normalizeReplyCardMode(options?.mode);
+    const plan = planReplyCards(text2, {
+      mode,
+      summary: options?.summary,
+      footer: options?.footer
+    });
+    if (plan.cards.length === 0) {
+      return this.sendReplyFallback(chatId, text2, options);
+    }
+    const dedupeKey = options?.dedupeKey;
+    if (this.wasDelivered(dedupeKey)) return true;
+    if (this.isStopped()) return false;
+    const target = typeof chatId === "string" ? chatId.trim() : "";
+    if (!target) return false;
+    let sent = 0;
+    for (const [index, card] of plan.cards.entries()) {
+      const result = await this.send(
+        target,
+        { card },
+        {
+          replyTo: options?.replyTo,
+          replyInThread: options?.replyInThread,
+          // The first card owns the logical key; later cards get stable,
+          // distinct keys so a retried tick never posts one twice.
+          dedupeKey: index === 0 ? dedupeKey : dedupeKey ? `${dedupeKey}:card:${index + 1}` : void 0,
+          // A reply card is context a user may quote back to the bot.
+          recordOwnCard: false
+        }
+      );
+      if (!result.delivered) {
+        if (sent === 0) {
+          this.log("\u56DE\u590D\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u539F\u6D88\u606F\u683C\u5F0F\u3002");
+          return this.sendReplyFallback(target, text2, options);
+        }
+        this.log("\u56DE\u590D\u5361\u7247\u90E8\u5206\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u5361\u7247\u3002");
+        return false;
+      }
+      sent += 1;
+    }
+    return true;
+  }
+  /**
+   * The pre-Card 2.0 reply path: chunk long text at the caller's limit, append
+   * the owner-dm AppLink to the last chunk, and send every chunk through the
+   * markdown → plain-text fallback. The first chunk owns the logical dedupe key
+   * so a retried tick never posts the reply twice.
+   */
+  async sendReplyFallback(chatId, text2, options) {
+    const target = typeof chatId === "string" ? chatId.trim() : "";
+    if (!target) return false;
+    const footer = typeof options?.footer === "string" ? options.footer.trim() : "";
+    const limit = typeof options?.chunkLimit === "number" && Number.isFinite(options.chunkLimit) && options.chunkLimit > 0 ? Math.trunc(options.chunkLimit) : 4e3;
+    const chunks = text2.trim() ? chunkText(text2, limit) : [];
+    if (chunks.length === 0) {
+      if (!footer || this.isStopped()) return false;
+      return this.sendWithFallback(target, footer, {
+        replyTo: options?.replyTo,
+        replyInThread: options?.replyInThread,
+        dedupeKey: options?.dedupeKey
+      });
+    }
+    const dedupeKey = options?.dedupeKey;
+    for (const [index, chunk2] of chunks.entries()) {
+      if (this.isStopped()) return false;
+      const withFooter = footer && index === chunks.length - 1 ? `${chunk2}
+
+${footer}` : chunk2;
+      const delivered = await this.sendWithFallback(target, withFooter, {
+        replyTo: options?.replyTo,
+        replyInThread: options?.replyInThread,
+        dedupeKey: index === 0 ? dedupeKey : dedupeKey ? `${dedupeKey}:chunk:${index + 1}` : void 0
+      });
+      if (!delivered) return false;
+    }
+    return true;
   }
   /**
    * One platform call with a topic fallback: a tenant or chat that cannot
@@ -139930,6 +140653,35 @@ function cardText2(value, maxLength) {
 }
 var FOOTER_WITH_OPTIONS = "\u70B9\u51FB\u6309\u94AE\u7B54\u590D\uFF0C\u6216\u5F15\u7528\u6B64\u5361\u7247\u56DE\u590D\u6587\u5B57\uFF0C\u6216\u79C1\u804A\u53D1\u9001 /answer <\u7F16\u53F7> <\u5185\u5BB9>";
 var FOOTER_TEXT_ONLY = "\u5F15\u7528\u6B64\u5361\u7247\u56DE\u590D\u6587\u5B57\uFF0C\u6216\u79C1\u804A\u53D1\u9001 /answer <\u7F16\u53F7> <\u5185\u5BB9>";
+var CONTEXT_FOLD_CHARS = 160;
+var CONTEXT_FOLD_LINES = 3;
+function plainDiv(content) {
+  return { tag: "div", text: { tag: "plain_text", content } };
+}
+function notationMarkdown(content) {
+  return { tag: "markdown", content, text_size: "notation" };
+}
+function contextPanel(context, chars) {
+  return {
+    tag: "collapsible_panel",
+    expanded: false,
+    border: { color: "grey", corner_radius: "5px" },
+    vertical_spacing: "8px",
+    padding: "8px 12px 8px 12px",
+    header: {
+      title: { tag: "plain_text", content: `\u67E5\u770B\u4E0A\u4E0B\u6587\u8BE6\u60C5\uFF08\u7EA6 ${chars} \u5B57\uFF09` },
+      vertical_align: "center",
+      icon: {
+        tag: "standard_icon",
+        token: "down-small-ccm_outlined",
+        size: "16px 16px"
+      },
+      icon_position: "right",
+      icon_expanded_angle: -180
+    },
+    elements: [plainDiv(`\u4E0A\u4E0B\u6587\uFF1A${context}`)]
+  };
+}
 function answerButton(input, askEventId, option, index) {
   return {
     tag: "button",
@@ -139938,102 +140690,106 @@ function answerButton(input, askEventId, option, index) {
     // is re-read with `showItem` before anything is sent to the bot, so a
     // forged callback value can never become an answer.
     type: input.recommended === index ? "primary" : "default",
-    // Order matters: `@larksuite/channel` keys card-action dedupe on
-    // `JSON.stringify(value).slice(0, 128)`. `optionIndex`, `itemNumber` and
-    // `askEventId` are short and come first, so two buttons can never collapse
-    // onto one dedupe key even when `profileId` (48) and `botName` (60) are maxed.
-    value: {
-      kind: "orca_item_answer",
-      optionIndex: index,
-      itemNumber: input.itemNumber,
-      askEventId,
-      profileId: input.profileId,
-      botName: input.botName
-    }
+    // Card 2.0 callback shape. Order matters: `@larksuite/channel` keys
+    // card-action dedupe on `JSON.stringify(value).slice(0, 128)`.
+    // `optionIndex`, `itemNumber` and `askEventId` are short and come first,
+    // so two buttons can never collapse onto one dedupe key even when
+    // `profileId` (48) and `botName` (60) are maxed.
+    behaviors: [
+      {
+        type: "callback",
+        value: {
+          kind: "orca_item_answer",
+          optionIndex: index,
+          itemNumber: input.itemNumber,
+          askEventId,
+          profileId: input.profileId,
+          botName: input.botName
+        }
+      }
+    ]
   };
 }
 function buildDecisionCard(input) {
   const elements = [
-    {
-      tag: "div",
-      text: {
-        tag: "plain_text",
-        content: `\u7F16\u53F7\uFF1A#${input.itemNumber}
+    plainDiv(
+      `\u7F16\u53F7\uFF1A#${input.itemNumber}
 Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
 \u6807\u9898\uFF1A${cardText2(input.title, 120) || "\uFF08\u65E0\u6807\u9898\uFF09"}`
-      }
-    }
+    )
   ];
   const context = cardText2(input.context, 600);
   if (context) {
-    elements.push({ tag: "div", text: { tag: "plain_text", content: `\u4E0A\u4E0B\u6587\uFF1A${context}` } });
+    const lineCount = String(input.context ?? "").split(/\r\n?|\n/).length;
+    if (context.length > CONTEXT_FOLD_CHARS || lineCount > CONTEXT_FOLD_LINES) {
+      elements.push(contextPanel(context, context.length));
+    } else {
+      elements.push(plainDiv(`\u4E0A\u4E0B\u6587\uFF1A${context}`));
+    }
   }
   const prompt = cardText2(input.prompt, 200);
   if (prompt) {
-    elements.push({ tag: "div", text: { tag: "plain_text", content: `\u95EE\u9898\uFF1A${prompt}` } });
+    elements.push(plainDiv(`\u95EE\u9898\uFF1A${prompt}`));
   }
   const questionCount = input.questionCount ?? 1;
   if (questionCount > 1) {
-    elements.push({
-      tag: "note",
-      elements: [
-        {
-          tag: "plain_text",
-          content: `\u8BE5\u4E8B\u9879\u5305\u542B ${questionCount} \u4E2A\u95EE\u9898\uFF1B\u5361\u7247\u53EA\u663E\u793A\u7B2C 1 \u4E2A\u95EE\u9898\uFF0C\u5176\u4F59\u8BF7\u5728 Orca \u4E2D\u67E5\u770B\u6216\u5F15\u7528\u5361\u7247\u56DE\u590D\u6587\u5B57\u3002`
-        }
-      ]
-    });
+    elements.push(
+      notationMarkdown(
+        `\u8BE5\u4E8B\u9879\u5305\u542B ${questionCount} \u4E2A\u95EE\u9898\uFF1B\u5361\u7247\u53EA\u663E\u793A\u7B2C 1 \u4E2A\u95EE\u9898\uFF0C\u5176\u4F59\u8BF7\u5728 Orca \u4E2D\u67E5\u770B\u6216\u5F15\u7528\u5361\u7247\u56DE\u590D\u6587\u5B57\u3002`
+      )
+    );
   }
   if (input.multiSelect === true) {
-    elements.push({
-      tag: "note",
-      elements: [
-        {
-          tag: "plain_text",
-          content: "\u8BE5\u95EE\u9898\u652F\u6301\u591A\u9009\uFF1B\u8BF7\u5F15\u7528\u6B64\u5361\u7247\u56DE\u590D\u6240\u9009\u5185\u5BB9\uFF0C\u6216\u53D1\u9001 /answer <\u7F16\u53F7> <\u5185\u5BB9>\uFF08\u591A\u4E2A\u9009\u9879\u7528\u987F\u53F7\u5206\u9694\uFF09\u3002"
-        }
-      ]
-    });
+    elements.push(
+      notationMarkdown(
+        "\u8BE5\u95EE\u9898\u652F\u6301\u591A\u9009\uFF1B\u8BF7\u5F15\u7528\u6B64\u5361\u7247\u56DE\u590D\u6240\u9009\u5185\u5BB9\uFF0C\u6216\u53D1\u9001 /answer <\u7F16\u53F7> <\u5185\u5BB9>\uFF08\u591A\u4E2A\u9009\u9879\u7528\u987F\u53F7\u5206\u9694\uFF09\u3002"
+      )
+    );
   }
   const options = input.options.slice(0, MAX_DECISION_OPTIONS);
-  if (options.length > 0) {
-    elements.push({
-      tag: "action",
-      actions: options.map(
-        (option, index) => answerButton(input, input.askEventId, option, index)
-      )
-    });
-    if (input.options.length > options.length) {
-      elements.push({
-        tag: "note",
-        elements: [
-          {
-            tag: "plain_text",
-            content: `\u8FD8\u6709 ${input.options.length - options.length} \u4E2A\u9009\u9879\uFF0C\u672A\u5728\u5361\u7247\u4E2D\u663E\u793A\u3002`
-          }
-        ]
-      });
-    }
+  for (const [index, option] of options.entries()) {
+    elements.push(answerButton(input, input.askEventId, option, index));
   }
-  elements.push({
-    tag: "note",
-    elements: [
-      {
-        tag: "plain_text",
-        content: options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY
-      }
-    ]
-  });
+  if (input.options.length > options.length) {
+    elements.push(
+      notationMarkdown(`\u8FD8\u6709 ${input.options.length - options.length} \u4E2A\u9009\u9879\uFF0C\u672A\u5728\u5361\u7247\u4E2D\u663E\u793A\u3002`)
+    );
+  }
+  elements.push(
+    notationMarkdown(options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY)
+  );
+  return makeCard2("orange", `\u{1F64B} Needs you \xB7 #${input.itemNumber}`, elements);
+}
+function makeCard2(template, title, elements) {
   return {
-    config: { wide_screen_mode: true },
-    header: {
-      template: "orange",
-      title: { tag: "plain_text", content: `\u{1F64B} Needs you \xB7 #${input.itemNumber}` }
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      update_multi: true,
+      summary: { content: title }
     },
-    elements
+    header: {
+      template,
+      title: { tag: "plain_text", content: title }
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 12px 12px",
+      elements
+    }
   };
 }
 function buildAnsweredDecisionCard(input) {
+  return makeCard2("green", `\u2705 \u5DF2\u56DE\u590D \xB7 #${input.itemNumber}`, [
+    plainDiv(
+      `Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
+\u4E8B\u9879\uFF1A${cardText2(input.title, 120) || "\uFF08\u65E0\u6807\u9898\uFF09"}
+\u7B54\u590D\uFF1A${cardText2(input.answer, 300) || "\uFF08\u7A7A\uFF09"}`
+    ),
+    notationMarkdown("\u5DF2\u901A\u8FC7\u98DE\u4E66\u5B8C\u6210\u7B54\u590D\u3002")
+  ]);
+}
+function buildLegacyAnsweredDecisionCard(input) {
   return {
     config: { wide_screen_mode: true },
     header: {
@@ -140347,18 +141103,25 @@ var ItemAnswerService = class {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
     }
     for (const [messageId, record] of updates) {
+      const input = {
+        itemNumber: item.number,
+        botName: bot,
+        title: record?.title || title,
+        answer: label
+      };
       try {
-        await this.deps.updateCard(
-          messageId,
-          buildAnsweredDecisionCard({
-            itemNumber: item.number,
-            botName: bot,
-            title: record?.title || title,
-            answer: label
-          })
-        );
+        await this.deps.updateCard(messageId, buildAnsweredDecisionCard(input));
       } catch (error) {
-        this.deps.log(`\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        this.deps.log(
+          `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF08Card 2.0\uFF09\uFF0C\u5C1D\u8BD5\u65E7\u7248\u5361\u7247\uFF1A${error instanceof Error ? error.message : String(error)}`
+        );
+        try {
+          await this.deps.updateCard(messageId, buildLegacyAnsweredDecisionCard(input));
+        } catch (retryError) {
+          this.deps.log(
+            `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${retryError instanceof Error ? retryError.message : String(retryError)}`
+          );
+        }
       } finally {
         this.deps.registry.forget(messageId);
       }
@@ -140578,13 +141341,23 @@ function collectCardElements(out, links, has, node, depth) {
   }
 }
 function scrubCardMentions(text2) {
-  return text2.replace(
-    /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/at>/gi,
-    (_match, inner) => {
-      const name = inner.replace(/[<>]/g, "").replace(/^@+/, "").replace(/\s+/g, " ").trim();
-      return name ? `@${name}` : "@\u6210\u5458";
-    }
+  const mention = (inner) => {
+    const name = inner.replace(/[<>]/g, "").replace(/^@+/, "").replace(/\s+/g, " ").trim();
+    return name ? `@${name}` : "@\u6210\u5458";
+  };
+  const innermost = /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([^<]*)<\/at>/gi;
+  let out = text2;
+  for (let pass = 0; pass < 100; pass += 1) {
+    const next = out.replace(innermost, (_match, inner) => mention(inner));
+    if (next === out) break;
+    out = next;
+  }
+  out = out.replace(
+    /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*\/?>/gi,
+    ""
   );
+  if (!/<at\b/i.test(out)) out = out.replace(/<\/at>/gi, "");
+  return out;
 }
 function safeCardLink(raw) {
   const value = raw.trim().replace(/[),.;!?，。；！？]+$/, "");
@@ -141586,15 +142359,16 @@ var Bridge = class {
       if (reference?.failed) this.log("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002");
     }
     let attachment = "";
-    if (config.imageTransferEnabled && this.media && imageResourcesOf(item).length > 0) {
+    if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
       try {
         attachment = (await this.media.prepare(item.messageId, item.resources)).text;
       } catch (error) {
         this.log(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
       }
     }
+    const turnRequestText = !requestText.trim() && imageResourcesOf(item).length > 0 && !attachment ? "[\u56FE\u7247]" : requestText;
     const body = appendHandoffRef(
-      buildBody(item, requestText, reference, attachment),
+      buildBody(item, turnRequestText, reference, attachment),
       handoffRefFor(item)
     );
     let baseline = emptyTranscriptSnapshot();
@@ -141705,21 +142479,19 @@ var Bridge = class {
       return;
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    const chunks = chunkText(prepared.text, this.chunkLimit);
-    if (chunks.length === 0 && prepared.images.length === 0) return;
+    const hasText = prepared.text.trim() !== "";
+    if (!hasText && prepared.images.length === 0) return;
     const prefix = `\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08${sanitizeLabel(watch.bot, "Bot", 60)}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09
 
 `;
-    const textChunks = chunks.length > 0 ? chunks : [""];
-    for (let index = 0; index < textChunks.length; index += 1) {
-      const suffix = target.appendLink && index === textChunks.length - 1 ? `
-
-\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : "";
-      const text2 = `${index === 0 ? prefix : ""}${textChunks[index]}${suffix}`;
-      if (!await this.sendWithFallback(target.chatId, text2, target.replyTo, target.replyInThread)) {
-        this.log("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002");
-        return;
-      }
+    const mode = normalizeReplyCardMode(config.replyCardMode);
+    if (!await this.sendReplyText(
+      target,
+      hasText ? `${prefix}${prepared.text}` : prefix.trimEnd(),
+      mode
+    )) {
+      this.log("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002");
+      return;
     }
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`);
     if (watch.completeProgress) {
@@ -141895,6 +142667,7 @@ var Bridge = class {
       "\u8FDE\u63A5\uFF1A\u5DF2\u8FDE\u63A5",
       `\u4F1A\u8BDD\uFF1A${mapped ? "\u5DF2\u7ED1\u5B9A\uFF0C\u7EE7\u7EED\u73B0\u6709 Orca \u804A\u5929" : "\u672A\u7ED1\u5B9A\uFF0C\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u804A\u5929"}`,
       `\u7FA4\u804A\u56DE\u590D\uFF1A${config.groupReplyMode === "owner-dm" ? "\u79C1\u804A\u53D1\u9001\u8005" : "\u7FA4\u5185\u56DE\u590D"}`,
+      `\u56DE\u590D\u9605\u8BFB\u6A21\u5F0F\uFF1A${REPLY_CARD_MODE_LABELS[normalizeReplyCardMode(config.replyCardMode)]}`,
       `\u53EF\u8DEF\u7531 Bot\uFF1A${routable}`
     ].join("\n");
     await this.sendToTarget(target, { text: text2 });
@@ -142153,9 +142926,46 @@ var Bridge = class {
       return false;
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    const chunks = chunkText(prepared.text, this.chunkLimit);
-    if (chunks.length === 0 && prepared.images.length === 0) return false;
-    let textOk = true;
+    const hasText = prepared.text.trim() !== "";
+    if (!hasText && prepared.images.length === 0) return false;
+    const mode = normalizeReplyCardMode(config.replyCardMode);
+    const textOk = hasText ? await this.sendReplyText(target, prepared.text, mode) : true;
+    const imagesOk = await this.sendImages(
+      target,
+      prepared.images,
+      `forward:${item.messageId}`
+    );
+    if (!hasText && prepared.images.length > 0 && target.appendLink && !this.stopped) {
+      await this.sendWithFallback(
+        target.chatId,
+        `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
+        target.replyTo,
+        target.replyInThread
+      );
+    }
+    return hasText ? textOk : imagesOk;
+  }
+  /**
+   * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
+   * mode). The owner-dm AppLink is a footer outside the fold, so it never
+   * disappears inside a collapsible panel.
+   */
+  async sendReplyText(target, text2, mode) {
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable);
+      return false;
+    }
+    const footer = target.appendLink ? `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : void 0;
+    if (usesReplyCard(mode, text2)) {
+      return this.delivery.sendReply(target.chatId, text2, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        mode,
+        footer,
+        chunkLimit: this.chunkLimit
+      });
+    }
+    const chunks = chunkText(text2, this.chunkLimit);
     for (let index = 0; index < chunks.length; index += 1) {
       const suffix = target.appendLink && index === chunks.length - 1 ? `
 
@@ -142166,24 +142976,10 @@ var Bridge = class {
         target.replyTo,
         target.replyInThread
       )) {
-        textOk = false;
-        break;
+        return false;
       }
     }
-    const imagesOk = await this.sendImages(
-      target,
-      prepared.images,
-      `forward:${item.messageId}`
-    );
-    if (chunks.length === 0 && prepared.images.length > 0 && target.appendLink && !this.stopped) {
-      await this.sendWithFallback(
-        target.chatId,
-        `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
-        target.replyTo,
-        target.replyInThread
-      );
-    }
-    return chunks.length === 0 ? imagesOk : textOk;
+    return true;
   }
   /** Extracts and reads local image Markdown; any failure keeps the text. */
   async prepareOutboundImages(text2) {
@@ -142509,8 +143305,10 @@ function prune(all) {
 }
 
 // src/media.ts
+import { mkdtempSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
   open,
   readdir,
@@ -142747,8 +143545,10 @@ function slicePng(buffer) {
     inflated = inflateSync(parsed.idat, {
       maxOutputLength: PNG_MAX_RAW_BYTES
     });
-  } catch {
-    return { ...base, sliced: false, reason: "too-large" };
+  } catch (error) {
+    const code = error?.code;
+    const tooLarge = error instanceof RangeError || code === "Z_BUF_ERROR";
+    return { ...base, sliced: false, reason: tooLarge ? "too-large" : "corrupt" };
   }
   const pixels = defilter(inflated, header.width, header.height, header.channels);
   if (!pixels) return { ...base, sliced: false, reason: "corrupt" };
@@ -142772,7 +143572,31 @@ var MEDIA_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 var EMPTY_ATTACHMENT = { text: "", paths: [], notes: [] };
 var MISSING_SCOPE_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u56FE\u7247\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
 var DOWNLOAD_FAILED_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u56FE\u7247\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
-var TOO_MANY_NOTE = `\u672C\u6761\u6D88\u606F\u7684\u56FE\u7247\u8D85\u8FC7 ${MEDIA_MAX_IMAGES} \u5F20\uFF0C\u4EC5\u5904\u7406\u524D ${MEDIA_MAX_IMAGES} \u5F20\u3002`;
+function tooManyNote(maxImages) {
+  return `\u672C\u6761\u6D88\u606F\u7684\u56FE\u7247\u8D85\u8FC7 ${maxImages} \u5F20\uFF0C\u4EC5\u5904\u7406\u524D ${maxImages} \u5F20\u3002`;
+}
+var defaultMediaRoot = null;
+function mediaRoot() {
+  if (defaultMediaRoot) return defaultMediaRoot;
+  try {
+    defaultMediaRoot = mkdtempSync(join3(tmpdir2(), "orca-feishu-bridge-media-"));
+  } catch {
+    defaultMediaRoot = join3(tmpdir2(), `orca-feishu-bridge-media-${process.pid}`);
+  }
+  return defaultMediaRoot;
+}
+async function ensurePrivateDirectory(dir) {
+  await mkdir(dir, { recursive: true, mode: 448 });
+  const info = await lstat(dir);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u4E0D\u662F\u771F\u5B9E\u76EE\u5F55");
+  }
+  if (process.platform !== "win32") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null && info.uid !== uid) throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u5C5E\u4E8E\u5176\u4ED6\u7528\u6237");
+    if ((info.mode & 63) !== 0) throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u6743\u9650\u8FC7\u5BBD");
+  }
+}
 function safeProfileSegment(profileId) {
   const cleaned = String(profileId ?? "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
   return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "default";
@@ -142831,15 +143655,15 @@ var MediaStore = class {
   constructor(options) {
     this.profileId = safeProfileSegment(options.profileId);
     this.download = options.download;
-    this.rootDir = options.rootDir ?? join3(tmpdir2(), "orca-feishu-bridge-media");
+    this.rootDir = options.rootDir ?? mediaRoot();
     this.dir = join3(this.rootDir, this.profileId);
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (() => void 0);
-    this.maxImages = positive(options.maxImages, MEDIA_MAX_IMAGES);
-    this.maxImageBytes = positive(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES);
-    this.ttlMs = positive(options.ttlMs, MEDIA_TTL_MS);
-    this.maxFiles = positive(options.maxFiles, MEDIA_MAX_FILES);
-    this.maxTotalBytes = positive(options.maxTotalBytes, MEDIA_MAX_TOTAL_BYTES);
+    this.maxImages = positive2(options.maxImages, MEDIA_MAX_IMAGES);
+    this.maxImageBytes = positive2(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES);
+    this.ttlMs = positive2(options.ttlMs, MEDIA_TTL_MS);
+    this.maxFiles = positive2(options.maxFiles, MEDIA_MAX_FILES);
+    this.maxTotalBytes = positive2(options.maxTotalBytes, MEDIA_MAX_TOTAL_BYTES);
   }
   /** The directory this profile writes to; exposed for tests and diagnostics. */
   get directory() {
@@ -142855,7 +143679,7 @@ var MediaStore = class {
     );
     if (images.length === 0) return { ...EMPTY_ATTACHMENT };
     const notes = [];
-    if (images.length > this.maxImages) notes.push(TOO_MANY_NOTE);
+    if (images.length > this.maxImages) notes.push(tooManyNote(this.maxImages));
     const selected = images.slice(0, this.maxImages);
     const seenKeys = /* @__PURE__ */ new Set();
     const unique = selected.filter((resource) => {
@@ -142865,7 +143689,8 @@ var MediaStore = class {
       return true;
     });
     try {
-      await mkdir(this.dir, { recursive: true, mode: 448 });
+      await ensurePrivateDirectory(this.rootDir);
+      await ensurePrivateDirectory(this.dir);
     } catch (error) {
       this.log(`\u521B\u5EFA\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`);
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] };
@@ -142880,11 +143705,16 @@ var MediaStore = class {
       let magic = null;
       try {
         await this.download.downloadResourceToFile(messageId, fileKey, "image", downloaded);
-        const info = await stat2(downloaded);
-        if (info.size <= 0 || info.size > this.maxImageBytes) {
+        const linked = await lstat(downloaded);
+        if (linked.isSymbolicLink() || !linked.isFile()) {
+          await removeQuiet(downloaded);
+          notes.push(DOWNLOAD_FAILED_NOTE);
+          continue;
+        }
+        if (linked.size <= 0 || linked.size > this.maxImageBytes) {
           await removeQuiet(downloaded);
           notes.push(
-            info.size > this.maxImageBytes ? `\u56FE\u7247\u8D85\u8FC7 ${formatMiB(this.maxImageBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002` : "\u56FE\u7247\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u3002"
+            linked.size > this.maxImageBytes ? `\u56FE\u7247\u8D85\u8FC7 ${formatMiB(this.maxImageBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002` : "\u56FE\u7247\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u3002"
           );
           continue;
         }
@@ -142897,7 +143727,7 @@ var MediaStore = class {
         await restrictFile(downloaded);
         const finalPath = join3(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`);
         await rename(downloaded, finalPath);
-        if (magic === "png" && info.size <= this.maxImageBytes) {
+        if (magic === "png" && linked.size <= this.maxImageBytes) {
           const sliced = await this.maybeSlice(finalPath, magic);
           if (sliced) {
             paths.push(...sliced.paths);
@@ -142995,7 +143825,7 @@ var MediaStore = class {
     return files;
   }
 };
-function positive(value, fallback) {
+function positive2(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 function safeMessageId(messageId) {
@@ -143177,7 +144007,7 @@ async function validateOutboundImage(path2, options) {
     if (!info.isFile()) return { ok: false, reason: "not-file" };
     if (info.size <= 0) return { ok: false, reason: "empty" };
     if (info.size > maxBytes) return { ok: false, reason: "too-large" };
-    const buffer = Buffer.alloc(maxBytes + 1);
+    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1));
     let total = 0;
     while (total < buffer.length) {
       const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
@@ -143204,8 +144034,8 @@ var OutboundImageCollector = class {
     this.roots = options.allowedRoots ?? null;
     const env = options.env ?? process.env;
     this.rootsProvider = options.rootsProvider ?? (() => defaultOutboundImageRoots(env));
-    this.maxImages = positive2(options.maxImages, OUTBOUND_MAX_IMAGES);
-    this.maxBytes = positive2(options.maxBytes, MEDIA_MAX_IMAGE_BYTES);
+    this.maxImages = positive3(options.maxImages, OUTBOUND_MAX_IMAGES);
+    this.maxBytes = positive3(options.maxBytes, MEDIA_MAX_IMAGE_BYTES);
   }
   async collect(input) {
     const source = typeof input === "string" ? input : "";
@@ -143220,6 +144050,7 @@ var OutboundImageCollector = class {
     }
     const images = [];
     const uploaded = /* @__PURE__ */ new Set();
+    const roots = this.roots ?? await this.rootsProvider();
     let text2 = source;
     const strip = (group, replacement) => {
       for (const ref of group) text2 = text2.split(ref.raw).join(replacement);
@@ -143229,7 +144060,7 @@ var OutboundImageCollector = class {
         strip(group, this.notice(group[0], "\u56FE\u7247\u6570\u91CF\u8D85\u8FC7 4 \u5F20\uFF0C\u5DF2\u7701\u7565"));
         continue;
       }
-      const result = await this.validate(group[0].path);
+      const result = await this.validate(group[0].path, roots);
       if (!result.ok) {
         strip(group, this.notice(group[0], REJECT_TEXT[result.reason]));
         continue;
@@ -143242,8 +144073,7 @@ var OutboundImageCollector = class {
     }
     return { text: tidyText(text2), images };
   }
-  async validate(path2) {
-    const roots = this.roots ?? await this.rootsProvider();
+  async validate(path2, roots) {
     return validateOutboundImage(path2, { allowedRoots: roots, maxBytes: this.maxBytes });
   }
   notice(ref, reason) {
@@ -143255,7 +144085,7 @@ function normalizeRefKey(path2) {
   const absolute = resolve(path2);
   return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
-function positive2(value, fallback) {
+function positive3(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 function tidyText(text2) {
@@ -144164,7 +144994,8 @@ var FeishuBridgeRuntime = class {
         replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
         asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
         itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
-        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled
+        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
+        replyCardMode: payload.replyCardMode ?? target?.replyCardMode
       },
       id
     );

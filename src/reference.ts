@@ -327,20 +327,36 @@ function collectCardElements(
  * carries no display name).
  */
 export function scrubCardMentions(text: string): string {
-  return text.replace(
-    /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/at>/gi,
-    (_match, inner: string) => {
-      // Strip angle brackets individually instead of parsing nested tags:
-      // removing every `<`/`>` is a complete sanitization and the output is
-      // plain handoff text, never HTML.
-      const name = inner
-        .replace(/[<>]/g, '')
-        .replace(/^@+/, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-      return name ? `@${name}` : '@成员'
-    }
+  // Only mention tags that carry an id-like attribute are rewritten. A plain
+  // `<at>` without an id is not a Feishu mention and is left exactly as
+  // written (it may be literal text).
+  const mention = (inner: string): string => {
+    const name = inner
+      .replace(/[<>]/g, '')
+      .replace(/^@+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return name ? `@${name}` : '@成员'
+  }
+  // Innermost first: the content of `<at …>…</at>` may itself contain another
+  // mention, so replace balanced tags from the inside out until stable.
+  const innermost =
+    /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([^<]*)<\/at>/gi
+  let out = text
+  for (let pass = 0; pass < 100; pass += 1) {
+    const next = out.replace(innermost, (_match, inner: string) => mention(inner))
+    if (next === out) break
+    out = next
+  }
+  // Self-closing (`<at id=ou_1/>`) and unclosed mention tags leave no label;
+  // drop the tag itself so no open_id can reach the handoff.
+  out = out.replace(
+    /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*\/?>/gi,
+    ''
   )
+  // A stray closing tag is residual only when no literal `<at>` tag remains.
+  if (!/<at\b/i.test(out)) out = out.replace(/<\/at>/gi, '')
+  return out
 }
 
 /** A safe http(s) link, or '' for anything else (javascript:, data:, file:, …). */

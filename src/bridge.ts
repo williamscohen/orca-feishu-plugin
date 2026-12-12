@@ -36,6 +36,12 @@ import type { LastRefused } from './protocol'
 import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
 import { mappingKey, resolveRoute, threadSessionKey } from './route'
 import { Delivery } from './delivery'
+import {
+  normalizeReplyCardMode,
+  REPLY_CARD_MODE_LABELS,
+  usesReplyCard,
+  type ReplyCardMode
+} from './reply-card'
 import type { OwnMessageIds } from './own-message'
 import {
   AsyncWatchRegistry,
@@ -788,9 +794,13 @@ export class Bridge {
     // `im:resource` scope or any other failure becomes a note in the body and
     // never blocks the rest of the turn.
     let attachment = ''
+    // A forwarded chat record is expanded as reference data, never as an
+    // attachment: downloading its child images would bypass the anonymized
+    // reference boundary and could pull a stranger's files.
     if (
       config.imageTransferEnabled &&
       this.media &&
+      item.rawContentType !== 'merge_forward' &&
       imageResourcesOf(item).length > 0
     ) {
       try {
@@ -799,10 +809,16 @@ export class Bridge {
         this.log(`图片附件处理失败，已降级：${describeError(error)}`)
       }
     }
+    // An image-only message whose download failed has neither text nor an
+    // attachment block; keep a readable placeholder instead of an empty turn.
+    const turnRequestText =
+      !requestText.trim() && imageResourcesOf(item).length > 0 && !attachment
+        ? '[图片]'
+        : requestText
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
     const body = appendHandoffRef(
-      buildBody(item, requestText, reference, attachment),
+      buildBody(item, turnRequestText, reference, attachment),
       handoffRefFor(item)
     )
     // Snapshot the transcript before sending: a reply is only forwarded when
@@ -952,24 +968,21 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    const chunks = chunkText(prepared.text, this.chunkLimit)
-    if (chunks.length === 0 && prepared.images.length === 0) return
+    const hasText = prepared.text.trim() !== ''
+    if (!hasText && prepared.images.length === 0) return
     const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
+    const mode = normalizeReplyCardMode(config.replyCardMode)
     // An image-only late reply still carries the push header, so the owner
     // sees which task finished before the pictures.
-    const textChunks = chunks.length > 0 ? chunks : ['']
-    for (let index = 0; index < textChunks.length; index += 1) {
-      const suffix =
-        target.appendLink && index === textChunks.length - 1
-          ? `\n\n回到原群：${target.appendLink}`
-          : ''
-      const text = `${index === 0 ? prefix : ''}${textChunks[index]}${suffix}`
-      if (
-        !(await this.sendWithFallback(target.chatId, text, target.replyTo, target.replyInThread))
-      ) {
-        this.log('异步回推发送失败。')
-        return
-      }
+    if (
+      !(await this.sendReplyText(
+        target,
+        hasText ? `${prefix}${prepared.text}` : prefix.trimEnd(),
+        mode
+      ))
+    ) {
+      this.log('异步回推发送失败。')
+      return
     }
     // Message-level key: `watch.key` is conversation-level, so reusing it
     // would silently drop every later async image in the same chat.
@@ -1176,6 +1189,7 @@ export class Bridge {
       '连接：已连接',
       `会话：${mapped ? '已绑定，继续现有 Orca 聊天' : '未绑定，下一条消息会新建聊天'}`,
       `群聊回复：${config.groupReplyMode === 'owner-dm' ? '私聊发送者' : '群内回复'}`,
+      `回复阅读模式：${REPLY_CARD_MODE_LABELS[normalizeReplyCardMode(config.replyCardMode)]}`,
       `可路由 Bot：${routable}`
     ].join('\n')
     await this.sendToTarget(target, { text })
@@ -1524,9 +1538,57 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    const chunks = chunkText(prepared.text, this.chunkLimit)
-    if (chunks.length === 0 && prepared.images.length === 0) return false
-    let textOk = true
+    const hasText = prepared.text.trim() !== ''
+    if (!hasText && prepared.images.length === 0) return false
+    const mode = normalizeReplyCardMode(config.replyCardMode)
+    const textOk = hasText ? await this.sendReplyText(target, prepared.text, mode) : true
+    const imagesOk = await this.sendImages(
+      target,
+      prepared.images,
+      `forward:${item.messageId}`
+    )
+    // A pure-image reply has no text to carry the owner-dm AppLink, so send it
+    // as its own short message after the pictures.
+    if (!hasText && prepared.images.length > 0 && target.appendLink && !this.stopped) {
+      await this.sendWithFallback(
+        target.chatId,
+        `回到原群：${target.appendLink}`,
+        target.replyTo,
+        target.replyInThread
+      )
+    }
+    // Text is the primary payload: an image upload failure is already logged
+    // (and reported to the user by sendImages) and must not turn a delivered
+    // reply into "转发失败". An image-only reply has nothing else to fall back
+    // on, so its upload result is the result.
+    return hasText ? textOk : imagesOk
+  }
+
+  /**
+   * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
+   * mode). The owner-dm AppLink is a footer outside the fold, so it never
+   * disappears inside a collapsible panel.
+   */
+  private async sendReplyText(
+    target: ReplyTarget,
+    text: string,
+    mode: ReplyCardMode
+  ): Promise<boolean> {
+    if (!target.chatId) {
+      this.log(NOTIFY.privateUnavailable)
+      return false
+    }
+    const footer = target.appendLink ? `回到原群：${target.appendLink}` : undefined
+    if (usesReplyCard(mode, text)) {
+      return this.delivery.sendReply(target.chatId, text, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        mode,
+        footer,
+        chunkLimit: this.chunkLimit
+      })
+    }
+    const chunks = chunkText(text, this.chunkLimit)
     for (let index = 0; index < chunks.length; index += 1) {
       const suffix =
         target.appendLink && index === chunks.length - 1
@@ -1540,35 +1602,10 @@ export class Bridge {
           target.replyInThread
         ))
       ) {
-        textOk = false
-        break
+        return false
       }
     }
-    const imagesOk = await this.sendImages(
-      target,
-      prepared.images,
-      `forward:${item.messageId}`
-    )
-    // A pure-image reply has no text chunk to carry the owner-dm AppLink, so
-    // send it as its own short message after the pictures.
-    if (
-      chunks.length === 0 &&
-      prepared.images.length > 0 &&
-      target.appendLink &&
-      !this.stopped
-    ) {
-      await this.sendWithFallback(
-        target.chatId,
-        `回到原群：${target.appendLink}`,
-        target.replyTo,
-        target.replyInThread
-      )
-    }
-    // Text is the primary payload: an image upload failure is already logged
-    // (and reported to the user by sendImages) and must not turn a delivered
-    // reply into "转发失败". An image-only reply has nothing else to fall back
-    // on, so its upload result is the result.
-    return chunks.length === 0 ? imagesOk : textOk
+    return true
   }
 
   /** Extracts and reads local image Markdown; any failure keeps the text. */

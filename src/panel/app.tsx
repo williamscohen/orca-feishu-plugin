@@ -71,6 +71,7 @@ const EMPTY_PROFILE: AppProfileView = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  replyCardMode: 'smart',
   hasSecret: false
 }
 

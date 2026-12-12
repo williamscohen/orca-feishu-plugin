@@ -254,7 +254,9 @@ export async function validateOutboundImage(
     if (!info.isFile()) return { ok: false, reason: 'not-file' }
     if (info.size <= 0) return { ok: false, reason: 'empty' }
     if (info.size > maxBytes) return { ok: false, reason: 'too-large' }
-    const buffer = Buffer.alloc(maxBytes + 1)
+    // Read at most one byte past the stat size (and never past the cap): a
+    // racing grow is still detected as `too-large` without over-allocating.
+    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1))
     let total = 0
     while (total < buffer.length) {
       const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total)
@@ -308,6 +310,9 @@ export class OutboundImageCollector implements OutboundImagePort {
     }
     const images: OutboundImage[] = []
     const uploaded = new Set<string>()
+    // Resolve the allowed roots once per collect: a reply with several images
+    // must not re-scan the session directory for each one.
+    const roots = this.roots ?? (await this.rootsProvider())
     let text = source
     const strip = (group: readonly LocalImageRef[], replacement: string): void => {
       for (const ref of group) text = text.split(ref.raw).join(replacement)
@@ -317,7 +322,7 @@ export class OutboundImageCollector implements OutboundImagePort {
         strip(group, this.notice(group[0]!, '图片数量超过 4 张，已省略'))
         continue
       }
-      const result = await this.validate(group[0]!.path)
+      const result = await this.validate(group[0]!.path, roots)
       if (!result.ok) {
         strip(group, this.notice(group[0]!, REJECT_TEXT[result.reason]))
         continue
@@ -331,8 +336,7 @@ export class OutboundImageCollector implements OutboundImagePort {
     return { text: tidyText(text), images }
   }
 
-  private async validate(path: string): Promise<ValidateResult> {
-    const roots = this.roots ?? (await this.rootsProvider())
+  private async validate(path: string, roots: readonly string[]): Promise<ValidateResult> {
     return validateOutboundImage(path, { allowedRoots: roots, maxBytes: this.maxBytes })
   }
 
@@ -355,9 +359,4 @@ function positive(value: number | undefined, fallback: number): number {
 /** Collapses the blank lines a removed image marker can leave behind. */
 function tidyText(text: string): string {
   return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
-}
-
-/** True when a candidate string looks like an explicit local image marker. */
-export function hasLocalImageMarker(text: string): boolean {
-  return extractLocalImageRefs(text).length > 0
 }

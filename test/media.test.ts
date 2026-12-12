@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -129,6 +129,53 @@ test('only the first four images are processed and duplicates are skipped', asyn
     assert.equal(result.paths.length, MEDIA_MAX_IMAGES)
     assert.ok(result.notes.some((note) => note.includes('超过')))
   })
+})
+
+test('the too-many note reflects the configured cap, not the module default', async () => {
+  await withRoot(async (root) => {
+    const png = makePng({ width: 4, height: 4 })
+    const files: Record<string, Buffer> = {}
+    for (let index = 0; index < 4; index += 1) files[`img_${index}`] = png
+    const store = new MediaStore({
+      profileId: 'cap',
+      rootDir: root,
+      maxImages: 2,
+      download: downloader(files)
+    })
+    const result = await store.prepare('om_cap', [
+      imageResource('img_0'),
+      imageResource('img_1'),
+      imageResource('img_2')
+    ])
+    assert.equal(result.paths.length, 2)
+    assert.ok(result.notes.some((note) => note.includes('超过 2 张')))
+    assert.ok(result.notes.every((note) => !note.includes('超过 4 张')))
+  })
+})
+
+test('a symlinked media root is refused before any download writes through it', async (t) => {
+  const realRoot = await mkdtemp(join(tmpdir(), 'orca-media-real-'))
+  const linkParent = await mkdtemp(join(tmpdir(), 'orca-media-link-'))
+  const linkRoot = join(linkParent, 'link')
+  try {
+    try {
+      await symlink(realRoot, linkRoot, 'dir')
+    } catch {
+      t.skip('symlink creation is not permitted on this platform')
+      return
+    }
+    const store = new MediaStore({
+      profileId: 'linked',
+      rootDir: linkRoot,
+      download: downloader({ img: makePng({ width: 2, height: 2 }) })
+    })
+    const result = await store.prepare('om_link', [imageResource('img')])
+    assert.equal(result.paths.length, 0)
+    assert.match(result.text, /图片下载失败/)
+  } finally {
+    await rm(realRoot, { recursive: true, force: true })
+    await rm(linkParent, { recursive: true, force: true })
+  }
 })
 
 test('a missing im:resource scope becomes a clear non-blocking hint', async () => {

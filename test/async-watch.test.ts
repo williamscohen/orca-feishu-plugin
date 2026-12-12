@@ -134,6 +134,8 @@ function setupBridge(overrides: { config?: Partial<BridgeConfig> } = {}) {
     groupAllowlist: ['oc_group'],
     groupSenderAllowlist: ['ou_user'],
     asyncPushEnabled: true,
+    // These tests assert the pre-0.5.0 Markdown push payload.
+    replyCardMode: 'classic',
     ...overrides.config
   }
   let now = 1_000_000

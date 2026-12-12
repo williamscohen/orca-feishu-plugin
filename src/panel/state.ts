@@ -11,6 +11,7 @@ import type {
   QrUpdateEvent,
   StatusView
 } from '../protocol'
+import type { ReplyCardMode } from '../reply-card'
 
 export type PanelView = 'setup' | 'settings'
 
@@ -65,6 +66,8 @@ export interface DraftConfig {
   itemCardsEnabled: boolean
   /** Inbound image download and outbound local-image upload. */
   imageTransferEnabled: boolean
+  /** Card 2.0 reply reading mode; saved as soon as it changes. */
+  replyCardMode: ReplyCardMode
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
@@ -88,6 +91,7 @@ export type DiscreteDraftKey =
   | 'asyncPushEnabled'
   | 'itemCardsEnabled'
   | 'imageTransferEnabled'
+  | 'replyCardMode'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
@@ -108,7 +112,8 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'replyTimeoutMinutes',
   'asyncPushEnabled',
   'itemCardsEnabled',
-  'imageTransferEnabled'
+  'imageTransferEnabled',
+  'replyCardMode'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -134,7 +139,8 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     replyTimeoutMinutes: config.replyTimeoutMinutes,
     asyncPushEnabled: config.asyncPushEnabled,
     itemCardsEnabled: config.itemCardsEnabled,
-    imageTransferEnabled: config.imageTransferEnabled
+    imageTransferEnabled: config.imageTransferEnabled,
+    replyCardMode: config.replyCardMode
   }
 }
 
@@ -232,7 +238,8 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     replyTimeoutMinutes: draft.replyTimeoutMinutes,
     asyncPushEnabled: draft.asyncPushEnabled,
     itemCardsEnabled: draft.itemCardsEnabled,
-    imageTransferEnabled: draft.imageTransferEnabled
+    imageTransferEnabled: draft.imageTransferEnabled,
+    replyCardMode: draft.replyCardMode
   }
 }
 
@@ -256,7 +263,8 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes ||
     draft.asyncPushEnabled !== saved.asyncPushEnabled ||
     draft.itemCardsEnabled !== saved.itemCardsEnabled ||
-    draft.imageTransferEnabled !== saved.imageTransferEnabled
+    draft.imageTransferEnabled !== saved.imageTransferEnabled ||
+    draft.replyCardMode !== saved.replyCardMode
   )
 }
 
@@ -326,6 +334,7 @@ export function buildDiscreteSaveInput(
   if (patch.imageTransferEnabled !== undefined) {
     merged.imageTransferEnabled = patch.imageTransferEnabled
   }
+  if (patch.replyCardMode !== undefined) merged.replyCardMode = patch.replyCardMode
   return draftToInput(merged)
 }
 
@@ -424,6 +433,7 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('imageTransferEnabled')) {
     merged.imageTransferEnabled = draft.imageTransferEnabled
   }
+  if (pendingDiscreteKeys.has('replyCardMode')) merged.replyCardMode = draft.replyCardMode
   return merged
 }
 
@@ -459,6 +469,8 @@ function discreteValueMatches(
       return draft.itemCardsEnabled === values.itemCardsEnabled
     case 'imageTransferEnabled':
       return draft.imageTransferEnabled === values.imageTransferEnabled
+    case 'replyCardMode':
+      return draft.replyCardMode === values.replyCardMode
   }
 }
 
@@ -514,6 +526,9 @@ export function rollbackDiscreteDraft(
         break
       case 'imageTransferEnabled':
         next = { ...next, imageTransferEnabled: saved.imageTransferEnabled }
+        break
+      case 'replyCardMode':
+        next = { ...next, replyCardMode: saved.replyCardMode }
         break
     }
   }

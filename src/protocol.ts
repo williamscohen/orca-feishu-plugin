@@ -1,5 +1,6 @@
 // The panel <-> worker contract, declared once and imported by both sides.
 // Everything here is plain JSON data; the worker never sends the app secret back.
+import type { ReplyCardMode } from './reply-card'
 
 export interface BotView {
   id: string
@@ -69,6 +70,7 @@ export interface AppProfileView {
   asyncPushEnabled: boolean
   itemCardsEnabled: boolean
   imageTransferEnabled: boolean
+  replyCardMode: ReplyCardMode
   hasSecret: boolean
 }
 
@@ -103,6 +105,7 @@ export interface ConfigInput {
   asyncPushEnabled?: boolean
   itemCardsEnabled?: boolean
   imageTransferEnabled?: boolean
+  replyCardMode?: ReplyCardMode
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.
