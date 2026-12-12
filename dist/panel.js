@@ -442,7 +442,8 @@
     "replyTimeoutMinutes",
     "asyncPushEnabled",
     "itemCardsEnabled",
-    "imageTransferEnabled"
+    "imageTransferEnabled",
+    "replyCardMode"
   ];
   function isDiscreteDraftKey(key) {
     return DISCRETE_DRAFT_KEYS.includes(key);
@@ -466,7 +467,8 @@
       replyTimeoutMinutes: config.replyTimeoutMinutes,
       asyncPushEnabled: config.asyncPushEnabled,
       itemCardsEnabled: config.itemCardsEnabled,
-      imageTransferEnabled: config.imageTransferEnabled
+      imageTransferEnabled: config.imageTransferEnabled,
+      replyCardMode: config.replyCardMode
     };
   }
   function parseIdLines(text) {
@@ -539,7 +541,8 @@ ${value}` : value;
       replyTimeoutMinutes: draft.replyTimeoutMinutes,
       asyncPushEnabled: draft.asyncPushEnabled,
       itemCardsEnabled: draft.itemCardsEnabled,
-      imageTransferEnabled: draft.imageTransferEnabled
+      imageTransferEnabled: draft.imageTransferEnabled,
+      replyCardMode: draft.replyCardMode
     };
   }
   function sameList(left, right) {
@@ -585,6 +588,7 @@ ${value}` : value;
     if (patch.imageTransferEnabled !== void 0) {
       merged.imageTransferEnabled = patch.imageTransferEnabled;
     }
+    if (patch.replyCardMode !== void 0) merged.replyCardMode = patch.replyCardMode;
     return draftToInput(merged);
   }
   function buildTextSaveInput(saved, draft) {
@@ -648,6 +652,7 @@ ${value}` : value;
     if (pendingDiscreteKeys.has("imageTransferEnabled")) {
       merged.imageTransferEnabled = draft.imageTransferEnabled;
     }
+    if (pendingDiscreteKeys.has("replyCardMode")) merged.replyCardMode = draft.replyCardMode;
     return merged;
   }
   function discreteValueMatches(draft, values, key) {
@@ -678,6 +683,8 @@ ${value}` : value;
         return draft.itemCardsEnabled === values.itemCardsEnabled;
       case "imageTransferEnabled":
         return draft.imageTransferEnabled === values.imageTransferEnabled;
+      case "replyCardMode":
+        return draft.replyCardMode === values.replyCardMode;
     }
   }
   function rollbackDiscreteDraft(draft, attempted, saved, keys) {
@@ -723,6 +730,9 @@ ${value}` : value;
           break;
         case "imageTransferEnabled":
           next = { ...next, imageTransferEnabled: saved.imageTransferEnabled };
+          break;
+        case "replyCardMode":
+          next = { ...next, replyCardMode: saved.replyCardMode };
           break;
       }
     }
@@ -1090,6 +1100,21 @@ ${value}` : value;
     "g"
   );
 
+  // src/reply-card.ts
+  var REPLY_CARD_MODES = ["smart", "compact", "expanded", "classic"];
+  var REPLY_CARD_MODE_LABELS = {
+    smart: "\u667A\u80FD\u6298\u53E0\uFF08\u63A8\u8350\uFF09",
+    compact: "\u7CBE\u7B80\u9996\u5C4F",
+    expanded: "\u6B63\u6587\u5C55\u5F00",
+    classic: "\u7ECF\u5178\u6C14\u6CE1"
+  };
+  function isReplyCardMode(value) {
+    return typeof value === "string" && REPLY_CARD_MODES.includes(value);
+  }
+  function normalizeReplyCardMode(value) {
+    return isReplyCardMode(value) ? value : "smart";
+  }
+
   // src/config.ts
   var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
   var DEFAULT_CONFIG = {
@@ -1108,7 +1133,8 @@ ${value}` : value;
     replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
     asyncPushEnabled: true,
     itemCardsEnabled: true,
-    imageTransferEnabled: true
+    imageTransferEnabled: true,
+    replyCardMode: "smart"
   };
 
   // src/panel/settings.tsx
@@ -1246,7 +1272,7 @@ ${value}` : value;
       props.tab === "connect" ? /* @__PURE__ */ u3(ConnectionTab, { ...props }) : null,
       props.tab === "access" ? /* @__PURE__ */ u3(AccessTab, { ...props }) : null,
       props.tab === "app" ? /* @__PURE__ */ u3(AppTab, { ...props }) : null,
-      /* @__PURE__ */ u3("p", { class: "footnote", children: "\u652F\u6301\u6587\u672C\u3001\u5F15\u7528\u56DE\u590D\u4E0E\u5408\u5E76\u8F6C\u53D1\uFF1B\u56FE\u7247/\u6587\u4EF6\u53EA\u663E\u793A\u5360\u4F4D\u8BF4\u660E\uFF0C\u4E0D\u4E0B\u8F7D\u5185\u5BB9\u3002\u957F\u56DE\u590D\u6309 4000 \u5B57\u7B26\u5206\u6BB5\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002" })
+      /* @__PURE__ */ u3("p", { class: "footnote", children: "\u652F\u6301\u6587\u672C\u3001\u5F15\u7528\u56DE\u590D\u4E0E\u5408\u5E76\u8F6C\u53D1\uFF1B\u56FE\u7247\u53CC\u5411\u4F20\u8F93\u5F00\u542F\u65F6\u4F1A\u4E0B\u8F7D\u5165\u7AD9\u56FE\u7247\u5E76\u56DE\u4F20\u672C\u5730\u56FE\u7247\uFF0C\u957F\u56FE\u81EA\u52A8\u5207\u7247\u3002\u6700\u7EC8\u56DE\u590D\u6309\u6240\u9009\u9605\u8BFB\u6A21\u5F0F\u6E32\u67D3\u4E3A Card 2.0\uFF0C\u5931\u8D25\u65F6\u56DE\u9000\u4E3A\u5206\u6BB5 Markdown \u6587\u672C\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002" })
     ] });
   }
   function ConnectionTab({
@@ -1432,6 +1458,35 @@ ${value}` : value;
               }
             )
           ]
+        }
+      ),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u6D88\u606F\u4E0E\u4EA4\u4E92",
+          description: "Bot \u6700\u7EC8\u56DE\u590D\u7684\u5C55\u793A\u65B9\u5F0F\u3002\u5207\u6362\u5373\u65F6\u4FDD\u5B58\uFF0C\u4E0D\u9700\u8981\u91CD\u65B0\u8FDE\u63A5\u3002",
+          children: /* @__PURE__ */ u3(
+            Field,
+            {
+              label: "\u56DE\u590D\u5361\u7247\u9605\u8BFB\u6A21\u5F0F",
+              hint: "\u300C\u667A\u80FD\u6298\u53E0\u300D\u5728\u957F\u56DE\u590D\u65F6\u4FDD\u7559\u7EA6 1000 \u5B57\u9996\u5C4F\uFF0C\u5176\u4F59\u6536\u8FDB\u53EF\u5C55\u5F00\u9762\u677F\uFF1B\u300C\u7CBE\u7B80\u9996\u5C4F\u300D\u66F4\u7D27\u51D1\uFF1B\u300C\u6B63\u6587\u5C55\u5F00\u300D\u59CB\u7EC8\u5B8C\u6574\u663E\u793A\uFF1B\u300C\u7ECF\u5178\u6C14\u6CE1\u300D\u6CBF\u7528\u5206\u6BB5 Markdown \u6587\u672C\u3002",
+              children: /* @__PURE__ */ u3("div", { class: "select-wrap", children: [
+                /* @__PURE__ */ u3(
+                  "select",
+                  {
+                    class: "select",
+                    value: draft.replyCardMode,
+                    disabled: busy,
+                    onChange: (event) => onAutoSave({
+                      replyCardMode: normalizeReplyCardMode(event.currentTarget.value)
+                    }),
+                    children: REPLY_CARD_MODES.map((mode) => /* @__PURE__ */ u3("option", { value: mode, children: REPLY_CARD_MODE_LABELS[mode] }, mode))
+                  }
+                ),
+                /* @__PURE__ */ u3(Chevron, {})
+              ] })
+            }
+          )
         }
       )
     ] });
@@ -2212,6 +2267,7 @@ ${value}` : value;
     asyncPushEnabled: true,
     itemCardsEnabled: true,
     imageTransferEnabled: true,
+    replyCardMode: "smart",
     hasSecret: false
   };
   function downloadText(text, filename) {

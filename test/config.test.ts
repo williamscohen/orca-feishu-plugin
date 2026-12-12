@@ -62,7 +62,8 @@ test('a valid config is normalised, including string textareas', () => {
       replyTimeoutMinutes: 2,
       asyncPushEnabled: true,
       itemCardsEnabled: true,
-      imageTransferEnabled: true
+      imageTransferEnabled: true,
+      replyCardMode: 'smart'
     }
   )
 })
@@ -343,6 +344,28 @@ test('image transfer defaults on and is independent from the other switches', ()
   const value = normalizeConfig({ imageTransferEnabled: false, asyncPushEnabled: true })
   assert.equal(value.imageTransferEnabled, false)
   assert.equal(value.asyncPushEnabled, true)
+})
+
+test('replyCardMode defaults to smart and only accepts the four documented modes', () => {
+  assert.equal(DEFAULT_CONFIG.replyCardMode, 'smart')
+  assert.equal(normalizeConfig({}).replyCardMode, 'smart')
+  for (const mode of ['smart', 'compact', 'expanded', 'classic'] as const) {
+    assert.equal(normalizeConfig({ replyCardMode: mode }).replyCardMode, mode)
+  }
+  // Damaged or unknown values fall back without changing any other switch.
+  const damaged = normalizeConfig({ replyCardMode: 'wide', imageTransferEnabled: false })
+  assert.equal(damaged.replyCardMode, 'smart')
+  assert.equal(damaged.imageTransferEnabled, false)
+  assert.equal(normalizeConfig({ replyCardMode: 42 }).replyCardMode, 'smart')
+})
+
+test('changing the reply reading mode never reconnects the channel', () => {
+  const previous = { appId: 'cli_1', domain: 'feishu' as const, enabled: true }
+  const next = { ...previous, replyCardMode: 'expanded' as const }
+  assert.equal(
+    shouldReconnectProfileChange(previous, next, { hasChannel: true, hasSecret: true }),
+    false
+  )
 })
 
 test('an app display name drops control characters and is capped at 80 units', () => {

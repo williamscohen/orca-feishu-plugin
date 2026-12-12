@@ -8,6 +8,7 @@ import { DEFAULT_PROFILE_ID, pushedItemsKeyForProfile } from './config'
 import type { JsonStorage } from './mapping'
 import {
   buildAnsweredDecisionCard,
+  buildLegacyAnsweredDecisionCard,
   type DecisionCardRegistry,
   type TrackedDecisionCard
 } from './decision-card'
@@ -469,18 +470,28 @@ export class ItemAnswerService {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
     }
     for (const [messageId, record] of updates) {
+      const input = {
+        itemNumber: item.number,
+        botName: bot,
+        title: record?.title || title,
+        answer: label
+      }
       try {
-        await this.deps.updateCard(
-          messageId,
-          buildAnsweredDecisionCard({
-            itemNumber: item.number,
-            botName: bot,
-            title: record?.title || title,
-            answer: label
-          })
-        )
+        await this.deps.updateCard(messageId, buildAnsweredDecisionCard(input))
       } catch (error) {
-        this.deps.log(`更新决策卡失败：${error instanceof Error ? error.message : String(error)}`)
+        // A card created before the v0.5.0 Card 2.0 upgrade may reject a
+        // version change in place; retry once with the legacy Card 1.0 shape
+        // so the older card still turns green. Never block the answer itself.
+        this.deps.log(
+          `更新决策卡失败（Card 2.0），尝试旧版卡片：${error instanceof Error ? error.message : String(error)}`
+        )
+        try {
+          await this.deps.updateCard(messageId, buildLegacyAnsweredDecisionCard(input))
+        } catch (retryError) {
+          this.deps.log(
+            `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`
+          )
+        }
       } finally {
         this.deps.registry.forget(messageId)
       }

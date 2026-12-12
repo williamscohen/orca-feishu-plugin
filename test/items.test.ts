@@ -162,12 +162,17 @@ function service(
     allowedBots?: string[]
     registry?: DecisionCardRegistry
     sendHandoff?: (value: { bot: string; chat: string; subject: string; body: string }) => Promise<void>
+    /** Fails this many Card 2.0 updates before allowing the legacy retry. */
+    failUpdateCardTimes?: number
+    /** Fails every update, including the legacy retry. */
+    failAllUpdateCards?: boolean
   } = {}
 ) {
   const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
   const updates: Array<{ messageId: string; card: object }> = []
   const registry = options.registry ?? new DecisionCardRegistry()
   const logs: string[] = []
+  let updateAttempts = 0
   const svc = new ItemAnswerService({
     showItem: detailFor,
     sendHandoff:
@@ -176,6 +181,13 @@ function service(
         handoffs.push(value)
       }),
     updateCard: async (messageId, card) => {
+      updateAttempts += 1
+      if (
+        options.failAllUpdateCards ||
+        (options.failUpdateCardTimes !== undefined && updateAttempts <= options.failUpdateCardTimes)
+      ) {
+        throw new Error('card version mismatch')
+      }
       updates.push({ messageId, card })
     },
     registry,
@@ -268,6 +280,64 @@ test('a card button re-resolves the option, rejects out-of-range and updates in 
   assert.equal((ctx.updates[0].card as { header: { template: string } }).header.template, 'green')
   // Answering forgets the card, so a double click cannot answer twice.
   assert.equal(registry.get('om_card'), null)
+})
+
+test('a pre-upgrade card that rejects Card 2.0 still turns green with the legacy shape', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_old', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'Old card',
+    createdAt: 1
+  })
+  const ctx = service(async () => detail(), { registry, failUpdateCardTimes: 1 })
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_old'
+  })
+  assert.equal(result.ok, true)
+  assert.equal(ctx.updates.length, 1)
+  const retried = ctx.updates[0]!.card as {
+    config: { wide_screen_mode?: boolean }
+    header: { template: string }
+    elements: Array<{ tag: string }>
+  }
+  assert.equal(retried.config.wide_screen_mode, true)
+  assert.equal(retried.header.template, 'green')
+  assert.equal(retried.elements.some((element) => element.tag === 'note'), true)
+  assert.match(ctx.logs.join('\n'), /Card 2\.0/)
+  // The answer itself succeeded, so the card is still forgotten.
+  assert.equal(registry.get('om_old'), null)
+})
+
+test('a card update that fails both shapes never blocks the answer', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_bad', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'Bad card',
+    createdAt: 1
+  })
+  const ctx = service(async () => detail(), { registry, failAllUpdateCards: true })
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_bad'
+  })
+  assert.equal(result.ok, true)
+  assert.equal(ctx.handoffs.length, 1)
+  assert.equal(ctx.updates.length, 0)
+  assert.match(ctx.logs.join('\n'), /更新决策卡失败/)
+  assert.equal(registry.get('om_bad'), null)
 })
 
 test('a quoted card reply answers the tracked question', async () => {

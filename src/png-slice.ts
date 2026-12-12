@@ -274,6 +274,11 @@ interface SlicePlan {
 /**
  * Plans slice ranges. The last allowed slice always extends to the bottom so
  * no pixel row is dropped even when six 1400px slices cannot cover the image.
+ *
+ * Trade-off: with the 6-slice cap (`PNG_MAX_SLICES`) a very tall image yields
+ * a final slice taller than `PNG_SLICE_HEIGHT` (it runs to the bottom). That
+ * keeps every row reachable and avoids silently dropping the tail; Feishu may
+ * still downscale that one tall slice, which is preferable to data loss.
  */
 export function planSlices(height: number): SlicePlan[] {
   if (!Number.isFinite(height) || height <= 0) return []
@@ -324,9 +329,13 @@ export function slicePng(buffer: Buffer): PngSliceResult {
     inflated = inflateSync(parsed.idat, {
       maxOutputLength: PNG_MAX_RAW_BYTES
     })
-  } catch {
-    // Over the decompression cap or a damaged deflate stream: keep original.
-    return { ...base, sliced: false, reason: 'too-large' }
+  } catch (error) {
+    // Distinguish a decompression bomb (the output cap was hit) from a
+    // damaged deflate stream. Node reports the cap as `RangeError`
+    // (ERR_BUFFER_TOO_LARGE) or `Z_BUF_ERROR`; everything else is corrupt.
+    const code = (error as { code?: unknown })?.code
+    const tooLarge = error instanceof RangeError || code === 'Z_BUF_ERROR'
+    return { ...base, sliced: false, reason: tooLarge ? 'too-large' : 'corrupt' }
   }
   const pixels = defilter(inflated, header.width, header.height, header.channels)
   if (!pixels) return { ...base, sliced: false, reason: 'corrupt' }
@@ -340,9 +349,4 @@ export function slicePng(buffer: Buffer): PngSliceResult {
     )
   }
   return { ...base, sliced: slices.length > 0, slices }
-}
-
-/** True when `buffer` starts with a PNG signature (a cheap pre-check). */
-export function isPngSignature(buffer: Buffer): boolean {
-  return buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_SIGNATURE)
 }

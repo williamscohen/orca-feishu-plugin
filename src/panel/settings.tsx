@@ -2,6 +2,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { JSX } from 'preact'
 import { REPLY_TIMEOUT_MINUTES } from '../config'
+import {
+  normalizeReplyCardMode,
+  REPLY_CARD_MODES,
+  REPLY_CARD_MODE_LABELS
+} from '../reply-card'
 import type {
   AppProfileView,
   BotView,
@@ -210,8 +215,8 @@ export function Settings(props: SettingsProps): JSX.Element {
       {props.tab === 'app' ? <AppTab {...props} /> : null}
 
       <p class="footnote">
-        支持文本、引用回复与合并转发；图片/文件只显示占位说明，不下载内容。长回复按 4000
-        字符分段；卸载插件会删除保存的密钥与映射。
+        支持文本、引用回复与合并转发；图片双向传输开启时会下载入站图片并回传本地图片，长图自动切片。最终回复按所选阅读模式渲染为
+        Card 2.0，失败时回退为分段 Markdown 文本；卸载插件会删除保存的密钥与映射。
       </p>
     </div>
   )
@@ -390,6 +395,36 @@ function ConnectionTab({
           label="同步待确认事项卡片（Needs you）"
           hint="只推送给 DM 白名单里显式配置的 ou_ 用户（最多 3 个；'*' 不会收到）。点击卡片按钮、引用卡片回复，或私聊 /answer 都能答复；群聊绝不接收事项内容。"
         />
+      </Card>
+
+      <Card
+        title="消息与交互"
+        description="Bot 最终回复的展示方式。切换即时保存，不需要重新连接。"
+      >
+        <Field
+          label="回复卡片阅读模式"
+          hint="「智能折叠」在长回复时保留约 1000 字首屏，其余收进可展开面板；「精简首屏」更紧凑；「正文展开」始终完整显示；「经典气泡」沿用分段 Markdown 文本。"
+        >
+          <div class="select-wrap">
+            <select
+              class="select"
+              value={draft.replyCardMode}
+              disabled={busy}
+              onChange={(event) =>
+                onAutoSave({
+                  replyCardMode: normalizeReplyCardMode(event.currentTarget.value)
+                })
+              }
+            >
+              {REPLY_CARD_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {REPLY_CARD_MODE_LABELS[mode]}
+                </option>
+              ))}
+            </select>
+            <Chevron />
+          </div>
+        </Field>
       </Card>
     </>
   )

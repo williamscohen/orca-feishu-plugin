@@ -815,7 +815,8 @@ class FeishuBridgeRuntime {
         replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
         asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
         itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
-        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled
+        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
+        replyCardMode: payload.replyCardMode ?? target?.replyCardMode
       },
       id
     )

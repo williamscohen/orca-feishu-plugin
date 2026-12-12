@@ -69,6 +69,7 @@ const EMPTY_PROFILE = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  replyCardMode: 'smart',
   hasSecret: false
 }
 

@@ -11,8 +11,10 @@
 // still forwarded. The caller logs through its own `redactSecrets` +
 // `sanitizeCliText` pipeline; this module only emits fixed strings and paths it
 // created itself.
+import { mkdtempSync } from 'node:fs'
 import {
   chmod,
+  lstat,
   mkdir,
   open,
   readdir,
@@ -40,7 +42,14 @@ export const MEDIA_MAX_TOTAL_BYTES = 100 * 1024 * 1024
 
 export type ImageKind = 'png' | 'jpeg' | 'gif' | 'webp'
 
-/** The one channel capability inbound media needs. */
+/**
+ * The one channel capability inbound media needs.
+ *
+ * `@larksuite/channel` 0.7.x streams the HTTP response straight to `destPath`
+ * (no full `Buffer` in memory), but it exposes no size cap. Keeping this
+ * method plus an immediate `stat`/delete keeps memory bounded while still
+ * rejecting an oversized file before it is read.
+ */
 export interface MediaDownloader {
   downloadResourceToFile(
     messageId: string,
@@ -79,7 +88,47 @@ const EMPTY_ATTACHMENT: MediaAttachment = { text: '', paths: [], notes: [] }
 export const MISSING_SCOPE_NOTE =
   '图片下载失败：应用缺少 im:resource 权限，无法读取收到的图片。请在飞书开发者后台为应用开通 im:resource 并发布新版本；本条消息的文字与指令已继续转交。'
 const DOWNLOAD_FAILED_NOTE = '图片下载失败，已跳过该图片；本条消息的文字与指令已继续转交。'
-const TOO_MANY_NOTE = `本条消息的图片超过 ${MEDIA_MAX_IMAGES} 张，仅处理前 ${MEDIA_MAX_IMAGES} 张。`
+
+/** Reflects the configured per-message cap, not just the module default. */
+function tooManyNote(maxImages: number): string {
+  return `本条消息的图片超过 ${maxImages} 张，仅处理前 ${maxImages} 张。`
+}
+
+/**
+ * A per-process random media root. `mkdtemp` gives an unpredictable name, so a
+ * local user cannot pre-create a symlink at the path the bridge writes through;
+ * the directory is created owner-only (0o700). A read-only temp directory
+ * degrades to the first fixed path; `prepare` then reports the failure.
+ */
+let defaultMediaRoot: string | null = null
+
+function mediaRoot(): string {
+  if (defaultMediaRoot) return defaultMediaRoot
+  try {
+    defaultMediaRoot = mkdtempSync(join(tmpdir(), 'orca-feishu-bridge-media-'))
+  } catch {
+    defaultMediaRoot = join(tmpdir(), `orca-feishu-bridge-media-${process.pid}`)
+  }
+  return defaultMediaRoot
+}
+
+/**
+ * Creates and validates a private directory. A symlink or a directory owned by
+ * another user (or with group/other permission bits) is refused before any
+ * untrusted download can write through it.
+ */
+async function ensurePrivateDirectory(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const info = await lstat(dir)
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error('临时图片目录不是真实目录')
+  }
+  if (process.platform !== 'win32') {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null
+    if (uid !== null && info.uid !== uid) throw new Error('临时图片目录属于其他用户')
+    if ((info.mode & 0o077) !== 0) throw new Error('临时图片目录权限过宽')
+  }
+}
 
 /**
  * Keeps a profile id safe as one path segment. Profile ids already match
@@ -198,7 +247,7 @@ export class MediaStore {
   constructor(options: MediaStoreOptions) {
     this.profileId = safeProfileSegment(options.profileId)
     this.download = options.download
-    this.rootDir = options.rootDir ?? join(tmpdir(), 'orca-feishu-bridge-media')
+    this.rootDir = options.rootDir ?? mediaRoot()
     this.dir = join(this.rootDir, this.profileId)
     this.now = options.now ?? Date.now
     this.log = options.log ?? (() => undefined)
@@ -230,7 +279,7 @@ export class MediaStore {
     )
     if (images.length === 0) return { ...EMPTY_ATTACHMENT }
     const notes: string[] = []
-    if (images.length > this.maxImages) notes.push(TOO_MANY_NOTE)
+    if (images.length > this.maxImages) notes.push(tooManyNote(this.maxImages))
     const selected = images.slice(0, this.maxImages)
     const seenKeys = new Set<string>()
     const unique = selected.filter((resource) => {
@@ -241,7 +290,11 @@ export class MediaStore {
     })
 
     try {
-      await mkdir(this.dir, { recursive: true, mode: 0o700 })
+      // Both the random root and the per-profile child must be real, private
+      // directories: a symlink planted in the temp dir could redirect an
+      // untrusted download outside the cache.
+      await ensurePrivateDirectory(this.rootDir)
+      await ensurePrivateDirectory(this.dir)
     } catch (error) {
       this.log(`创建图片临时目录失败：${describeFailure(error)}`)
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] }
@@ -257,6 +310,15 @@ export class MediaStore {
       let magic: ImageKind | null = null
       try {
         await this.download.downloadResourceToFile(messageId, fileKey, 'image', downloaded)
+        // The downloader writes to a path we chose, but a hostile local user
+        // could race a symlink in. Reject anything that is not a regular file
+        // before statting or reading its header.
+        const linked = await lstat(downloaded)
+        if (linked.isSymbolicLink() || !linked.isFile()) {
+          await removeQuiet(downloaded)
+          notes.push(DOWNLOAD_FAILED_NOTE)
+          continue
+        }
         const info = await stat(downloaded)
         if (info.size <= 0 || info.size > this.maxImageBytes) {
           await removeQuiet(downloaded)

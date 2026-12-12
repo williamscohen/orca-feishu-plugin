@@ -13,6 +13,11 @@
 // When host-authenticated reply routing (stablyai/orca#65543) lands, only this
 // class needs a new transport; bridge and panel callers stay unchanged.
 import type { OwnMessageIds } from './own-message'
+import {
+  normalizeReplyCardMode,
+  planReplyCards,
+  type ReplyCardMode
+} from './reply-card'
 
 /** The one step delivery needs; `LarkChannel` satisfies it structurally. */
 export interface DeliveryChannel {
@@ -40,6 +45,22 @@ export interface DeliverySendOptions {
    * success so a failed attempt still retries on the next tick.
    */
   dedupeKey?: string
+  /**
+   * Whether a card send is recorded as one of this app's own messages. Progress
+   * and decision cards keep the default (`true`) so a quoted card is skipped by
+   * reference expansion; a reply card passes `false` so a user can quote the
+   * bot's answer and still get the quoted context.
+   */
+  recordOwnCard?: boolean
+}
+
+export interface ReplySendOptions extends DeliverySendOptions {
+  /** Reading mode; `classic` keeps chunkText + markdown/text. */
+  mode?: ReplyCardMode
+  /** Chat-list summary for the Card 2.0 config. */
+  summary?: string
+  /** Shown outside the fold on the last card (owner-dm AppLink). */
+  footer?: string
 }
 
 export interface DeliveryResult {
@@ -176,7 +197,9 @@ export class Delivery {
         result && typeof result === 'object' && typeof (result as { messageId?: unknown }).messageId === 'string'
           ? ((result as { messageId: string }).messageId)
           : undefined
-      if ('card' in input) this.ownMessages?.add(messageId)
+      if ('card' in input && options?.recordOwnCard !== false) {
+        this.ownMessages?.add(messageId)
+      }
       this.remember(dedupeKey)
       return messageId ? { delivered: true, messageId } : { delivered: true }
     } catch (error) {
@@ -216,6 +239,63 @@ export class Delivery {
       this.log(`纯文本发送失败：${describeError(error)}`)
       return false
     }
+  }
+
+  /**
+   * Sends one bot reply using the configured reading mode.
+   *
+   * Card 2.0 first. A tenant that rejects it degrades transparently to the
+   * pre-0.5.0 markdown (`post`) → plain-text path. The fallback is attempted
+   * only when no card has gone out yet, so a partial multi-card send never
+   * duplicates the first card's content. `classic` (or an empty reply) takes
+   * the existing chunked text path directly.
+   */
+  async sendReply(
+    chatId: string,
+    text: string,
+    options?: ReplySendOptions
+  ): Promise<boolean> {
+    const mode = normalizeReplyCardMode(options?.mode)
+    const plan = planReplyCards(text, {
+      mode,
+      summary: options?.summary,
+      footer: options?.footer
+    })
+    if (plan.cards.length === 0) {
+      return this.sendWithFallback(chatId, text, options)
+    }
+    const dedupeKey = options?.dedupeKey
+    if (this.wasDelivered(dedupeKey)) return true
+    if (this.isStopped()) return false
+    const target = typeof chatId === 'string' ? chatId.trim() : ''
+    if (!target) return false
+    let sent = 0
+    for (const [index, card] of plan.cards.entries()) {
+      const result = await this.send(
+        target,
+        { card },
+        {
+          replyTo: options?.replyTo,
+          replyInThread: options?.replyInThread,
+          // The first card owns the logical key; later cards get stable,
+          // distinct keys so a retried tick never posts one twice.
+          dedupeKey:
+            index === 0 ? dedupeKey : dedupeKey ? `${dedupeKey}:card:${index + 1}` : undefined,
+          // A reply card is context a user may quote back to the bot.
+          recordOwnCard: false
+        }
+      )
+      if (!result.delivered) {
+        if (sent === 0) {
+          this.log('回复卡片发送失败，降级为原消息格式。')
+          return this.sendWithFallback(target, text, options)
+        }
+        this.log('回复卡片部分发送失败，已停止后续卡片。')
+        return false
+      }
+      sent += 1
+    }
+    return true
   }
 
   /**

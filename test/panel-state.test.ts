@@ -58,6 +58,7 @@ const CONFIG: AppProfileView = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  replyCardMode: 'smart',
   hasSecret: true
 }
 
@@ -118,7 +119,8 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     replyTimeoutMinutes: 2,
     asyncPushEnabled: true,
     itemCardsEnabled: true,
-    imageTransferEnabled: true
+    imageTransferEnabled: true,
+    replyCardMode: 'smart'
   })
 })
 
@@ -705,6 +707,49 @@ test('the async push and item card switches are dirty and save discretely', () =
   })
   assert.equal(text.asyncPushEnabled, false)
   assert.equal(text.itemCardsEnabled, CONFIG.itemCardsEnabled)
+})
+
+test('the reply reading mode is dirty, saves discretely and rolls back', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(isConfigDirty({ ...draft, replyCardMode: 'expanded' }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, replyCardMode: 'smart' }, CONFIG), false)
+
+  const input = buildDiscreteSaveInput(CONFIG, {
+    replyCardMode: 'compact',
+    // A stray textarea field must never ride the mode save.
+    dmAllowlist: 'ou_half'
+  })
+  assert.equal(input.replyCardMode, 'compact')
+  assert.deepEqual(input.dmAllowlist, CONFIG.dmAllowlist)
+  assert.equal(input.botName, CONFIG.botName)
+
+  // A whitelist save carries the current mode; only app identity is pinned.
+  const text = buildTextSaveInput(CONFIG, { ...draft, dmAllowlist: 'ou_half', replyCardMode: 'classic' })
+  assert.equal(text.replyCardMode, 'classic')
+
+  // An in-flight mode value survives a server push; a settled one follows it.
+  const pending = mergeConfigIntoDraft(
+    { ...CONFIG, replyCardMode: 'expanded' },
+    { ...draft, replyCardMode: 'compact' },
+    CONFIG,
+    new Set(['replyCardMode'])
+  )
+  assert.equal(pending.replyCardMode, 'compact')
+  const settled = mergeConfigIntoDraft(
+    { ...CONFIG, replyCardMode: 'expanded' },
+    { ...draft, replyCardMode: 'compact' },
+    CONFIG,
+    new Set()
+  )
+  assert.equal(settled.replyCardMode, 'expanded')
+
+  const rolledBack = rollbackDiscreteDraft(
+    { ...draft, replyCardMode: 'classic' },
+    { replyCardMode: 'classic' },
+    CONFIG,
+    ['replyCardMode']
+  )
+  assert.equal(rolledBack.replyCardMode, 'smart')
 })
 
 test('a failed switch rollback restores only the failed keys', () => {

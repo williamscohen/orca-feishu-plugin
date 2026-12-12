@@ -1,23 +1,30 @@
-# Community listing materials — 0.4.0
+# Community listing materials — 0.5.0
 
 Status of the visual assets the community listing needs. The icon and cover are
 original works committed in `assets/`; screenshots remain pending because they
 must come from a real, de-identified Orca + Feishu run.
 
-## What's new in 0.4.0
+## What's new in 0.5.0
 
-- **Async push after timeout**: a bounded in-memory watch (20 per app, 30-minute
-  TTL, 10-second polling) pushes the late answer back to the original chat with
-  a `📬 异步回推` prefix, after re-checking the current allowlists. Controlled by
-  the new default-on 「超时后自动异步回推」 switch.
-- **Needs you decision cards**: default-on 20-second item polling for this
-  app's configured bots, delivered only to explicit `ou_` DM allowlist entries
-  (max 3; `*` never pushes). Buttons, quoted card replies and `/answer` all
-  close the loop through the same server-side validation; answered cards turn
-  green in place.
-- **Zero-token built-ins**: bare `/help`, `/bots`, `/items [Bot]` and
-  `/answer <编号> <内容>` answer from local state without starting a bot turn;
-  `/items` and `/answer` are private-chat only.
+- **Image transfer both ways**: with 「传输图片」 enabled, inbound images are
+  downloaded to a private temporary directory and their local paths are passed
+  to the agent; local images in a bot reply are uploaded back to Feishu. Long
+  chat screenshots are sliced at safe block boundaries with a 100 px overlap.
+- **Card 2.0 replies**: final answers render as Feishu Card 2.0 with four
+  reading modes — 智能折叠（推荐）/ 精简首屏 / 正文展开 / 经典气泡 — selected in
+  the panel's new 「消息与交互」 section. Long answers keep the conclusion and
+  first highlight block on the first screen and fold the rest into a
+  collapsible panel. Tenants without Card 2.0 fall back to chunked Markdown,
+  then plain text, without duplicating content.
+- **Card 2.0 decision cards**: `Needs you` cards keep the prompt and buttons
+  outside the fold and collapse long context; the answered card turns green in
+  place, with a legacy Card 1.0 fallback for older tenants.
+- **Multi-app, chat picker and thread isolation**: several apps run side by
+  side, the chat picker starts a conversation without typing an ID, and group
+  topic threads no longer leak context into each other.
+- **Security hardening**: random per-process media roots, symlink/permission
+  checks on download paths, nested/self-closing `<at>` scrubbing, and bounded
+  card sizes (24 KB JSON, 4 tables per card, 3800 characters per element).
 - **No permission change**: still exactly `secrets:own` + `storage:own`, no
   Webhook / HTTP inbound / MCP, no TLS-verification relaxation, zero telemetry.
 
@@ -33,6 +40,8 @@ must come from a real, de-identified Orca + Feishu run.
 | Screenshot 4 | at least 1280 × 800 | **Pending** — must be captured from a running app |
 | Screenshot 5 | at least 1280 × 800 | **Pending** — async push after a long task |
 | Screenshot 6 | at least 1280 × 800 | **Pending** — Needs you decision card and answered state |
+| Screenshot 7 | at least 1280 × 800 | **Pending** — Card 2.0 long reply with the folded remainder expanded |
+| Screenshot 8 | at least 1280 × 800 | **Pending** — image transfer (inbound screenshot and/or outbound image reply) |
 
 ## What exists today
 
@@ -60,6 +69,8 @@ and a real Feishu tenant; do not render product screenshots from HTML strings.
 | 4 | Group @ mention | A group message that @-mentions the bot, plus the posted reply (and the basic progress card, if progress is enabled); optionally the owner-dm private reply with its AppLink | Group enabled and allowlisted, sender in the strict group sender allowlist, bot mentioned |
 | 5 | Async push | The timeout reassurance message followed by the `📬 异步回推（…，任务已完成）` reply in the same DM | A long-running task that outlives the reply timeout, async push enabled |
 | 6 | Needs you decision card | An orange `🙋 Needs you` card with up to six option buttons, and the same card updated to the green `✅ 已回复` state | A `Needs you` item on a configured bot, explicit `ou_` DM allowlist (never `*`) |
+| 7 | Card 2.0 long reply | A long final answer rendered as Card 2.0, showing the first-screen summary and the 「展开剩余内容」 panel both collapsed and expanded | 「回复卡片阅读模式」 set to 智能折叠; a reply longer than 1000 characters or 20 lines |
+| 8 | Image transfer | An inbound chat screenshot passed to the agent and/or a local image in the bot reply displayed in Feishu, including a sliced long screenshot | 「传输图片」 enabled; image-capable tenant |
 
 Additional guidance:
 
@@ -75,6 +86,6 @@ Additional guidance:
 - [x] Add a 512 × 512 PNG icon.
 - [x] Add a 1600 × 1000 WEBP cover.
 - [x] Wire the icon/cover into the manifest.
-- [ ] Capture scenes 1–6 at 1280 × 800 or larger from a real Orca + Feishu setup.
+- [ ] Capture scenes 1–8 at 1280 × 800 or larger from a real Orca + Feishu setup.
 - [ ] Review redactions before publishing.
 - [ ] Add the screenshots to `orca-plugin.json` only after review.

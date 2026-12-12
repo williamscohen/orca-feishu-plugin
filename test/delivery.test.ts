@@ -213,6 +213,96 @@ test('markdown-with-thread failures still fall back to text', async () => {
   assert.equal(sent[0]!.options?.replyInThread, true)
 })
 
+test('recordOwnCard false keeps a reply card out of reference expansion', async () => {
+  const { port } = channel()
+  const own = new OwnMessageIds()
+  const delivery = new Delivery(port, { ownMessages: own })
+  await delivery.send('oc_1', { card: {} }, { recordOwnCard: false })
+  assert.equal(own.size, 0)
+  await delivery.send('oc_1', { card: {} })
+  assert.equal(own.size, 1)
+})
+
+test('sendReply renders a Card 2.0 message and does not record it as its own card', async () => {
+  const { port, sent } = channel()
+  const own = new OwnMessageIds()
+  const delivery = new Delivery(port, { ownMessages: own })
+  assert.equal(
+    await delivery.sendReply('oc_1', '## 结论\n\n已处理完成。', {
+      mode: 'smart',
+      summary: '结论',
+      footer: '回到原群：https://example.test'
+    }),
+    true
+  )
+  assert.equal(sent.length, 1)
+  assert.equal('card' in sent[0]!.input, true)
+  const card = ('card' in sent[0]!.input ? sent[0]!.input.card : {}) as {
+    schema: string
+    config: { summary: { content: string } }
+    body: { elements: Array<{ tag: string; content?: string }> }
+  }
+  assert.equal(card.schema, '2.0')
+  assert.equal(card.config.summary.content, '结论')
+  assert.equal(card.body.elements.at(-1)!.content, '回到原群：https://example.test')
+  assert.equal(own.size, 0)
+})
+
+test('sendReply classic mode uses the chunked markdown path', async () => {
+  const { port, sent } = channel()
+  const delivery = new Delivery(port)
+  assert.equal(await delivery.sendReply('oc_1', 'plain **reply**', { mode: 'classic' }), true)
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0]!.input, { markdown: 'plain **reply**' })
+})
+
+test('a rejected Card 2.0 falls back to markdown without duplicating content', async () => {
+  const sent: Sent[] = []
+  const port: DeliveryChannel = {
+    async send(chatId, input, opts) {
+      if ('card' in input) throw new Error('card 2.0 unsupported')
+      sent.push({ chatId, input, options: opts })
+      return { messageId: 'm-1' }
+    }
+  }
+  const logs: string[] = []
+  const delivery = new Delivery(port, { log: (message) => logs.push(message) })
+  assert.equal(
+    await delivery.sendReply('oc_1', '长回复'.repeat(10), { mode: 'smart', dedupeKey: 'reply' }),
+    true
+  )
+  assert.equal(sent.length, 1)
+  assert.equal('markdown' in sent[0]!.input, true)
+  assert.match(logs.join('\n'), /降级/)
+  // The logical reply is now delivered; a retried tick posts nothing more.
+  assert.equal(
+    await delivery.sendReply('oc_1', '长回复'.repeat(10), { mode: 'smart', dedupeKey: 'reply' }),
+    true
+  )
+  assert.equal(sent.length, 1)
+})
+
+test('a partial multi-card failure stops without a duplicate markdown fallback', async () => {
+  const sent: Sent[] = []
+  let cards = 0
+  const port: DeliveryChannel = {
+    async send(chatId, input, opts) {
+      if ('card' in input) {
+        cards += 1
+        if (cards > 1) throw new Error('second card rejected')
+      }
+      sent.push({ chatId, input, options: opts })
+      return { messageId: `m-${sent.length}` }
+    }
+  }
+  const logs: string[] = []
+  const delivery = new Delivery(port, { log: (message) => logs.push(message) })
+  assert.equal(await delivery.sendReply('oc_1', 'x'.repeat(30_000), { mode: 'smart' }), false)
+  assert.equal(sent.length, 1)
+  assert.equal(sent.some((record) => 'markdown' in record.input), false)
+  assert.match(logs.join('\n'), /部分发送失败/)
+})
+
 test('an empty chat id is never sent and a platform error never throws', async () => {
   const { port, sent } = channel()
   const delivery = new Delivery(port)
