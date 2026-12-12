@@ -23,7 +23,13 @@ export interface DeliveryChannel {
   ): Promise<{ messageId?: string } | unknown>
 }
 
-export type DeliveryInput = { markdown: string } | { text: string } | { card: object }
+/** `ChannelPort.send` accepts the same shapes; keep the two in sync. */
+
+export type DeliveryInput =
+  | { markdown: string }
+  | { text: string }
+  | { card: object }
+  | { image: { source: Buffer } }
 
 export interface DeliverySendOptions {
   replyTo?: string
@@ -112,7 +118,7 @@ export class Delivery {
     const dedupeKey = options?.dedupeKey
     if (this.wasDelivered(dedupeKey)) return { delivered: true, deduped: true }
     try {
-      const result = await this.channel.send(target, input, optionsFor(options))
+      const result = await this.sendWithThreadFallback(target, input, optionsFor(options))
       const messageId =
         result && typeof result === 'object' && typeof (result as { messageId?: unknown }).messageId === 'string'
           ? ((result as { messageId: string }).messageId)
@@ -142,7 +148,7 @@ export class Delivery {
     const target = typeof chatId === 'string' ? chatId.trim() : ''
     if (!target) return false
     try {
-      await this.channel.send(target, { markdown: text }, optionsFor(options))
+      await this.sendWithThreadFallback(target, { markdown: text }, optionsFor(options))
       this.remember(dedupeKey)
       return true
     } catch (error) {
@@ -150,12 +156,35 @@ export class Delivery {
     }
     if (this.isStopped()) return false
     try {
-      await this.channel.send(target, { text }, optionsFor(options))
+      await this.sendWithThreadFallback(target, { text }, optionsFor(options))
       this.remember(dedupeKey)
       return true
     } catch (error) {
       this.log(`纯文本发送失败：${describeError(error)}`)
       return false
+    }
+  }
+
+  /**
+   * One platform call with a topic fallback: a tenant or chat that cannot
+   * accept `replyInThread` must not lose the whole reply, so a failed threaded
+   * send is retried once without it (unless the bridge has stopped meanwhile).
+   */
+  private async sendWithThreadFallback(
+    target: string,
+    input: DeliveryInput,
+    options: { replyTo?: string; replyInThread?: boolean } | undefined
+  ): Promise<{ messageId?: string } | unknown> {
+    try {
+      return await this.channel.send(target, input, options)
+    } catch (error) {
+      if (options?.replyInThread !== true || this.isStopped()) throw error
+      this.log(`话题回复失败，降级为普通回复：${describeError(error)}`)
+      return await this.channel.send(
+        target,
+        input,
+        options.replyTo ? { replyTo: options.replyTo } : undefined
+      )
     }
   }
 

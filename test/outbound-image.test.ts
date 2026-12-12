@@ -1,0 +1,192 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import {
+  defaultOutboundImageRoots,
+  extractLocalImageRefs,
+  isDeniedOutboundPath,
+  OutboundImageCollector,
+  validateOutboundImage
+} from '../src/outbound-image'
+import { makePng } from './png-fixture'
+
+async function withRoot<T>(run: (root: string) => Promise<T>): Promise<T> {
+  const root = await mkdtemp(join(tmpdir(), 'orca-outbound-test-'))
+  try {
+    return await run(root)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+async function writePng(path: string): Promise<void> {
+  await writeFile(path, makePng({ width: 4, height: 4 }))
+}
+
+test('only explicit absolute local Markdown images are extracted', () => {
+  const fileUrl = pathToFileURL(join(tmpdir(), 'two.png')).href
+  const refs = extractLocalImageRefs(
+    [
+      '![ok](/tmp/one.png)',
+      `![file](${fileUrl})`,
+      '![remote](https://example.test/a.png)',
+      '![relative](pictures/a.png)',
+      'a bare /tmp/three.png path',
+      '![dup](/tmp/one.png)'
+    ].join('\n')
+  )
+  assert.equal(refs.length, 2)
+  assert.equal(refs[0]!.alt, 'ok')
+  assert.equal(refs[1]!.alt, 'file')
+})
+
+test('UNC, device and virtual filesystem paths are denied outright', () => {
+  for (const path of [
+    '\\\\server\\share\\a.png',
+    '//server/share/a.png',
+    '\\\\.\\pipe\\x',
+    '\\\\?\\C:\\x.png',
+    '/dev/zero',
+    '/proc/self/environ',
+    '/sys/kernel/x'
+  ]) {
+    assert.equal(isDeniedOutboundPath(path), true, path)
+  }
+  assert.equal(isDeniedOutboundPath('C:\\Temp\\a.png'), false)
+  assert.equal(isDeniedOutboundPath('/tmp/a.png'), false)
+})
+
+test('realpath must stay inside an allowed root', async () => {
+  await withRoot(async (root) => {
+    const inside = join(root, 'inside.png')
+    const outsideRoot = join(root, '..')
+    await writePng(inside)
+    const good = await validateOutboundImage(inside, { allowedRoots: [root] })
+    assert.equal(good.ok, true)
+    const outside = await validateOutboundImage(inside, {
+      allowedRoots: [join(outsideRoot, 'some-other-root')]
+    })
+    assert.deepEqual(outside, { ok: false, reason: 'outside-root' })
+  })
+})
+
+test('extension, magic and size are checked after realpath', async () => {
+  await withRoot(async (root) => {
+    const textPng = join(root, 'fake.png')
+    await writeFile(textPng, 'this is not an image')
+    assert.deepEqual(await validateOutboundImage(textPng, { allowedRoots: [root] }), {
+      ok: false,
+      reason: 'magic'
+    })
+
+    const wrongExt = join(root, 'image.txt')
+    await writePng(wrongExt)
+    assert.deepEqual(await validateOutboundImage(wrongExt, { allowedRoots: [root] }), {
+      ok: false,
+      reason: 'extension'
+    })
+
+    const big = join(root, 'big.png')
+    await writePng(big)
+    assert.deepEqual(
+      await validateOutboundImage(big, { allowedRoots: [root], maxBytes: 4 }),
+      { ok: false, reason: 'too-large' }
+    )
+
+    assert.deepEqual(
+      await validateOutboundImage(join(root, 'missing.png'), { allowedRoots: [root] }),
+      { ok: false, reason: 'missing' }
+    )
+  })
+})
+
+test('a symlink inside the root cannot escape to an outside file', async (t) => {
+  await withRoot(async (root) => {
+    const outsideDir = await mkdtemp(join(tmpdir(), 'orca-outside-'))
+    try {
+      const target = join(outsideDir, 'secret.png')
+      await writePng(target)
+      const link = join(root, 'link.png')
+      try {
+        await symlink(target, link, 'file')
+      } catch {
+        t.skip('symlink creation is not permitted on this platform')
+        return
+      }
+      const result = await validateOutboundImage(link, { allowedRoots: [root] })
+      assert.deepEqual(result, { ok: false, reason: 'outside-root' })
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('the collector uploads valid images and leaves remote Markdown alone', async () => {
+  await withRoot(async (root) => {
+    const path = join(root, 'shot.png')
+    await writePng(path)
+    const collector = new OutboundImageCollector({ allowedRoots: [root] })
+    const result = await collector.collect(
+      `看这个 ![截图](${path}) 和 ![远端](https://example.test/a.png)`
+    )
+    assert.equal(result.images.length, 1)
+    assert.equal(result.images[0]!.kind, 'png')
+    assert.equal(result.text.includes(path), false)
+    assert.match(result.text, /远端/)
+    assert.match(result.text, /https:\/\/example\.test/)
+  })
+})
+
+test('invalid local images become readable notices and never block text', async () => {
+  await withRoot(async (root) => {
+    const missing = join(root, 'missing.png')
+    const text = `开始 ![图](${missing}) 结束`
+    const collector = new OutboundImageCollector({ allowedRoots: [root] })
+    const result = await collector.collect(text)
+    assert.equal(result.images.length, 0)
+    assert.match(result.text, /开始/)
+    assert.match(result.text, /结束/)
+    assert.match(result.text, /未发送：文件不存在/)
+    assert.equal(result.text.includes(missing), false)
+  })
+})
+
+test('at most four images are uploaded; the rest become a notice', async () => {
+  await withRoot(async (root) => {
+    const paths: string[] = []
+    for (let index = 0; index < 5; index += 1) {
+      const path = join(root, `img-${index}.png`)
+      await writePng(path)
+      paths.push(path)
+    }
+    const collector = new OutboundImageCollector({ allowedRoots: [root] })
+    const result = await collector.collect(paths.map((path, i) => `![${i}](${path})`).join('\n'))
+    assert.equal(result.images.length, 4)
+    assert.match(result.text, /超过 4 张/)
+  })
+})
+
+test('default roots include the temp dir and Orca session brain/artifacts dirs', async () => {
+  const userData = await mkdtemp(join(tmpdir(), 'orca-user-data-'))
+  try {
+    await mkdir(join(userData, 'agy-sessions', 'abc', 'brain'), { recursive: true })
+    await mkdir(join(userData, 'agy-sessions', 'abc', 'artifacts'), { recursive: true })
+    const roots = await defaultOutboundImageRoots({ ORCA_USER_DATA_PATH: userData })
+    assert.equal(roots.includes(tmpdir()), true)
+    assert.equal(roots.includes(join(userData, 'agy-sessions', 'abc', 'brain')), true)
+    assert.equal(roots.includes(join(userData, 'agy-sessions', 'abc', 'artifacts')), true)
+    // The user-data root itself (config, caches, credentials) is never allowed.
+    assert.equal(roots.includes(userData), false)
+  } finally {
+    await rm(userData, { recursive: true, force: true })
+  }
+})

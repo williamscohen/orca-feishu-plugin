@@ -16,6 +16,8 @@ import {
   type ChannelPort,
   type IncomingMessage,
   type ItemsPort,
+  type MediaPort,
+  type OutboundImagePort,
   type ReferencePort
 } from '../src/bridge'
 import { OrcaCli } from '../src/cli'
@@ -49,7 +51,11 @@ const FAST = {
 
 interface SentRecord {
   chatId: string
-  input: { markdown: string } | { text: string } | { card: object }
+  input:
+    | { markdown: string }
+    | { text: string }
+    | { card: object }
+    | { image: { source: Buffer } }
   options?: { replyTo?: string; replyInThread?: boolean }
 }
 
@@ -85,6 +91,10 @@ interface SetupOverrides {
   references?: ReferencePort
   /** Provides Orca item queries/answers (/items, /answer, quoted cards). */
   items?: ItemsPort
+  /** Provides inbound image downloads. */
+  media?: MediaPort
+  /** Provides outbound local-image extraction. */
+  outboundImages?: OutboundImagePort
 }
 
 interface ReactionRecord {
@@ -199,6 +209,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     journal,
     references: overrides.references,
     items: overrides.items,
+    media: overrides.media,
+    outboundImages: overrides.outboundImages,
     now,
     sleep
   })
@@ -453,6 +465,71 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
     const mapping = await ctx.mappings.get('oc_dm_1')
     assert.equal(mapping?.orcaChatId, 'chat-new-1')
     assert.equal(typeof mapping?.updatedAt, 'number')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an image-only message puts the attachment block before the reference marker', async () => {
+  const prepared: Array<{ messageId: string; keys: string[] }> = []
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      media: {
+        async prepare(messageId, resources) {
+          prepared.push({
+            messageId,
+            keys: (resources ?? []).map((resource) => resource.fileKey ?? '')
+          })
+          return { text: '[Feishu 附件图片]\n- /tmp/pic.png' }
+        }
+      }
+    }
+  )
+  try {
+    const decision = await ctx.bridge.handleMessage({
+      ...dm('m-img', ''),
+      rawContentType: 'image',
+      resources: [{ type: 'image', fileKey: 'img_v2_1' }]
+    })
+    assert.deepEqual(decision, { allowed: true })
+    await settle(ctx.bridge)
+
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(
+      after.sent[0]!.body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: \n\n[Feishu 附件图片]\n- /tmp/pic.png\n[ref: m-img]`
+    )
+    assert.deepEqual(prepared, [{ messageId: 'm-img', keys: ['img_v2_1'] }])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('outbound local images are uploaded after the text with the same reply target', async () => {
+  const image = Buffer.from('89504e470d0a1a0a', 'hex')
+  const collected: string[] = []
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'see ![pic](/tmp/pic.png)' },
+    {
+      outboundImages: {
+        async collect(text) {
+          collected.push(text)
+          return { text: 'see', images: [{ source: image }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+
+    assert.deepEqual(collected, ['see ![pic](/tmp/pic.png)'])
+    assert.equal(ctx.sent.length, 2)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'see' })
+    assert.deepEqual(ctx.sent[1]!.input, { image: { source: image } })
+    assert.equal(ctx.sent[1]!.options?.replyTo, 'm1')
   } finally {
     ctx.stateFile.cleanup()
   }

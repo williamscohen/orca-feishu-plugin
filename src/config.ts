@@ -72,6 +72,13 @@ export interface BridgeConfig {
    * decision cards, so an owner can answer without opening Orca. On by default.
    */
   itemCardsEnabled: boolean
+  /**
+   * Download inbound Feishu images into a bounded temp cache and forward bot
+   * replies that explicitly mark a local image. Independent from auto-save:
+   * off means no inbound download (images degrade to a placeholder) and no
+   * outbound local-image parsing/upload. On by default.
+   */
+  imageTransferEnabled: boolean
 }
 
 export const STORAGE_KEYS = {
@@ -195,7 +202,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   showProgress: false,
   replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
   asyncPushEnabled: true,
-  itemCardsEnabled: true
+  itemCardsEnabled: true,
+  imageTransferEnabled: true
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -254,7 +262,10 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // On by default: only an explicit `false` opts out, so a v0.4.0 upgrade
     // gets the zero-config background push.
     asyncPushEnabled: value.asyncPushEnabled !== false,
-    itemCardsEnabled: value.itemCardsEnabled !== false
+    itemCardsEnabled: value.itemCardsEnabled !== false,
+    // On by default: only an explicit `false` opts out, so an older config
+    // keeps the new image capability without any migration.
+    imageTransferEnabled: value.imageTransferEnabled !== false
   }
 }
 

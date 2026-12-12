@@ -61,7 +61,8 @@ test('a valid config is normalised, including string textareas', () => {
       showProgress: false,
       replyTimeoutMinutes: 2,
       asyncPushEnabled: true,
-      itemCardsEnabled: true
+      itemCardsEnabled: true,
+      imageTransferEnabled: true
     }
   )
 })
@@ -331,6 +332,17 @@ test('async push and item cards default on; only an explicit false disables them
   assert.equal(normalizeConfig({}).itemCardsEnabled, true)
   assert.equal(normalizeConfig({ itemCardsEnabled: false }).itemCardsEnabled, false)
   assert.equal(normalizeConfig({ itemCardsEnabled: 0 }).itemCardsEnabled, true)
+})
+
+test('image transfer defaults on and is independent from the other switches', () => {
+  assert.equal(DEFAULT_CONFIG.imageTransferEnabled, true)
+  assert.equal(normalizeConfig({}).imageTransferEnabled, true)
+  assert.equal(normalizeConfig({ imageTransferEnabled: false }).imageTransferEnabled, false)
+  assert.equal(normalizeConfig({ imageTransferEnabled: 'off' }).imageTransferEnabled, true)
+  // Turning it off does not touch auto-save or async push.
+  const value = normalizeConfig({ imageTransferEnabled: false, asyncPushEnabled: true })
+  assert.equal(value.imageTransferEnabled, false)
+  assert.equal(value.asyncPushEnabled, true)
 })
 
 test('an app display name drops control characters and is capped at 80 units', () => {

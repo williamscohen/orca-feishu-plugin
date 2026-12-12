@@ -92,6 +92,72 @@ test('replyTo and replyInThread are forwarded only when set', async () => {
   assert.deepEqual(sent[2].options, { replyTo: 'om_1', replyInThread: true })
 })
 
+test('a rejected topic reply is retried once without replyInThread', async () => {
+  const sent: Sent[] = []
+  let threadedAttempts = 0
+  const port: DeliveryChannel = {
+    async send(chatId, input, opts) {
+      if (opts?.replyInThread) {
+        threadedAttempts += 1
+        throw new Error('thread not supported')
+      }
+      sent.push({ chatId, input, options: opts })
+      return { messageId: 'm-1' }
+    }
+  }
+  const logs: string[] = []
+  const delivery = new Delivery(port, { log: (message) => logs.push(message) })
+  const result = await delivery.send(
+    'oc_1',
+    { text: 'hi' },
+    { replyTo: 'om_1', replyInThread: true, dedupeKey: 'k1' }
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(threadedAttempts, 1)
+  assert.deepEqual(sent[0]!.options, { replyTo: 'om_1' })
+  assert.match(logs.join('\n'), /降级/)
+  assert.equal(delivery.wasDelivered('k1'), true)
+})
+
+test('the topic fallback respects isStopped and still surfaces the error', async () => {
+  let stopped = false
+  let calls = 0
+  const port: DeliveryChannel = {
+    async send(_chatId, _input, opts) {
+      calls += 1
+      if (opts?.replyInThread) {
+        // The bridge stops while the rejected threaded attempt is in flight.
+        stopped = true
+        throw new Error('thread not supported')
+      }
+      return { messageId: 'm-1' }
+    }
+  }
+  const delivery = new Delivery(port, { isStopped: () => stopped })
+  const failed = await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
+  assert.equal(failed.delivered, false)
+  // The first (threaded) call fails; a stopped bridge must not retry.
+  assert.equal(calls, 1)
+})
+
+test('markdown-with-thread failures still fall back to text', async () => {
+  const sent: Sent[] = []
+  const port: DeliveryChannel = {
+    async send(chatId, input, opts) {
+      if ('markdown' in input) throw new Error('markdown rejected')
+      sent.push({ chatId, input, options: opts })
+      return { messageId: 'm-1' }
+    }
+  }
+  const delivery = new Delivery(port)
+  assert.equal(
+    await delivery.sendWithFallback('oc_1', 'hi', { replyInThread: true, dedupeKey: 'k2' }),
+    true
+  )
+  assert.equal('text' in sent[0]!.input, true)
+  assert.equal(sent[0]!.options?.replyInThread, true)
+})
+
 test('an empty chat id is never sent and a platform error never throws', async () => {
   const { port, sent } = channel()
   const delivery = new Delivery(port)

@@ -301,6 +301,38 @@ test('async push and item card switches are exported, imported and default on', 
   assert.equal(legacy.apps[0].itemCardsEnabled, true)
 })
 
+test('group thread mode and image transfer survive an export/import round-trip', () => {
+  const exported = exportBackup(
+    [profile('default', 'cli_1', { groupThreadMode: true, imageTransferEnabled: false })],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].groupThreadMode, true)
+  assert.equal(exported.apps[0].imageTransferEnabled, false)
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].groupThreadMode, true)
+  assert.equal(parsed.apps[0].imageTransferEnabled, false)
+
+  const merged = mergeBackupIntoProfiles(
+    [profile('default', 'cli_1')],
+    parsed.apps,
+    () => 'app_generated'
+  )
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].groupThreadMode, true)
+  assert.equal(merged.apps[0].imageTransferEnabled, false)
+
+  // An older backup without either field imports with the new defaults.
+  const legacy = parseBackup(payload([{ appId: 'cli_2' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].groupThreadMode, false)
+  assert.equal(legacy.apps[0].imageTransferEnabled, true)
+})
+
 test('local pushed-item history is never exported or accepted from a backup', () => {
   const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
   app.pushedItems = ['42:e9']

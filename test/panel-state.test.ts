@@ -19,6 +19,7 @@ import {
   isSafeExternalUrl,
   isUnconfiguredProfile,
   mergeConfigIntoDraft,
+  mergeGroupIds,
   parseIdLines,
   PendingDiscreteTracker,
   RequestGeneration,
@@ -56,6 +57,7 @@ const CONFIG: AppProfileView = {
   replyTimeoutMinutes: 2,
   asyncPushEnabled: true,
   itemCardsEnabled: true,
+  imageTransferEnabled: true,
   hasSecret: true
 }
 
@@ -83,6 +85,18 @@ test('appendAllowedId adds a new id once and leaves existing text alone', () => 
   assert.equal(appendAllowedId('# keep\nou_a', 'ou_a'), '# keep\nou_a')
 })
 
+test('mergeGroupIds dedupes, ignores non-oc_ ids and keeps drafts untouched', () => {
+  assert.equal(mergeGroupIds('', ['oc_a', 'oc_a']), 'oc_a')
+  // Comments, blank lines, other ids and existing entries survive exactly.
+  const draft = '# 现有群\noc_a\n\nou_person'
+  assert.equal(
+    mergeGroupIds(draft, ['oc_a', 'oc_b', 'not_a_chat', '  oc_c  ']),
+    '# 现有群\noc_a\n\nou_person\noc_b\noc_c'
+  )
+  assert.equal(mergeGroupIds('oc_a\n', []), 'oc_a\n')
+  assert.equal(mergeGroupIds('', ['oc_', 'ou_x', '']), '')
+})
+
 test('draftFromConfig and draftToInput round-trip normalized values', () => {
   const draft = draftFromConfig(CONFIG)
   assert.deepEqual(parseIdLines(draft.dmAllowlist), ['ou_a', 'ou_b'])
@@ -103,7 +117,8 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     showProgress: false,
     replyTimeoutMinutes: 2,
     asyncPushEnabled: true,
-    itemCardsEnabled: true
+    itemCardsEnabled: true,
+    imageTransferEnabled: true
   })
 })
 

@@ -331,6 +331,72 @@ test('repeated update failures log once, recall once, then stop', async () => {
   assert.deepEqual(recalls, ['msg-1'], 'recalls at most once')
 })
 
+test('complete bypasses the stopped gate left by finish(timeout)', async () => {
+  let now = 0
+  const cards: object[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async (_messageId, value) => {
+        cards.push(value)
+      }
+    },
+    'msg-1',
+    () => {},
+    { now: () => now, startedAt: 0, minIntervalMs: 10_000 }
+  )
+  assert.equal(await card.finish('timeout', { steps: [] }), true)
+  assert.equal(cards.length, 1)
+
+  now = 5
+  assert.equal(await card.complete({ steps: [{ name: 'Bash', state: 'completed' }] }), true)
+  assert.equal(cards.length, 2, 'complete is not blocked by stopped')
+  assert.equal(header(cards[1]).template, 'green')
+  assert.match(header(cards[1]).title.content, /已完成/)
+
+  now = 20_000
+  await card.update({ steps: [{ name: 'Read' }] })
+  assert.equal(cards.length, 2, 'complete also closes the card')
+})
+
+test('complete respects a recalled card and writes nothing', async () => {
+  let attempts = 0
+  const recalls: string[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async () => {
+        attempts += 1
+        throw new Error('patch rejected')
+      },
+      recallMessage: async (messageId) => {
+        recalls.push(messageId)
+      }
+    },
+    'msg-1',
+    () => {},
+    { minIntervalMs: 0, maxFailures: 1 }
+  )
+  await card.update({ steps: [] })
+  assert.deepEqual(recalls, ['msg-1'])
+  assert.equal(await card.complete({ steps: [] }), false)
+  assert.equal(attempts, 1, 'a recalled card is never updated again')
+})
+
+test('complete bypasses dispose as well, matching the late-async contract', async () => {
+  const cards: object[] = []
+  const card = new ProgressCard(
+    {
+      updateCard: async (_messageId, value) => {
+        cards.push(value)
+      }
+    },
+    'msg-1',
+    () => {}
+  )
+  card.dispose()
+  assert.equal(await card.complete({ steps: [] }), true)
+  assert.equal(cards.length, 1)
+})
+
 test('a channel without updateCard never writes and reports failure', async () => {
   const card = new ProgressCard({}, 'msg-1', () => {})
   await card.update({ steps: [{ name: 'Bash' }] })

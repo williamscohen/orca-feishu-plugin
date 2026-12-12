@@ -13,7 +13,12 @@ export interface JsonStorage {
   delete?(key: string): Promise<void>
 }
 
-export const MAX_MAPPINGS = 200
+/**
+ * Bounded conversation map. `groupThreadMode` multiplies the entries of an
+ * active group (one per topic), so the cap is higher than the pre-0.5.0 value
+ * to keep LRU eviction from dropping an active thread's context.
+ */
+export const MAX_MAPPINGS = 500
 
 function normalizeMappings(raw: unknown): Record<string, ChatMapping> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}

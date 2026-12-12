@@ -4,7 +4,6 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLarkChannel,
-  LarkChannelError,
   type CardActionResponse,
   type CardActionEvent,
   type LarkChannel,
@@ -65,9 +64,12 @@ import {
   type AppProfileConfig
 } from './config'
 import { truncateUtf16 } from './chunk'
+import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
+import { inboundTextFor, MediaStore } from './media'
+import { OutboundImageCollector } from './outbound-image'
 import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
 import { redactSecrets } from './redact'
 import {
@@ -191,6 +193,8 @@ interface AppInstance {
   groupNames: GroupNameResolver
   /** Decision cards sent to owner DMs, keyed by Feishu message id. */
   decisionCards: DecisionCardRegistry
+  /** Bounded, isolated inbound-image cache for this profile. */
+  media: MediaStore
   /**
    * Long-lived answer service: card buttons, quoted cards and `/answer` share
    * one `(itemNumber, askEventId)` idempotence gate per app.
@@ -232,6 +236,12 @@ class FeishuBridgeRuntime {
   private readonly qrAuth: QrAuthManager
   /** Every secret seen this run, so logs and panel errors can redact all of them. */
   private readonly redactedSecrets = new Set<string>()
+  /**
+   * Parses explicit local-image Markdown from bot replies under one guard
+   * chain (allowed roots, realpath, magic bytes, size). Stateless between
+   * turns, so one instance serves every profile.
+   */
+  private readonly outboundImages = new OutboundImageCollector()
 
   private apps: AppProfileConfig[] = []
   private readonly instances = new Map<string, AppInstance>()
@@ -362,6 +372,7 @@ class FeishuBridgeRuntime {
       instance.itemAnswers.dispose()
       instance.ownMessages.clear()
       await this.closeChannel(instance)
+      await instance.media.cleanup()
       instance.state = 'disconnected'
     }
   }
@@ -428,7 +439,21 @@ class FeishuBridgeRuntime {
     }
 
     const decisionCards = new DecisionCardRegistry()
-    const instance: AppInstance = {
+    // The downloader resolves the live channel at call time, so a reconnect
+    // never leaves this profile bound to a closed connection.
+    let instance: AppInstance
+    const media = new MediaStore({
+      profileId: profile.id,
+      download: {
+        downloadResourceToFile: (messageId, fileKey, type, destPath) => {
+          const channel = instance.channel
+          if (!channel) throw new Error('应用未连接。')
+          return channel.downloadResourceToFile(messageId, fileKey, type, destPath)
+        }
+      },
+      log: (message) => this.log(`[${profileDisplayName(profile)}] ${message}`)
+    })
+    instance = {
       profile,
       hasSecret,
       state: 'disconnected',
@@ -454,6 +479,7 @@ class FeishuBridgeRuntime {
         fetchName: (chatId) => this.fetchChatName(instance, chatId)
       }),
       decisionCards,
+      media,
       // Built once per app; `allowedBots`/`updateCard` read the live profile
       // and channel, so reconnects and config saves need no new instance.
       itemAnswers: new ItemAnswerService({
@@ -788,7 +814,8 @@ class FeishuBridgeRuntime {
         showProgress: payload.showProgress ?? target?.showProgress,
         replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
         asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
-        itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled
+        itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
+        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled
       },
       id
     )
@@ -903,6 +930,7 @@ class FeishuBridgeRuntime {
       await this.disconnectInstance(instance)
       instance.itemAnswers.dispose()
       instance.decisionCards.clear()
+      await instance.media.cleanup()
       // The state is about to be discarded; keeping any own-card ids would leak
       // memory and could make a new profile skip a legitimate reference.
       instance.ownMessages.clear()
@@ -1328,7 +1356,9 @@ class FeishuBridgeRuntime {
           answerFromCard: (messageId, text) => instance.itemAnswers.answerFromCard(messageId, text),
           answerByNumber: (itemNumber, text) => instance.itemAnswers.answerByNumber(itemNumber, text)
         },
-        ownMessages: instance.ownMessages
+        ownMessages: instance.ownMessages,
+        media: instance.media,
+        outboundImages: this.outboundImages
       })
       this.setInstanceState(instance, 'connected')
       return { ok: true }
@@ -1357,6 +1387,9 @@ class FeishuBridgeRuntime {
       instance.bridge = null
       instance.ownMessages.clear()
       await this.closeChannel(instance)
+      // Downloaded images outlive one turn but never a connection: drop this
+      // profile's cache so a reconnect starts from an empty directory.
+      await instance.media.cleanup()
       this.setInstanceState(instance, 'disconnected')
       return { ok: true }
     }
@@ -1431,6 +1464,12 @@ class FeishuBridgeRuntime {
       ) {
         chatName = await this.resolveChatName(instance, channel, message.chatId)
       }
+      const resources = Array.isArray(message.resources)
+        ? message.resources.map((resource) => ({
+            type: resource.type,
+            fileKey: resource.fileKey
+          }))
+        : []
       const item: IncomingMessage = {
         messageId: message.messageId,
         chatId: message.chatId,
@@ -1441,8 +1480,17 @@ class FeishuBridgeRuntime {
         // A merge_forward message's SDK content is an already-expanded
         // <forwarded_messages> block that can carry display names and ids.
         // Drop it: the bridge expands the record itself with anonymized
-        // senders and its own limits.
-        content: message.rawContentType === 'merge_forward' ? '' : message.content,
+        // senders and its own limits. Image markers become a path block (or a
+        // placeholder when image transfer is off) instead of raw file keys.
+        content:
+          message.rawContentType === 'merge_forward'
+            ? ''
+            : inboundTextFor(
+                message.content,
+                resources,
+                config.imageTransferEnabled
+              ),
+        resources,
         senderType: message.senderType,
         rawContentType: message.rawContentType,
         mentionedBot: message.mentionedBot === true,
@@ -1693,28 +1741,9 @@ class FeishuBridgeRuntime {
   }
 }
 
-/**
- * Maps a `listChats` failure to a short, actionable Chinese hint. The raw
- * message is still redacted/sanitized and appended, but never trusted to be
- * display-safe on its own.
- */
-function describeChatListError(error: unknown, secrets: Iterable<string>): string {
-  if (error instanceof LarkChannelError) {
-    switch (error.code) {
-      case 'permission_denied':
-        return '读取群列表失败：应用缺少读取群信息的权限（im:chat:readonly），请在开发者后台添加权限并重新发布应用。'
-      case 'rate_limited':
-        return '读取群列表失败：请求过于频繁，请稍后重试。'
-      case 'not_connected':
-      case 'send_timeout':
-        return '读取群列表失败：网络或长连接暂时不可用，请稍后重试。'
-      default:
-        break
-    }
-  }
-  const detail = sanitizeCliText(redactSecrets(describeError(error), secrets), 200)
-  return detail ? `读取群列表失败：${detail}` : '读取群列表失败，请稍后重试。'
-}
+// Keep the previous public location working while the implementation lives in
+// a pure module that the Orca plugin test loader can import.
+export { describeChatListError }
 
 let runtime: FeishuBridgeRuntime | null = null
 

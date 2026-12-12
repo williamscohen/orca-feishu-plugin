@@ -68,6 +68,7 @@ export interface AppProfileView {
   replyTimeoutMinutes: number
   asyncPushEnabled: boolean
   itemCardsEnabled: boolean
+  imageTransferEnabled: boolean
   hasSecret: boolean
 }
 
@@ -101,6 +102,7 @@ export interface ConfigInput {
   replyTimeoutMinutes: number
   asyncPushEnabled?: boolean
   itemCardsEnabled?: boolean
+  imageTransferEnabled?: boolean
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.

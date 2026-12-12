@@ -101,9 +101,11 @@ const APP_PRESET = {
 } as const
 // `preset: false` keeps the created app on the minimal base: only the scopes
 // and event below, never the platform's default template. No callbacks: the
-// bridge does not use card actions. im:resource and cardkit are intentionally
-// absent, as is the speech scope: images/files are never downloaded, and
-// non-text references degrade to placeholders.
+// bridge does not use card actions. `im:resource` is requested only for the
+// bounded image read/send path (max four images, 10 MB each); files, audio,
+// video and cardkit remain absent, and non-text references still degrade to
+// placeholders. Older apps authorized before this scope was added fail image
+// download with a clear hint and their text still goes through.
 const TENANT_SCOPES = [
   'im:message',
   'im:message:send_as_bot',
@@ -111,7 +113,8 @@ const TENANT_SCOPES = [
   'im:message.group_at_msg:readonly',
   'im:message.reactions:write_only',
   'im:chat:readonly',
-  'im:chat.members:read'
+  'im:chat.members:read',
+  'im:resource'
 ] as const
 const TENANT_EVENTS = ['im.message.receive_v1'] as const
 

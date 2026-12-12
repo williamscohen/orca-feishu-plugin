@@ -99,7 +99,8 @@ test('a successful scan hands the secret to the caller but never to a panel even
     'im:message.group_at_msg:readonly',
     'im:message.reactions:write_only',
     'im:chat:readonly',
-    'im:chat.members:read'
+    'im:chat.members:read',
+    'im:resource'
   ])
   assert.deepEqual(options?.addons?.events?.items?.tenant, ['im.message.receive_v1'])
 })

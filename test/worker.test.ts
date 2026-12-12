@@ -68,6 +68,7 @@ const EMPTY_PROFILE = {
   replyTimeoutMinutes: 2,
   asyncPushEnabled: true,
   itemCardsEnabled: true,
+  imageTransferEnabled: true,
   hasSecret: false
 }
 
