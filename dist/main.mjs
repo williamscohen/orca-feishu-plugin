@@ -138288,7 +138288,7 @@ function splitOversizedBlock(block, budget) {
           chunks2.push({
             kind: "fence",
             text: [open3, piece, marker].join("\n"),
-            lineCount: 2
+            lineCount: 3
           });
         }
         continue;
@@ -138448,7 +138448,13 @@ function splitSegmentToFit(content, budget, summary, makeElements) {
         high = middle - 1;
       }
     }
-    const cut = best > 0 ? best : 1;
+    let cut = best > 0 ? best : 1;
+    const after = rest.charCodeAt(cut - 1);
+    if (cut > 1 && after >= 55296 && after <= 56319) {
+      cut -= 1;
+    } else if (cut === 1 && rest.length > 1 && rest.charCodeAt(0) >= 55296 && rest.charCodeAt(0) <= 56319 && rest.charCodeAt(1) >= 56320 && rest.charCodeAt(1) <= 57343) {
+      cut = 2;
+    }
     pieces.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }
@@ -140082,8 +140088,12 @@ var Delivery = class {
     const limit = typeof options?.chunkLimit === "number" && Number.isFinite(options.chunkLimit) && options.chunkLimit > 0 ? Math.trunc(options.chunkLimit) : 4e3;
     const chunks = text2.trim() ? chunkText(text2, limit) : [];
     if (chunks.length === 0) {
-      if (!footer) return false;
-      chunks.push(footer);
+      if (!footer || this.isStopped()) return false;
+      return this.sendWithFallback(target, footer, {
+        replyTo: options?.replyTo,
+        replyInThread: options?.replyInThread,
+        dedupeKey: options?.dedupeKey
+      });
     }
     const dedupeKey = options?.dedupeKey;
     for (const [index, chunk2] of chunks.entries()) {

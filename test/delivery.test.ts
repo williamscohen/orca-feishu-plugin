@@ -344,6 +344,19 @@ test('classic mode also chunks and appends the footer to the last part', async (
   assert.equal(texts.slice(0, -1).some((text) => text.includes(footer)), false)
 })
 
+test('an empty reply body with only a footer sends that footer exactly once', async () => {
+  const { port, sent } = channel()
+  const delivery = new Delivery(port)
+  const footer = '回到原群：https://applink.feishu.cn/client/chat/open'
+  assert.equal(
+    await delivery.sendReply('oc_1', '   ', { mode: 'smart', footer, dedupeKey: 'empty' }),
+    true
+  )
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0]!.input, { markdown: footer })
+  assert.equal((sent[0]!.input as { markdown: string }).markdown.includes(`\n\n${footer}`), false)
+})
+
 test('a partial multi-card failure stops without a duplicate markdown fallback', async () => {
   const sent: Sent[] = []
   let cards = 0

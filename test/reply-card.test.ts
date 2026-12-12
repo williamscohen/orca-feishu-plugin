@@ -290,6 +290,36 @@ test('the single-segment byte fallback converges under a tiny byte budget', () =
   assert.equal(all.includes('中'), true)
 })
 
+function hasLoneSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true
+      index += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+test('the byte splitter never cuts a surrogate pair under a tiny budget', () => {
+  const plan = planReplyCards('😀'.repeat(400), {
+    mode: 'expanded',
+    maxElementChars: 10_000,
+    maxBytes: 400
+  })
+  assert.ok(plan.cards.length > 1)
+  for (const card of plan.cards) {
+    assert.ok(cardBytes(card) <= 400)
+    for (const content of markdownOf(card)) {
+      assert.equal(hasLoneSurrogate(content), false, 'no piece may start or end with half an emoji')
+    }
+  }
+  assert.match(plan.cards.map((card) => cardText(card)).join(''), /😀/)
+})
+
 test('damaged input never throws and defaults are defensive', () => {
   assert.doesNotThrow(() => planReplyCards(null as unknown as string))
   assert.doesNotThrow(() => planReplyCards('text', { maxBytes: -1, maxTables: 0, maxElementChars: 0 }))

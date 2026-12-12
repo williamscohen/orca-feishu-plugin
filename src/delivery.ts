@@ -322,10 +322,15 @@ export class Delivery {
         ? Math.trunc(options.chunkLimit)
         : 4_000
     const chunks = text.trim() ? chunkText(text, limit) : []
-    // A pure-image reply can leave nothing but the AppLink; still send it.
+    // A pure-image reply can leave nothing but the AppLink; send it once,
+    // without entering the loop that would append the same footer again.
     if (chunks.length === 0) {
-      if (!footer) return false
-      chunks.push(footer)
+      if (!footer || this.isStopped()) return false
+      return this.sendWithFallback(target, footer, {
+        replyTo: options?.replyTo,
+        replyInThread: options?.replyInThread,
+        dedupeKey: options?.dedupeKey
+      })
     }
     const dedupeKey = options?.dedupeKey
     for (const [index, chunk] of chunks.entries()) {

@@ -354,7 +354,7 @@ function splitOversizedBlock(block: Block, budget: number): Block[] {
           chunks.push({
             kind: 'fence',
             text: [open, piece, marker].join('\n'),
-            lineCount: 2
+            lineCount: 3
           })
         }
         continue
@@ -574,8 +574,21 @@ function splitSegmentToFit(
       }
     }
     // Always make progress; a budget smaller than one character cannot be met
-    // but must not loop forever.
-    const cut = best > 0 ? best : 1
+    // but must not loop forever. Never cut a UTF-16 surrogate pair.
+    let cut = best > 0 ? best : 1
+    const after = rest.charCodeAt(cut - 1)
+    if (cut > 1 && after >= 0xd800 && after <= 0xdbff) {
+      cut -= 1
+    } else if (
+      cut === 1 &&
+      rest.length > 1 &&
+      rest.charCodeAt(0) >= 0xd800 &&
+      rest.charCodeAt(0) <= 0xdbff &&
+      rest.charCodeAt(1) >= 0xdc00 &&
+      rest.charCodeAt(1) <= 0xdfff
+    ) {
+      cut = 2
+    }
     pieces.push(rest.slice(0, cut))
     rest = rest.slice(cut)
   }
