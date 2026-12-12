@@ -16,6 +16,8 @@ import {
   type ChannelPort,
   type IncomingMessage,
   type ItemsPort,
+  type MediaPort,
+  type OutboundImagePort,
   type ReferencePort
 } from '../src/bridge'
 import { OrcaCli } from '../src/cli'
@@ -49,7 +51,11 @@ const FAST = {
 
 interface SentRecord {
   chatId: string
-  input: { markdown: string } | { text: string } | { card: object }
+  input:
+    | { markdown: string }
+    | { text: string }
+    | { card: object }
+    | { image: { source: Buffer } }
   options?: { replyTo?: string; replyInThread?: boolean }
 }
 
@@ -67,6 +73,8 @@ interface SetupOverrides {
   /** Throws for a card sent to this chat/user id only (e.g. a DM detail card). */
   failCardChat?: string
   failCardUpdate?: boolean
+  /** Throws for an image send; a string supplies the platform error code. */
+  failImage?: boolean | string
   /** Provides updateCard/recallMessage; without it no progress card can be posted. */
   progress?: boolean
   options?: Partial<BridgeOptions>
@@ -85,6 +93,10 @@ interface SetupOverrides {
   references?: ReferencePort
   /** Provides Orca item queries/answers (/items, /answer, quoted cards). */
   items?: ItemsPort
+  /** Provides inbound image downloads. */
+  media?: MediaPort
+  /** Provides outbound local-image extraction. */
+  outboundImages?: OutboundImagePort
 }
 
 interface ReactionRecord {
@@ -117,6 +129,11 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
       }
       if (overrides.failCardChat === chatId && 'card' in input) {
         throw new Error('dm card rejected')
+      }
+      if (overrides.failImage && 'image' in input) {
+        throw Object.assign(new Error('image rejected'), {
+          code: typeof overrides.failImage === 'string' ? overrides.failImage : 'upload_failed'
+        })
       }
       if (
         overrides.failTextMatching &&
@@ -199,6 +216,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     journal,
     references: overrides.references,
     items: overrides.items,
+    media: overrides.media,
+    outboundImages: overrides.outboundImages,
     now,
     sleep
   })
@@ -453,6 +472,234 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
     const mapping = await ctx.mappings.get('oc_dm_1')
     assert.equal(mapping?.orcaChatId, 'chat-new-1')
     assert.equal(typeof mapping?.updatedAt, 'number')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an image-only message puts the attachment block before the reference marker', async () => {
+  const prepared: Array<{ messageId: string; keys: string[] }> = []
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      media: {
+        async prepare(messageId, resources) {
+          prepared.push({
+            messageId,
+            keys: (resources ?? []).map((resource) => resource.fileKey ?? '')
+          })
+          return { text: '[Feishu 附件图片]\n- /tmp/pic.png' }
+        }
+      }
+    }
+  )
+  try {
+    const decision = await ctx.bridge.handleMessage({
+      ...dm('m-img', ''),
+      rawContentType: 'image',
+      resources: [{ type: 'image', fileKey: 'img_v2_1' }]
+    })
+    assert.deepEqual(decision, { allowed: true })
+    await settle(ctx.bridge)
+
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(
+      after.sent[0]!.body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: \n\n[Feishu 附件图片]\n- /tmp/pic.png\n[ref: m-img]`
+    )
+    assert.deepEqual(prepared, [{ messageId: 'm-img', keys: ['img_v2_1'] }])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('outbound local images are uploaded after the text with the same reply target', async () => {
+  const image = Buffer.from('89504e470d0a1a0a', 'hex')
+  const collected: string[] = []
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'see ![pic](/tmp/pic.png)' },
+    {
+      outboundImages: {
+        async collect(text) {
+          collected.push(text)
+          return { text: 'see', images: [{ source: image }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+
+    assert.deepEqual(collected, ['see ![pic](/tmp/pic.png)'])
+    assert.equal(ctx.sent.length, 2)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'see' })
+    assert.deepEqual(ctx.sent[1]!.input, { image: { source: image } })
+    assert.equal(ctx.sent[1]!.options?.replyTo, 'm1')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an image-only message with transfer off becomes a [图片] placeholder', async () => {
+  let mediaCalls = 0
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      config: { imageTransferEnabled: false },
+      media: {
+        async prepare() {
+          mediaCalls += 1
+          return { text: 'should not run' }
+        }
+      }
+    }
+  )
+  try {
+    const decision = await ctx.bridge.handleMessage({
+      ...dm('m-img', ''),
+      rawContentType: 'image',
+      resources: [{ type: 'image', fileKey: 'img_v2_1' }]
+    })
+    assert.deepEqual(decision, { allowed: true })
+    await settle(ctx.bridge)
+
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(
+      after.sent[0]!.body,
+      `${HANDOFF_STATIC_PREFIX}[Feishu DM] user-1: [图片]\n[ref: m-img]`
+    )
+    assert.equal(mediaCalls, 0)
+    // The turn is a normal reply, not the "no bot" / empty-message notice.
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('two timed-out turns in one chat each push their own image', async () => {
+  let handoffBody = ''
+  let entries: TranscriptEntry[] = []
+  let state = 'working'
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }
+      ]
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+      entries = []
+      state = 'working'
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      options: { replyTimeoutMs: 30 },
+      outboundImages: {
+        async collect(text) {
+          return {
+            text,
+            images: [{ source: Buffer.from(text.includes('late two') ? 'two' : 'one') }]
+          }
+        }
+      }
+    }
+  )
+  try {
+    const runTurn = async (
+      messageId: string,
+      text: string,
+      reply: string
+    ): Promise<void> => {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(messageId, text)), { allowed: true })
+      await settle(ctx.bridge)
+      const dynamic = handoffBody
+        .replace(HANDOFF_STATIC_PREFIX, '')
+        .replace(new RegExp(`\\n\\[ref: ${messageId}\\]$`), '')
+      entries = [
+        handoffEntry(dynamic, 'user-1', messageId),
+        { kind: 'message', role: 'assistant', text: reply }
+      ]
+      state = 'done'
+      await ctx.bridge.asyncWatcher.pollOnce()
+    }
+
+    await runTurn('m1', 'first', 'late one')
+    await runTurn('m2', 'second', 'late two')
+
+    const images = ctx.sent.filter((record) => 'image' in record.input)
+    assert.equal(images.length, 2)
+    assert.deepEqual(images[0]!.input, { image: { source: Buffer.from('one') } })
+    assert.deepEqual(images[1]!.input, { image: { source: Buffer.from('two') } })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('owner-dm pure-image replies still carry the AppLink back to the group', async () => {
+  const image = Buffer.from('89504e470d0a1a0a', 'hex')
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ignored' },
+    {
+      config: { groupReplyMode: 'owner-dm' },
+      outboundImages: {
+        async collect() {
+          return { text: '', images: [{ source: image }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true })
+    await settle(ctx.bridge)
+
+    const imageSend = ctx.sent.find((record) => 'image' in record.input)
+    assert.ok(imageSend)
+    assert.equal(imageSend.chatId, 'ou_stranger')
+    const linkSend = ctx.sent.find(
+      (record) =>
+        'markdown' in record.input &&
+        record.chatId === 'ou_stranger' &&
+        record.input.markdown.includes('回到原群')
+    )
+    assert.ok(linkSend)
+    assert.ok(
+      'markdown' in linkSend.input &&
+        linkSend.input.markdown.includes(groupAppLink('oc_group', 'feishu'))
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an image upload failure is reported to the Feishu user', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ignored' },
+    {
+      failImage: 'permission_denied',
+      outboundImages: {
+        async collect() {
+          return { text: '', images: [{ source: Buffer.from('png') }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    const notice = ctx.sent
+      .map(textOf)
+      .find((text): text is string => text !== null && text.includes('图片发送失败'))
+    assert.ok(notice)
+    assert.match(notice, /im:resource/)
   } finally {
     ctx.stateFile.cleanup()
   }

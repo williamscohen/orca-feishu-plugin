@@ -320,6 +320,29 @@ function collectCardElements(
   }
 }
 
+/**
+ * Card 2.0 Markdown can carry raw mention tags such as
+ * `<at id=ou_xxx>Name</at>` or `<at user_id="ou_xxx">Name</at>`. The bot must
+ * never receive an `open_id`, so each becomes `@Name` (or `@成员` when the tag
+ * carries no display name).
+ */
+export function scrubCardMentions(text: string): string {
+  return text.replace(
+    /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/at>/gi,
+    (_match, inner: string) => {
+      // Strip angle brackets individually instead of parsing nested tags:
+      // removing every `<`/`>` is a complete sanitization and the output is
+      // plain handoff text, never HTML.
+      const name = inner
+        .replace(/[<>]/g, '')
+        .replace(/^@+/, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      return name ? `@${name}` : '@成员'
+    }
+  )
+}
+
 /** A safe http(s) link, or '' for anything else (javascript:, data:, file:, …). */
 function safeCardLink(raw: string): string {
   const value = raw.trim().replace(/[),.;!?，。；！？]+$/, '')
@@ -381,7 +404,9 @@ export function extractCardText(raw: unknown, maxLength: number): string {
   const titleNode = headerTitle ?? card.title
   const titleOut: string[] = []
   pushTextNode(titleOut, titleNode, 0)
-  const title = sanitizeHandoffText(titleOut.join(' ')).replace(/\s+/g, ' ').trim()
+  const title = scrubCardMentions(
+    sanitizeHandoffText(titleOut.join(' ')).replace(/\s+/g, ' ')
+  ).trim()
 
   const body = isRecord(card.body) ? card.body : card
   const texts: string[] = []
@@ -389,7 +414,9 @@ export function extractCardText(raw: unknown, maxLength: number): string {
   const hasLink = new Set<string>()
   collectCardElements(texts, links, hasLink, body.elements, 0)
   if (body !== card) collectCardElements(texts, links, hasLink, card.elements, 0)
-  const bodyText = sanitizeHandoffText(texts.join('\n')).replace(/\r\n?/g, '\n').trim()
+  const bodyText = scrubCardMentions(
+    sanitizeHandoffText(texts.join('\n')).replace(/\r\n?/g, '\n')
+  ).trim()
 
   // Markdown/plain URLs in visible text are added after explicit
   // `href`/`url`/`multi_url` targets, all through the same safe-link gate.

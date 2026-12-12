@@ -12,8 +12,10 @@ import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
 import {
   evaluatePolicy,
+  imageResourcesOf,
   isAllowlistRefusal,
   type Decision,
+  type MessageResource,
   type PolicyMessage
 } from './policy'
 import {
@@ -79,7 +81,11 @@ export interface BridgeGateway {
 export interface ChannelPort {
   send(
     chatId: string,
-    input: { markdown: string } | { text: string } | { card: object },
+    input:
+      | { markdown: string }
+      | { text: string }
+      | { card: object }
+      | { image: { source: Buffer } },
     options?: {
       replyTo?: string
       /** Native Feishu topic reply; only used by `groupThreadMode`. */
@@ -104,6 +110,22 @@ export interface IncomingMessage extends PolicyMessage {
 /** The reference expander seam; `ReferenceExpander` implements it. */
 export interface ReferencePort {
   expand(request: ReferenceRequest): Promise<ReferenceContext>
+}
+
+/** The inbound image seam; `MediaStore` implements it. */
+export interface MediaPort {
+  prepare(
+    messageId: string,
+    resources: readonly MessageResource[] | undefined
+  ): Promise<{ text: string }>
+}
+
+/** The outbound image seam; `OutboundImageCollector` implements it. */
+export interface OutboundImagePort {
+  collect(text: string): Promise<{
+    text: string
+    images: Array<{ source: Buffer }>
+  }>
 }
 
 /** A reaction fallback the tenant may accept; the first working one wins. */
@@ -240,7 +262,8 @@ export function isTrustedDetailSender(message: IncomingMessage, config: BridgeCo
 export function buildBody(
   message: IncomingMessage,
   requestText: string | undefined = message.content,
-  reference: ReferenceContext | null = null
+  reference: ReferenceContext | null = null,
+  attachment: string = ''
 ): string {
   const sender = sanitizeLabel(message.senderName, '用户')
   // Keep Markdown structure (`\n`, `\t`) but drop C1/bidi/format controls and
@@ -254,8 +277,13 @@ export function buildBody(
   // part of the body so it is visible to the bot before the reference block.
   const readOnly =
     message.rawContentType === 'merge_forward' && text === '' ? `\n\n${NOTIFY.mergeForwardSummary}` : ''
+  // The attachment block sits after the dynamic `[Feishu …]` line and before
+  // the untrusted REFERENCE_CONTEXT, so the static prefix stays at byte 0.
+  const attachments = attachment.trim()
+    ? `\n\n${sanitizeHandoffText(attachment).trim()}`
+    : ''
   const references = reference && reference.text ? `\n\n${reference.text}` : ''
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${references}`
+  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${references}`
 }
 
 /**
@@ -303,6 +331,10 @@ export interface BridgeDeps {
   items?: ItemsPort
   /** Shared bounded set of this app's own card ids (reference-loop guard). */
   ownMessages?: OwnMessageIds
+  /** Inbound image download; absent disables attachments. */
+  media?: MediaPort
+  /** Outbound local-image extraction; absent disables uploads. */
+  outboundImages?: OutboundImagePort
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -341,6 +373,8 @@ export class Bridge {
   private readonly sleep: (ms: number) => Promise<void>
   private readonly references: ReferencePort | null
   private readonly items: ItemsPort | null
+  private readonly media: MediaPort | null
+  private readonly outboundImages: OutboundImagePort | null
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
@@ -379,6 +413,8 @@ export class Bridge {
     this.sleep = deps.sleep ?? defaultSleep
     this.references = deps.references ?? null
     this.items = deps.items ?? null
+    this.media = deps.media ?? null
+    this.outboundImages = deps.outboundImages ?? null
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => this.stopped,
       ownMessages: deps.ownMessages,
@@ -461,6 +497,9 @@ export class Bridge {
     this.queues.clear()
     this.senderBuckets.clear()
     this.lastDropNoticeAt.clear()
+    // A stopped bridge is about to be replaced (reconnect or shutdown); its
+    // dedupe history must not make the next connection skip a fresh message.
+    this.delivery.clear()
     if (this.journalResolved && this.journal) {
       try {
         this.journal.close()
@@ -651,9 +690,13 @@ export class Bridge {
     }
 
     // A forwarded chat record has no text of its own by design; it becomes a
-    // read-only summary request. Any other empty request is refused plainly.
+    // read-only summary request. A pure image message likewise has no text,
+    // but its downloaded paths become the attachment block. Any other empty
+    // request is refused plainly.
     const mergeForward = item.rawContentType === 'merge_forward'
-    if (!requestText.trim() && !mergeForward) {
+    const imageResources = imageResourcesOf(item)
+    const hasImages = config.imageTransferEnabled && imageResources.length > 0
+    if (!requestText.trim() && !mergeForward && !hasImages && imageResources.length === 0) {
       await this.notify(
         item,
         route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
@@ -661,12 +704,18 @@ export class Bridge {
       )
       return
     }
+    // With image transfer off an image-only message has no text and no
+    // attachment block; keep a readable placeholder instead of an empty turn.
+    const turnText =
+      !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
+        ? '[图片]'
+        : requestText
 
     // The reaction marks only a real turn, not commands or refusals. It is
     // best-effort: a tenant that rejects the emoji never blocks the turn.
     const reaction = await this.beginReaction(item, config)
     try {
-      await this.runTurn(item, bot, primaryBot, requestText, config)
+      await this.runTurn(item, bot, primaryBot, turnText, config)
     } finally {
       await this.endReaction(item, reaction)
     }
@@ -735,9 +784,27 @@ export class Bridge {
       if (reference?.timedOut) this.log('引用内容展开超时，已降级。')
       if (reference?.failed) this.log('引用内容读取失败，已降级。')
     }
+    // Images are downloaded only after policy admitted the message. A missing
+    // `im:resource` scope or any other failure becomes a note in the body and
+    // never blocks the rest of the turn.
+    let attachment = ''
+    if (
+      config.imageTransferEnabled &&
+      this.media &&
+      imageResourcesOf(item).length > 0
+    ) {
+      try {
+        attachment = (await this.media.prepare(item.messageId, item.resources)).text
+      } catch (error) {
+        this.log(`图片附件处理失败，已降级：${describeError(error)}`)
+      }
+    }
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
-    const body = appendHandoffRef(buildBody(item, requestText, reference), handoffRefFor(item))
+    const body = appendHandoffRef(
+      buildBody(item, requestText, reference, attachment),
+      handoffRefFor(item)
+    )
     // Snapshot the transcript before sending: a reply is only forwarded when
     // the transcript changes after this point, so an older reply still in the
     // window can never be mistaken for the current turn's answer.
@@ -882,15 +949,21 @@ export class Bridge {
       this.log(NOTIFY.privateUnavailable)
       return
     }
-    const chunks = chunkText(stripAnsi(reply), this.chunkLimit)
-    if (chunks.length === 0) return
+    const prepared = config.imageTransferEnabled
+      ? await this.prepareOutboundImages(stripAnsi(reply))
+      : { text: stripAnsi(reply), images: [] as Buffer[] }
+    const chunks = chunkText(prepared.text, this.chunkLimit)
+    if (chunks.length === 0 && prepared.images.length === 0) return
     const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
-    for (let index = 0; index < chunks.length; index += 1) {
+    // An image-only late reply still carries the push header, so the owner
+    // sees which task finished before the pictures.
+    const textChunks = chunks.length > 0 ? chunks : ['']
+    for (let index = 0; index < textChunks.length; index += 1) {
       const suffix =
-        target.appendLink && index === chunks.length - 1
+        target.appendLink && index === textChunks.length - 1
           ? `\n\n回到原群：${target.appendLink}`
           : ''
-      const text = `${index === 0 ? prefix : ''}${chunks[index]}${suffix}`
+      const text = `${index === 0 ? prefix : ''}${textChunks[index]}${suffix}`
       if (
         !(await this.sendWithFallback(target.chatId, text, target.replyTo, target.replyInThread))
       ) {
@@ -898,6 +971,9 @@ export class Bridge {
         return
       }
     }
+    // Message-level key: `watch.key` is conversation-level, so reusing it
+    // would silently drop every later async image in the same chat.
+    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`)
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
     // stopped/asyncPushEnabled/policy re-checks above and a successful send.
@@ -1442,8 +1518,15 @@ export class Bridge {
       this.log(NOTIFY.privateUnavailable)
       return false
     }
-    const chunks = chunkText(stripAnsi(reply), this.chunkLimit)
-    if (chunks.length === 0) return false
+    // Outbound images are parsed only from the current assistant answer (the
+    // caller passes that text, never untrusted reference material), and only
+    // when the profile allows image transfer.
+    const prepared = config.imageTransferEnabled
+      ? await this.prepareOutboundImages(stripAnsi(reply))
+      : { text: stripAnsi(reply), images: [] as Buffer[] }
+    const chunks = chunkText(prepared.text, this.chunkLimit)
+    if (chunks.length === 0 && prepared.images.length === 0) return false
+    let textOk = true
     for (let index = 0; index < chunks.length; index += 1) {
       const suffix =
         target.appendLink && index === chunks.length - 1
@@ -1452,15 +1535,96 @@ export class Bridge {
       if (
         !(await this.sendWithFallback(
           target.chatId,
-          chunks[index] + suffix,
+          chunks[index]! + suffix,
           target.replyTo,
           target.replyInThread
         ))
       ) {
-        return false
+        textOk = false
+        break
       }
     }
-    return true
+    const imagesOk = await this.sendImages(
+      target,
+      prepared.images,
+      `forward:${item.messageId}`
+    )
+    // A pure-image reply has no text chunk to carry the owner-dm AppLink, so
+    // send it as its own short message after the pictures.
+    if (
+      chunks.length === 0 &&
+      prepared.images.length > 0 &&
+      target.appendLink &&
+      !this.stopped
+    ) {
+      await this.sendWithFallback(
+        target.chatId,
+        `回到原群：${target.appendLink}`,
+        target.replyTo,
+        target.replyInThread
+      )
+    }
+    // Text is the primary payload: an image upload failure is already logged
+    // (and reported to the user by sendImages) and must not turn a delivered
+    // reply into "转发失败". An image-only reply has nothing else to fall back
+    // on, so its upload result is the result.
+    return chunks.length === 0 ? imagesOk : textOk
+  }
+
+  /** Extracts and reads local image Markdown; any failure keeps the text. */
+  private async prepareOutboundImages(
+    text: string
+  ): Promise<{ text: string; images: Buffer[] }> {
+    if (!this.outboundImages) return { text, images: [] }
+    try {
+      const collected = await this.outboundImages.collect(text)
+      return {
+        text: collected.text,
+        images: collected.images.map((image) => image.source)
+      }
+    } catch (error) {
+      this.log(`解析回复中的本地图片失败，已降级为纯文字：${describeError(error)}`)
+      return { text, images: [] }
+    }
+  }
+
+  /** Uploads up to four already-validated images; each failure is isolated. */
+  private async sendImages(
+    target: ReplyTarget,
+    images: readonly Buffer[],
+    dedupeBase: string
+  ): Promise<boolean> {
+    let allSent = true
+    let permissionDenied = false
+    for (let index = 0; index < images.length; index += 1) {
+      const result = await this.delivery.send(
+        target.chatId,
+        { image: { source: images[index]! } },
+        {
+          replyTo: target.replyTo,
+          replyInThread: target.replyInThread,
+          dedupeKey: `${dedupeBase}:image:${index + 1}`
+        }
+      )
+      if (!result.delivered) {
+        allSent = false
+        permissionDenied ||= result.permissionDenied === true
+        this.log('图片上传失败，已保留文字回复。')
+      }
+    }
+    if (!allSent && !this.stopped) {
+      // The image marker was already removed from the text, so without this
+      // the Feishu user would see neither the picture nor any explanation.
+      const hint = permissionDenied
+        ? '图片发送失败：应用缺少 im:resource 权限，请在飞书开发者后台开通后重新发布应用。'
+        : '图片发送失败，已保留文字回复。请稍后重试。'
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:image-failed`
+      })
+    }
+    return allSent
   }
 
   private async sendWithFallback(

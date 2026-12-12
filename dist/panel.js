@@ -404,6 +404,476 @@
     return "function" == typeof t3 ? t3(n2) : t3;
   }
 
+  // src/panel/state.ts
+  function decideView(config) {
+    return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
+  }
+  var CONNECTION_LABEL = {
+    connected: "\u5DF2\u8FDE\u63A5",
+    connecting: "\u8FDE\u63A5\u4E2D",
+    disconnected: "\u672A\u8FDE\u63A5",
+    error: "\u8FDE\u63A5\u9519\u8BEF"
+  };
+  var CONNECTION_TONE = {
+    connected: "success",
+    connecting: "accent",
+    disconnected: "neutral",
+    error: "danger"
+  };
+  var DOMAIN_LABEL = {
+    feishu: "\u98DE\u4E66\uFF08\u4E2D\u56FD\uFF09",
+    lark: "Lark\uFF08\u56FD\u9645\u7248\uFF09"
+  };
+  var TEXT_DRAFT_KEYS = [
+    "dmAllowlist",
+    "groupAllowlist",
+    "groupSenderAllowlist"
+  ];
+  var DISCRETE_DRAFT_KEYS = [
+    "name",
+    "enabled",
+    "botName",
+    "groupsEnabled",
+    "groupReplyMode",
+    "groupThreadMode",
+    "routableBots",
+    "onItReaction",
+    "showProgress",
+    "replyTimeoutMinutes",
+    "asyncPushEnabled",
+    "itemCardsEnabled",
+    "imageTransferEnabled"
+  ];
+  function isDiscreteDraftKey(key) {
+    return DISCRETE_DRAFT_KEYS.includes(key);
+  }
+  function draftFromConfig(config) {
+    return {
+      name: config.name,
+      enabled: config.enabled,
+      appId: config.appId,
+      domain: config.domain,
+      botName: config.botName,
+      dmAllowlist: idsToText(config.dmAllowlist),
+      groupsEnabled: config.groupsEnabled,
+      groupAllowlist: idsToText(config.groupAllowlist),
+      groupSenderAllowlist: idsToText(config.groupSenderAllowlist),
+      groupReplyMode: config.groupReplyMode,
+      groupThreadMode: config.groupThreadMode,
+      routableBots: [...config.routableBots],
+      onItReaction: config.onItReaction,
+      showProgress: config.showProgress,
+      replyTimeoutMinutes: config.replyTimeoutMinutes,
+      asyncPushEnabled: config.asyncPushEnabled,
+      itemCardsEnabled: config.itemCardsEnabled,
+      imageTransferEnabled: config.imageTransferEnabled
+    };
+  }
+  function parseIdLines(text) {
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const value = raw.trim();
+      if (!value || value.startsWith("#")) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+    }
+    return out;
+  }
+  function idsToText(ids) {
+    return ids.join("\n");
+  }
+  function appendAllowedId(text, id) {
+    const value = id.trim();
+    if (!value) return text;
+    const ids = parseIdLines(text);
+    if (ids.includes(value)) return text;
+    const kept = text.replace(/\s+$/, "");
+    return kept ? `${kept}
+${value}` : value;
+  }
+  var RequestGeneration = class {
+    generation = 0;
+    /** Starts a new request and returns its token. */
+    next() {
+      this.generation += 1;
+      return this.generation;
+    }
+    /** Invalidates every in-flight response. */
+    invalidate() {
+      this.generation += 1;
+    }
+    /** True only for the newest request. */
+    isCurrent(token) {
+      return token === this.generation;
+    }
+  };
+  function mergeGroupIds(text, ids) {
+    let next = text;
+    const seen = new Set(parseIdLines(next));
+    for (const raw of ids) {
+      const id = raw.trim();
+      if (id.length <= 3 || !id.startsWith("oc_") || seen.has(id)) continue;
+      seen.add(id);
+      next = appendAllowedId(next, id);
+    }
+    return next;
+  }
+  function draftToInput(draft) {
+    return {
+      name: draft.name.trim(),
+      enabled: draft.enabled,
+      appId: draft.appId.trim(),
+      domain: draft.domain,
+      botName: draft.botName.trim(),
+      dmAllowlist: parseIdLines(draft.dmAllowlist),
+      groupsEnabled: draft.groupsEnabled,
+      groupAllowlist: parseIdLines(draft.groupAllowlist),
+      groupSenderAllowlist: parseIdLines(draft.groupSenderAllowlist),
+      groupReplyMode: draft.groupReplyMode,
+      groupThreadMode: draft.groupThreadMode,
+      routableBots: draft.routableBots,
+      onItReaction: draft.onItReaction,
+      showProgress: draft.showProgress,
+      replyTimeoutMinutes: draft.replyTimeoutMinutes,
+      asyncPushEnabled: draft.asyncPushEnabled,
+      itemCardsEnabled: draft.itemCardsEnabled,
+      imageTransferEnabled: draft.imageTransferEnabled
+    };
+  }
+  function sameList(left, right) {
+    return left.length === right.length && left.every((value, index) => value === right[index]);
+  }
+  function dirtyTextKeys(draft, saved) {
+    return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]));
+  }
+  function countDirtyTextKeys(draft, saved) {
+    return dirtyTextKeys(draft, saved).length;
+  }
+  function textKeyForRefused(kind) {
+    if (kind === "dm") return "dmAllowlist";
+    if (kind === "group-sender") return "groupSenderAllowlist";
+    return "groupAllowlist";
+  }
+  function withTextDraft(draft, key, text) {
+    switch (key) {
+      case "dmAllowlist":
+        return { ...draft, dmAllowlist: text };
+      case "groupAllowlist":
+        return { ...draft, groupAllowlist: text };
+      case "groupSenderAllowlist":
+        return { ...draft, groupSenderAllowlist: text };
+    }
+  }
+  function buildDiscreteSaveInput(saved, patch) {
+    const merged = draftFromConfig(saved);
+    if (patch.name !== void 0) merged.name = patch.name;
+    if (patch.enabled !== void 0) merged.enabled = patch.enabled;
+    if (patch.botName !== void 0) merged.botName = patch.botName;
+    if (patch.groupsEnabled !== void 0) merged.groupsEnabled = patch.groupsEnabled;
+    if (patch.groupReplyMode !== void 0) merged.groupReplyMode = patch.groupReplyMode;
+    if (patch.groupThreadMode !== void 0) merged.groupThreadMode = patch.groupThreadMode;
+    if (patch.routableBots !== void 0) merged.routableBots = [...patch.routableBots];
+    if (patch.onItReaction !== void 0) merged.onItReaction = patch.onItReaction;
+    if (patch.showProgress !== void 0) merged.showProgress = patch.showProgress;
+    if (patch.replyTimeoutMinutes !== void 0) {
+      merged.replyTimeoutMinutes = patch.replyTimeoutMinutes;
+    }
+    if (patch.asyncPushEnabled !== void 0) merged.asyncPushEnabled = patch.asyncPushEnabled;
+    if (patch.itemCardsEnabled !== void 0) merged.itemCardsEnabled = patch.itemCardsEnabled;
+    if (patch.imageTransferEnabled !== void 0) {
+      merged.imageTransferEnabled = patch.imageTransferEnabled;
+    }
+    return draftToInput(merged);
+  }
+  function buildTextSaveInput(saved, draft) {
+    return {
+      ...draftToInput(draft),
+      name: saved.name,
+      enabled: saved.enabled,
+      appId: saved.appId,
+      domain: saved.domain
+    };
+  }
+  function addToList(list, id) {
+    const value = id.trim();
+    if (!value || list.includes(value)) return [...list];
+    return [...list, value];
+  }
+  function buildRefusedSaveInput(saved, kind, id) {
+    const input = draftToInput(draftFromConfig(saved));
+    if (kind === "dm") input.dmAllowlist = addToList(input.dmAllowlist, id);
+    else if (kind === "group-sender") input.groupSenderAllowlist = addToList(input.groupSenderAllowlist, id);
+    else input.groupAllowlist = addToList(input.groupAllowlist, id);
+    return input;
+  }
+  function appendRefusedToDraft(draft, kind, id) {
+    const key = textKeyForRefused(kind);
+    return withTextDraft(draft, key, appendAllowedId(draft[key], id));
+  }
+  function revertTextDraft(draft, saved) {
+    return {
+      ...draft,
+      dmAllowlist: idsToText(saved.dmAllowlist),
+      groupAllowlist: idsToText(saved.groupAllowlist),
+      groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
+    };
+  }
+  function mergeConfigIntoDraft(next, draft, previous, pendingDiscreteKeys = /* @__PURE__ */ new Set()) {
+    const merged = draftFromConfig(next);
+    for (const key of TEXT_DRAFT_KEYS) {
+      if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key];
+    }
+    if (draft.appId.trim() !== previous.appId.trim()) merged.appId = draft.appId;
+    if (draft.domain !== previous.domain) merged.domain = draft.domain;
+    if (pendingDiscreteKeys.has("name")) merged.name = draft.name;
+    if (pendingDiscreteKeys.has("enabled")) merged.enabled = draft.enabled;
+    if (pendingDiscreteKeys.has("botName")) merged.botName = draft.botName;
+    if (pendingDiscreteKeys.has("groupsEnabled")) merged.groupsEnabled = draft.groupsEnabled;
+    if (pendingDiscreteKeys.has("groupReplyMode")) merged.groupReplyMode = draft.groupReplyMode;
+    if (pendingDiscreteKeys.has("groupThreadMode")) merged.groupThreadMode = draft.groupThreadMode;
+    if (pendingDiscreteKeys.has("routableBots")) merged.routableBots = [...draft.routableBots];
+    if (pendingDiscreteKeys.has("onItReaction")) merged.onItReaction = draft.onItReaction;
+    if (pendingDiscreteKeys.has("showProgress")) merged.showProgress = draft.showProgress;
+    if (pendingDiscreteKeys.has("replyTimeoutMinutes")) {
+      merged.replyTimeoutMinutes = draft.replyTimeoutMinutes;
+    }
+    if (pendingDiscreteKeys.has("asyncPushEnabled")) {
+      merged.asyncPushEnabled = draft.asyncPushEnabled;
+    }
+    if (pendingDiscreteKeys.has("itemCardsEnabled")) {
+      merged.itemCardsEnabled = draft.itemCardsEnabled;
+    }
+    if (pendingDiscreteKeys.has("imageTransferEnabled")) {
+      merged.imageTransferEnabled = draft.imageTransferEnabled;
+    }
+    return merged;
+  }
+  function discreteValueMatches(draft, values, key) {
+    switch (key) {
+      case "name":
+        return draft.name === values.name;
+      case "enabled":
+        return draft.enabled === values.enabled;
+      case "botName":
+        return draft.botName === values.botName;
+      case "groupsEnabled":
+        return draft.groupsEnabled === values.groupsEnabled;
+      case "groupReplyMode":
+        return draft.groupReplyMode === values.groupReplyMode;
+      case "groupThreadMode":
+        return draft.groupThreadMode === values.groupThreadMode;
+      case "routableBots":
+        return sameList(draft.routableBots, values.routableBots ?? []);
+      case "onItReaction":
+        return draft.onItReaction === values.onItReaction;
+      case "showProgress":
+        return draft.showProgress === values.showProgress;
+      case "replyTimeoutMinutes":
+        return draft.replyTimeoutMinutes === values.replyTimeoutMinutes;
+      case "asyncPushEnabled":
+        return draft.asyncPushEnabled === values.asyncPushEnabled;
+      case "itemCardsEnabled":
+        return draft.itemCardsEnabled === values.itemCardsEnabled;
+      case "imageTransferEnabled":
+        return draft.imageTransferEnabled === values.imageTransferEnabled;
+    }
+  }
+  function rollbackDiscreteDraft(draft, attempted, saved, keys) {
+    let next = draft;
+    for (const key of keys) {
+      if (!discreteValueMatches(draft, attempted, key)) continue;
+      switch (key) {
+        case "name":
+          next = { ...next, name: saved.name };
+          break;
+        case "enabled":
+          next = { ...next, enabled: saved.enabled };
+          break;
+        case "botName":
+          next = { ...next, botName: saved.botName };
+          break;
+        case "groupsEnabled":
+          next = { ...next, groupsEnabled: saved.groupsEnabled };
+          break;
+        case "groupReplyMode":
+          next = { ...next, groupReplyMode: saved.groupReplyMode };
+          break;
+        case "groupThreadMode":
+          next = { ...next, groupThreadMode: saved.groupThreadMode };
+          break;
+        case "routableBots":
+          next = { ...next, routableBots: [...saved.routableBots] };
+          break;
+        case "onItReaction":
+          next = { ...next, onItReaction: saved.onItReaction };
+          break;
+        case "showProgress":
+          next = { ...next, showProgress: saved.showProgress };
+          break;
+        case "replyTimeoutMinutes":
+          next = { ...next, replyTimeoutMinutes: saved.replyTimeoutMinutes };
+          break;
+        case "asyncPushEnabled":
+          next = { ...next, asyncPushEnabled: saved.asyncPushEnabled };
+          break;
+        case "itemCardsEnabled":
+          next = { ...next, itemCardsEnabled: saved.itemCardsEnabled };
+          break;
+        case "imageTransferEnabled":
+          next = { ...next, imageTransferEnabled: saved.imageTransferEnabled };
+          break;
+      }
+    }
+    return next;
+  }
+  var INITIAL_QR_STATE = {
+    status: "idle",
+    session: null,
+    error: null,
+    busy: false
+  };
+  var QR_STATUS_LABEL = {
+    idle: "\u672A\u5F00\u59CB",
+    polling: "\u7B49\u5F85\u624B\u673A\u786E\u8BA4",
+    success: "\u5DF2\u6210\u529F\u6388\u6743",
+    error: "\u6388\u6743\u5931\u8D25",
+    cancelled: "\u5DF2\u53D6\u6D88"
+  };
+  var QR_STATUS_TONE = {
+    idle: "neutral",
+    polling: "accent",
+    success: "success",
+    error: "danger",
+    cancelled: "warning"
+  };
+  function qrReducer(state, action) {
+    switch (action.type) {
+      case "reset":
+        return INITIAL_QR_STATE;
+      case "start":
+        return { status: "idle", session: null, error: null, busy: true };
+      case "ready":
+        return { status: "polling", session: action.session, error: null, busy: false };
+      case "failed":
+        return { status: "error", session: null, error: action.error, busy: false };
+      case "cancel-requested":
+        return { ...state, busy: true };
+      case "update":
+        switch (action.event.status) {
+          case "success":
+            return { status: "success", session: null, error: null, busy: false };
+          case "error":
+            return {
+              status: "error",
+              session: null,
+              error: action.event.error ?? "\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002",
+              busy: false
+            };
+          case "cancelled":
+            return {
+              status: "cancelled",
+              session: null,
+              error: action.event.error ?? "\u6388\u6743\u5DF2\u53D6\u6D88\u3002",
+              busy: false
+            };
+          case "polling":
+          default:
+            return { ...state, status: "polling", busy: false };
+        }
+    }
+  }
+  function saveTargetProfile(config, profileId) {
+    if (!profileId) return config.apps[0] ?? null;
+    return config.apps.find((app) => app.id === profileId) ?? null;
+  }
+  var PendingDiscreteTracker = class {
+    byProfile = /* @__PURE__ */ new Map();
+    /** Records that one more queued save carries each key for this profile. */
+    retain(profileId, keys) {
+      if (keys.length === 0) return;
+      let counts = this.byProfile.get(profileId);
+      if (!counts) {
+        counts = /* @__PURE__ */ new Map();
+        this.byProfile.set(profileId, counts);
+      }
+      for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    /** Drops one reference per key; a key with no reference left stops holding. */
+    release(profileId, keys) {
+      const counts = this.byProfile.get(profileId);
+      if (!counts) return;
+      for (const key of keys) {
+        const count = counts.get(key) ?? 0;
+        if (count <= 1) counts.delete(key);
+        else counts.set(key, count - 1);
+      }
+      if (counts.size === 0) this.byProfile.delete(profileId);
+    }
+    /** The in-flight keys of exactly this profile, never another app's. */
+    keysFor(profileId) {
+      return new Set(this.byProfile.get(profileId)?.keys() ?? []);
+    }
+    /** How many queued saves still carry this key; exposed for tests. */
+    countFor(profileId, key) {
+      return this.byProfile.get(profileId)?.get(key) ?? 0;
+    }
+    /** True when no profile has anything in flight. */
+    get empty() {
+      return this.byProfile.size === 0;
+    }
+  };
+  function profileById(config, id) {
+    if (id) {
+      const found = config.apps.find((app) => app.id === id);
+      if (found) return found;
+    }
+    return config.apps[0] ?? null;
+  }
+  function statusForProfile(status, profileId) {
+    if (!status) return null;
+    if (profileId) {
+      return status.profiles.find((profile) => profile.id === profileId) ?? null;
+    }
+    return status.profiles[0] ?? null;
+  }
+  function profileLabel(profile) {
+    return profile.name.trim() || profile.botName.trim() || "Feishu App";
+  }
+  var SaveQueue = class {
+    tail = Promise.resolve();
+    run(task) {
+      const next = this.tail.then(task, task);
+      this.tail = next.then(
+        () => void 0,
+        () => void 0
+      );
+      return next;
+    }
+  };
+  function isUnconfiguredProfile(app) {
+    return Boolean(app) && app.appId.trim() === "" && app.hasSecret !== true;
+  }
+  var OFFICIAL_EXTERNAL_HOSTS = [
+    "accounts.feishu.cn",
+    "accounts.larksuite.com",
+    "open.feishu.cn",
+    "open.larksuite.com",
+    "applink.feishu.cn",
+    "applink.larksuite.com"
+  ];
+  function isSafeExternalUrl(url) {
+    if (typeof url !== "string" || !url.trim()) return false;
+    try {
+      const parsed = new URL(url.trim());
+      if (parsed.protocol !== "https:") return false;
+      return OFFICIAL_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
   // src/panel/api.ts
   var NO_FRAME_MESSAGE = "\u8FD9\u4E2A\u9762\u677F\u9700\u8981\u5728 Orca \u684C\u9762\u5E94\u7528\u4E2D\u6253\u5F00\uFF1A\u5F53\u524D\u73AF\u5883\u6CA1\u6709 window.orca\uFF0C\u65E0\u6CD5\u8FDE\u63A5\u63D2\u4EF6 worker\u3002";
   function frameApi() {
@@ -422,6 +892,7 @@
     return message.length > 300 ? `${message.slice(0, 300)}\u2026` : message;
   }
   async function openExternal(url) {
+    if (!isSafeExternalUrl(url)) return false;
     const shell = frameApi()?.shell;
     if (!shell) return false;
     const result = await shell.openExternal(url);
@@ -636,464 +1107,9 @@
     showProgress: false,
     replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
     asyncPushEnabled: true,
-    itemCardsEnabled: true
+    itemCardsEnabled: true,
+    imageTransferEnabled: true
   };
-
-  // src/panel/state.ts
-  function decideView(config) {
-    return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
-  }
-  var CONNECTION_LABEL = {
-    connected: "\u5DF2\u8FDE\u63A5",
-    connecting: "\u8FDE\u63A5\u4E2D",
-    disconnected: "\u672A\u8FDE\u63A5",
-    error: "\u8FDE\u63A5\u9519\u8BEF"
-  };
-  var CONNECTION_TONE = {
-    connected: "success",
-    connecting: "accent",
-    disconnected: "neutral",
-    error: "danger"
-  };
-  var DOMAIN_LABEL = {
-    feishu: "\u98DE\u4E66\uFF08\u4E2D\u56FD\uFF09",
-    lark: "Lark\uFF08\u56FD\u9645\u7248\uFF09"
-  };
-  var TEXT_DRAFT_KEYS = [
-    "dmAllowlist",
-    "groupAllowlist",
-    "groupSenderAllowlist"
-  ];
-  var DISCRETE_DRAFT_KEYS = [
-    "name",
-    "enabled",
-    "botName",
-    "groupsEnabled",
-    "groupReplyMode",
-    "groupThreadMode",
-    "routableBots",
-    "onItReaction",
-    "showProgress",
-    "replyTimeoutMinutes",
-    "asyncPushEnabled",
-    "itemCardsEnabled"
-  ];
-  function isDiscreteDraftKey(key) {
-    return DISCRETE_DRAFT_KEYS.includes(key);
-  }
-  function draftFromConfig(config) {
-    return {
-      name: config.name,
-      enabled: config.enabled,
-      appId: config.appId,
-      domain: config.domain,
-      botName: config.botName,
-      dmAllowlist: idsToText(config.dmAllowlist),
-      groupsEnabled: config.groupsEnabled,
-      groupAllowlist: idsToText(config.groupAllowlist),
-      groupSenderAllowlist: idsToText(config.groupSenderAllowlist),
-      groupReplyMode: config.groupReplyMode,
-      groupThreadMode: config.groupThreadMode,
-      routableBots: [...config.routableBots],
-      onItReaction: config.onItReaction,
-      showProgress: config.showProgress,
-      replyTimeoutMinutes: config.replyTimeoutMinutes,
-      asyncPushEnabled: config.asyncPushEnabled,
-      itemCardsEnabled: config.itemCardsEnabled
-    };
-  }
-  function parseIdLines(text) {
-    const seen = /* @__PURE__ */ new Set();
-    const out = [];
-    for (const raw of text.split(/\r?\n/)) {
-      const value = raw.trim();
-      if (!value || value.startsWith("#")) continue;
-      if (seen.has(value)) continue;
-      seen.add(value);
-      out.push(value);
-    }
-    return out;
-  }
-  function idsToText(ids) {
-    return ids.join("\n");
-  }
-  function appendAllowedId(text, id) {
-    const value = id.trim();
-    if (!value) return text;
-    const ids = parseIdLines(text);
-    if (ids.includes(value)) return text;
-    const kept = text.replace(/\s+$/, "");
-    return kept ? `${kept}
-${value}` : value;
-  }
-  var RequestGeneration = class {
-    generation = 0;
-    /** Starts a new request and returns its token. */
-    next() {
-      this.generation += 1;
-      return this.generation;
-    }
-    /** Invalidates every in-flight response. */
-    invalidate() {
-      this.generation += 1;
-    }
-    /** True only for the newest request. */
-    isCurrent(token) {
-      return token === this.generation;
-    }
-  };
-  function mergeGroupIds(text, ids) {
-    let next = text;
-    const seen = new Set(parseIdLines(next));
-    for (const raw of ids) {
-      const id = raw.trim();
-      if (!id || !id.startsWith("oc_") || seen.has(id)) continue;
-      seen.add(id);
-      next = appendAllowedId(next, id);
-    }
-    return next;
-  }
-  function draftToInput(draft) {
-    return {
-      name: draft.name.trim(),
-      enabled: draft.enabled,
-      appId: draft.appId.trim(),
-      domain: draft.domain,
-      botName: draft.botName.trim(),
-      dmAllowlist: parseIdLines(draft.dmAllowlist),
-      groupsEnabled: draft.groupsEnabled,
-      groupAllowlist: parseIdLines(draft.groupAllowlist),
-      groupSenderAllowlist: parseIdLines(draft.groupSenderAllowlist),
-      groupReplyMode: draft.groupReplyMode,
-      groupThreadMode: draft.groupThreadMode,
-      routableBots: draft.routableBots,
-      onItReaction: draft.onItReaction,
-      showProgress: draft.showProgress,
-      replyTimeoutMinutes: draft.replyTimeoutMinutes,
-      asyncPushEnabled: draft.asyncPushEnabled,
-      itemCardsEnabled: draft.itemCardsEnabled
-    };
-  }
-  function sameList(left, right) {
-    return left.length === right.length && left.every((value, index) => value === right[index]);
-  }
-  function dirtyTextKeys(draft, saved) {
-    return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]));
-  }
-  function countDirtyTextKeys(draft, saved) {
-    return dirtyTextKeys(draft, saved).length;
-  }
-  function textKeyForRefused(kind) {
-    if (kind === "dm") return "dmAllowlist";
-    if (kind === "group-sender") return "groupSenderAllowlist";
-    return "groupAllowlist";
-  }
-  function withTextDraft(draft, key, text) {
-    switch (key) {
-      case "dmAllowlist":
-        return { ...draft, dmAllowlist: text };
-      case "groupAllowlist":
-        return { ...draft, groupAllowlist: text };
-      case "groupSenderAllowlist":
-        return { ...draft, groupSenderAllowlist: text };
-    }
-  }
-  function buildDiscreteSaveInput(saved, patch) {
-    const merged = draftFromConfig(saved);
-    if (patch.name !== void 0) merged.name = patch.name;
-    if (patch.enabled !== void 0) merged.enabled = patch.enabled;
-    if (patch.botName !== void 0) merged.botName = patch.botName;
-    if (patch.groupsEnabled !== void 0) merged.groupsEnabled = patch.groupsEnabled;
-    if (patch.groupReplyMode !== void 0) merged.groupReplyMode = patch.groupReplyMode;
-    if (patch.groupThreadMode !== void 0) merged.groupThreadMode = patch.groupThreadMode;
-    if (patch.routableBots !== void 0) merged.routableBots = [...patch.routableBots];
-    if (patch.onItReaction !== void 0) merged.onItReaction = patch.onItReaction;
-    if (patch.showProgress !== void 0) merged.showProgress = patch.showProgress;
-    if (patch.replyTimeoutMinutes !== void 0) {
-      merged.replyTimeoutMinutes = patch.replyTimeoutMinutes;
-    }
-    if (patch.asyncPushEnabled !== void 0) merged.asyncPushEnabled = patch.asyncPushEnabled;
-    if (patch.itemCardsEnabled !== void 0) merged.itemCardsEnabled = patch.itemCardsEnabled;
-    return draftToInput(merged);
-  }
-  function buildTextSaveInput(saved, draft) {
-    return {
-      ...draftToInput(draft),
-      name: saved.name,
-      enabled: saved.enabled,
-      appId: saved.appId,
-      domain: saved.domain
-    };
-  }
-  function addToList(list, id) {
-    const value = id.trim();
-    if (!value || list.includes(value)) return [...list];
-    return [...list, value];
-  }
-  function buildRefusedSaveInput(saved, kind, id) {
-    const input = draftToInput(draftFromConfig(saved));
-    if (kind === "dm") input.dmAllowlist = addToList(input.dmAllowlist, id);
-    else if (kind === "group-sender") input.groupSenderAllowlist = addToList(input.groupSenderAllowlist, id);
-    else input.groupAllowlist = addToList(input.groupAllowlist, id);
-    return input;
-  }
-  function appendRefusedToDraft(draft, kind, id) {
-    const key = textKeyForRefused(kind);
-    return withTextDraft(draft, key, appendAllowedId(draft[key], id));
-  }
-  function revertTextDraft(draft, saved) {
-    return {
-      ...draft,
-      dmAllowlist: idsToText(saved.dmAllowlist),
-      groupAllowlist: idsToText(saved.groupAllowlist),
-      groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
-    };
-  }
-  function mergeConfigIntoDraft(next, draft, previous, pendingDiscreteKeys = /* @__PURE__ */ new Set()) {
-    const merged = draftFromConfig(next);
-    for (const key of TEXT_DRAFT_KEYS) {
-      if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key];
-    }
-    if (draft.appId.trim() !== previous.appId.trim()) merged.appId = draft.appId;
-    if (draft.domain !== previous.domain) merged.domain = draft.domain;
-    if (pendingDiscreteKeys.has("name")) merged.name = draft.name;
-    if (pendingDiscreteKeys.has("enabled")) merged.enabled = draft.enabled;
-    if (pendingDiscreteKeys.has("botName")) merged.botName = draft.botName;
-    if (pendingDiscreteKeys.has("groupsEnabled")) merged.groupsEnabled = draft.groupsEnabled;
-    if (pendingDiscreteKeys.has("groupReplyMode")) merged.groupReplyMode = draft.groupReplyMode;
-    if (pendingDiscreteKeys.has("groupThreadMode")) merged.groupThreadMode = draft.groupThreadMode;
-    if (pendingDiscreteKeys.has("routableBots")) merged.routableBots = [...draft.routableBots];
-    if (pendingDiscreteKeys.has("onItReaction")) merged.onItReaction = draft.onItReaction;
-    if (pendingDiscreteKeys.has("showProgress")) merged.showProgress = draft.showProgress;
-    if (pendingDiscreteKeys.has("replyTimeoutMinutes")) {
-      merged.replyTimeoutMinutes = draft.replyTimeoutMinutes;
-    }
-    if (pendingDiscreteKeys.has("asyncPushEnabled")) {
-      merged.asyncPushEnabled = draft.asyncPushEnabled;
-    }
-    if (pendingDiscreteKeys.has("itemCardsEnabled")) {
-      merged.itemCardsEnabled = draft.itemCardsEnabled;
-    }
-    return merged;
-  }
-  function discreteValueMatches(draft, values, key) {
-    switch (key) {
-      case "name":
-        return draft.name === values.name;
-      case "enabled":
-        return draft.enabled === values.enabled;
-      case "botName":
-        return draft.botName === values.botName;
-      case "groupsEnabled":
-        return draft.groupsEnabled === values.groupsEnabled;
-      case "groupReplyMode":
-        return draft.groupReplyMode === values.groupReplyMode;
-      case "groupThreadMode":
-        return draft.groupThreadMode === values.groupThreadMode;
-      case "routableBots":
-        return sameList(draft.routableBots, values.routableBots ?? []);
-      case "onItReaction":
-        return draft.onItReaction === values.onItReaction;
-      case "showProgress":
-        return draft.showProgress === values.showProgress;
-      case "replyTimeoutMinutes":
-        return draft.replyTimeoutMinutes === values.replyTimeoutMinutes;
-      case "asyncPushEnabled":
-        return draft.asyncPushEnabled === values.asyncPushEnabled;
-      case "itemCardsEnabled":
-        return draft.itemCardsEnabled === values.itemCardsEnabled;
-    }
-  }
-  function rollbackDiscreteDraft(draft, attempted, saved, keys) {
-    let next = draft;
-    for (const key of keys) {
-      if (!discreteValueMatches(draft, attempted, key)) continue;
-      switch (key) {
-        case "name":
-          next = { ...next, name: saved.name };
-          break;
-        case "enabled":
-          next = { ...next, enabled: saved.enabled };
-          break;
-        case "botName":
-          next = { ...next, botName: saved.botName };
-          break;
-        case "groupsEnabled":
-          next = { ...next, groupsEnabled: saved.groupsEnabled };
-          break;
-        case "groupReplyMode":
-          next = { ...next, groupReplyMode: saved.groupReplyMode };
-          break;
-        case "groupThreadMode":
-          next = { ...next, groupThreadMode: saved.groupThreadMode };
-          break;
-        case "routableBots":
-          next = { ...next, routableBots: [...saved.routableBots] };
-          break;
-        case "onItReaction":
-          next = { ...next, onItReaction: saved.onItReaction };
-          break;
-        case "showProgress":
-          next = { ...next, showProgress: saved.showProgress };
-          break;
-        case "replyTimeoutMinutes":
-          next = { ...next, replyTimeoutMinutes: saved.replyTimeoutMinutes };
-          break;
-        case "asyncPushEnabled":
-          next = { ...next, asyncPushEnabled: saved.asyncPushEnabled };
-          break;
-        case "itemCardsEnabled":
-          next = { ...next, itemCardsEnabled: saved.itemCardsEnabled };
-          break;
-      }
-    }
-    return next;
-  }
-  var INITIAL_QR_STATE = {
-    status: "idle",
-    session: null,
-    error: null,
-    busy: false
-  };
-  var QR_STATUS_LABEL = {
-    idle: "\u672A\u5F00\u59CB",
-    polling: "\u7B49\u5F85\u624B\u673A\u786E\u8BA4",
-    success: "\u5DF2\u6210\u529F\u6388\u6743",
-    error: "\u6388\u6743\u5931\u8D25",
-    cancelled: "\u5DF2\u53D6\u6D88"
-  };
-  var QR_STATUS_TONE = {
-    idle: "neutral",
-    polling: "accent",
-    success: "success",
-    error: "danger",
-    cancelled: "warning"
-  };
-  function qrReducer(state, action) {
-    switch (action.type) {
-      case "reset":
-        return INITIAL_QR_STATE;
-      case "start":
-        return { status: "idle", session: null, error: null, busy: true };
-      case "ready":
-        return { status: "polling", session: action.session, error: null, busy: false };
-      case "failed":
-        return { status: "error", session: null, error: action.error, busy: false };
-      case "cancel-requested":
-        return { ...state, busy: true };
-      case "update":
-        switch (action.event.status) {
-          case "success":
-            return { status: "success", session: null, error: null, busy: false };
-          case "error":
-            return {
-              status: "error",
-              session: null,
-              error: action.event.error ?? "\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002",
-              busy: false
-            };
-          case "cancelled":
-            return {
-              status: "cancelled",
-              session: null,
-              error: action.event.error ?? "\u6388\u6743\u5DF2\u53D6\u6D88\u3002",
-              busy: false
-            };
-          case "polling":
-          default:
-            return { ...state, status: "polling", busy: false };
-        }
-    }
-  }
-  function saveTargetProfile(config, profileId) {
-    if (!profileId) return config.apps[0] ?? null;
-    return config.apps.find((app) => app.id === profileId) ?? null;
-  }
-  var PendingDiscreteTracker = class {
-    byProfile = /* @__PURE__ */ new Map();
-    /** Records that one more queued save carries each key for this profile. */
-    retain(profileId, keys) {
-      if (keys.length === 0) return;
-      let counts = this.byProfile.get(profileId);
-      if (!counts) {
-        counts = /* @__PURE__ */ new Map();
-        this.byProfile.set(profileId, counts);
-      }
-      for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    /** Drops one reference per key; a key with no reference left stops holding. */
-    release(profileId, keys) {
-      const counts = this.byProfile.get(profileId);
-      if (!counts) return;
-      for (const key of keys) {
-        const count = counts.get(key) ?? 0;
-        if (count <= 1) counts.delete(key);
-        else counts.set(key, count - 1);
-      }
-      if (counts.size === 0) this.byProfile.delete(profileId);
-    }
-    /** The in-flight keys of exactly this profile, never another app's. */
-    keysFor(profileId) {
-      return new Set(this.byProfile.get(profileId)?.keys() ?? []);
-    }
-    /** How many queued saves still carry this key; exposed for tests. */
-    countFor(profileId, key) {
-      return this.byProfile.get(profileId)?.get(key) ?? 0;
-    }
-    /** True when no profile has anything in flight. */
-    get empty() {
-      return this.byProfile.size === 0;
-    }
-  };
-  function profileById(config, id) {
-    if (id) {
-      const found = config.apps.find((app) => app.id === id);
-      if (found) return found;
-    }
-    return config.apps[0] ?? null;
-  }
-  function statusForProfile(status, profileId) {
-    if (!status) return null;
-    if (profileId) {
-      return status.profiles.find((profile) => profile.id === profileId) ?? null;
-    }
-    return status.profiles[0] ?? null;
-  }
-  function profileLabel(profile) {
-    return profile.name.trim() || profile.botName.trim() || "Feishu App";
-  }
-  var SaveQueue = class {
-    tail = Promise.resolve();
-    run(task) {
-      const next = this.tail.then(task, task);
-      this.tail = next.then(
-        () => void 0,
-        () => void 0
-      );
-      return next;
-    }
-  };
-  function isUnconfiguredProfile(app) {
-    return Boolean(app) && app.appId.trim() === "" && app.hasSecret !== true;
-  }
-  var OFFICIAL_EXTERNAL_HOSTS = [
-    "accounts.feishu.cn",
-    "accounts.larksuite.com",
-    "open.feishu.cn",
-    "open.larksuite.com",
-    "applink.feishu.cn",
-    "applink.larksuite.com"
-  ];
-  function isSafeExternalUrl(url) {
-    if (typeof url !== "string" || !url.trim()) return false;
-    try {
-      const parsed = new URL(url.trim());
-      if (parsed.protocol !== "https:") return false;
-      return OFFICIAL_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase());
-    } catch {
-      return false;
-    }
-  }
 
   // src/panel/settings.tsx
   function botOptions(bots, current) {
@@ -1374,6 +1390,22 @@ ${value}` : value;
           hint: "\u7FA4\u804A\u53EA\u53D1\u57FA\u7840\u5361\uFF08\u72B6\u6001\u3001\u5DE5\u5177\u540D\u4E0E\u8017\u65F6\uFF09\uFF1B\u601D\u8003\u6458\u8981\u3001\u547D\u4EE4\u53C2\u6570\u4E0E\u8F93\u51FA\u53EA\u79C1\u804A\u53D1\u7ED9 DM \u767D\u540D\u5355\u91CC\u7684\u53D1\u9001\u8005\uFF0C\u5E76\u5728\u6E32\u67D3\u524D\u8131\u654F\u3002\u8BFB\u4E0D\u5230 Orca \u804A\u5929\u65E5\u5FD7\u65F6\u9000\u56DE\u5DE5\u5177\u540D\u4E0E\u72B6\u6001\u3002"
         }
       ) }),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u56FE\u7247",
+          description: "\u9ED8\u8BA4\u5F00\u542F\u3002\u5165\u7AD9\u56FE\u7247\u4E0B\u8F7D\u5230\u53D7\u9650\u5236\u7684\u4E34\u65F6\u76EE\u5F55\uFF0CBot \u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247\u53EF\u56DE\u4F20\u98DE\u4E66\u3002",
+          children: /* @__PURE__ */ u3(
+            Switch,
+            {
+              checked: draft.imageTransferEnabled,
+              onChange: (checked) => onAutoSave({ imageTransferEnabled: checked }),
+              label: "\u5141\u8BB8\u56FE\u7247\u53CC\u5411\u4F20\u8F93",
+              hint: "\u72EC\u7ACB\u4E8E\u81EA\u52A8\u4FDD\u5B58\uFF1A\u5F00\u542F\u540E\uFF0C\u767D\u540D\u5355\u6D88\u606F\u91CC\u7684\u56FE\u7247\u4F1A\u4E0B\u8F7D\u5230\u672C\u673A\u4E34\u65F6\u76EE\u5F55\uFF08\u5355\u6761\u6700\u591A 4 \u5F20\u3001\u6BCF\u5F20 10 MB\u30012 \u5C0F\u65F6\u6E05\u7406\uFF09\uFF0C\u5E76\u5728\u8F6C\u4EA4\u65F6\u9644\u4E0A\u8DEF\u5F84\uFF1BBot \u56DE\u590D\u53EF\u7528 ![\u8BF4\u660E](\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84) \u76F4\u63A5\u53D1\u56FE\u3002\u5173\u95ED\u540E\u4E0D\u4E0B\u8F7D\u5165\u7AD9\u56FE\u7247\uFF08\u663E\u793A\u5360\u4F4D\uFF09\uFF0C\u4E5F\u4E0D\u89E3\u6790\u6216\u4E0A\u4F20\u51FA\u7AD9\u56FE\u7247\u3002"
+            }
+          )
+        }
+      ),
       /* @__PURE__ */ u3(
         Card,
         {
@@ -2179,6 +2211,7 @@ ${value}` : value;
     replyTimeoutMinutes: 2,
     asyncPushEnabled: true,
     itemCardsEnabled: true,
+    imageTransferEnabled: true,
     hasSecret: false
   };
   function downloadText(text, filename) {

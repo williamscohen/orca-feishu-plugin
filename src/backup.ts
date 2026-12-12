@@ -62,7 +62,8 @@ const APP_FIELDS = [
   'showProgress',
   'replyTimeoutMinutes',
   'asyncPushEnabled',
-  'itemCardsEnabled'
+  'itemCardsEnabled',
+  'imageTransferEnabled'
 ] as const
 
 const TOP_LEVEL_FIELDS = ['schemaVersion', 'exportedAt', 'apps'] as const
@@ -106,7 +107,8 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     showProgress: app.showProgress,
     replyTimeoutMinutes: app.replyTimeoutMinutes,
     asyncPushEnabled: app.asyncPushEnabled,
-    itemCardsEnabled: app.itemCardsEnabled
+    itemCardsEnabled: app.itemCardsEnabled,
+    imageTransferEnabled: app.imageTransferEnabled
   }
 }
 

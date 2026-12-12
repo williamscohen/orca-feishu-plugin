@@ -45,6 +45,12 @@ const ALLOWLIST_REASONS = new Set<RefusalReason>([
   'dm_not_allowed'
 ])
 
+/** One resource the SDK attached to a message (images are the only ones read). */
+export interface MessageResource {
+  type?: string
+  fileKey?: string
+}
+
 export interface PolicyMessage {
   chatType: 'p2p' | 'group'
   chatId: string
@@ -54,9 +60,15 @@ export interface PolicyMessage {
   /** Raw `sender.sender_type`; only `user` is an expected message source. */
   senderType?: string
   senderIsBot?: boolean
-  /** Raw `message.message_type`; only `text` and `merge_forward` are supported. */
+  /**
+   * Raw `message.message_type`. `text` and `merge_forward` are always
+   * supported; `image` / `post` are admitted only when they carry a usable
+   * image resource (an `image` message has no text of its own).
+   */
   rawContentType?: string
   content?: string
+  /** SDK `NormalizedMessage.resources`, narrowed to what the bridge reads. */
+  resources?: readonly MessageResource[]
   /** `parent_id` of a quoted reply; expanded as untrusted reference context. */
   parentId?: string
   /** Feishu topic-thread id, when the message belongs to one. */
@@ -72,6 +84,20 @@ export interface PolicyOptions {
 }
 
 export type Decision = { allowed: true } | { allowed: false; reason: RefusalReason }
+
+/** Usable image resources: the SDK descriptor has an image type and a key. */
+export function imageResourcesOf(
+  message: Pick<PolicyMessage, 'resources'>
+): MessageResource[] {
+  if (!Array.isArray(message.resources)) return []
+  const out: MessageResource[] = []
+  for (const resource of message.resources) {
+    if (!resource || resource.type !== 'image') continue
+    if (typeof resource.fileKey !== 'string' || resource.fileKey.trim() === '') continue
+    out.push(resource)
+  }
+  return out
+}
 
 export function isAllowlistRefusal(reason: RefusalReason): boolean {
   return ALLOWLIST_REASONS.has(reason)
@@ -91,15 +117,28 @@ export function evaluatePolicy(
     return { allowed: false, reason: 'unknown_sender_type' }
   }
   // Fail closed on a missing message_type, and keep refusing every type not
-  // listed here (`image`, `post`, …) with its own reason.
+  // listed here with its own reason.
   if (typeof message.rawContentType !== 'string' || message.rawContentType.trim() === '') {
     return { allowed: false, reason: 'unknown_message_type' }
   }
-  if (message.rawContentType !== 'text' && message.rawContentType !== 'merge_forward') {
+  const imageBearing =
+    message.rawContentType === 'image' || message.rawContentType === 'post'
+  if (
+    message.rawContentType !== 'text' &&
+    message.rawContentType !== 'merge_forward' &&
+    !imageBearing
+  ) {
+    return { allowed: false, reason: 'unsupported_type' }
+  }
+  // An image message carries no text; a rich-text `post` may carry text plus
+  // images. Both are admitted only when the SDK attached at least one usable
+  // image resource, so a malformed event cannot turn into an empty turn.
+  if (imageBearing && imageResourcesOf(message).length === 0) {
     return { allowed: false, reason: 'unsupported_type' }
   }
   // A forwarded chat record legitimately has no text of its own; the bridge
   // expands it as reference data and asks the bot for a read-only summary.
+  // A pure image message is likewise admitted with empty content.
   if (
     message.rawContentType === 'text' &&
     (!message.content || !message.content.trim())

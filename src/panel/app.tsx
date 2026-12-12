@@ -70,6 +70,7 @@ const EMPTY_PROFILE: AppProfileView = {
   replyTimeoutMinutes: 2,
   asyncPushEnabled: true,
   itemCardsEnabled: true,
+  imageTransferEnabled: true,
   hasSecret: false
 }
 

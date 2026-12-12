@@ -6,6 +6,7 @@ import {
   ReferenceExpander,
   REFERENCE_LIMITS,
   referenceItemText,
+  scrubCardMentions,
   type RawReferenceItem,
   type ReferenceLimits,
   type ReferenceSource
@@ -315,6 +316,32 @@ test('a Card 2.0 body supports markdown, column_set and envelope wrapping', () =
   assert.match(text, /本周完成 \*\*3\*\* 项/)
   assert.match(text, /列一/)
   assert.match(text, /链接：https:\/\/open\.feishu\.cn/)
+})
+
+test('Card 2.0 markdown mentions never leak an open_id', () => {
+  assert.equal(scrubCardMentions('请 <at id=ou_abc>张三</at> 确认'), '请 @张三 确认')
+  assert.equal(
+    scrubCardMentions('抄送 <at user_id="ou_xyz">李四</at>'),
+    '抄送 @李四'
+  )
+  assert.equal(scrubCardMentions('无人 <at id=ou_empty></at>'), '无人 @成员')
+  // A normal mention tag without an id-like attribute is untouched.
+  const plain = '<at>不是提及</at>'
+  assert.equal(scrubCardMentions(plain), plain)
+
+  const card = {
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          content: '负责人 <at id=ou_secret_123>王五</at>，请查看。'
+        }
+      ]
+    }
+  }
+  const text = extractCardText(card, 500)
+  assert.match(text, /@王五/)
+  assert.equal(text.includes('ou_secret_123'), false)
 })
 
 test('damaged card JSON and non-http links degrade safely', () => {

@@ -63,6 +63,8 @@ export interface DraftConfig {
   replyTimeoutMinutes: number
   asyncPushEnabled: boolean
   itemCardsEnabled: boolean
+  /** Inbound image download and outbound local-image upload. */
+  imageTransferEnabled: boolean
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
@@ -85,6 +87,7 @@ export type DiscreteDraftKey =
   | 'replyTimeoutMinutes'
   | 'asyncPushEnabled'
   | 'itemCardsEnabled'
+  | 'imageTransferEnabled'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
@@ -104,7 +107,8 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'showProgress',
   'replyTimeoutMinutes',
   'asyncPushEnabled',
-  'itemCardsEnabled'
+  'itemCardsEnabled',
+  'imageTransferEnabled'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -129,7 +133,8 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     showProgress: config.showProgress,
     replyTimeoutMinutes: config.replyTimeoutMinutes,
     asyncPushEnabled: config.asyncPushEnabled,
-    itemCardsEnabled: config.itemCardsEnabled
+    itemCardsEnabled: config.itemCardsEnabled,
+    imageTransferEnabled: config.imageTransferEnabled
   }
 }
 
@@ -200,7 +205,7 @@ export function mergeGroupIds(text: string, ids: readonly string[]): string {
   const seen = new Set(parseIdLines(next))
   for (const raw of ids) {
     const id = raw.trim()
-    if (!id || !id.startsWith('oc_') || seen.has(id)) continue
+    if (id.length <= 3 || !id.startsWith('oc_') || seen.has(id)) continue
     seen.add(id)
     next = appendAllowedId(next, id)
   }
@@ -226,7 +231,8 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     showProgress: draft.showProgress,
     replyTimeoutMinutes: draft.replyTimeoutMinutes,
     asyncPushEnabled: draft.asyncPushEnabled,
-    itemCardsEnabled: draft.itemCardsEnabled
+    itemCardsEnabled: draft.itemCardsEnabled,
+    imageTransferEnabled: draft.imageTransferEnabled
   }
 }
 
@@ -249,7 +255,8 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.showProgress !== saved.showProgress ||
     draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes ||
     draft.asyncPushEnabled !== saved.asyncPushEnabled ||
-    draft.itemCardsEnabled !== saved.itemCardsEnabled
+    draft.itemCardsEnabled !== saved.itemCardsEnabled ||
+    draft.imageTransferEnabled !== saved.imageTransferEnabled
   )
 }
 
@@ -316,6 +323,9 @@ export function buildDiscreteSaveInput(
   }
   if (patch.asyncPushEnabled !== undefined) merged.asyncPushEnabled = patch.asyncPushEnabled
   if (patch.itemCardsEnabled !== undefined) merged.itemCardsEnabled = patch.itemCardsEnabled
+  if (patch.imageTransferEnabled !== undefined) {
+    merged.imageTransferEnabled = patch.imageTransferEnabled
+  }
   return draftToInput(merged)
 }
 
@@ -411,6 +421,9 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('itemCardsEnabled')) {
     merged.itemCardsEnabled = draft.itemCardsEnabled
   }
+  if (pendingDiscreteKeys.has('imageTransferEnabled')) {
+    merged.imageTransferEnabled = draft.imageTransferEnabled
+  }
   return merged
 }
 
@@ -444,6 +457,8 @@ function discreteValueMatches(
       return draft.asyncPushEnabled === values.asyncPushEnabled
     case 'itemCardsEnabled':
       return draft.itemCardsEnabled === values.itemCardsEnabled
+    case 'imageTransferEnabled':
+      return draft.imageTransferEnabled === values.imageTransferEnabled
   }
 }
 
@@ -496,6 +511,9 @@ export function rollbackDiscreteDraft(
         break
       case 'itemCardsEnabled':
         next = { ...next, itemCardsEnabled: saved.itemCardsEnabled }
+        break
+      case 'imageTransferEnabled':
+        next = { ...next, imageTransferEnabled: saved.imageTransferEnabled }
         break
     }
   }

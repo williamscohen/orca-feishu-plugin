@@ -362,6 +362,18 @@ function ConnectionTab({
       </Card>
 
       <Card
+        title="图片"
+        description="默认开启。入站图片下载到受限制的临时目录，Bot 回复中的本地图片可回传飞书。"
+      >
+        <Switch
+          checked={draft.imageTransferEnabled}
+          onChange={(checked) => onAutoSave({ imageTransferEnabled: checked })}
+          label="允许图片双向传输"
+          hint="独立于自动保存：开启后，白名单消息里的图片会下载到本机临时目录（单条最多 4 张、每张 10 MB、2 小时清理），并在转交时附上路径；Bot 回复可用 ![说明](本地绝对路径) 直接发图。关闭后不下载入站图片（显示占位），也不解析或上传出站图片。"
+        />
+      </Card>
+
+      <Card
         title="长任务与待确认事项"
         description="默认开启：超时后继续在后台等待，并在事项需要你决定时主动发到私聊。"
       >

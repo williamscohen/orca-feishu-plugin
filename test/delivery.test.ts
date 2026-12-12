@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Delivery, type DeliveryChannel, type DeliveryInput } from '../src/delivery'
+import {
+  Delivery,
+  shouldRetryWithoutThread,
+  type DeliveryChannel,
+  type DeliveryInput
+} from '../src/delivery'
 import { OwnMessageIds } from '../src/own-message'
 
 interface Sent {
@@ -90,6 +95,122 @@ test('replyTo and replyInThread are forwarded only when set', async () => {
   assert.equal(sent[0].options, undefined)
   assert.deepEqual(sent[1].options, { replyTo: 'om_1' })
   assert.deepEqual(sent[2].options, { replyTo: 'om_1', replyInThread: true })
+})
+
+test('a rejected topic reply is retried once without replyInThread', async () => {
+  const sent: Sent[] = []
+  let threadedAttempts = 0
+  const port: DeliveryChannel = {
+    async send(chatId, input, opts) {
+      if (opts?.replyInThread) {
+        threadedAttempts += 1
+        throw new Error('thread not supported')
+      }
+      sent.push({ chatId, input, options: opts })
+      return { messageId: 'm-1' }
+    }
+  }
+  const logs: string[] = []
+  const delivery = new Delivery(port, { log: (message) => logs.push(message) })
+  const result = await delivery.send(
+    'oc_1',
+    { text: 'hi' },
+    { replyTo: 'om_1', replyInThread: true, dedupeKey: 'k1' }
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(threadedAttempts, 1)
+  assert.deepEqual(sent[0]!.options, { replyTo: 'om_1' })
+  assert.match(logs.join('\n'), /降级/)
+  assert.equal(delivery.wasDelivered('k1'), true)
+})
+
+test('the topic fallback respects isStopped and still surfaces the error', async () => {
+  let stopped = false
+  let calls = 0
+  const port: DeliveryChannel = {
+    async send(_chatId, _input, opts) {
+      calls += 1
+      if (opts?.replyInThread) {
+        // The bridge stops while the rejected threaded attempt is in flight.
+        stopped = true
+        throw new Error('thread not supported')
+      }
+      return { messageId: 'm-1' }
+    }
+  }
+  const delivery = new Delivery(port, { isStopped: () => stopped })
+  const failed = await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
+  assert.equal(failed.delivered, false)
+  // The first (threaded) call fails; a stopped bridge must not retry.
+  assert.equal(calls, 1)
+})
+
+test('transient, permission and network errors never trigger a thread fallback', async () => {
+  for (const code of [
+    'send_timeout',
+    'rate_limited',
+    'permission_denied',
+    'not_connected',
+    'auth_failed',
+    'upload_failed',
+    'ssrf_blocked',
+    'format_error'
+  ]) {
+    let calls = 0
+    const port: DeliveryChannel = {
+      async send() {
+        calls += 1
+        throw Object.assign(new Error(code), { code })
+      }
+    }
+    const delivery = new Delivery(port)
+    const result = await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
+    assert.equal(result.delivered, false, code)
+    assert.equal(calls, 1, `${code} must be attempted exactly once`)
+  }
+})
+
+test('HTTP auth and throttling status codes are not retried', async () => {
+  for (const status of [401, 403, 429]) {
+    let calls = 0
+    const port: DeliveryChannel = {
+      async send() {
+        calls += 1
+        throw Object.assign(new Error('platform rejected'), { status })
+      }
+    }
+    const delivery = new Delivery(port)
+    await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
+    assert.equal(calls, 1, `HTTP ${status}`)
+  }
+})
+
+test('only thread/reply incompatibility errors are retried', () => {
+  assert.equal(shouldRetryWithoutThread(new Error('thread not supported')), true)
+  assert.equal(shouldRetryWithoutThread(new Error('replyInThread rejected')), true)
+  assert.equal(shouldRetryWithoutThread(new Error('send_timeout')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('rate limited')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('permission denied')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('upload failed')), false)
+  assert.equal(shouldRetryWithoutThread(new Error('mystery failure')), false)
+})
+
+test('markdown-with-thread failures still fall back to text', async () => {
+  const sent: Sent[] = []
+  const port: DeliveryChannel = {
+    async send(chatId, input, opts) {
+      if ('markdown' in input) throw new Error('markdown rejected')
+      sent.push({ chatId, input, options: opts })
+      return { messageId: 'm-1' }
+    }
+  }
+  const delivery = new Delivery(port)
+  assert.equal(
+    await delivery.sendWithFallback('oc_1', 'hi', { replyInThread: true, dedupeKey: 'k2' }),
+    true
+  )
+  assert.equal('text' in sent[0]!.input, true)
+  assert.equal(sent[0]!.options?.replyInThread, true)
 })
 
 test('an empty chat id is never sent and a platform error never throws', async () => {

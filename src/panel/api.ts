@@ -3,6 +3,7 @@
 import '../protocol'
 import type { PluginRequests } from 'orca'
 import type { OrcaFrameApi } from 'orca/frame'
+import { isSafeExternalUrl } from './state'
 
 export const NO_FRAME_MESSAGE =
   '这个面板需要在 Orca 桌面应用中打开：当前环境没有 window.orca，无法连接插件 worker。'
@@ -37,8 +38,13 @@ export function describeError(error: unknown, fallback = '操作失败，请查�
   return message.length > 300 ? `${message.slice(0, 300)}…` : message
 }
 
-/** Opens an http(s) URL in the OS browser; false when the frame has no shell. */
+/**
+ * Opens an allowlisted https URL in the OS browser; false when the frame has no
+ * shell. The allowlist is enforced here as well as at the call site, so no
+ * future caller can hand an arbitrary scheme/host to the shell.
+ */
 export async function openExternal(url: string): Promise<boolean> {
+  if (!isSafeExternalUrl(url)) return false
   const shell = frameApi()?.shell
   if (!shell) return false
   const result = await shell.openExternal(url)

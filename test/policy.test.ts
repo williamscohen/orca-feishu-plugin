@@ -278,6 +278,77 @@ test('a forwarded chat record is admitted even without its own text', () => {
   })
 })
 
+test('an image message or image-bearing post is admitted only with a usable image resource', () => {
+  const resources = [{ type: 'image', fileKey: 'img_v2_1' }]
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'image', content: '![image](img_v2_1)', resources }),
+      config,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'post', content: '看这个 ![image](img_v2_1)', resources }),
+      config,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+  // A malformed event without a resource stays unsupported.
+  assert.deepEqual(
+    evaluatePolicy(message({ rawContentType: 'image', content: '' }), config, OPTIONS),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'post', content: 'hello', resources: [] }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+  // A resource without a key is not usable.
+  assert.deepEqual(
+    evaluatePolicy(
+      message({
+        rawContentType: 'image',
+        content: '',
+        resources: [{ type: 'image', fileKey: '   ' }]
+      }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+})
+
+test('a group image still needs both allowlists and a direct mention', () => {
+  const resources = [{ type: 'image', fileKey: 'img_v2_2' }]
+  const base = {
+    chatType: 'group' as const,
+    chatId: 'oc_allowed',
+    senderId: 'ou_trusted',
+    rawContentType: 'image',
+    content: '',
+    resources,
+    mentionedBot: true,
+    mentionAll: false,
+    senderType: 'user',
+    createTime: NOW - 1000
+  }
+  assert.deepEqual(evaluatePolicy(base, config, OPTIONS), { allowed: true })
+  assert.deepEqual(evaluatePolicy({ ...base, mentionedBot: false }, config, OPTIONS), {
+    allowed: false,
+    reason: 'no_mention'
+  })
+  assert.deepEqual(
+    evaluatePolicy({ ...base, senderId: 'ou_intruder' }, config, OPTIONS),
+    { allowed: false, reason: 'group_sender_not_allowed' }
+  )
+})
+
 test('stale events are dropped; a seconds-based createTime is tolerated', () => {
   assert.deepEqual(evaluatePolicy(message({ createTime: NOW - 6 * 60 * 1000 }), config, OPTIONS), {
     allowed: false,
