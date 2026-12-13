@@ -421,30 +421,32 @@ test('inboundTextFor strips or degrades message file markers only', () => {
 })
 
 test('pruning never follows a symlink planted in the profile directory', async (t) => {
-  await withRoot(async (root) => {
-    const outside = await withRoot(async (targetRoot) => {
-      const target = join(targetRoot, 'target.txt')
-      await writeFile(target, 'keep me')
-      await utimes(target, new Date(1_000), new Date(1_000))
-      return target
+  const targetRoot = await mkdtemp(join(tmpdir(), 'orca-media-outside-'))
+  try {
+    const outside = join(targetRoot, 'target.txt')
+    await writeFile(outside, 'keep me')
+    await utimes(outside, new Date(1_000), new Date(1_000))
+    await withRoot(async (root) => {
+      const store = new MediaStore({
+        profileId: 'link-prune',
+        rootDir: root,
+        ttlMs: 10_000,
+        now: () => 100_000,
+        download: downloader({})
+      })
+      await mkdir(store.directory, { recursive: true })
+      try {
+        await symlink(outside, join(store.directory, 'link.txt'), 'file')
+      } catch {
+        t.skip('symlink creation is not permitted on this platform')
+        return
+      }
+      await store.prune()
+      assert.equal((await readFile(outside)).toString(), 'keep me')
     })
-    const store = new MediaStore({
-      profileId: 'link-prune',
-      rootDir: root,
-      ttlMs: 10_000,
-      now: () => 100_000,
-      download: downloader({})
-    })
-    await mkdir(store.directory, { recursive: true })
-    try {
-      await symlink(outside, join(store.directory, 'link.txt'), 'file')
-    } catch {
-      t.skip('symlink creation is not permitted on this platform')
-      return
-    }
-    await store.prune()
-    assert.equal((await readFile(outside)).toString(), 'keep me')
-  })
+  } finally {
+    await rm(targetRoot, { recursive: true, force: true })
+  }
 })
 
 test('cleanupDefaultMediaRoot leaves caller roots alone and removes its own empty root', async () => {
