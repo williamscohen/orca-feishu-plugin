@@ -1864,3 +1864,181 @@ test('pairing RPCs generate, read back and revoke an in-memory code', async () =
     await worker.deactivate()
   }
 })
+
+test('profile.delete onlyIfBlank removes a genuinely blank profile', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_keep',
+      botName: 'Keep',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    const created = (await worker.request('profile.create', {})) as { profile: { id: string } }
+    const blankId = created.profile.id
+    const deleted = (await worker.request('profile.delete', {
+      profileId: blankId,
+      onlyIfBlank: true
+    })) as { ok: boolean; config?: { apps: unknown[] } }
+    assert.equal(deleted.ok, true)
+    assert.equal(deleted.config!.apps.length, 1)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('profile.delete onlyIfBlank refuses every non-blank shape and keeps its data', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_keep',
+      botName: 'Keep',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+
+    // appId set
+    const withAppId = (await worker.request('profile.create', {})) as { profile: { id: string } }
+    const appIdProfile = withAppId.profile.id
+    await worker.request('config.save', {
+      profileId: appIdProfile,
+      appId: 'cli_configured',
+      botName: 'Configured',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    // stored secret only (no App ID)
+    const withSecret = (await worker.request('profile.create', {})) as { profile: { id: string } }
+    const secretProfile = withSecret.profile.id
+    await worker.request('secret.set', { profileId: secretProfile, value: 'kept-secret-value' })
+    // edited name only
+    const renamed = (await worker.request('profile.create', { name: 'Renamed' })) as {
+      profile: { id: string }
+    }
+    const renamedProfile = renamed.profile.id
+    // non-empty allowlist only
+    const withList = (await worker.request('profile.create', {})) as { profile: { id: string } }
+    const listProfile = withList.profile.id
+    await worker.request('config.save', {
+      profileId: listProfile,
+      appId: '',
+      botName: '',
+      dmAllowlist: ['ou_someone'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+
+    for (const profileId of [appIdProfile, secretProfile, renamedProfile, listProfile]) {
+      const result = (await worker.request('profile.delete', {
+        profileId,
+        onlyIfBlank: true
+      })) as { ok: boolean; error?: string; config?: unknown }
+      assert.equal(result.ok, false, profileId)
+      assert.equal(result.error, '该应用已配置，未删除。')
+      assert.equal(result.config, undefined)
+    }
+
+    const config = (await worker.request('config.get')) as {
+      apps: Array<{ id: string; appId: string; name: string; hasSecret: boolean }>
+    }
+    assert.equal(config.apps.length, 5)
+    const secretView = config.apps.find((app) => app.id === secretProfile)!
+    assert.equal(secretView.hasSecret, true)
+    assert.equal(host.data().secrets[`appSecret.${secretProfile}`], 'kept-secret-value')
+    // A refused delete must not reach any storage deletion.
+    const deletedKeys = (host.callsOf('storage.delete') as Array<{ key?: string }>).map(
+      (call) => call.key
+    )
+    for (const profileId of [appIdProfile, secretProfile, renamedProfile, listProfile]) {
+      assert.equal(deletedKeys.includes(`mappings.${profileId}`), false)
+      assert.equal(deletedKeys.includes(`refusedHistory.${profileId}`), false)
+      assert.equal(deletedKeys.includes(`pushedItems.${profileId}`), false)
+    }
+    assert.equal(config.apps.find((app) => app.id === appIdProfile)!.appId, 'cli_configured')
+    assert.equal(config.apps.find((app) => app.id === renamedProfile)!.name, 'Renamed')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a profile configured while the panel looked blank is refused by the server', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_keep',
+      botName: 'Keep',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    const created = (await worker.request('profile.create', {})) as { profile: { id: string } }
+    const id = created.profile.id
+    // Simulate another panel / the QR flow finishing configuration after this
+    // panel cached its blank view but before its cleanup delete arrives.
+    await worker.request('config.save', {
+      profileId: id,
+      appId: 'cli_raced',
+      botName: 'Raced',
+      dmAllowlist: ['ou_raced'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { profileId: id, value: 'raced-secret-value' })
+    host.data().storage[`mappings.${id}`] = { chat: { orcaChatId: 'y' } }
+
+    const deleted = (await worker.request('profile.delete', {
+      profileId: id,
+      onlyIfBlank: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, false)
+    assert.equal(deleted.error, '该应用已配置，未删除。')
+
+    const config = (await worker.request('config.get')) as {
+      apps: Array<{ id: string; appId: string; hasSecret: boolean }>
+    }
+    const kept = config.apps.find((app) => app.id === id)!
+    assert.equal(kept.appId, 'cli_raced')
+    assert.equal(kept.hasSecret, true)
+    assert.equal(host.data().secrets[`appSecret.${id}`], 'raced-secret-value')
+    const deletedKeys = (host.callsOf('storage.delete') as Array<{ key?: string }>).map(
+      (call) => call.key
+    )
+    assert.equal(deletedKeys.includes(`mappings.${id}`), false)
+    assert.equal(deletedKeys.includes(`refusedHistory.${id}`), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})

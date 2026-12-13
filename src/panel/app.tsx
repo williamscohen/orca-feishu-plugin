@@ -944,7 +944,10 @@ export function App(): JSX.Element {
         const latest = configRef.current.apps.find((app) => app.id === addedId)
         if (isUnconfiguredProfile(latest) && configRef.current.apps.length >= 2) {
           try {
-            const result = await request('profile.delete', { profileId: addedId })
+            const result = await request('profile.delete', {
+              profileId: addedId,
+              onlyIfBlank: true
+            })
             if (result.ok) {
               const next = result.config ?? (await request('config.get'))
               const chosen = resetFromServer(next, null)
@@ -1037,7 +1040,13 @@ export function App(): JSX.Element {
     try {
       // Deletion must not interleave with an in-flight config.save.
       await runExclusive(async () => {
-        const result = await request('profile.delete', { profileId: target.id })
+        // In the setup view this is a cleanup of a still-blank app, so the
+        // worker must re-check blankness server-side before deleting. The
+        // settings view is an explicit owner delete and keeps its full effect.
+        const result =
+          view === 'setup' && isBlankProfile(target)
+            ? await request('profile.delete', { profileId: target.id, onlyIfBlank: true })
+            : await request('profile.delete', { profileId: target.id })
         if (!result.ok) {
           showToast(result.error ?? '删除应用失败。', 'danger')
           return
@@ -1054,7 +1063,7 @@ export function App(): JSX.Element {
     } finally {
       setBusy(false)
     }
-  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast])
+  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, view])
 
   /**
    * Batched cleanup of leftover blank profiles. The selected profile and every
@@ -1067,14 +1076,23 @@ export function App(): JSX.Element {
     setBusy(true)
     try {
       let removed = 0
+      let skippedConfigured = 0
+      let failed = 0
       await runExclusive(async () => {
         for (const id of blankProfileIds(configRef.current.apps)) {
           if (id === activeIdRef.current) continue
           if (configRef.current.apps.length <= 1) break
           const app = configRef.current.apps.find((candidate) => candidate.id === id)
           if (!app || !isBlankProfile(app)) continue
-          const result = await request('profile.delete', { profileId: id })
-          if (!result.ok) continue
+          // The server re-checks blankness against its own current state, so a
+          // profile configured by another panel or the QR flow after this
+          // panel's last refresh is refused instead of being deleted.
+          const result = await request('profile.delete', { profileId: id, onlyIfBlank: true })
+          if (!result.ok) {
+            if (result.error === '该应用已配置，未删除。') skippedConfigured += 1
+            else failed += 1
+            continue
+          }
           removed += 1
           const next = result.config ?? (await request('config.get'))
           resetFromServer(next, activeIdRef.current)
@@ -1084,10 +1102,15 @@ export function App(): JSX.Element {
         if (chosen) setView(decideView(chosen))
         await refreshStatus()
       })
-      showToast(
-        removed > 0 ? `已清理 ${removed} 个未配置应用。` : '没有可清理的未配置应用。',
-        removed > 0 ? 'success' : 'info'
-      )
+      const skippedNote = skippedConfigured > 0 ? `，${skippedConfigured} 个应用已配置，已跳过` : ''
+      const failedNote = failed > 0 ? `，${failed} 个删除失败` : ''
+      if (removed > 0) {
+        showToast(`已清理 ${removed} 个未配置应用${skippedNote}${failedNote}。`, 'success')
+      } else if (skippedConfigured > 0 || failed > 0) {
+        showToast(`没有删除任何应用${skippedNote}${failedNote}。`, 'info')
+      } else {
+        showToast('没有可清理的未配置应用。', 'info')
+      }
     } catch (error) {
       showToast(describeError(error), 'danger')
     } finally {

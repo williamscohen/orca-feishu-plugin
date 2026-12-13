@@ -144589,7 +144589,7 @@ function extractLocalFileRefs(text2) {
     const target = match[2] ?? "";
     const path2 = localPathOf(target);
     if (!path2 || !isAbsoluteLocal(path2)) continue;
-    out.push({ raw, label, path: path2 });
+    out.push({ raw, label, path: path2, start, end: start + match[0].length });
   }
   return out;
 }
@@ -144697,9 +144697,9 @@ var OutboundFileCollector = class {
     const files = [];
     const uploaded = /* @__PURE__ */ new Set();
     const roots = this.roots ?? await this.rootsProvider();
-    let text2 = source;
+    const edits = [];
     const strip = (group, replacement) => {
-      for (const ref of group) text2 = text2.split(ref.raw).join(replacement);
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
     };
     for (const group of groups.values()) {
       if (files.length >= this.maxFiles) {
@@ -144719,6 +144719,11 @@ var OutboundFileCollector = class {
         files.push({ source: result.buffer, fileName: result.fileName });
       }
       strip(group, "");
+    }
+    let text2 = source;
+    edits.sort((left, right) => right.start - left.start);
+    for (const edit of edits) {
+      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
     }
     return { text: tidyText(text2), files };
   }
@@ -145217,7 +145222,10 @@ var FeishuBridgeRuntime = class {
     orca.panels.handle("config.get", async () => this.configView());
     orca.panels.handle("config.save", async (input) => this.saveConfig(input));
     orca.panels.handle("profile.create", async (input) => this.createProfile(input));
-    orca.panels.handle("profile.delete", async ({ profileId }) => this.deleteProfile(profileId));
+    orca.panels.handle(
+      "profile.delete",
+      async ({ profileId, onlyIfBlank }) => this.deleteProfile(profileId, onlyIfBlank === true)
+    );
     orca.panels.handle(
       "secret.set",
       async ({ value, profileId }) => this.saveSecret(value, profileId)
@@ -145802,9 +145810,15 @@ var FeishuBridgeRuntime = class {
       config: this.configView()
     };
   }
-  async deleteProfile(profileId) {
+  async deleteProfile(profileId, onlyIfBlank = false) {
     const target = this.apps.find((app) => app.id === profileId);
     if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    if (onlyIfBlank) {
+      const instance2 = this.instances.get(target.id);
+      if (!isBlankAppProfile(target) || instance2?.hasSecret === true) {
+        return { ok: false, error: "\u8BE5\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u672A\u5220\u9664\u3002" };
+      }
+    }
     if (this.apps.length <= 1) {
       return { ok: false, error: "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002" };
     }

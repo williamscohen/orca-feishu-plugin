@@ -52,6 +52,9 @@ export interface LocalFileRef {
   label: string
   /** A local absolute path (after `file://` conversion). */
   path: string
+  /** Offsets of `raw` in the original reply, so only this occurrence changes. */
+  start: number
+  end: number
 }
 
 export type OutboundFileRejectReason =
@@ -158,7 +161,7 @@ export function extractLocalFileRefs(text: string): LocalFileRef[] {
     // `localPathOf` returns remote/relative targets too; only absolute local
     // paths are candidates. Everything else stays exactly as written.
     if (!path || !isAbsoluteLocal(path)) continue
-    out.push({ raw, label, path })
+    out.push({ raw, label, path, start, end: start + match[0].length })
   }
   return out
 }
@@ -235,8 +238,9 @@ export async function validateOutboundFile(
   const maxBytes = options.maxBytes ?? OUTBOUND_MAX_FILE_BYTES
   let handle
   try {
-    // O_NOFOLLOW is absent on Windows (see outbound-image.ts); `realpath` and
-    // the handle's own `stat` still pin the object that is read.
+    // O_NOFOLLOW is absent on Windows (see outbound-image.ts). The canonical
+    // `realpath` result is what gets opened, and the open handle's `fstat`
+    // decides what may be read; there is no separate `lstat` fallback.
     const flags =
       process.platform === 'win32'
         ? 'r'
@@ -300,9 +304,11 @@ export class OutboundFileCollector implements OutboundFilePort {
     const files: OutboundFile[] = []
     const uploaded = new Set<string>()
     const roots = this.roots ?? (await this.rootsProvider())
-    let text = source
+    // Replace by offset, not by `raw` text: an identical-looking link inside a
+    // code block is not a ref at all, and must survive untouched.
+    const edits: Array<{ start: number; end: number; replacement: string }> = []
     const strip = (group: readonly LocalFileRef[], replacement: string): void => {
-      for (const ref of group) text = text.split(ref.raw).join(replacement)
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement })
     }
     for (const group of groups.values()) {
       if (files.length >= this.maxFiles) {
@@ -322,6 +328,11 @@ export class OutboundFileCollector implements OutboundFilePort {
         files.push({ source: result.buffer, fileName: result.fileName })
       }
       strip(group, '')
+    }
+    let text = source
+    edits.sort((left, right) => right.start - left.start)
+    for (const edit of edits) {
+      text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end)
     }
     return { text: tidyText(text), files }
   }

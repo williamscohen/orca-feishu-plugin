@@ -3188,7 +3188,10 @@ ${value}` : value;
           const latest = configRef.current.apps.find((app) => app.id === addedId);
           if (isUnconfiguredProfile(latest) && configRef.current.apps.length >= 2) {
             try {
-              const result = await request("profile.delete", { profileId: addedId });
+              const result = await request("profile.delete", {
+                profileId: addedId,
+                onlyIfBlank: true
+              });
               if (result.ok) {
                 const next = result.config ?? await request("config.get");
                 const chosen = resetFromServer(next, null);
@@ -3266,7 +3269,7 @@ ${value}` : value;
       setBusy(true);
       try {
         await runExclusive(async () => {
-          const result = await request("profile.delete", { profileId: target.id });
+          const result = view === "setup" && isBlankProfile(target) ? await request("profile.delete", { profileId: target.id, onlyIfBlank: true }) : await request("profile.delete", { profileId: target.id });
           if (!result.ok) {
             showToast(result.error ?? "\u5220\u9664\u5E94\u7528\u5931\u8D25\u3002", "danger");
             return;
@@ -3283,20 +3286,26 @@ ${value}` : value;
       } finally {
         setBusy(false);
       }
-    }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast]);
+    }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, view]);
     const cleanupBlankProfiles = q2(async () => {
       setConfirmCleanup(false);
       setBusy(true);
       try {
         let removed = 0;
+        let skippedConfigured = 0;
+        let failed = 0;
         await runExclusive(async () => {
           for (const id of blankProfileIds(configRef.current.apps)) {
             if (id === activeIdRef.current) continue;
             if (configRef.current.apps.length <= 1) break;
             const app = configRef.current.apps.find((candidate) => candidate.id === id);
             if (!app || !isBlankProfile(app)) continue;
-            const result = await request("profile.delete", { profileId: id });
-            if (!result.ok) continue;
+            const result = await request("profile.delete", { profileId: id, onlyIfBlank: true });
+            if (!result.ok) {
+              if (result.error === "\u8BE5\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u672A\u5220\u9664\u3002") skippedConfigured += 1;
+              else failed += 1;
+              continue;
+            }
             removed += 1;
             const next2 = result.config ?? await request("config.get");
             resetFromServer(next2, activeIdRef.current);
@@ -3306,10 +3315,15 @@ ${value}` : value;
           if (chosen) setView(decideView(chosen));
           await refreshStatus();
         });
-        showToast(
-          removed > 0 ? `\u5DF2\u6E05\u7406 ${removed} \u4E2A\u672A\u914D\u7F6E\u5E94\u7528\u3002` : "\u6CA1\u6709\u53EF\u6E05\u7406\u7684\u672A\u914D\u7F6E\u5E94\u7528\u3002",
-          removed > 0 ? "success" : "info"
-        );
+        const skippedNote = skippedConfigured > 0 ? `\uFF0C${skippedConfigured} \u4E2A\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u5DF2\u8DF3\u8FC7` : "";
+        const failedNote = failed > 0 ? `\uFF0C${failed} \u4E2A\u5220\u9664\u5931\u8D25` : "";
+        if (removed > 0) {
+          showToast(`\u5DF2\u6E05\u7406 ${removed} \u4E2A\u672A\u914D\u7F6E\u5E94\u7528${skippedNote}${failedNote}\u3002`, "success");
+        } else if (skippedConfigured > 0 || failed > 0) {
+          showToast(`\u6CA1\u6709\u5220\u9664\u4EFB\u4F55\u5E94\u7528${skippedNote}${failedNote}\u3002`, "info");
+        } else {
+          showToast("\u6CA1\u6709\u53EF\u6E05\u7406\u7684\u672A\u914D\u7F6E\u5E94\u7528\u3002", "info");
+        }
       } catch (error) {
         showToast(describeError(error), "danger");
       } finally {

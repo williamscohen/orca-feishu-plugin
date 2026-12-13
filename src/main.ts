@@ -280,7 +280,9 @@ class FeishuBridgeRuntime {
     orca.panels.handle('config.get', async () => this.configView())
     orca.panels.handle('config.save', async (input) => this.saveConfig(input))
     orca.panels.handle('profile.create', async (input) => this.createProfile(input))
-    orca.panels.handle('profile.delete', async ({ profileId }) => this.deleteProfile(profileId))
+    orca.panels.handle('profile.delete', async ({ profileId, onlyIfBlank }) =>
+      this.deleteProfile(profileId, onlyIfBlank === true)
+    )
     orca.panels.handle('secret.set', async ({ value, profileId }) =>
       this.saveSecret(value, profileId)
     )
@@ -949,9 +951,24 @@ class FeishuBridgeRuntime {
     }
   }
 
-  private async deleteProfile(profileId: string): Promise<{ ok: boolean; error?: string; config?: ConfigView }> {
+  private async deleteProfile(
+    profileId: string,
+    onlyIfBlank = false
+  ): Promise<{ ok: boolean; error?: string; config?: ConfigView }> {
     const target = this.apps.find((app) => app.id === profileId)
     if (!target) return { ok: false, error: '目标应用不存在。' }
+    // A cleanup caller must never delete a profile that another panel or the
+    // QR flow configured after that panel's last cache refresh. This check is
+    // synchronous against the worker's current memory and runs before the
+    // first await, so the state it approves is the state the candidate below
+    // is built from. `hasSecret` is runtime state and is not part of the
+    // profile config, so both are checked here.
+    if (onlyIfBlank) {
+      const instance = this.instances.get(target.id)
+      if (!isBlankAppProfile(target) || instance?.hasSecret === true) {
+        return { ok: false, error: '该应用已配置，未删除。' }
+      }
+    }
     if (this.apps.length <= 1) {
       return { ok: false, error: '至少保留一个应用；请先添加新应用再删除这个。' }
     }

@@ -199,3 +199,19 @@ test('the rendered file name is basename-only and bounded', () => {
   assert.equal(long.length, 120)
   assert.equal(OUTBOUND_MAX_FILE_BYTES, 20_971_520)
 })
+
+test('an identical link inside a code block is left untouched', async () => {
+  await withRoot(async (root) => {
+    const file = join(root, 'report.md')
+    await writeFile(file, '# report')
+    const link = `[报告](${file})`
+    const source = [`见 ${link}。`, '```md', link, '```', `行内 ${'`'}${link}${'`'}`].join('\n')
+    const collector = new OutboundFileCollector({ allowedRoots: [root] })
+    const result = await collector.collect(source)
+    assert.equal(result.files.length, 1)
+    // The real occurrence is removed; the fenced and inline-code copies stay.
+    assert.equal(result.text.includes(`见 ${link}`), false)
+    assert.match(result.text, /```md\n\[报告\]\(.*report\.md\)\n```/)
+    assert.match(result.text, /行内 `\[报告\]\(.*report\.md\)`/)
+  })
+})

@@ -243,7 +243,18 @@ declare module 'orca' {
       input: { name?: string; domain?: QrDomain } | undefined
       output: ProfileMutationResult
     }
-    'profile.delete': { input: { profileId: string }; output: ProfileMutationResult }
+    'profile.delete': {
+      input: {
+        profileId: string
+        /**
+         * Refuse unless the worker's current in-memory state still says the
+         * profile is blank and has no stored secret. Used by panel cleanup
+         * paths; an owner's explicit delete leaves it unset.
+         */
+        onlyIfBlank?: boolean
+      }
+      output: ProfileMutationResult
+    }
     'secret.set': { input: { value: string; profileId?: string }; output: ActionResult }
     'secret.clear': { input: { profileId?: string } | undefined; output: ActionResult }
     'bots.list': { output: { bots: BotView[]; error?: string } }
