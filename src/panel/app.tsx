@@ -1040,11 +1040,13 @@ export function App(): JSX.Element {
     try {
       // Deletion must not interleave with an in-flight config.save.
       await runExclusive(async () => {
-        // In the setup view this is a cleanup of a still-blank app, so the
-        // worker must re-check blankness server-side before deleting. The
-        // settings view is an explicit owner delete and keeps its full effect.
+        // The setup view only cancels/removes an app that has not finished
+        // configuring. Always let the worker re-check blankness server-side:
+        // the panel's cached view may predate a config.save or QR completion
+        // from another panel. The settings view is an explicit owner delete
+        // and keeps its full effect.
         const result =
-          view === 'setup' && isBlankProfile(target)
+          view === 'setup'
             ? await request('profile.delete', { profileId: target.id, onlyIfBlank: true })
             : await request('profile.delete', { profileId: target.id })
         if (!result.ok) {
@@ -1056,7 +1058,9 @@ export function App(): JSX.Element {
         const chosen = resetFromServer(next, null)
         if (chosen) setView(decideView(chosen))
         await refreshStatus()
-        showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+        // Never claim a complete cleanup when teardown reported a warning.
+        if (result.warning) showToast(result.warning, 'danger')
+        else showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
       })
     } catch (error) {
       showToast(describeError(error), 'danger')
@@ -1407,7 +1411,9 @@ export function App(): JSX.Element {
           onCancel={() => setPendingDelete(null)}
           onConfirm={() => void confirmDelete()}
         >
-          会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。
+          {view === 'setup'
+            ? '该应用尚未完成配置。删除会移除这个空白应用；如果它在此期间已被配置，服务端会拒绝删除，请到设置页显式删除。其它应用不受影响。'
+            : '会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。'}
         </Modal>
       ) : null}
 

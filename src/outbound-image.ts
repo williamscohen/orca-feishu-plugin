@@ -12,6 +12,7 @@ import { constants } from 'node:fs'
 import { open, readdir, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { maskCodeSpans } from './code-mask'
 import { fileURLToPath } from 'node:url'
 import { detectImageMagic, MEDIA_MAX_IMAGE_BYTES, type ImageKind } from './media'
 
@@ -25,6 +26,9 @@ export interface LocalImageRef {
   alt: string
   /** A local absolute path (after `file://` conversion). */
   path: string
+  /** Offsets of `raw` in the original reply, so only this occurrence changes. */
+  start: number
+  end: number
 }
 
 export type OutboundRejectReason =
@@ -111,14 +115,18 @@ export function localPathOf(target: string): string | null {
  * Remote URLs, bare paths and relative paths are ignored on purpose.
  */
 export function extractLocalImageRefs(text: string): LocalImageRef[] {
+  const masked = maskCodeSpans(text)
   const out: LocalImageRef[] = []
-  for (const match of text.matchAll(MARKDOWN_IMAGE)) {
-    const raw = match[0]
+  for (const match of masked.matchAll(MARKDOWN_IMAGE)) {
+    const start = match.index ?? 0
+    // The mask preserves offsets; slice the original so the raw marker is exact
+    // even if the masked copy differs (it never does outside code).
+    const raw = text.slice(start, start + match[0].length)
     const alt = match[1] ?? ''
     const target = match[2] ?? ''
     const path = localPathOf(target)
     if (!path || !isAbsolute(path)) continue
-    out.push({ raw, alt, path })
+    out.push({ raw, alt, path, start, end: start + match[0].length })
   }
   return out
 }
@@ -313,9 +321,11 @@ export class OutboundImageCollector implements OutboundImagePort {
     // Resolve the allowed roots once per collect: a reply with several images
     // must not re-scan the session directory for each one.
     const roots = this.roots ?? (await this.rootsProvider())
-    let text = source
+    // Replace by offset, not by `raw` text: an identical-looking image inside
+    // a code block is not a ref at all, and must survive untouched.
+    const edits: Array<{ start: number; end: number; replacement: string }> = []
     const strip = (group: readonly LocalImageRef[], replacement: string): void => {
-      for (const ref of group) text = text.split(ref.raw).join(replacement)
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement })
     }
     for (const group of groups.values()) {
       if (images.length >= this.maxImages) {
@@ -332,6 +342,11 @@ export class OutboundImageCollector implements OutboundImagePort {
         images.push({ source: result.buffer, kind: result.kind })
       }
       strip(group, '')
+    }
+    let text = source
+    edits.sort((left, right) => right.start - left.start)
+    for (const edit of edits) {
+      text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end)
     }
     return { text: tidyText(text), images }
   }

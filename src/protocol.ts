@@ -174,6 +174,12 @@ export interface ActionResult {
 export interface ProfileMutationResult extends ActionResult {
   profile?: AppProfileView
   config?: ConfigView
+  /**
+   * The committed profile/list state is correct, but a post-commit
+   * cleanup step (connection/media teardown) failed. The panel must not
+   * claim a complete cleanup when this is present.
+   */
+  warning?: string
 }
 
 export interface RefusedListResult extends ActionResult {

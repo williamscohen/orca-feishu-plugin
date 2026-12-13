@@ -1628,6 +1628,7 @@ ${value}` : value;
           ] }),
           "\u3002\u914D\u5BF9\u7801 10 \u5206\u949F\u5185\u6709\u6548\uFF0C\u6210\u529F\u4F7F\u7528\u6216\u8F93\u9519 5 \u6B21\u540E\u7ACB\u5373\u4F5C\u5E9F\u3002"
         ] }),
+        /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u914D\u5BF9\u6210\u529F\u540E\uFF0C\u8BE5\u8D26\u53F7\u4F1A\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\u3002\u8BE5\u540D\u5355\u540C\u65F6\u7528\u4E8E\u4E8B\u9879\u5361\u63A8\u9001\u4E0E\u7B54\u590D\u6388\u6743\uFF1B\u5728\u4E8B\u9879\u5361\u5F00\u542F\u65F6\uFF08\u9ED8\u8BA4\u5F00\u542F\uFF09\uFF0C\u914D\u5BF9\u8005\u4E5F\u80FD\u67E5\u770B\u5E76\u7B54\u590D\u672C\u5E94\u7528\u76EE\u6807 Bot \u7684\u4E8B\u9879\u5361\u3002\u5982\u4E0D\u9700\u8981\uFF0C\u53EF\u5728\u8BBE\u7F6E\u4E2D\u5173\u95ED\u4E8B\u9879\u5361\uFF0C\u6216\u5728\u5141\u8BB8\u540D\u5355\u4E2D\u79FB\u9664\u8BE5\u8D26\u53F7\u3002" }),
         /* @__PURE__ */ u3("div", { class: "actions", children: [
           /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled, onClick: () => void copy(), children: copied ? "\u5DF2\u590D\u5236 /pair \u6307\u4EE4" : "\u590D\u5236 /pair \u6307\u4EE4" }),
           /* @__PURE__ */ u3(
@@ -1655,7 +1656,7 @@ ${value}` : value;
         /* @__PURE__ */ u3("p", { class: "field-hint", children: [
           "\u751F\u6210\u4E00\u6B21\u6027 6 \u4F4D\u914D\u5BF9\u7801\u540E\uFF0C\u672A\u5728\u540D\u5355\u4E2D\u7684\u7528\u6237\u53EF\u5728\u4E0E\u673A\u5668\u4EBA\u7684\u79C1\u804A\u91CC\u53D1\u9001",
           /* @__PURE__ */ u3("code", { children: " /pair <\u914D\u5BF9\u7801>" }),
-          " \u81EA\u52A9\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\uFF08\u53EA\u52A0\u5165\u79C1\u804A\u540D\u5355\uFF0C\u4E0D\u5F71\u54CD\u7FA4\u804A\u540D\u5355\uFF09\u3002"
+          " \u81EA\u52A9\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\uFF08\u53EA\u52A0\u5165\u79C1\u804A\u540D\u5355\uFF0C\u4E0D\u5F71\u54CD\u7FA4\u804A\u540D\u5355\uFF09\u3002 \u8BE5\u540D\u5355\u540C\u65F6\u7528\u4E8E\u4E8B\u9879\u5361\u63A8\u9001\u4E0E\u7B54\u590D\u6388\u6743\uFF1A\u4E8B\u9879\u5361\u5F00\u542F\u65F6\uFF08\u9ED8\u8BA4\u5F00\u542F\uFF09\uFF0C\u914D\u5BF9\u8005\u4E5F\u4F1A\u83B7\u5F97\u672C\u5E94\u7528\u76EE\u6807 Bot \u7684\u4E8B\u9879\u5361\u67E5\u770B\u4E0E\u7B54\u590D\u6743\u9650\u3002\u53EF\u5728\u8BBE\u7F6E\u4E2D\u5173\u95ED\u4E8B\u9879\u5361\uFF0C\u6216\u4ECE\u5141\u8BB8\u540D\u5355\u79FB\u9664\u8BE5\u8D26\u53F7\u3002"
         ] }),
         /* @__PURE__ */ u3("div", { class: "actions", children: /* @__PURE__ */ u3(
           "button",
@@ -3269,7 +3270,7 @@ ${value}` : value;
       setBusy(true);
       try {
         await runExclusive(async () => {
-          const result = view === "setup" && isBlankProfile(target) ? await request("profile.delete", { profileId: target.id, onlyIfBlank: true }) : await request("profile.delete", { profileId: target.id });
+          const result = view === "setup" ? await request("profile.delete", { profileId: target.id, onlyIfBlank: true }) : await request("profile.delete", { profileId: target.id });
           if (!result.ok) {
             showToast(result.error ?? "\u5220\u9664\u5E94\u7528\u5931\u8D25\u3002", "danger");
             return;
@@ -3279,7 +3280,8 @@ ${value}` : value;
           const chosen = resetFromServer(next, null);
           if (chosen) setView(decideView(chosen));
           await refreshStatus();
-          showToast("\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u76F8\u5173\u5BC6\u94A5\u3001\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u5DF2\u6E05\u7406\u3002", "success");
+          if (result.warning) showToast(result.warning, "danger");
+          else showToast("\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u76F8\u5173\u5BC6\u94A5\u3001\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u5DF2\u6E05\u7406\u3002", "success");
         });
       } catch (error) {
         showToast(describeError(error), "danger");
@@ -3590,7 +3592,7 @@ ${value}` : value;
           busy,
           onCancel: () => setPendingDelete(null),
           onConfirm: () => void confirmDelete(),
-          children: "\u4F1A\u65AD\u5F00\u8BE5\u5E94\u7528\u7684\u957F\u8FDE\u63A5\uFF0C\u5E76\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\u5B83\u7684 App Secret\uFF0C\u540C\u65F6\u6E05\u7406\u5B83\u7684\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002"
+          children: view === "setup" ? "\u8BE5\u5E94\u7528\u5C1A\u672A\u5B8C\u6210\u914D\u7F6E\u3002\u5220\u9664\u4F1A\u79FB\u9664\u8FD9\u4E2A\u7A7A\u767D\u5E94\u7528\uFF1B\u5982\u679C\u5B83\u5728\u6B64\u671F\u95F4\u5DF2\u88AB\u914D\u7F6E\uFF0C\u670D\u52A1\u7AEF\u4F1A\u62D2\u7EDD\u5220\u9664\uFF0C\u8BF7\u5230\u8BBE\u7F6E\u9875\u663E\u5F0F\u5220\u9664\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002" : "\u4F1A\u65AD\u5F00\u8BE5\u5E94\u7528\u7684\u957F\u8FDE\u63A5\uFF0C\u5E76\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\u5B83\u7684 App Secret\uFF0C\u540C\u65F6\u6E05\u7406\u5B83\u7684\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002"
         }
       ) : null,
       pendingImport ? /* @__PURE__ */ u3(

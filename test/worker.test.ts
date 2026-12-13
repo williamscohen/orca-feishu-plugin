@@ -1402,6 +1402,8 @@ function fakeChannel(chats: Array<{ id: string; name: string }>): {
   sent: FakeChannelRecord[]
   setChats: (next: Array<{ id: string; name: string }>) => void
   failChats: (error: Error) => void
+  /** Delivers a normalized channel event as the SDK would. */
+  emit: (event: string, payload: unknown) => void
 } {
   const sent: FakeChannelRecord[] = []
   let nextChats = chats
@@ -1450,6 +1452,9 @@ function fakeChannel(chats: Array<{ id: string; name: string }>): {
     },
     failChats(error) {
       chatError = error
+    },
+    emit(event, payload) {
+      for (const handler of handlers.get(event) ?? []) handler(payload)
     }
   }
 }
@@ -2038,6 +2043,794 @@ test('a profile configured while the panel looked blank is refused by the server
     assert.equal(deletedKeys.includes(`mappings.${id}`), false)
     assert.equal(deletedKeys.includes(`refusedHistory.${id}`), false)
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Profile-lifecycle linearization
+//
+// The tests below deliberately overlap two worker handlers. `worker.request`
+// ends with `host.idle()`, which waits for *every* in-flight host call, so using
+// it for both calls would turn the intended overlap into an accidental wait.
+// `mockHost.bridge.call('plugin.request', ...)` goes through the exact same
+// handler installed by `mountWorker`'s `routeRequests`, but returns as soon as
+// that one handler settles. A deferred `storage.set` pins the first call
+// between its guard and its commit while the second call is started; no sleep
+// or timing guess is involved.
+// ---------------------------------------------------------------------------
+
+type RawMockHost = ReturnType<typeof mockHost> & {
+  bridge: { call: (method: string, params: unknown) => Promise<unknown> }
+}
+
+/** Invokes one worker panel handler without `worker.request`'s trailing idle. */
+async function rawRequest(
+  host: ReturnType<typeof mockHost>,
+  name: string,
+  input: unknown = {}
+): Promise<unknown> {
+  const bridge = (host as unknown as RawMockHost).bridge
+  const envelope = await bridge.call('plugin.request', { name, input })
+  return (envelope as { output?: unknown }).output
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+async function saveKeepConfig(worker: ReturnType<typeof mountWorker> extends Promise<infer T> ? T : never, overrides: Record<string, unknown> = {}): Promise<void> {
+  const saved = (await worker.request('config.save', {
+    appId: 'cli_keep',
+    botName: 'Keep',
+    dmAllowlist: [],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true,
+    ...overrides
+  })) as { ok: boolean; error?: string }
+  assert.equal(saved.ok, true, saved.error)
+}
+
+async function createBlank(worker: Awaited<ReturnType<typeof mountWorker>>): Promise<string> {
+  const created = (await worker.request('profile.create', {})) as { profile: { id: string } }
+  return created.profile.id
+}
+
+/** The apps recorded in the last committed `storage.set` of the config key. */
+function lastConfigWriteApps(host: ReturnType<typeof mockHost>): Array<Record<string, unknown>> {
+  const writes = host.callsOf('storage.set') as Array<{
+    key?: string
+    value?: { apps?: Array<Record<string, unknown>> }
+  }>
+  const configWrites = writes.filter((write) => write.key === 'config')
+  return configWrites.at(-1)?.value?.apps ?? []
+}
+
+function assertDiskMatchesMemory(
+  host: ReturnType<typeof mockHost>,
+  config: { apps: Array<{ id: string }> }
+): void {
+  // `respond('storage.set', ...)` replaces mockHost's state world, so the
+  // snapshot is not the place to look. The call log still records the exact
+  // value each write attempted; the last one must agree with live memory.
+  assert.deepEqual(lastConfigWriteApps(host).map((app) => app.id), config.apps.map((app) => app.id))
+}
+
+test('delete(onlyIfBlank) and a concurrent secret.set never report a write that deletion erases', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+
+    let writes = 0
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        deleteEntered.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    await deleteEntered.promise
+    // Start the competing write only after delete passed its blank guard and
+    // is parked in its config write.
+    const saving = rawRequest(host, 'secret.set', { profileId: id, value: 'racing-secret' })
+    releaseDelete.resolve()
+    const [deleted, saved] = (await Promise.all([deleting, saving])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+
+    assert.equal(deleted.ok, true)
+    assert.equal(
+      saved.ok,
+      false,
+      'secret.set must not succeed for the profile that deletion linearized away'
+    )
+    assert.equal(saved.error, '目标应用不存在。')
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id), false)
+    assert.equal(host.data().secrets[`appSecret.${id}`], undefined)
+    assertDiskMatchesMemory(host, config)
+
+    // A late retry after the commit fails visibly too; it cannot revive a key.
+    const late = (await rawRequest(host, 'secret.set', {
+      profileId: id,
+      value: 'late-secret'
+    })) as { ok: boolean; error?: string }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '目标应用不存在。')
+    assert.equal(host.data().secrets[`appSecret.${id}`], undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('delete(onlyIfBlank) and a concurrent config.save do not both succeed while losing one', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+
+    let writes = 0
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        deleteEntered.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    await deleteEntered.promise
+    const saving = rawRequest(host, 'config.save', {
+      profileId: id,
+      appId: 'cli_raced',
+      botName: 'Raced',
+      dmAllowlist: ['ou_raced'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    releaseDelete.resolve()
+    const [deleted, saved] = (await Promise.all([deleting, saving])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+
+    assert.equal(deleted.ok, true)
+    assert.equal(saved.ok, false, 'config.save must not resurrect the deleted profile')
+    assert.equal(saved.error, '目标应用不存在。')
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id), false)
+    assert.equal(
+      lastConfigWriteApps(host).some((app) => app.id === id),
+      false,
+      'the committed config write must not still carry the deleted profile'
+    )
+    assertDiskMatchesMemory(host, config)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('QR completion racing a cleanup delete is refused instead of configured then erased', async () => {
+  let registerEntered = false
+  const registerGate = deferred()
+  let connects = 0
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async (options) => {
+      registerEntered = true
+      options.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/race', expireIn: 300 })
+      await registerGate.promise
+      return {
+        client_id: 'cli_qr_race',
+        client_secret: 'qr-race-secret',
+        user_info: { open_id: 'ou_qr_race', tenant_brand: 'feishu' }
+      }
+    },
+    connect: async () => {
+      connects += 1
+      return { ok: true }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+
+    let writes = 0
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        deleteEntered.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    await deleteEntered.promise
+
+    const protectionCalls = host.callsOf('secrets.protection').length
+    const started = (await rawRequest(host, 'qr.start', {
+      domain: 'feishu',
+      profileId: id
+    })) as { ok: boolean; sessionId?: string }
+    assert.equal(started.ok, true)
+    assert.equal(registerEntered, true)
+    // Let the scan resolve; completeQrAuth calls secrets.protection before it
+    // takes the queue, which proves the completion path is live while delete
+    // is still parked in its config write.
+    registerGate.resolve()
+    await waitFor(() => host.callsOf('secrets.protection').length > protectionCalls)
+    releaseDelete.resolve()
+
+    const deleted = (await deleting) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true)
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const payload = post.payload as { sessionId?: string; status?: string }
+        return (
+          post.event === 'qr.update' &&
+          payload.sessionId === started.sessionId &&
+          (payload.status === 'success' || payload.status === 'error')
+        )
+      })
+    )
+    const terminal = worker.posts.find((post) => {
+      const payload = post.payload as { sessionId?: string; status?: string }
+      return (
+        post.event === 'qr.update' &&
+        payload.sessionId === started.sessionId &&
+        (payload.status === 'success' || payload.status === 'error')
+      )
+    })?.payload as { status: string; error?: string }
+
+    assert.equal(terminal.status, 'error', 'QR completion must not claim success for a deleted profile')
+    assert.equal(terminal.error, '目标应用不存在。')
+
+    const config = (await rawRequest(host, 'config.get')) as { apps: Array<{ id: string }> }
+    assert.equal(config.apps.some((app) => app.id === id), false)
+    assert.equal(host.data().secrets[`appSecret.${id}`], undefined)
+    assertDiskMatchesMemory(host, config)
+    assert.equal(connects, 0)
+  } finally {
+    main.resetQrRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('/pair allowlist write racing a cleanup delete keeps both the pair and the delete', async () => {
+  const channel = fakeChannel([{ id: 'oc_group', name: 'Group' }])
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Race',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-race',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    const id = await createBlank(worker)
+    const pairing = (await worker.request('pairing.generate')) as {
+      pairing: { active: boolean; code?: string }
+    }
+    assert.equal(pairing.pairing.active, true)
+    const code = pairing.pairing.code!
+
+    let writes = 0
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        deleteEntered.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    await deleteEntered.promise
+
+    channel.emit('message', {
+      messageId: 'm-pair-race',
+      chatId: 'oc_pair_dm',
+      chatType: 'p2p',
+      senderId: 'ou_stranger',
+      senderName: 'Stranger',
+      content: `/pair ${code}`,
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    // Observe the code being consumed; that is the point where the pair path
+    // has verified the attempt and will next write the allowlist. The reply
+    // itself is only sent after the write, so polling the reply would deadlock
+    // against the queue in the fixed version.
+    const pairStarted = Date.now()
+    while (Date.now() - pairStarted < 2000) {
+      const view = (await rawRequest(host, 'pairing.get')) as {
+        pairing: { active: boolean }
+      }
+      if (!view.pairing.active) break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const view = (await rawRequest(host, 'pairing.get')) as { pairing: { active: boolean } }
+    assert.equal(view.pairing.active, false, 'the pairing code was not verified')
+
+    releaseDelete.resolve()
+    await waitFor(() =>
+      channel.sent.some((record) => JSON.stringify(record.input).includes('配对成功'))
+    )
+    const deleted = (await deleting) as { ok: boolean }
+    assert.equal(deleted.ok, true)
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; dmAllowlist: string[] }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id), false)
+    assert.equal(config.apps[0].dmAllowlist.includes('ou_stranger'), true)
+    assert.deepEqual(
+      lastConfigWriteApps(host).map((app) => app.id),
+      config.apps.map((app) => app.id)
+    )
+    assert.equal(
+      (lastConfigWriteApps(host)[0] as { dmAllowlist: string[] }).dmAllowlist.includes(
+        'ou_stranger'
+      ),
+      true
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('backup.import racing a cleanup delete refuses visibly instead of restoring over it', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+
+    let writes = 0
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        deleteEntered.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    await deleteEntered.promise
+    const backup = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-12-13T00:00:00.000Z',
+      apps: [
+        {
+          id,
+          name: 'Imported',
+          appId: 'cli_imported',
+          dmAllowlist: ['ou_imported']
+        }
+      ]
+    })
+    const importing = rawRequest(host, 'backup.import', { json: backup })
+    releaseDelete.resolve()
+    const [deleted, imported] = (await Promise.all([deleting, importing])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string; preview?: unknown }
+    ]
+
+    assert.equal(deleted.ok, true)
+    assert.equal(imported.ok, false, 'a queued import must not resurrect the deleted profile')
+    assert.equal(imported.error, '配置已被其他操作修改，请重新导入。')
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id), false)
+    assert.equal(config.apps.some((app) => app.appId === 'cli_imported'), false)
+    assert.equal(
+      lastConfigWriteApps(host).some((app) => app.id === id),
+      false
+    )
+    assertDiskMatchesMemory(host, config)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a config.save that waited behind a newer save is refused instead of silently overwriting it', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, { appId: 'cli_base', botName: 'Base' })
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    const first = rawRequest(host, 'config.save', {
+      appId: 'cli_a',
+      botName: 'A',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await firstEntered.promise
+    const second = rawRequest(host, 'config.save', {
+      appId: 'cli_base',
+      botName: 'Second',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+
+    assert.equal(a.ok, true)
+    assert.equal(b.ok, false, 'the late full-form snapshot must not overwrite the newer save')
+    assert.equal(b.error, '配置已被其他操作修改，请重新保存。')
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string; botName: string }>
+    }
+    assert.equal(config.apps[0].appId, 'cli_a')
+    assert.equal(config.apps[0].botName, 'A')
+    assert.deepEqual(
+      lastConfigWriteApps(host).map((app) => (app as { appId: string }).appId),
+      config.apps.map((app) => app.appId)
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('two concurrent profile.create calls persist one new profile, never two', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const configWritesBefore = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'config'
+    ).length
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    // A double click on "add app": neither call supplies a name, so the
+    // second must find the first call's still-blank profile and reuse it.
+    const first = rawRequest(host, 'profile.create', {})
+    await firstEntered.promise
+    const second = rawRequest(host, 'profile.create', {})
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; profile: { id: string } },
+      { ok: boolean; profile: { id: string } }
+    ]
+
+    assert.equal(a.ok, true)
+    assert.equal(b.ok, true)
+    assert.equal(a.profile.id, b.profile.id)
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.length, 2)
+    assert.equal(new Set(config.apps.map((app) => app.id)).size, 2)
+    const configWrites = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'config'
+    ).length
+    assert.equal(
+      configWrites - configWritesBefore,
+      1,
+      'a concurrent double-create must reuse the first blank profile, not write twice'
+    )
+    assertDiskMatchesMemory(host, config)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a named double-create is refused instead of persisting two profiles', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    const first = rawRequest(host, 'profile.create', { name: 'First' })
+    await firstEntered.promise
+    const second = rawRequest(host, 'profile.create', { name: 'Second' })
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; error?: string; profile: { id: string } },
+      { ok: boolean; error?: string }
+    ]
+
+    assert.equal(a.ok, true)
+    assert.equal(b.ok, false, 'the second create must not add a duplicate app')
+    assert.equal(b.error, '应用列表已被其他操作修改，请重新创建。')
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; name: string }>
+    }
+    assert.equal(config.apps.length, 2)
+    assert.equal(config.apps.filter((app) => app.name === 'First').length, 1)
+    assert.equal(config.apps.some((app) => app.name === 'Second'), false)
+    assertDiskMatchesMemory(host, config)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('two deletes of different profiles both land; neither is silently kept', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    // `profile.create` reuses an untouched blank profile, so these two are
+    // distinct only when each is given a name (which makes it non-blank). The
+    // delete calls below are owner deletes: the blank guard is not the subject
+    // here, the list-write ordering is.
+    const madeFirst = (await worker.request('profile.create', { name: 'First' })) as {
+      profile: { id: string }
+    }
+    const madeSecond = (await worker.request('profile.create', { name: 'Second' })) as {
+      profile: { id: string }
+    }
+    const firstId = madeFirst.profile.id
+    const secondId = madeSecond.profile.id
+    assert.notEqual(firstId, secondId)
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    const first = rawRequest(host, 'profile.delete', { profileId: firstId })
+    await firstEntered.promise
+    const second = rawRequest(host, 'profile.delete', { profileId: secondId })
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+
+    assert.equal(a.ok, true)
+    assert.equal(b.ok, true)
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.length, 1)
+    assert.equal(config.apps[0].id, 'default')
+    assertDiskMatchesMemory(host, config)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('isBlankAppProfile treats each newly added switch as configured', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const ids: string[] = []
+    const switches: Array<Record<string, unknown>> = [
+      { fileTransferEnabled: false },
+      { asyncPushEnabled: false },
+      { itemCardsEnabled: false }
+    ]
+    for (const flag of switches) {
+      const id = await createBlank(worker)
+      ids.push(id)
+      await saveKeepConfig(worker, {
+        profileId: id,
+        appId: '',
+        botName: '',
+        name: '',
+        ...flag
+      })
+    }
+    for (const id of ids) {
+      const deleted = (await worker.request('profile.delete', {
+        profileId: id,
+        onlyIfBlank: true
+      })) as { ok: boolean; error?: string }
+      assert.equal(deleted.ok, false)
+      assert.equal(deleted.error, '该应用已配置，未删除。')
+    }
+    const config = (await worker.request('config.get')) as {
+      apps: Array<{ id: string; fileTransferEnabled: boolean; asyncPushEnabled: boolean; itemCardsEnabled: boolean }>
+    }
+    assert.equal(config.apps.length, 4)
+    for (const id of ids) assert.equal(config.apps.some((app) => app.id === id), true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a failed lifecycle write rejects visibly and leaves the queue usable', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+
+    let writes = 0
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        deleteEntered.resolve()
+        await releaseDelete.promise
+        throw hostError('action_failed', 'disk is full')
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    await deleteEntered.promise
+    const secretWriting = rawRequest(host, 'secret.set', {
+      profileId: 'default',
+      value: 'after-failure-secret'
+    })
+    releaseDelete.resolve()
+    const [deleted, secret] = (await Promise.all([deleting, secretWriting])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; hasSecret?: boolean }
+    ]
+
+    assert.equal(deleted.ok, false)
+    assert.equal(deleted.error, '保存配置失败，请查看插件日志。')
+    assert.equal(secret.ok, true, 'the failed entry must not poison the queue')
+    assert.equal(host.data().secrets.appSecret, 'after-failure-secret')
+
+    // Memory was left untouched by the failed delete; a later attempt works.
+    const config = (await rawRequest(host, 'config.get')) as { apps: Array<{ id: string }> }
+    assert.equal(config.apps.some((app) => app.id === id), true)
+    const retried = (await rawRequest(host, 'profile.delete', {
+      profileId: id,
+      onlyIfBlank: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(retried.ok, true)
+    const after = (await rawRequest(host, 'config.get')) as { apps: Array<{ id: string }> }
+    assert.equal(after.apps.some((app) => app.id === id), false)
+
+    // New configuration still works after the failure and the deletions.
+    const created = (await rawRequest(host, 'profile.create', { name: 'Fresh' })) as {
+      ok: boolean
+      profile: { id: string }
+    }
+    assert.equal(created.ok, true)
+    await saveKeepConfig(worker, {
+      profileId: created.profile.id,
+      appId: 'cli_fresh',
+      name: 'Fresh'
+    })
+    const fresh = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string }>
+    }
+    assert.equal(fresh.apps.some((app) => app.id === created.profile.id && app.appId === 'cli_fresh'), true)
+    assert.ok(worker.logs.some((line) => line.includes('保存配置失败')))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a failed post-commit secret cleanup is a visible warning, not a clean success', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+    host.respond('secrets.delete', async () => {
+      throw hostError('action_failed', 'keychain is unavailable')
+    })
+
+    const deleted = (await worker.request('profile.delete', {
+      profileId: id,
+      onlyIfBlank: true
+    })) as { ok: boolean; warning?: string; config?: { apps: Array<{ id: string }> } }
+    assert.equal(deleted.ok, true)
+    assert.equal(
+      deleted.warning,
+      '应用已删除，但部分密钥或映射清理失败；详见插件日志。'
+    )
+    assert.equal(deleted.config?.apps.some((app) => app.id === id), false)
+    assert.ok(worker.logs.some((line) => line.includes('清除应用密钥失败')))
   } finally {
     await worker.deactivate()
   }

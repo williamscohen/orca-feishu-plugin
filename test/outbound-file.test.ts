@@ -215,3 +215,82 @@ test('an identical link inside a code block is left untouched', async () => {
     assert.match(result.text, /行内 `\[报告\]\(.*report\.md\)`/)
   })
 })
+
+test('a fence-looking line with trailing text does not close the block', () => {
+  const text = [
+    '[real](/tmp/real.txt)',
+    '```md',
+    '[inside](/tmp/inside.txt)',
+    '``` note',
+    '[still-inside](/tmp/still.txt)',
+    '```',
+    '[after](/tmp/after.txt)'
+  ].join('\n')
+  assert.deepEqual(extractLocalFileRefs(text).map((ref) => ref.path), [
+    '/tmp/real.txt',
+    '/tmp/after.txt'
+  ])
+  assert.equal(maskCodeSpans(text).includes('/tmp/still.txt'), false)
+
+  const tilde = [
+    '[real](/tmp/real.txt)',
+    '~~~md',
+    '[inside](/tmp/inside.txt)',
+    '~~~ note',
+    '[still-inside](/tmp/still.txt)',
+    '~~~',
+    '[after](/tmp/after.txt)'
+  ].join('\n')
+  assert.deepEqual(extractLocalFileRefs(tilde).map((ref) => ref.path), [
+    '/tmp/real.txt',
+    '/tmp/after.txt'
+  ])
+})
+
+test('four-space indented code blocks hide file links too', () => {
+  const text = [
+    '[real](/tmp/real.txt)',
+    '',
+    '    [indented](/tmp/indented.txt)',
+    '    [more](/tmp/more.txt)',
+    '',
+    '[after](/tmp/after.txt)',
+    '',
+    'A paragraph',
+    '    [continuation](/tmp/continuation.txt)'
+  ].join('\n')
+  // An indented line after a non-blank paragraph is paragraph continuation,
+  // not an indented code block.
+  assert.deepEqual(extractLocalFileRefs(text).map((ref) => ref.path), [
+    '/tmp/real.txt',
+    '/tmp/after.txt',
+    '/tmp/continuation.txt'
+  ])
+})
+
+test('well-known credential file names are refused case-insensitively', async () => {
+  await withRoot(async (root) => {
+    for (const name of [
+      'credentials.json',
+      'service-account.json',
+      'token.txt',
+      'CREDENTIALS.JSON',
+      'Service-Account.JSON',
+      'Token.TXT'
+    ]) {
+      const path = join(root, name)
+      await writeFile(path, '{"secret":true}')
+      assert.deepEqual(await validateOutboundFile(path, { allowedRoots: [root] }), {
+        ok: false,
+        reason: 'sensitive'
+      })
+    }
+    // Only exact credential names: ordinary documents with similar words pass.
+    for (const name of ['token-notes.txt', 'service-account-guide.md', 'credentials.md']) {
+      const path = join(root, name)
+      await writeFile(path, 'ordinary document')
+      const result = await validateOutboundFile(path, { allowedRoots: [root] })
+      assert.equal(result.ok, true, name)
+    }
+  })
+})

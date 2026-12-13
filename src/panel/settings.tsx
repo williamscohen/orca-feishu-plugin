@@ -550,6 +550,10 @@ function PairingPanel(props: {
             让需要私聊访问的人在私聊中发送 <code>/pair {pairing.code}</code>。配对码 10
             分钟内有效，成功使用或输错 5 次后立即作废。
           </p>
+          <p class="field-hint">
+            配对成功后，该账号会加入私聊允许名单。该名单同时用于事项卡推送与答复授权；在事项卡开启时（默认开启），配对者也能查看并答复本应用目标
+            Bot 的事项卡。如不需要，可在设置中关闭事项卡，或在允许名单中移除该账号。
+          </p>
           <div class="actions">
             <button type="button" class="btn btn-sm" disabled={disabled} onClick={() => void copy()}>
               {copied ? '已复制 /pair 指令' : '复制 /pair 指令'}
@@ -577,6 +581,8 @@ function PairingPanel(props: {
           <p class="field-hint">
             生成一次性 6 位配对码后，未在名单中的用户可在与机器人的私聊里发送
             <code> /pair &lt;配对码&gt;</code> 自助加入私聊允许名单（只加入私聊名单，不影响群聊名单）。
+            该名单同时用于事项卡推送与答复授权：事项卡开启时（默认开启），配对者也会获得本应用目标
+            Bot 的事项卡查看与答复权限。可在设置中关闭事项卡，或从允许名单移除该账号。
           </p>
           <div class="actions">
             <button

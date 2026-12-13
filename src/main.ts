@@ -256,6 +256,22 @@ class FeishuBridgeRuntime {
 
   private apps: AppProfileConfig[] = []
   private readonly instances = new Map<string, AppInstance>()
+  /**
+   * FIFO tail for every commit that changes the profile list or a profile's
+   * stored secret. Per-profile connect/pair queues cannot order cross-profile
+   * list writes, and the secret lives outside `apps`, so both need one
+   * runtime-level boundary. Entries never hold the queue across network,
+   * reconnect, QR polling or media cleanup; see `withProfileMutation`.
+   */
+  private profileMutationChain: Promise<void> = Promise.resolve()
+  /**
+   * Bumped after each committed profile-list change. A queued `config.save`
+   * whose call began at an older generation is refused instead of applying a
+   * stale panel snapshot over a newer write; `backup.import` uses the same
+   * check so a queued restore cannot resurrect a profile deleted meanwhile.
+   * Secret-only writes leave it alone: they never change a profile's fields.
+   */
+  private configGeneration = 0
   private disposed = false
   private loggedDrop = 0
   private itemPollTimer: ReturnType<typeof setInterval> | null = null
@@ -529,6 +545,22 @@ class FeishuBridgeRuntime {
 
   private async persistApps(apps: AppProfileConfig[] = this.apps): Promise<void> {
     await this.storage.set(STORAGE_KEYS.config, { apps } as unknown as JsonValue)
+  }
+
+  /**
+   * The one serialization boundary for profile lifecycle writes. Every entry
+   * runs `run` after the previous entry settles; the stored tail swallows both
+   * outcomes so one failed entry can never poison the next. Callers keep
+   * disconnects, reconnects, media cleanup, QR polling and status-bar refreshes
+   * outside `run`, so the queue is never held across a Feishu network call.
+   */
+  private withProfileMutation<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.profileMutationChain.then(run, run)
+    this.profileMutationChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
   }
 
   private configView(): ConfigView {
@@ -807,65 +839,89 @@ class FeishuBridgeRuntime {
   private async saveConfig(input: ConfigInput): Promise<ActionResult> {
     const payload = input ?? ({} as ConfigInput)
     const creating = payload.createProfile === true
-    let target: AppProfileConfig | undefined
-    if (payload.profileId) {
-      target = this.apps.find((app) => app.id === payload.profileId)
-      if (!target) return { ok: false, error: '目标应用不存在。' }
-    } else if (!creating) {
-      target = this.apps[0]
-    }
-    if (creating && this.apps.length >= MAX_APPS) {
-      return { ok: false, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
-    }
-    const id = target?.id ?? this.newProfileId()
-    const next = normalizeAppProfile(
-      {
-        ...target,
-        id,
-        name: payload.name ?? target?.name ?? '',
-        enabled: payload.enabled ?? target?.enabled ?? true,
-        appId: payload.appId,
-        domain: payload.domain ?? target?.domain,
-        botName: payload.botName,
-        dmAllowlist: normalizeStringList(payload.dmAllowlist),
-        groupsEnabled: payload.groupsEnabled === true,
-        groupAllowlist: normalizeStringList(payload.groupAllowlist),
-        groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
-        groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
-        groupThreadMode: payload.groupThreadMode ?? target?.groupThreadMode,
-        routableBots: normalizeStringList(payload.routableBots),
-        onItReaction: payload.onItReaction ?? target?.onItReaction,
-        showProgress: payload.showProgress ?? target?.showProgress,
-        replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
-        asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
-        itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
-        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
-        fileTransferEnabled: payload.fileTransferEnabled ?? target?.fileTransferEnabled,
-        replyCardMode: payload.replyCardMode ?? target?.replyCardMode
-      },
-      id
-    )
-    if (!target && !isValidProfileId(next.id)) {
-      next.id = this.newProfileId()
-    }
+    // Resolve the caller's target synchronously. If that profile is deleted
+    // while this save waits for the queue, the save must fail instead of
+    // silently editing whatever profile happens to be first by then.
+    const intendedId = payload.profileId || (creating ? undefined : this.apps[0]?.id)
+    const entryGeneration = this.configGeneration
 
-    const candidate = target
-      ? this.apps.map((app) => (app.id === target!.id ? next : app))
-      : [...this.apps, next]
-    const duplicate = findDuplicateAppId(candidate)
-    if (duplicate) {
-      return { ok: false, error: `App ID 已被另一个应用使用：${duplicate}。` }
-    }
+    const committed = await this.withProfileMutation(async () => {
+      let target: AppProfileConfig | undefined
+      if (payload.profileId) {
+        target = this.apps.find((app) => app.id === payload.profileId)
+        if (!target) return { ok: false as const, error: '目标应用不存在。' }
+      } else if (!creating) {
+        target = intendedId ? this.apps.find((app) => app.id === intendedId) : undefined
+        if (!target) return { ok: false as const, error: '目标应用不存在。' }
+      }
+      if (creating && this.apps.length >= MAX_APPS) {
+        return { ok: false as const, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
+      }
+      // A non-creating save carries a full form snapshot taken before it
+      // entered the queue. Another commit in between means applying it would
+      // overwrite that newer write; refuse visibly instead of losing an edit.
+      if (!creating && entryGeneration !== this.configGeneration) {
+        return { ok: false as const, error: '配置已被其他操作修改，请重新保存。' }
+      }
+      const id = target?.id ?? this.newProfileId()
+      const next = normalizeAppProfile(
+        {
+          ...target,
+          id,
+          name: payload.name ?? target?.name ?? '',
+          enabled: payload.enabled ?? target?.enabled ?? true,
+          appId: payload.appId,
+          domain: payload.domain ?? target?.domain,
+          botName: payload.botName,
+          dmAllowlist: normalizeStringList(payload.dmAllowlist),
+          groupsEnabled: payload.groupsEnabled === true,
+          groupAllowlist: normalizeStringList(payload.groupAllowlist),
+          groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
+          groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
+          groupThreadMode: payload.groupThreadMode ?? target?.groupThreadMode,
+          routableBots: normalizeStringList(payload.routableBots),
+          onItReaction: payload.onItReaction ?? target?.onItReaction,
+          showProgress: payload.showProgress ?? target?.showProgress,
+          replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
+          asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
+          itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
+          imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
+          fileTransferEnabled: payload.fileTransferEnabled ?? target?.fileTransferEnabled,
+          replyCardMode: payload.replyCardMode ?? target?.replyCardMode
+        },
+        id
+      )
+      if (!target && !isValidProfileId(next.id)) {
+        next.id = this.newProfileId()
+      }
 
-    // Persist first: a failed write must leave the in-memory state untouched.
-    try {
-      await this.persistApps(candidate)
-    } catch (error) {
-      this.log(`保存配置失败：${describeError(error)}`)
-      return { ok: false, error: '保存配置失败，请查看插件日志。' }
-    }
-    this.apps = candidate
-    const instance = await this.materializeInstance(next)
+      const candidate = target
+        ? this.apps.map((app) => (app.id === target!.id ? next : app))
+        : [...this.apps, next]
+      const duplicate = findDuplicateAppId(candidate)
+      if (duplicate) {
+        return { ok: false as const, error: `App ID 已被另一个应用使用：${duplicate}。` }
+      }
+
+      // Persist first: a failed write must leave the in-memory state untouched.
+      let persistError: unknown
+      try {
+        await this.persistApps(candidate)
+      } catch (error) {
+        persistError = error
+      }
+      if (persistError !== undefined) {
+        this.log(`保存配置失败：${describeError(persistError)}`)
+        return { ok: false as const, error: '保存配置失败，请查看插件日志。' }
+      }
+      this.apps = candidate
+      this.configGeneration += 1
+      const instance = await this.materializeInstance(next)
+      return { ok: true as const, next, target, instance }
+    })
+
+    if (!committed.ok) return { ok: false, error: committed.error }
+    const { next, target, instance } = committed
     try {
       this.orca.panels.post('config.changed', this.configView())
     } catch {
@@ -876,6 +932,7 @@ class FeishuBridgeRuntime {
     // instead of waiting for the next connection-state transition.
     void this.applyStatusBar()
 
+    // Connection work stays outside the lifecycle queue.
     if (!next.enabled) {
       await this.disconnectInstance(instance)
       return { ok: true }
@@ -905,48 +962,61 @@ class FeishuBridgeRuntime {
   private async createProfile(
     input: { name?: string; domain?: QrDomain } | undefined
   ): Promise<{ ok: boolean; error?: string; profile?: AppProfileView; config?: ConfigView }> {
-    // Reuse a leftover blank profile instead of piling up more. The check runs
-    // here too (not only in the panel) so two panels or a double click cannot
-    // create duplicates; an existing secret also disqualifies a profile.
-    const reusable = this.apps.find(
-      (app) =>
-        isBlankAppProfile(app) && this.instances.get(app.id)?.hasSecret !== true
-    )
-    if (reusable) {
-      const instance = await this.materializeInstance(reusable)
-      return {
-        ok: true,
-        profile: { ...reusable, hasSecret: instance.hasSecret },
-        config: this.configView()
+    // If another profile was added while this call waited, the call was a
+    // double click or a second panel; adding another would duplicate the user's
+    // one action. A save/delete that keeps the count unchanged is unrelated.
+    const entryAppCount = this.apps.length
+    const created = await this.withProfileMutation(async () => {
+      // Reuse a leftover blank profile instead of piling up more. The check
+      // runs inside the commit boundary, so two panels or a double click
+      // cannot both decide "nothing to reuse" and create two profiles.
+      const reusable = this.apps.find(
+        (app) =>
+          isBlankAppProfile(app) && this.instances.get(app.id)?.hasSecret !== true
+      )
+      if (reusable) {
+        const instance = await this.materializeInstance(reusable)
+        return { ok: true as const, profile: reusable, instance }
       }
-    }
-    if (this.apps.length >= MAX_APPS) {
-      return { ok: false, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
-    }
-    const id = this.newProfileId()
-    const profile = normalizeAppProfile(
-      {
-        id,
-        name: typeof input?.name === 'string' ? input.name : '',
-        domain: input?.domain ?? 'feishu'
-      },
-      id
-    )
-    const candidate = [...this.apps, profile]
-    try {
-      await this.persistApps(candidate)
-    } catch (error) {
-      this.log(`保存配置失败：${describeError(error)}`)
-      return { ok: false, error: '保存配置失败，请查看插件日志。' }
-    }
-    this.apps = candidate
-    await this.materializeInstance(profile)
+      if (this.apps.length > entryAppCount) {
+        return { ok: false as const, error: '应用列表已被其他操作修改，请重新创建。' }
+      }
+      if (this.apps.length >= MAX_APPS) {
+        return { ok: false as const, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
+      }
+      const id = this.newProfileId()
+      const profile = normalizeAppProfile(
+        {
+          id,
+          name: typeof input?.name === 'string' ? input.name : '',
+          domain: input?.domain ?? 'feishu'
+        },
+        id
+      )
+      const candidate = [...this.apps, profile]
+      let persistError: unknown
+      try {
+        await this.persistApps(candidate)
+      } catch (error) {
+        persistError = error
+      }
+      if (persistError !== undefined) {
+        this.log(`保存配置失败：${describeError(persistError)}`)
+        return { ok: false as const, error: '保存配置失败，请查看插件日志。' }
+      }
+      this.apps = candidate
+      this.configGeneration += 1
+      const instance = await this.materializeInstance(profile)
+      return { ok: true as const, profile, instance }
+    })
+
+    if (!created.ok) return { ok: false, error: created.error }
     this.postConfig()
     this.postStatus()
     void this.applyStatusBar()
     return {
       ok: true,
-      profile: { ...profile, hasSecret: false },
+      profile: { ...created.profile, hasSecret: created.instance.hasSecret },
       config: this.configView()
     }
   }
@@ -954,121 +1024,172 @@ class FeishuBridgeRuntime {
   private async deleteProfile(
     profileId: string,
     onlyIfBlank = false
-  ): Promise<{ ok: boolean; error?: string; config?: ConfigView }> {
-    const target = this.apps.find((app) => app.id === profileId)
-    if (!target) return { ok: false, error: '目标应用不存在。' }
-    // A cleanup caller must never delete a profile that another panel or the
-    // QR flow configured after that panel's last cache refresh. This check is
-    // synchronous against the worker's current memory and runs before the
-    // first await, so the state it approves is the state the candidate below
-    // is built from. `hasSecret` is runtime state and is not part of the
-    // profile config, so both are checked here.
-    if (onlyIfBlank) {
-      const instance = this.instances.get(target.id)
-      if (!isBlankAppProfile(target) || instance?.hasSecret === true) {
-        return { ok: false, error: '该应用已配置，未删除。' }
-      }
-    }
-    if (this.apps.length <= 1) {
-      return { ok: false, error: '至少保留一个应用；请先添加新应用再删除这个。' }
-    }
-    const candidate = this.apps.filter((app) => app.id !== target.id)
-    // Persist the removal first; if it fails nothing else has been touched.
-    try {
-      await this.persistApps(candidate)
-    } catch (error) {
-      this.log(`保存配置失败：${describeError(error)}`)
-      return { ok: false, error: '保存配置失败，请查看插件日志。' }
-    }
-    this.apps = candidate
-    const instance = this.instances.get(target.id)
-    if (instance) {
-      await this.disconnectInstance(instance)
-      instance.itemAnswers.dispose()
-      instance.decisionCards.clear()
-      instance.pairing.clear()
-      await instance.media.cleanup()
-      // The state is about to be discarded; keeping any own-card ids would leak
-      // memory and could make a new profile skip a legitimate reference.
-      instance.ownMessages.clear()
-    }
-    try {
-      const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
-      if (typeof secret === 'string' && secret) this.redactedSecrets.delete(secret)
-      // `secretKeyForProfile` is the legacy `appSecret` key for the default
-      // profile, so this also removes the v0.3.x secret. No second delete.
-      await this.orca.secrets.delete(secretKeyForProfile(target.id))
-    } catch (error) {
-      this.log(`清除应用密钥失败：${describeError(error)}`)
-    }
-    try {
-      if (this.storage.delete) {
-        await this.storage.delete(mappingKeyForProfile(target.id))
-        await this.storage.delete(refusedHistoryKeyForProfile(target.id))
-        // Local runtime state: the next (possibly new) profile with this id
-        // must start with a clean item history.
-        await this.storage.delete(pushedItemsKeyForProfile(target.id))
-        if (target.id === DEFAULT_PROFILE_ID) {
-          await this.storage.delete(STORAGE_KEYS.lastRefused)
+  ): Promise<{ ok: boolean; error?: string; warning?: string; config?: ConfigView }> {
+    // The blank/secret guard and the commit that erases the profile both run
+    // inside this entry. A `secret.set` or `config.save` that arrives after the
+    // guard therefore either committed first (and makes the guard refuse) or
+    // waits until the profile is gone and fails its own target lookup. There is
+    // no await between the check and the candidate built from the same state.
+    const deleted = await this.withProfileMutation(async () => {
+      const target = this.apps.find((app) => app.id === profileId)
+      if (!target) return { ok: false as const, error: '目标应用不存在。' }
+      if (onlyIfBlank) {
+        const instance = this.instances.get(target.id)
+        if (!isBlankAppProfile(target) || instance?.hasSecret === true) {
+          return { ok: false as const, error: '该应用已配置，未删除。' }
         }
       }
-    } catch (error) {
-      this.log(`清理应用存储失败：${describeError(error)}`)
+      if (this.apps.length <= 1) {
+        return {
+          ok: false as const,
+          error: '至少保留一个应用；请先添加新应用再删除这个。'
+        }
+      }
+      const candidate = this.apps.filter((app) => app.id !== target.id)
+      // Persist the removal first; if it fails nothing else has been touched.
+      let persistError: unknown
+      try {
+        await this.persistApps(candidate)
+      } catch (error) {
+        persistError = error
+      }
+      if (persistError !== undefined) {
+        this.log(`保存配置失败：${describeError(persistError)}`)
+        return { ok: false as const, error: '保存配置失败，请查看插件日志。' }
+      }
+      this.apps = candidate
+      this.configGeneration += 1
+      const instance = this.instances.get(target.id)
+      // Remove the runtime map entry in the same commit: a later mutation for
+      // this id fails at its target lookup instead of reviving a half-state.
+      this.instances.delete(target.id)
+      let cleanupFailed = false
+      try {
+        const secret = await this.orca.secrets.get(secretKeyForProfile(target.id))
+        if (typeof secret === 'string' && secret) this.redactedSecrets.delete(secret)
+        // `secretKeyForProfile` is the legacy `appSecret` key for the default
+        // profile, so this also removes the v0.3.x secret. No second delete.
+        await this.orca.secrets.delete(secretKeyForProfile(target.id))
+      } catch (error) {
+        this.log(`清除应用密钥失败：${describeError(error)}`)
+        cleanupFailed = true
+      }
+      try {
+        if (this.storage.delete) {
+          await this.storage.delete(mappingKeyForProfile(target.id))
+          await this.storage.delete(refusedHistoryKeyForProfile(target.id))
+          // Local runtime state: the next (possibly new) profile with this id
+          // must start with a clean item history.
+          await this.storage.delete(pushedItemsKeyForProfile(target.id))
+          if (target.id === DEFAULT_PROFILE_ID) {
+            await this.storage.delete(STORAGE_KEYS.lastRefused)
+          }
+        }
+      } catch (error) {
+        this.log(`清理应用存储失败：${describeError(error)}`)
+        cleanupFailed = true
+      }
+      return { ok: true as const, instance, cleanupFailed }
+    })
+
+    if (!deleted.ok) return { ok: false, error: deleted.error }
+
+    // Connection and media teardown are never inside the lifecycle queue: they
+    // can wait on the connect chain or the network and would block every other
+    // profile's secret/config write. The profile is already gone from `apps`
+    // and `instances`, and the captured instance cannot be reused by a new
+    // profile, so this cleanup is safe to finish out of order.
+    let warning: string | undefined = deleted.cleanupFailed
+      ? '应用已删除，但部分密钥或映射清理失败；详见插件日志。'
+      : undefined
+    if (deleted.instance) {
+      try {
+        await this.disconnectInstance(deleted.instance)
+        deleted.instance.itemAnswers.dispose()
+        deleted.instance.decisionCards.clear()
+        deleted.instance.pairing.clear()
+        await deleted.instance.media.cleanup()
+        // The state is about to be discarded; keeping any own-card ids would
+        // leak memory and could make a new profile skip a legitimate reference.
+        deleted.instance.ownMessages.clear()
+      } catch (error) {
+        this.log(`清理已删除应用的运行时状态失败：${describeError(error)}`)
+        warning = '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
+      }
     }
-    this.instances.delete(target.id)
     this.postConfig()
     this.postStatus()
     void this.applyStatusBar()
-    return { ok: true, config: this.configView() }
+    return { ok: true, config: this.configView(), ...(warning ? { warning } : {}) }
   }
 
   private async saveSecret(value: string, profileId?: string): Promise<ActionResult> {
     const secret = typeof value === 'string' ? value.trim() : ''
-    const profile = this.findProfile(profileId)
-    if (!profile) return { ok: false, error: '目标应用不存在。' }
     if (!secret) return { ok: false, error: 'App Secret 不能为空。' }
-    const instance = this.instances.get(profile.id)
-    try {
-      const protection = await this.orca.host.call('secrets.protection')
-      if (protection.status !== 'os-keyring') {
-        return {
-          ok: false,
-          error: '系统密钥库不可用，拒绝保存 App Secret（不会退回到明文存储）。'
+    // Resolve the intended profile at call entry; inside the queue the lookup
+    // is re-run against the committed state, so a delete that linearized first
+    // makes this write fail instead of leaving an orphan key or a half-profile.
+    const intendedId = profileId || this.apps[0]?.id
+    return this.withProfileMutation(async () => {
+      const profile = intendedId
+        ? this.apps.find((app) => app.id === intendedId)
+        : undefined
+      if (!profile) return { ok: false, error: '目标应用不存在。' }
+      const instance = this.instances.get(profile.id)
+      try {
+        const protection = await this.orca.host.call('secrets.protection')
+        if (protection.status !== 'os-keyring') {
+          return {
+            ok: false,
+            error: '系统密钥库不可用，拒绝保存 App Secret（不会退回到明文存储）。'
+          }
         }
+        // Register before writing so a failure that echoes the value is redacted.
+        this.redactedSecrets.add(secret)
+        await this.orca.secrets.set(secretKeyForProfile(profile.id), secret)
+        if (instance) instance.hasSecret = true
+        this.postStatus()
+        return { ok: true, hasSecret: true }
+      } catch (error) {
+        this.log(`保存密钥失败：${describeError(error)}`)
+        const message =
+          this.redactSecrets(sanitizeCliText(describeError(error))) || '保存密钥失败。'
+        return { ok: false, error: message }
       }
-      // Register before writing so a failure that echoes the value is redacted.
-      this.redactedSecrets.add(secret)
-      await this.orca.secrets.set(secretKeyForProfile(profile.id), secret)
-      if (instance) instance.hasSecret = true
-      this.postStatus()
-      return { ok: true, hasSecret: true }
-    } catch (error) {
-      this.log(`保存密钥失败：${describeError(error)}`)
-      const message =
-        this.redactSecrets(sanitizeCliText(describeError(error))) || '保存密钥失败。'
-      return { ok: false, error: message }
-    }
+    })
   }
 
   private async clearSecret(profileId?: string): Promise<ActionResult> {
-    const profile = this.findProfile(profileId)
-    if (!profile) return { ok: false, error: '目标应用不存在。' }
-    try {
-      const key = secretKeyForProfile(profile.id)
-      const current = await this.orca.secrets.get(key)
-      if (typeof current === 'string' && current) this.redactedSecrets.delete(current)
-      await this.orca.secrets.delete(key)
-      const instance = this.instances.get(profile.id)
-      if (instance) {
-        instance.hasSecret = false
-        await this.disconnectInstance(instance)
+    const intendedId = profileId || this.apps[0]?.id
+    const cleared = await this.withProfileMutation(async () => {
+      const profile = intendedId
+        ? this.apps.find((app) => app.id === intendedId)
+        : undefined
+      if (!profile) return { ok: false as const, error: '目标应用不存在。' }
+      try {
+        const key = secretKeyForProfile(profile.id)
+        const current = await this.orca.secrets.get(key)
+        if (typeof current === 'string' && current) this.redactedSecrets.delete(current)
+        await this.orca.secrets.delete(key)
+        const instance = this.instances.get(profile.id)
+        if (instance) instance.hasSecret = false
+        return { ok: true as const, instance }
+      } catch (error) {
+        this.log(`清除密钥失败：${describeError(error)}`)
+        return { ok: false as const, error: '清除密钥失败。' }
       }
-      this.postStatus()
-      return { ok: true, hasSecret: false }
-    } catch (error) {
-      this.log(`清除密钥失败：${describeError(error)}`)
-      return { ok: false, error: '清除密钥失败。' }
+    })
+    if (!cleared.ok) return { ok: false, error: cleared.error }
+    // Disconnecting can touch the network; it runs after the key state commit.
+    if (cleared.instance) {
+      try {
+        await this.disconnectInstance(cleared.instance)
+      } catch (error) {
+        this.log(`断开已清除密钥的应用失败：${describeError(error)}`)
+      }
     }
+    this.postStatus()
+    return { ok: true, hasSecret: false }
   }
 
   private startQr(domain: QrDomain | undefined, profileId?: string): Promise<QrStartResult> {
@@ -1088,113 +1209,124 @@ class FeishuBridgeRuntime {
    * still-empty default profile on first run, as v0.3.2 did).
    */
   private async completeQrAuth(result: QrAuthResult): Promise<void> {
-    // Same pre-check as the manual path: never fall back to plaintext.
+    // Same pre-check as the manual path: never fall back to plaintext. This
+    // host call does no profile mutation, so it stays outside the queue.
     const protection = await this.orca.host.call('secrets.protection')
     if (protection.status !== 'os-keyring') {
       throw new Error('系统密钥库不可用，拒绝保存 App Secret（不会退回到明文存储）。')
     }
 
-    let target: AppProfileConfig | undefined = result.profileId
-      ? this.apps.find((app) => app.id === result.profileId)
-      : this.apps.find(
-          (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
-        )
-    if (result.profileId && !target) throw new Error('目标应用不存在。')
+    const committed = await this.withProfileMutation(async () => {
+      // Re-select the target inside the commit boundary: a cleanup delete may
+      // have removed it while the QR scan was finishing, and writing a secret
+      // for a profile that is already gone would resurrect an unusable entry.
+      let target: AppProfileConfig | undefined = result.profileId
+        ? this.apps.find((app) => app.id === result.profileId)
+        : this.apps.find(
+            (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
+          )
+      if (result.profileId && !target) throw new Error('目标应用不存在。')
 
-    const addedNew = target === undefined
-    if (!target) {
-      if (this.apps.length >= MAX_APPS) {
-        throw new Error(`应用数量已达上限（最多 ${MAX_APPS} 个），无法创建新应用。`)
-      }
-      const id = this.newProfileId()
-      target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id)
-    }
-
-    // Build the prospective profile and the whole candidate list without
-    // touching this.apps yet: the duplicate check and every write must be able
-    // to fail cleanly.
-    //
-    // The person who scanned is the owner: allow them in DM and in groups
-    // without unblocking anyone else. The group sender list is strict, so
-    // without this a freshly authorized app could not be used in any group.
-    // normalizeStringList dedupes.
-    const updated = normalizeAppProfile(
-      {
-        ...target,
-        appId: result.appId,
-        domain: result.domain,
-        dmAllowlist: result.userOpenId
-          ? normalizeStringList([...target.dmAllowlist, result.userOpenId])
-          : target.dmAllowlist,
-        groupSenderAllowlist: result.userOpenId
-          ? normalizeStringList([...target.groupSenderAllowlist, result.userOpenId])
-          : target.groupSenderAllowlist
-      },
-      target.id
-    )
-    const candidate = addedNew
-      ? [...this.apps, updated]
-      : this.apps.map((app) => (app.id === updated.id ? updated : app))
-
-    // Reject a duplicate App ID before writing a secret or mutating memory.
-    const duplicate = findDuplicateAppId(candidate)
-    if (duplicate) {
-      throw new Error(`App ID 已被另一个应用使用：${duplicate}。`)
-    }
-
-    const key = secretKeyForProfile(updated.id)
-    // Remember what the write overwrites so a persistence failure can roll the
-    // secret back instead of leaving a key for a profile that was not saved.
-    // Three states matter: a string restores the old secret; null means no key
-    // existed; undefined means the read itself failed, so a rollback must not
-    // delete the key (it may still hold a real secret we could not read).
-    let previousSecret: string | null | undefined
-    try {
-      const current = await this.orca.secrets.get(key)
-      previousSecret = typeof current === 'string' ? current : null
-    } catch {
-      previousSecret = undefined
-    }
-
-    this.redactedSecrets.add(result.appSecret)
-    try {
-      await this.orca.secrets.set(key, result.appSecret)
-    } catch (error) {
-      throw new Error(
-        this.redactSecrets(sanitizeCliText(describeError(error))) ||
-          '保存 App Secret 失败，请重试。'
-      )
-    }
-
-    // Persist the config first: if the write fails, this process has not
-    // changed yet, so only the secret needs rolling back.
-    try {
-      await this.persistApps(candidate)
-    } catch (error) {
-      try {
-        if (typeof previousSecret === 'string') {
-          await this.orca.secrets.set(key, previousSecret)
-        } else if (previousSecret === null) {
-          await this.orca.secrets.delete(key)
+      const addedNew = target === undefined
+      if (!target) {
+        if (this.apps.length >= MAX_APPS) {
+          throw new Error(`应用数量已达上限（最多 ${MAX_APPS} 个），无法创建新应用。`)
         }
-        // undefined: the earlier read failed; leave the key untouched.
-      } catch {
-        // Best effort: the save already failed; a later scan can rewrite it.
+        const id = this.newProfileId()
+        target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id)
       }
-      throw new Error(
-        this.redactSecrets(sanitizeCliText(describeError(error))) ||
-          '保存配置失败，请查看插件日志。'
+
+      // Build the prospective profile and the whole candidate list without
+      // touching this.apps yet: the duplicate check and every write must be able
+      // to fail cleanly.
+      //
+      // The person who scanned is the owner: allow them in DM and in groups
+      // without unblocking anyone else. The group sender list is strict, so
+      // without this a freshly authorized app could not be used in any group.
+      // normalizeStringList dedupes.
+      const updated = normalizeAppProfile(
+        {
+          ...target,
+          appId: result.appId,
+          domain: result.domain,
+          dmAllowlist: result.userOpenId
+            ? normalizeStringList([...target.dmAllowlist, result.userOpenId])
+            : target.dmAllowlist,
+          groupSenderAllowlist: result.userOpenId
+            ? normalizeStringList([...target.groupSenderAllowlist, result.userOpenId])
+            : target.groupSenderAllowlist
+        },
+        target.id
       )
-    }
-    // The write landed: only now commit the new config and instance state.
-    this.apps = candidate
-    const instance = await this.materializeInstance(updated)
-    instance.hasSecret = true
+      const candidate = addedNew
+        ? [...this.apps, updated]
+        : this.apps.map((app) => (app.id === updated.id ? updated : app))
+
+      // Reject a duplicate App ID before writing a secret or mutating memory.
+      const duplicate = findDuplicateAppId(candidate)
+      if (duplicate) {
+        throw new Error(`App ID 已被另一个应用使用：${duplicate}。`)
+      }
+
+      const key = secretKeyForProfile(updated.id)
+      // Remember what the write overwrites so a persistence failure can roll the
+      // secret back instead of leaving a key for a profile that was not saved.
+      // Three states matter: a string restores the old secret; null means no key
+      // existed; undefined means the read itself failed, so a rollback must not
+      // delete the key (it may still hold a real secret we could not read).
+      let previousSecret: string | null | undefined
+      try {
+        const current = await this.orca.secrets.get(key)
+        previousSecret = typeof current === 'string' ? current : null
+      } catch {
+        previousSecret = undefined
+      }
+
+      this.redactedSecrets.add(result.appSecret)
+      try {
+        await this.orca.secrets.set(key, result.appSecret)
+      } catch (error) {
+        throw new Error(
+          this.redactSecrets(sanitizeCliText(describeError(error))) ||
+            '保存 App Secret 失败，请重试。'
+        )
+      }
+
+      // Persist the config first: if the write fails, this process has not
+      // changed yet, so only the secret needs rolling back.
+      try {
+        await this.persistApps(candidate)
+      } catch (error) {
+        try {
+          if (typeof previousSecret === 'string') {
+            await this.orca.secrets.set(key, previousSecret)
+          } else if (previousSecret === null) {
+            await this.orca.secrets.delete(key)
+          }
+          // undefined: the earlier read failed; leave the key untouched.
+        } catch {
+          // Best effort: the save already failed; a later scan can rewrite it.
+        }
+        throw new Error(
+          this.redactSecrets(sanitizeCliText(describeError(error))) ||
+            '保存配置失败，请查看插件日志。'
+        )
+      }
+      // The write landed: only now commit the new config and instance state.
+      this.apps = candidate
+      this.configGeneration += 1
+      const instance = await this.materializeInstance(updated)
+      instance.hasSecret = true
+      return updated.id
+    })
+
+    // Status posts and the reconnect follow the committed config outside the
+    // queue; the QR polling/connection itself never holds the boundary.
     this.postConfig()
     this.postStatus()
     await this.applyStatusBar()
     await (qrRuntimeOverrides.connect ?? ((profileId?: string) => this.connect(profileId)))(
-      updated.id
+      committed
     )
   }
 
@@ -1684,6 +1816,9 @@ class FeishuBridgeRuntime {
       if (route.kind !== 'pair') return false
       const config = instance.profile
       if (config.dmAllowlist.includes(senderId)) return true
+      // Verify before taking the lifecycle queue: the code is in-memory state
+      // owned by this instance, and consuming it must not wait on another
+      // profile's storage/secret write. The write below re-reads the profile.
       const result = instance.pairing.verify(route.code, Date.now())
       if (!result.ok) {
         // Attempts left changed (or the code was exhausted): let the panel
@@ -1691,19 +1826,41 @@ class FeishuBridgeRuntime {
         this.postPairing(instance)
         return false
       }
-      const candidate = this.apps.map((app) =>
-        app.id === config.id ? { ...app, dmAllowlist: [...app.dmAllowlist, senderId] } : app
-      )
-      try {
-        await this.persistApps(candidate)
-      } catch (error) {
-        this.log(`保存配对结果失败：${describeError(error)}`)
+
+      const outcome = await this.withProfileMutation(async () => {
+        // The profile may have been deleted, or its allowlist changed by
+        // another panel, while this message waited. Use the committed state.
+        const current = this.apps.find((app) => app.id === config.id)
+        if (!current) return { kind: 'missing' as const }
+        if (current.dmAllowlist.includes(senderId)) return { kind: 'already' as const }
+        const candidate = this.apps.map((app) =>
+          app.id === current.id
+            ? { ...app, dmAllowlist: [...app.dmAllowlist, senderId] }
+            : app
+        )
+        let persistError: unknown
+        try {
+          await this.persistApps(candidate)
+        } catch (error) {
+          persistError = error
+        }
+        if (persistError !== undefined) {
+          this.log(`保存配对结果失败：${describeError(persistError)}`)
+          return { kind: 'failed' as const }
+        }
+        this.apps = candidate
+        this.configGeneration += 1
+        const updated = candidate.find((app) => app.id === current.id)
+        if (updated) instance.profile = updated
+        return { kind: 'persisted' as const }
+      })
+
+      if (outcome.kind === 'missing' || outcome.kind === 'failed') {
         this.postPairing(instance)
         return false
       }
-      this.apps = candidate
-      const updated = candidate.find((app) => app.id === config.id)
-      if (updated) instance.profile = updated
+      if (outcome.kind === 'already') return true
+
       // The stranger is now authorized; a prior `dm` refusal row is noise.
       try {
         await instance.refusedRecorder.dismiss('dm', senderId)
@@ -1752,36 +1909,73 @@ class FeishuBridgeRuntime {
     json: string
     dryRun?: boolean
   }): Promise<BackupImportResult> {
+    // Capture the generation before any await. If another profile-list change
+    // commits while this import waits for the queue, the import is refused
+    // instead of merging a backup into a state it never observed (which could
+    // re-create a profile deleted meanwhile or overwrite a newer edit).
+    const entryGeneration = this.configGeneration
     const parsed = parseBackup(input?.json)
     if (!parsed.ok) return { ok: false, error: parsed.error }
-    const merged = mergeBackupIntoProfiles(this.apps, parsed.apps)
-    if (!merged.ok) return { ok: false, error: merged.error }
-    const preview: BackupPreview = {
-      added: merged.added.length,
-      updated: merged.updated.length,
-      addedNames: merged.added,
-      updatedNames: merged.updated
-    }
-    if (input?.dryRun === true) return { ok: true, dryRun: true, preview }
 
-    const previousById = new Map(this.apps.map((app) => [app.id, app]))
-    // Persist before touching instances: a failed write leaves the live worker
-    // exactly as it was, with no connections opened or dropped for a config
-    // that never landed.
-    try {
-      await this.persistApps(merged.apps)
-    } catch (error) {
-      return { ok: false, error: sanitizeCliText(describeError(error)) || '保存配置失败。' }
+    if (input?.dryRun === true) {
+      // Parsing and merging are synchronous, so this preview sees one state.
+      const merged = mergeBackupIntoProfiles(this.apps, parsed.apps)
+      if (!merged.ok) return { ok: false, error: merged.error }
+      return {
+        ok: true,
+        dryRun: true,
+        preview: {
+          added: merged.added.length,
+          updated: merged.updated.length,
+          addedNames: merged.added,
+          updatedNames: merged.updated
+        }
+      }
     }
-    this.apps = merged.apps
-    for (const app of this.apps) {
-      const instance = await this.materializeInstance(app)
+
+    const committed = await this.withProfileMutation(async () => {
+      if (entryGeneration !== this.configGeneration) {
+        return { ok: false as const, error: '配置已被其他操作修改，请重新导入。' }
+      }
+      const merged = mergeBackupIntoProfiles(this.apps, parsed.apps)
+      if (!merged.ok) return { ok: false as const, error: merged.error }
+      const preview: BackupPreview = {
+        added: merged.added.length,
+        updated: merged.updated.length,
+        addedNames: merged.added,
+        updatedNames: merged.updated
+      }
+      const previousById = new Map(this.apps.map((app) => [app.id, app]))
+      // Persist before touching instances: a failed write leaves the live worker
+      // exactly as it was, with no connections opened or dropped for a config
+      // that never landed.
+      try {
+        await this.persistApps(merged.apps)
+      } catch (error) {
+        return {
+          ok: false as const,
+          error: sanitizeCliText(describeError(error)) || '保存配置失败。'
+        }
+      }
+      this.apps = merged.apps
+      this.configGeneration += 1
+      for (const app of this.apps) {
+        await this.materializeInstance(app)
+      }
+      return { ok: true as const, apps: [...this.apps], previousById, preview }
+    })
+
+    if (!committed.ok) return { ok: false, error: committed.error }
+    // Connections are reconciled after the queue is released.
+    for (const app of committed.apps) {
+      const instance = this.instances.get(app.id)
+      if (!instance) continue
       // New profiles have no secret yet and stay disconnected.
       if (!app.enabled) {
         await this.disconnectInstance(instance)
         continue
       }
-      const previous = previousById.get(app.id)
+      const previous = committed.previousById.get(app.id)
       if (
         previous &&
         shouldReconnectProfileChange(previous, app, {
@@ -1795,7 +1989,7 @@ class FeishuBridgeRuntime {
     this.postConfig()
     this.postStatus()
     void this.applyStatusBar()
-    return { ok: true, preview, config: this.configView() }
+    return { ok: true, preview: committed.preview, config: this.configView() }
   }
 
   private logDrop(reason: string): void {

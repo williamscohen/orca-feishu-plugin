@@ -11,6 +11,7 @@
 import { constants } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
 import { extname } from 'node:path'
+import { maskCodeSpans } from './code-mask'
 import {
   defaultOutboundImageRoots,
   isDeniedOutboundPath,
@@ -44,7 +45,17 @@ export const OUTBOUND_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
 const DENIED_SEGMENTS = new Set(['.git', '.ssh', '.aws', '.gnupg', '.kube'])
 /** Credential-like extensions and well-known key file names. */
 const DENIED_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.kdbx'])
-const DENIED_FILE_NAMES = new Set(['id_rsa', 'id_ed25519'])
+const DENIED_FILE_NAMES = new Set([
+  'id_rsa',
+  'id_ed25519',
+  // Common credential bundles whose extension is otherwise allowed. The
+  // basename is lowercased before this lookup, so case variants are refused
+  // too. Deliberately exact names: broad `*token*`/`*credential*` rules would
+  // reject ordinary documents.
+  'credentials.json',
+  'service-account.json',
+  'token.txt'
+])
 
 export interface LocalFileRef {
   /** The whole `[label](target)` occurrence. */
@@ -107,44 +118,7 @@ export interface OutboundFilePort {
 // `(?<!!)` excludes image syntax; a label cannot span a line break.
 const MARKDOWN_LINK = /(?<!!)\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
 
-/**
- * Replaces every character inside a fenced code block or inline code span with
- * a space, preserving length and newlines. Link extraction runs on this mask,
- * so code samples never upload a file, while `match.index` still maps back to
- * the original text.
- */
-export function maskCodeSpans(text: string): string {
-  const masked = text.split('')
-  const blank = (start: number, end: number): void => {
-    for (let index = start; index < end && index < masked.length; index += 1) {
-      if (masked[index] !== '\n' && masked[index] !== '\r') masked[index] = ' '
-    }
-  }
-  const ranges: Array<[number, number]> = []
-  let offset = 0
-  let fence: { char: string; length: number; start: number } | null = null
-  for (const line of text.split('\n')) {
-    const end = offset + line.length
-    const match = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line)
-    if (!fence) {
-      if (match) fence = { char: match[1]![0]!, length: match[1]!.length, start: offset }
-    } else if (match && match[1]![0] === fence.char && match[1]!.length >= fence.length) {
-      ranges.push([fence.start, end])
-      fence = null
-    }
-    offset = end + 1
-  }
-  if (fence) ranges.push([fence.start, text.length])
-  for (const [start, end] of ranges) blank(start, end)
-
-  // Inline code only outside the fences that were just blanked.
-  const withoutFences = masked.join('')
-  for (const match of withoutFences.matchAll(/(`+)[\s\S]*?\1/g)) {
-    const start = match.index ?? 0
-    blank(start, start + match[0].length)
-  }
-  return masked.join('')
-}
+export { maskCodeSpans } from './code-mask'
 
 /** Extracts every explicit local absolute file link, in order. */
 export function extractLocalFileRefs(text: string): LocalFileRef[] {

@@ -311,3 +311,36 @@ test('default roots discover both env vars and platform Orca directories', async
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('images in fenced, inline and indented code are not extracted', () => {
+  const refs = extractLocalImageRefs(
+    [
+      '![real](/tmp/real.png)',
+      '```md',
+      '![fenced](/tmp/fenced.png)',
+      '``` note',
+      '![still-fenced](/tmp/still.png)',
+      '```',
+      'inline `![inline](/tmp/inline.png)` code',
+      '',
+      '    ![indented](/tmp/indented.png)',
+      '![after](/tmp/after.png)'
+    ].join('\n')
+  )
+  assert.deepEqual(refs.map((ref) => ref.path), ['/tmp/real.png', '/tmp/after.png'])
+})
+
+test('the collector strips only the real marker, leaving a code-block copy intact', async () => {
+  await withRoot(async (root) => {
+    const path = join(root, 'shot.png')
+    await writePng(path)
+    const marker = `![shot](${path})`
+    const source = `${marker}\n\n\`\`\`md\n${marker}\n\`\`\`\n`
+    const collector = new OutboundImageCollector({ allowedRoots: [root] })
+    const result = await collector.collect(source)
+    assert.equal(result.images.length, 1)
+    // The identical marker inside the fence is sample text, not a reference.
+    assert.equal(result.text.split(marker).length - 1, 1)
+    assert.match(result.text, /```md/)
+  })
+})
