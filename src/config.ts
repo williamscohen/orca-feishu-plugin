@@ -83,6 +83,14 @@ export interface BridgeConfig {
    */
   imageTransferEnabled: boolean
   /**
+   * Download inbound Feishu files (text/code/log only, up to 3 files of 2 MB)
+   * into the same bounded temp cache and let the bot upload explicit local
+   * file links back. Independent from auto-save and from image transfer: off
+   * means no inbound file download (placeholder) and no outbound file parsing.
+   * On by default; changing it never reconnects.
+   */
+  fileTransferEnabled: boolean
+  /**
    * How a forwarded bot reply is rendered. `smart` folds long replies into a
    * Card 2.0 panel, `compact` keeps a tighter first screen, `expanded` shows
    * the whole body without folding, and `classic` sends chunked markdown/plain
@@ -214,6 +222,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  fileTransferEnabled: true,
   replyCardMode: 'smart'
 }
 
@@ -277,6 +286,9 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // On by default: only an explicit `false` opts out, so an older config
     // keeps the new image capability without any migration.
     imageTransferEnabled: value.imageTransferEnabled !== false,
+    // On by default for the same reason as images: an older config keeps the
+    // new capability without a migration, and only an explicit `false` opts out.
+    fileTransferEnabled: value.fileTransferEnabled !== false,
     // An older config (field absent) or a damaged value reads as the
     // recommended `smart` mode; a plain setting change never reconnects.
     replyCardMode: normalizeReplyCardMode(value.replyCardMode)
@@ -308,6 +320,38 @@ export function sanitizeAppName(value: unknown): string {
   const text = asString(value)
   const cleaned = collapseInlineUnrenderable(text).replace(/\s+/g, ' ').trim()
   return truncateUtf16(cleaned, MAX_APP_NAME_LENGTH).trimEnd()
+}
+
+/**
+ * True when a profile has no substantive configuration: the default display
+ * name, no App ID/bot/allowlists/routing, and every switch at its default. Used
+ * to reuse a leftover "+ 添加机器人" profile instead of piling up more, and to
+ * let the panel clean up such profiles. Secrets are checked by the caller
+ * (`hasSecret` is runtime state, not part of a profile config).
+ */
+export function isBlankAppProfile(app: AppProfileConfig): boolean {
+  return (
+    app.appId.trim() === '' &&
+    app.name.trim() === DEFAULT_APP_NAME &&
+    app.enabled === true &&
+    app.domain === DEFAULT_CONFIG.domain &&
+    app.botName.trim() === '' &&
+    app.dmAllowlist.length === 0 &&
+    app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled &&
+    app.groupAllowlist.length === 0 &&
+    app.groupSenderAllowlist.length === 0 &&
+    app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode &&
+    app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode &&
+    app.routableBots.length === 0 &&
+    app.onItReaction === DEFAULT_CONFIG.onItReaction &&
+    app.showProgress === DEFAULT_CONFIG.showProgress &&
+    app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes &&
+    app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled &&
+    app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled &&
+    app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled &&
+    app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled &&
+    app.replyCardMode === DEFAULT_CONFIG.replyCardMode
+  )
 }
 
 /** A new profile with the given id and otherwise default configuration. */

@@ -1515,3 +1515,39 @@ code,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* DM pairing code */
+.pairing-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+}
+
+.pairing-code-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.pairing-code {
+  padding: 6px 10px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--radius-sm);
+  background: var(--orca-background);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 22px;
+  letter-spacing: 0.28em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Blank (never configured) app chips and batched cleanup */
+.app-cleanup {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.app-chip.is-blank .app-chip-state {
+  color: var(--orca-warning, #b26a00);
+}

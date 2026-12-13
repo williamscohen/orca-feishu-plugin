@@ -404,6 +404,64 @@
     return "function" == typeof t3 ? t3(n2) : t3;
   }
 
+  // src/text.ts
+  var ZWNJ = String.fromCharCode(8204);
+  var ZWJ = String.fromCharCode(8205);
+  var INLINE_UNRENDERABLE_RUN = new RegExp(
+    String.raw`(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?!(?:${ZWNJ}|${ZWJ}))\p{Cf})+`,
+    "gu"
+  );
+  var HANDOFF_FORMAT = new RegExp(
+    String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
+    "gu"
+  );
+  var LINE_SEPARATORS = new RegExp(
+    `[${String.fromCharCode(8232)}${String.fromCharCode(8233)}]`,
+    "g"
+  );
+
+  // src/reply-card.ts
+  var REPLY_CARD_MODES = ["smart", "compact", "expanded", "classic"];
+  var REPLY_CARD_MODE_LABELS = {
+    smart: "\u667A\u80FD\u6298\u53E0\uFF08\u63A8\u8350\uFF09",
+    compact: "\u7CBE\u7B80\u9996\u5C4F",
+    expanded: "\u6B63\u6587\u5C55\u5F00",
+    classic: "\u7ECF\u5178\u6C14\u6CE1"
+  };
+  function isReplyCardMode(value) {
+    return typeof value === "string" && REPLY_CARD_MODES.includes(value);
+  }
+  function normalizeReplyCardMode(value) {
+    return isReplyCardMode(value) ? value : "smart";
+  }
+
+  // src/config.ts
+  var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
+  var DEFAULT_CONFIG = {
+    appId: "",
+    domain: "feishu",
+    botName: "",
+    dmAllowlist: [],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    groupReplyMode: "in-place",
+    groupThreadMode: false,
+    routableBots: [],
+    onItReaction: true,
+    showProgress: false,
+    replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
+    asyncPushEnabled: true,
+    itemCardsEnabled: true,
+    imageTransferEnabled: true,
+    fileTransferEnabled: true,
+    replyCardMode: "smart"
+  };
+  var DEFAULT_APP_NAME = "Feishu App";
+  function isBlankAppProfile(app) {
+    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode;
+  }
+
   // src/panel/state.ts
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
@@ -443,6 +501,7 @@
     "asyncPushEnabled",
     "itemCardsEnabled",
     "imageTransferEnabled",
+    "fileTransferEnabled",
     "replyCardMode"
   ];
   function isDiscreteDraftKey(key) {
@@ -468,6 +527,7 @@
       asyncPushEnabled: config.asyncPushEnabled,
       itemCardsEnabled: config.itemCardsEnabled,
       imageTransferEnabled: config.imageTransferEnabled,
+      fileTransferEnabled: config.fileTransferEnabled,
       replyCardMode: config.replyCardMode
     };
   }
@@ -542,6 +602,7 @@ ${value}` : value;
       asyncPushEnabled: draft.asyncPushEnabled,
       itemCardsEnabled: draft.itemCardsEnabled,
       imageTransferEnabled: draft.imageTransferEnabled,
+      fileTransferEnabled: draft.fileTransferEnabled,
       replyCardMode: draft.replyCardMode
     };
   }
@@ -587,6 +648,9 @@ ${value}` : value;
     if (patch.itemCardsEnabled !== void 0) merged.itemCardsEnabled = patch.itemCardsEnabled;
     if (patch.imageTransferEnabled !== void 0) {
       merged.imageTransferEnabled = patch.imageTransferEnabled;
+    }
+    if (patch.fileTransferEnabled !== void 0) {
+      merged.fileTransferEnabled = patch.fileTransferEnabled;
     }
     if (patch.replyCardMode !== void 0) merged.replyCardMode = patch.replyCardMode;
     return draftToInput(merged);
@@ -652,6 +716,9 @@ ${value}` : value;
     if (pendingDiscreteKeys.has("imageTransferEnabled")) {
       merged.imageTransferEnabled = draft.imageTransferEnabled;
     }
+    if (pendingDiscreteKeys.has("fileTransferEnabled")) {
+      merged.fileTransferEnabled = draft.fileTransferEnabled;
+    }
     if (pendingDiscreteKeys.has("replyCardMode")) merged.replyCardMode = draft.replyCardMode;
     return merged;
   }
@@ -683,6 +750,8 @@ ${value}` : value;
         return draft.itemCardsEnabled === values.itemCardsEnabled;
       case "imageTransferEnabled":
         return draft.imageTransferEnabled === values.imageTransferEnabled;
+      case "fileTransferEnabled":
+        return draft.fileTransferEnabled === values.fileTransferEnabled;
       case "replyCardMode":
         return draft.replyCardMode === values.replyCardMode;
     }
@@ -730,6 +799,9 @@ ${value}` : value;
           break;
         case "imageTransferEnabled":
           next = { ...next, imageTransferEnabled: saved.imageTransferEnabled };
+          break;
+        case "fileTransferEnabled":
+          next = { ...next, fileTransferEnabled: saved.fileTransferEnabled };
           break;
         case "replyCardMode":
           next = { ...next, replyCardMode: saved.replyCardMode };
@@ -834,6 +906,12 @@ ${value}` : value;
       return this.byProfile.size === 0;
     }
   };
+  function isBlankProfile(app) {
+    return app.hasSecret === false && isBlankAppProfile(app);
+  }
+  function blankProfileIds(apps) {
+    return apps.filter((app) => isBlankProfile(app)).map((app) => app.id);
+  }
   function profileById(config, id) {
     if (id) {
       const found = config.apps.find((app) => app.id === id);
@@ -1083,59 +1161,6 @@ ${value}` : value;
       hint ? /* @__PURE__ */ u3("p", { class: "empty-hint", children: hint }) : null
     ] });
   }
-
-  // src/text.ts
-  var ZWNJ = String.fromCharCode(8204);
-  var ZWJ = String.fromCharCode(8205);
-  var INLINE_UNRENDERABLE_RUN = new RegExp(
-    String.raw`(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?!(?:${ZWNJ}|${ZWJ}))\p{Cf})+`,
-    "gu"
-  );
-  var HANDOFF_FORMAT = new RegExp(
-    String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
-    "gu"
-  );
-  var LINE_SEPARATORS = new RegExp(
-    `[${String.fromCharCode(8232)}${String.fromCharCode(8233)}]`,
-    "g"
-  );
-
-  // src/reply-card.ts
-  var REPLY_CARD_MODES = ["smart", "compact", "expanded", "classic"];
-  var REPLY_CARD_MODE_LABELS = {
-    smart: "\u667A\u80FD\u6298\u53E0\uFF08\u63A8\u8350\uFF09",
-    compact: "\u7CBE\u7B80\u9996\u5C4F",
-    expanded: "\u6B63\u6587\u5C55\u5F00",
-    classic: "\u7ECF\u5178\u6C14\u6CE1"
-  };
-  function isReplyCardMode(value) {
-    return typeof value === "string" && REPLY_CARD_MODES.includes(value);
-  }
-  function normalizeReplyCardMode(value) {
-    return isReplyCardMode(value) ? value : "smart";
-  }
-
-  // src/config.ts
-  var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
-  var DEFAULT_CONFIG = {
-    appId: "",
-    domain: "feishu",
-    botName: "",
-    dmAllowlist: [],
-    groupsEnabled: false,
-    groupAllowlist: [],
-    groupSenderAllowlist: [],
-    groupReplyMode: "in-place",
-    groupThreadMode: false,
-    routableBots: [],
-    onItReaction: true,
-    showProgress: false,
-    replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
-    asyncPushEnabled: true,
-    itemCardsEnabled: true,
-    imageTransferEnabled: true,
-    replyCardMode: "smart"
-  };
 
   // src/panel/settings.tsx
   function botOptions(bots, current) {
@@ -1419,17 +1444,29 @@ ${value}` : value;
       /* @__PURE__ */ u3(
         Card,
         {
-          title: "\u56FE\u7247",
-          description: "\u9ED8\u8BA4\u5F00\u542F\u3002\u5165\u7AD9\u56FE\u7247\u4E0B\u8F7D\u5230\u53D7\u9650\u5236\u7684\u4E34\u65F6\u76EE\u5F55\uFF0CBot \u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247\u53EF\u56DE\u4F20\u98DE\u4E66\u3002",
-          children: /* @__PURE__ */ u3(
-            Switch,
-            {
-              checked: draft.imageTransferEnabled,
-              onChange: (checked) => onAutoSave({ imageTransferEnabled: checked }),
-              label: "\u5141\u8BB8\u56FE\u7247\u53CC\u5411\u4F20\u8F93",
-              hint: "\u72EC\u7ACB\u4E8E\u81EA\u52A8\u4FDD\u5B58\uFF1A\u5F00\u542F\u540E\uFF0C\u767D\u540D\u5355\u6D88\u606F\u91CC\u7684\u56FE\u7247\u4F1A\u4E0B\u8F7D\u5230\u672C\u673A\u4E34\u65F6\u76EE\u5F55\uFF08\u5355\u6761\u6700\u591A 4 \u5F20\u3001\u6BCF\u5F20 10 MB\u30012 \u5C0F\u65F6\u6E05\u7406\uFF09\uFF0C\u5E76\u5728\u8F6C\u4EA4\u65F6\u9644\u4E0A\u8DEF\u5F84\uFF1BBot \u56DE\u590D\u53EF\u7528 ![\u8BF4\u660E](\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84) \u76F4\u63A5\u53D1\u56FE\u3002\u5173\u95ED\u540E\u4E0D\u4E0B\u8F7D\u5165\u7AD9\u56FE\u7247\uFF08\u663E\u793A\u5360\u4F4D\uFF09\uFF0C\u4E5F\u4E0D\u89E3\u6790\u6216\u4E0A\u4F20\u51FA\u7AD9\u56FE\u7247\u3002"
-            }
-          )
+          title: "\u56FE\u7247\u4E0E\u6587\u4EF6",
+          description: "\u9ED8\u8BA4\u5F00\u542F\u3002\u5165\u7AD9\u5A92\u4F53\u4E0B\u8F7D\u5230\u53D7\u9650\u5236\u7684\u4E34\u65F6\u76EE\u5F55\uFF0CBot \u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247 / \u6587\u4EF6\u53EF\u56DE\u4F20\u98DE\u4E66\u3002",
+          children: [
+            /* @__PURE__ */ u3(
+              Switch,
+              {
+                checked: draft.imageTransferEnabled,
+                onChange: (checked) => onAutoSave({ imageTransferEnabled: checked }),
+                label: "\u5141\u8BB8\u56FE\u7247\u53CC\u5411\u4F20\u8F93",
+                hint: "\u72EC\u7ACB\u4E8E\u81EA\u52A8\u4FDD\u5B58\uFF1A\u5F00\u542F\u540E\uFF0C\u767D\u540D\u5355\u6D88\u606F\u91CC\u7684\u56FE\u7247\u4F1A\u4E0B\u8F7D\u5230\u672C\u673A\u4E34\u65F6\u76EE\u5F55\uFF08\u5355\u6761\u6700\u591A 4 \u5F20\u3001\u6BCF\u5F20 10 MB\u30012 \u5C0F\u65F6\u6E05\u7406\uFF09\uFF0C\u5E76\u5728\u8F6C\u4EA4\u65F6\u9644\u4E0A\u8DEF\u5F84\uFF1BBot \u56DE\u590D\u53EF\u7528 ![\u8BF4\u660E](\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84) \u76F4\u63A5\u53D1\u56FE\u3002\u5173\u95ED\u540E\u4E0D\u4E0B\u8F7D\u5165\u7AD9\u56FE\u7247\uFF08\u663E\u793A\u5360\u4F4D\uFF09\uFF0C\u4E5F\u4E0D\u89E3\u6790\u6216\u4E0A\u4F20\u51FA\u7AD9\u56FE\u7247\u3002"
+              }
+            ),
+            /* @__PURE__ */ u3("div", { class: "divider" }),
+            /* @__PURE__ */ u3(
+              Switch,
+              {
+                checked: draft.fileTransferEnabled,
+                onChange: (checked) => onAutoSave({ fileTransferEnabled: checked }),
+                label: "\u5141\u8BB8\u6587\u4EF6\u53CC\u5411\u4F20\u8F93",
+                hint: "\u72EC\u7ACB\u4E8E\u81EA\u52A8\u4FDD\u5B58\uFF1A\u5F00\u542F\u540E\uFF0C\u4EC5\u5165\u7AD9\u6587\u672C / \u4EE3\u7801 / \u65E5\u5FD7\u7C7B\u6587\u4EF6\uFF08\u5355\u6761\u6700\u591A 3 \u4E2A\u3001\u6BCF\u4E2A\u4E0D\u8D85\u8FC7 2 MB\u3001\u540E\u7F00\u767D\u540D\u5355\u6821\u9A8C\u3001\u4E8C\u8FDB\u5236\u5185\u5BB9\u63A2\u6D4B\uFF09\u4F1A\u4E0B\u8F7D\u5230\u672C\u673A\u4E34\u65F6\u76EE\u5F55\u5E76\u5728\u8F6C\u4EA4\u65F6\u9644\u4E0A\u8DEF\u5F84\uFF1BBot \u56DE\u590D\u53EF\u7528 [\u8BF4\u660E](\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84) \u76F4\u63A5\u53D1\u6587\u4EF6\uFF08\u4EC5\u9650\u53D7\u63A7\u76EE\u5F55\uFF0C\u5355\u4E2A\u4E0D\u8D85\u8FC7 20 MB\uFF0C\u6BCF\u8F6E\u6700\u591A 3 \u4E2A\uFF09\u3002\u5173\u95ED\u540E\u4E0D\u4E0B\u8F7D\u5165\u7AD9\u6587\u4EF6\uFF08\u663E\u793A\u5360\u4F4D\uFF09\uFF0C\u4E5F\u4E0D\u89E3\u6790\u6216\u4E0A\u4F20\u51FA\u7AD9\u6587\u4EF6\u3002"
+              }
+            )
+          ]
         }
       ),
       /* @__PURE__ */ u3(
@@ -1489,6 +1526,149 @@ ${value}` : value;
           )
         }
       )
+    ] });
+  }
+  var EMPTY_PAIRING = { active: false };
+  function countdownLabel(expiresAt, now) {
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return "--:--";
+    const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1e3));
+    const minutes = Math.floor(seconds / 60);
+    return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+  }
+  function PairingPanel(props) {
+    const [pairing, setPairing] = d2(EMPTY_PAIRING);
+    const [busy, setBusy] = d2(false);
+    const [error, setError] = d2(null);
+    const [copied, setCopied] = d2(false);
+    const [tick, setTick] = d2(() => Date.now());
+    h2(() => {
+      let mounted = true;
+      setPairing(EMPTY_PAIRING);
+      setError(null);
+      setCopied(false);
+      void (async () => {
+        try {
+          const result = await request(
+            "pairing.get",
+            props.profileId ? { profileId: props.profileId } : void 0
+          );
+          if (mounted && result.ok) setPairing(result.pairing);
+        } catch {
+        }
+      })();
+      const frame2 = frameApi();
+      const subscription = frame2?.plugin.on("pairing.changed", (event) => {
+        if (!mounted || event.profileId !== props.profileId) return;
+        setPairing(event.pairing);
+        setCopied(false);
+      });
+      return () => {
+        mounted = false;
+        subscription?.dispose();
+      };
+    }, [props.profileId]);
+    h2(() => {
+      if (!pairing.active) return;
+      const timer = setInterval(() => setTick(Date.now()), 1e3);
+      return () => clearInterval(timer);
+    }, [pairing.active, pairing.expiresAt]);
+    const run = async (action) => {
+      setBusy(true);
+      setError(null);
+      try {
+        const result = await request(
+          action,
+          props.profileId ? { profileId: props.profileId } : void 0
+        );
+        if (!result.ok) {
+          setError(result.error ?? "\u64CD\u4F5C\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");
+          return;
+        }
+        setPairing(result.pairing);
+        setCopied(false);
+        setTick(Date.now());
+      } catch (failure) {
+        setError(describeError(failure));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const copy = async () => {
+      if (!pairing.active || !pairing.code) return;
+      try {
+        if (typeof navigator === "undefined" || !navigator.clipboard) {
+          setError("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u8BBF\u95EE\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u3002");
+          return;
+        }
+        await navigator.clipboard.writeText(`/pair ${pairing.code}`);
+        setCopied(true);
+        setError(null);
+      } catch {
+        setError("\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u3002");
+      }
+    };
+    const disabled = busy || props.busy;
+    return /* @__PURE__ */ u3("div", { class: "pairing-panel", children: [
+      pairing.active && pairing.code ? /* @__PURE__ */ u3(S, { children: [
+        /* @__PURE__ */ u3("div", { class: "pairing-code-row", children: [
+          /* @__PURE__ */ u3("code", { class: "pairing-code", children: pairing.code }),
+          /* @__PURE__ */ u3("span", { class: "field-hint", children: [
+            "\u5269\u4F59 ",
+            countdownLabel(pairing.expiresAt, tick),
+            " \xB7 \u5269\u4F59\u5C1D\u8BD5 ",
+            pairing.attemptsLeft ?? 0,
+            " \u6B21"
+          ] })
+        ] }),
+        /* @__PURE__ */ u3("p", { class: "field-hint", children: [
+          "\u8BA9\u9700\u8981\u79C1\u804A\u8BBF\u95EE\u7684\u4EBA\u5728\u79C1\u804A\u4E2D\u53D1\u9001 ",
+          /* @__PURE__ */ u3("code", { children: [
+            "/pair ",
+            pairing.code
+          ] }),
+          "\u3002\u914D\u5BF9\u7801 10 \u5206\u949F\u5185\u6709\u6548\uFF0C\u6210\u529F\u4F7F\u7528\u6216\u8F93\u9519 5 \u6B21\u540E\u7ACB\u5373\u4F5C\u5E9F\u3002"
+        ] }),
+        /* @__PURE__ */ u3("div", { class: "actions", children: [
+          /* @__PURE__ */ u3("button", { type: "button", class: "btn btn-sm", disabled, onClick: () => void copy(), children: copied ? "\u5DF2\u590D\u5236 /pair \u6307\u4EE4" : "\u590D\u5236 /pair \u6307\u4EE4" }),
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled,
+              onClick: () => void run("pairing.generate"),
+              children: "\u91CD\u65B0\u751F\u6210"
+            }
+          ),
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled,
+              onClick: () => void run("pairing.revoke"),
+              children: "\u4F5C\u5E9F"
+            }
+          )
+        ] })
+      ] }) : /* @__PURE__ */ u3(S, { children: [
+        /* @__PURE__ */ u3("p", { class: "field-hint", children: [
+          "\u751F\u6210\u4E00\u6B21\u6027 6 \u4F4D\u914D\u5BF9\u7801\u540E\uFF0C\u672A\u5728\u540D\u5355\u4E2D\u7684\u7528\u6237\u53EF\u5728\u4E0E\u673A\u5668\u4EBA\u7684\u79C1\u804A\u91CC\u53D1\u9001",
+          /* @__PURE__ */ u3("code", { children: " /pair <\u914D\u5BF9\u7801>" }),
+          " \u81EA\u52A9\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\uFF08\u53EA\u52A0\u5165\u79C1\u804A\u540D\u5355\uFF0C\u4E0D\u5F71\u54CD\u7FA4\u804A\u540D\u5355\uFF09\u3002"
+        ] }),
+        /* @__PURE__ */ u3("div", { class: "actions", children: /* @__PURE__ */ u3(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-sm",
+            disabled,
+            onClick: () => void run("pairing.generate"),
+            children: "\u751F\u6210 6 \u4F4D\u914D\u5BF9\u7801"
+          }
+        ) })
+      ] }),
+      error ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: error }) : null
     ] });
   }
   function AccessTab(props) {
@@ -1585,6 +1765,7 @@ ${value}` : value;
                 )
               }
             ),
+            /* @__PURE__ */ u3(PairingPanel, { profileId: config.id, busy }),
             /* @__PURE__ */ u3("div", { class: "divider" }),
             /* @__PURE__ */ u3(
               Switch,
@@ -2072,6 +2253,26 @@ ${value}` : value;
           ]
         }
       ),
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u5E94\u7528\u7BA1\u7406",
+          description: "\u5220\u9664\u8FD9\u4E2A\u5C1A\u672A\u5B8C\u6210\u914D\u7F6E\u7684\u5E94\u7528\uFF0C\u4E0D\u4F1A\u5F71\u54CD\u5176\u5B83\u5E94\u7528\u3002",
+          children: /* @__PURE__ */ u3("div", { class: "actions", children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm",
+                disabled: props.busy || props.profiles.length <= 1,
+                onClick: () => props.onDeleteProfile(props.config),
+                children: "\u5220\u9664\u6B64\u5E94\u7528"
+              }
+            ),
+            /* @__PURE__ */ u3("span", { class: "field-hint", children: props.profiles.length <= 1 ? "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002" : "\u4F1A\u6E05\u7406\u8BE5\u5E94\u7528\u7684\u5BC6\u94A5\u3001\u4F1A\u8BDD\u6620\u5C04\u3001\u62D2\u7EDD\u8BB0\u5F55\u4E0E\u4E34\u65F6\u6587\u4EF6\u3002" })
+          ] })
+        }
+      ),
       /* @__PURE__ */ u3("p", { class: "footnote", children: "\u53EA\u5904\u7406\u6587\u672C\u6D88\u606F\uFF1B\u957F\u56DE\u590D\u6309 4000 \u5B57\u7B26\u5206\u6BB5\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002" })
     ] });
   }
@@ -2269,6 +2470,7 @@ ${value}` : value;
     asyncPushEnabled: true,
     itemCardsEnabled: true,
     imageTransferEnabled: true,
+    fileTransferEnabled: true,
     replyCardMode: "smart",
     hasSecret: false
   };
@@ -2323,6 +2525,7 @@ ${value}` : value;
     const [botsError, setBotsError] = d2(null);
     const [botsLoading, setBotsLoading] = d2(false);
     const [confirmClear, setConfirmClear] = d2(false);
+    const [confirmCleanup, setConfirmCleanup] = d2(false);
     const [pendingLeave, setPendingLeave] = d2(null);
     const [pendingDelete, setPendingDelete] = d2(null);
     const [pendingImport, setPendingImport] = d2(null);
@@ -2510,6 +2713,10 @@ ${value}` : value;
     const canOpenExternal = Boolean(frameApi()?.shell);
     const busyAny = busy || savingText;
     const profiles = config.apps;
+    const removableBlankCount = T2(
+      () => blankProfileIds(profiles).filter((id) => id !== activeProfileId).length,
+      [profiles, activeProfileId]
+    );
     const refreshConfig = q2(async () => {
       const next = await request("config.get");
       mergeFromServer(next);
@@ -2939,7 +3146,8 @@ ${value}` : value;
       setSettingsError(null);
       try {
         await runExclusive(async () => {
-          const result = await request("profile.create", { domain: "feishu" });
+          const existing = configRef.current.apps.find((app) => isBlankProfile(app));
+          const result = existing ? { ok: true, profile: existing, config: configRef.current } : await request("profile.create", { domain: "feishu" });
           if (!result.ok || !result.profile) {
             showToast(result.error ?? "\u6DFB\u52A0\u5E94\u7528\u5931\u8D25\u3002", "danger");
             return;
@@ -3076,6 +3284,38 @@ ${value}` : value;
         setBusy(false);
       }
     }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast]);
+    const cleanupBlankProfiles = q2(async () => {
+      setConfirmCleanup(false);
+      setBusy(true);
+      try {
+        let removed = 0;
+        await runExclusive(async () => {
+          for (const id of blankProfileIds(configRef.current.apps)) {
+            if (id === activeIdRef.current) continue;
+            if (configRef.current.apps.length <= 1) break;
+            const app = configRef.current.apps.find((candidate) => candidate.id === id);
+            if (!app || !isBlankProfile(app)) continue;
+            const result = await request("profile.delete", { profileId: id });
+            if (!result.ok) continue;
+            removed += 1;
+            const next2 = result.config ?? await request("config.get");
+            resetFromServer(next2, activeIdRef.current);
+          }
+          const next = await request("config.get");
+          const chosen = resetFromServer(next, activeIdRef.current);
+          if (chosen) setView(decideView(chosen));
+          await refreshStatus();
+        });
+        showToast(
+          removed > 0 ? `\u5DF2\u6E05\u7406 ${removed} \u4E2A\u672A\u914D\u7F6E\u5E94\u7528\u3002` : "\u6CA1\u6709\u53EF\u6E05\u7406\u7684\u672A\u914D\u7F6E\u5E94\u7528\u3002",
+          removed > 0 ? "success" : "info"
+        );
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      } finally {
+        setBusy(false);
+      }
+    }, [refreshStatus, resetFromServer, runExclusive, showToast]);
     const exportBackup = q2(async () => {
       try {
         const result = await request("backup.export");
@@ -3189,25 +3429,42 @@ ${value}` : value;
           topbarState
         ] })
       ] }),
-      profiles.length >= 2 && !loading && !loadError ? /* @__PURE__ */ u3("nav", { class: "app-switcher", "aria-label": "\u98DE\u4E66\u5E94\u7528", children: /* @__PURE__ */ u3("div", { class: "app-switcher-list", children: profiles.map((app) => {
-        const appStatus = statusForProfile(status, app.id);
-        const appState = appStatus?.state ?? "disconnected";
-        return /* @__PURE__ */ u3(
+      profiles.length >= 2 && !loading && !loadError ? /* @__PURE__ */ u3("nav", { class: "app-switcher", "aria-label": "\u98DE\u4E66\u5E94\u7528", children: [
+        /* @__PURE__ */ u3("div", { class: "app-switcher-list", children: profiles.map((app) => {
+          const appStatus = statusForProfile(status, app.id);
+          const appState = appStatus?.state ?? "disconnected";
+          const blank = isBlankProfile(app);
+          return /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: `app-chip ${app.id === activeProfileId ? "is-active" : ""} ${blank ? "is-blank" : ""}`,
+              disabled: busyAny,
+              onClick: () => requestSwitch(app.id),
+              children: [
+                /* @__PURE__ */ u3("span", { class: `app-dot app-dot-${appState}` }),
+                /* @__PURE__ */ u3("span", { class: "app-chip-name", children: profileLabel(app) }),
+                /* @__PURE__ */ u3("span", { class: "app-chip-state", children: blank ? "\u672A\u914D\u7F6E" : CONNECTION_LABEL[appState] })
+              ]
+            },
+            app.id
+          );
+        }) }),
+        removableBlankCount > 0 ? /* @__PURE__ */ u3(
           "button",
           {
             type: "button",
-            class: `app-chip ${app.id === activeProfileId ? "is-active" : ""}`,
+            class: "btn btn-sm app-cleanup",
             disabled: busyAny,
-            onClick: () => requestSwitch(app.id),
+            onClick: () => setConfirmCleanup(true),
             children: [
-              /* @__PURE__ */ u3("span", { class: `app-dot app-dot-${appState}` }),
-              /* @__PURE__ */ u3("span", { class: "app-chip-name", children: profileLabel(app) }),
-              /* @__PURE__ */ u3("span", { class: "app-chip-state", children: CONNECTION_LABEL[appState] })
+              "\u6E05\u7406\u672A\u914D\u7F6E\u5E94\u7528 (",
+              removableBlankCount,
+              ")"
             ]
-          },
-          app.id
-        );
-      }) }) }) : null,
+          }
+        ) : null
+      ] }) : null,
       /* @__PURE__ */ u3("main", { class: `content ${view === "settings" && textDirty ? "has-save-bar" : ""}`, children: loading ? /* @__PURE__ */ u3("div", { class: "stack", children: [
         /* @__PURE__ */ u3(Skeleton, { width: "46%", height: "26px" }),
         /* @__PURE__ */ u3(Skeleton, { width: "100%", height: "92px" }),
@@ -3217,6 +3474,7 @@ ${value}` : value;
         Setup,
         {
           config: profile ?? EMPTY_PROFILE,
+          profiles,
           profileStatus,
           draft,
           onDraftChange: patchDraft,
@@ -3240,7 +3498,8 @@ ${value}` : value;
           onOpenAuthUrl: openAuthUrl,
           onSaveSecret: () => void saveSecret(),
           onClearSecret: () => setConfirmClear(true),
-          onSaveAndEnter: () => void saveAndEnter()
+          onSaveAndEnter: () => void saveAndEnter(),
+          onDeleteProfile: requestRemove
         }
       ) : /* @__PURE__ */ u3(
         Settings,
@@ -3346,6 +3605,18 @@ ${value}` : value;
               pendingImport.preview.addedNames.join("\u3001")
             ] }) : null
           ]
+        }
+      ) : null,
+      confirmCleanup ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: `\u6E05\u7406 ${removableBlankCount} \u4E2A\u672A\u914D\u7F6E\u5E94\u7528\uFF1F`,
+          confirmLabel: busy ? "\u6B63\u5728\u6E05\u7406\u2026" : "\u6E05\u7406",
+          danger: true,
+          busy,
+          onCancel: () => setConfirmCleanup(false),
+          onConfirm: () => void cleanupBlankProfiles(),
+          children: "\u53EA\u5220\u9664\u300C\u672A\u586B\u5199 App ID\u3001\u672A\u4FDD\u5B58\u5BC6\u94A5\u3001\u4E14\u6CA1\u6709\u4EFB\u4F55\u767D\u540D\u5355 / \u7FA4\u804A / \u8DEF\u7531 Bot \u914D\u7F6E\u300D\u7684\u7A7A\u767D\u5E94\u7528\u3002\u5F53\u524D\u9009\u4E2D\u7684\u5E94\u7528\u4E0E\u6240\u6709\u5DF2\u914D\u7F6E\u5E94\u7528\u90FD\u4F1A\u4FDD\u7559\u3002"
         }
       ) : null,
       confirmClear ? /* @__PURE__ */ u3(

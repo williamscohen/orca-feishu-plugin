@@ -70,6 +70,7 @@ export interface AppProfileView {
   asyncPushEnabled: boolean
   itemCardsEnabled: boolean
   imageTransferEnabled: boolean
+  fileTransferEnabled: boolean
   replyCardMode: ReplyCardMode
   hasSecret: boolean
 }
@@ -105,6 +106,7 @@ export interface ConfigInput {
   asyncPushEnabled?: boolean
   itemCardsEnabled?: boolean
   imageTransferEnabled?: boolean
+  fileTransferEnabled?: boolean
   replyCardMode?: ReplyCardMode
   /**
    * Request-only: the panel saves the form and then connects itself, so the
@@ -142,6 +144,24 @@ export interface StatusView {
   profiles: ProfileStatusView[]
   connectedCount: number
   totalCount: number
+}
+
+/**
+ * The one-time DM pairing code, as shown only in the panel. The code lives in
+ * worker memory and is never persisted, logged or included in a backup.
+ */
+export interface PairingView {
+  active: boolean
+  /** The current 6-digit code; present only while active. */
+  code?: string
+  /** Epoch milliseconds when the code expires. */
+  expiresAt?: number
+  /** Wrong-code attempts left before the code becomes void. */
+  attemptsLeft?: number
+}
+
+export interface PairingResult extends ActionResult {
+  pairing: PairingView
 }
 
 export interface ActionResult {
@@ -233,6 +253,12 @@ declare module 'orca' {
     'bridge.disconnect': { input: { profileId?: string } | undefined; output: ActionResult }
     'qr.start': { input: { domain: QrDomain; profileId?: string }; output: QrStartResult }
     'qr.cancel': { input: { sessionId: string }; output: { ok: boolean } }
+    'pairing.get': { input: { profileId?: string } | undefined; output: PairingResult }
+    'pairing.generate': {
+      input: { profileId?: string } | undefined
+      output: PairingResult
+    }
+    'pairing.revoke': { input: { profileId?: string } | undefined; output: PairingResult }
     'refused.list': { input: { profileId?: string } | undefined; output: RefusedListResult }
     'refused.dismiss': {
       input: { profileId?: string; kind: RefusedKind; id: string }
@@ -249,5 +275,6 @@ declare module 'orca' {
     'status.changed': StatusView
     'config.changed': ConfigView
     'qr.update': QrUpdateEvent
+    'pairing.changed': { profileId: string; pairing: PairingView }
   }
 }

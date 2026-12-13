@@ -12,6 +12,7 @@ import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
 import {
   evaluatePolicy,
+  fileResourcesOf,
   imageResourcesOf,
   isAllowlistRefusal,
   type Decision,
@@ -91,7 +92,8 @@ export interface ChannelPort {
       | { markdown: string }
       | { text: string }
       | { card: object }
-      | { image: { source: Buffer } },
+      | { image: { source: Buffer } }
+      | { file: { source: Buffer; fileName: string } },
     options?: {
       replyTo?: string
       /** Native Feishu topic reply; only used by `groupThreadMode`. */
@@ -118,9 +120,14 @@ export interface ReferencePort {
   expand(request: ReferenceRequest): Promise<ReferenceContext>
 }
 
-/** The inbound image seam; `MediaStore` implements it. */
+/** The inbound media seam; `MediaStore` implements it. */
 export interface MediaPort {
   prepare(
+    messageId: string,
+    resources: readonly MessageResource[] | undefined
+  ): Promise<{ text: string }>
+  /** Absent in older fakes/tests: inbound files are then simply not handled. */
+  prepareFiles?(
     messageId: string,
     resources: readonly MessageResource[] | undefined
   ): Promise<{ text: string }>
@@ -131,6 +138,14 @@ export interface OutboundImagePort {
   collect(text: string): Promise<{
     text: string
     images: Array<{ source: Buffer }>
+  }>
+}
+
+/** The outbound file seam; `OutboundFileCollector` implements it. */
+export interface OutboundFilePort {
+  collect(text: string): Promise<{
+    text: string
+    files: Array<{ source: Buffer; fileName: string }>
   }>
 }
 
@@ -208,6 +223,14 @@ export const NOTIFY = {
   newChatStarted: '已重置当前会话映射。下一条消息会新建一个 Orca 聊天。',
   emptyRoutedRequest: '请在 /Bot 名称后写明需求，例如 /BotName 帮我总结这段内容。',
   privateUnavailable: '无法私聊原消息发送者（缺少 ou_ open_id），本次群聊触发不回复。',
+  pairAlreadyAllowed: '你的账号已在私聊允许名单中，无需重复配对。',
+  pairSuccess: '配对成功！你的账号已加入私聊允许名单，现在可以直接发消息给 Bot。',
+  /**
+   * The single failure text for every `/pair` outcome (no code, expired,
+   * wrong, exhausted). It deliberately reveals nothing about whether a code
+   * exists and never echoes the input.
+   */
+  pairFailed: '配对码无效或已过期，请在 Orca 面板重新生成后重试。',
   mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
 } as const
 
@@ -341,6 +364,14 @@ export interface BridgeDeps {
   media?: MediaPort
   /** Outbound local-image extraction; absent disables uploads. */
   outboundImages?: OutboundImagePort
+  /** Outbound local-file extraction; absent disables uploads. */
+  outboundFiles?: OutboundFilePort
+  /**
+   * Redeems a `/pair <code>` attempt. The worker owns verification and the
+   * persisted allowlist update; the bridge only reports success/failure. The
+   * raw code is never logged by either side.
+   */
+  onPair?: (message: IncomingMessage) => Promise<boolean>
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -381,6 +412,8 @@ export class Bridge {
   private readonly items: ItemsPort | null
   private readonly media: MediaPort | null
   private readonly outboundImages: OutboundImagePort | null
+  private readonly outboundFiles: OutboundFilePort | null
+  private readonly onPair?: (message: IncomingMessage) => Promise<boolean>
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
@@ -421,6 +454,8 @@ export class Bridge {
     this.items = deps.items ?? null
     this.media = deps.media ?? null
     this.outboundImages = deps.outboundImages ?? null
+    this.outboundFiles = deps.outboundFiles ?? null
+    this.onPair = deps.onPair
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => this.stopped,
       ownMessages: deps.ownMessages,
@@ -453,6 +488,23 @@ export class Bridge {
       staleMs: this.staleMs
     })
     if (!decision.allowed) {
+      // `/pair` from a DM sender who failed only the DM allowlist is a pairing
+      // attempt, not a refusal to record. Dedup and the sender bucket apply
+      // first so a replay or a flood cannot burn attempts or spam replies.
+      if (
+        decision.reason === 'dm_not_allowed' &&
+        message.chatType === 'p2p' &&
+        resolveRoute(message.content ?? '', '', []).kind === 'pair'
+      ) {
+        if (!this.dedup.first(message.messageId, this.now())) {
+          return { allowed: false, reason: 'duplicate' }
+        }
+        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+          return { allowed: false, reason: 'rate_limited' }
+        }
+        await this.handlePairAttempt(message)
+        return { allowed: false, reason: 'dm_not_allowed' }
+      }
       if (isAllowlistRefusal(decision.reason)) {
         // A sender blocked by the strict group sender list is the one worth
         // adding there; a blocked group names its chat id instead.
@@ -489,6 +541,21 @@ export class Bridge {
     }
     await this.noticeDrop(message, NOTIFY.senderRateLimited)
     return { allowed: false, reason: 'rate_limited' }
+  }
+
+  /**
+   * Redeems one `/pair` attempt through the worker port and replies with the
+   * success or the one generic failure text. Neither the code nor the message
+   * text ever enters a log line.
+   */
+  private async handlePairAttempt(message: IncomingMessage): Promise<void> {
+    let paired = false
+    try {
+      if (this.onPair) paired = (await this.onPair(message)) === true
+    } catch (error) {
+      this.log(`配对处理失败：${describeError(error)}`)
+    }
+    await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true)
   }
 
   /** The background watches; exposed so tests can poll deterministically. */
@@ -630,6 +697,18 @@ export class Bridge {
     const primaryBot = config.botName.trim()
     const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
 
+    // `/pair` is always internal: a group trigger only learns it is DM-only,
+    // and an already-authorized DM is told so without probing or consuming a
+    // live code. Neither path touches a bot turn.
+    if (route.kind === 'pair') {
+      if (item.chatType === 'group') {
+        await this.notify(item, NOTIFY.privacyDmOnly, false)
+      } else {
+        await this.notify(item, NOTIFY.pairAlreadyAllowed, false)
+      }
+      return
+    }
+
     // Commands are answered directly and never reach a bot turn.
     if (route.kind === 'status') {
       await this.reportStatus(item, route.bot ?? primaryBot, config)
@@ -701,8 +780,16 @@ export class Bridge {
     // request is refused plainly.
     const mergeForward = item.rawContentType === 'merge_forward'
     const imageResources = imageResourcesOf(item)
-    const hasImages = config.imageTransferEnabled && imageResources.length > 0
-    if (!requestText.trim() && !mergeForward && !hasImages && imageResources.length === 0) {
+    const fileResources = fileResourcesOf(item)
+    // An image-only or file-only message is admitted even when its transfer
+    // switch is off: `runTurn` then emits a readable placeholder instead of
+    // refusing the turn outright.
+    if (
+      !requestText.trim() &&
+      !mergeForward &&
+      imageResources.length === 0 &&
+      fileResources.length === 0
+    ) {
       await this.notify(
         item,
         route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
@@ -710,8 +797,8 @@ export class Bridge {
       )
       return
     }
-    // With image transfer off an image-only message has no text and no
-    // attachment block; keep a readable placeholder instead of an empty turn.
+    // With transfer off an attachment-only message has no text; keep a
+    // readable placeholder instead of an empty turn.
     const turnText =
       !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
         ? '[图片]'
@@ -793,10 +880,10 @@ export class Bridge {
     // Images are downloaded only after policy admitted the message. A missing
     // `im:resource` scope or any other failure becomes a note in the body and
     // never blocks the rest of the turn.
-    let attachment = ''
+    const attachmentParts: string[] = []
     // A forwarded chat record is expanded as reference data, never as an
-    // attachment: downloading its child images would bypass the anonymized
-    // reference boundary and could pull a stranger's files.
+    // attachment: downloading its child images/files would bypass the
+    // anonymized reference boundary and could pull a stranger's content.
     if (
       config.imageTransferEnabled &&
       this.media &&
@@ -804,16 +891,39 @@ export class Bridge {
       imageResourcesOf(item).length > 0
     ) {
       try {
-        attachment = (await this.media.prepare(item.messageId, item.resources)).text
+        const text = (await this.media.prepare(item.messageId, item.resources)).text
+        if (text) attachmentParts.push(text)
       } catch (error) {
         this.log(`图片附件处理失败，已降级：${describeError(error)}`)
       }
     }
-    // An image-only message whose download failed has neither text nor an
+    if (
+      config.fileTransferEnabled &&
+      this.media?.prepareFiles &&
+      item.rawContentType !== 'merge_forward' &&
+      fileResourcesOf(item).length > 0
+    ) {
+      try {
+        const text = (await this.media.prepareFiles(item.messageId, item.resources)).text
+        if (text) attachmentParts.push(text)
+      } catch (error) {
+        this.log(`文件附件处理失败，已降级：${describeError(error)}`)
+      }
+    }
+    const attachment = attachmentParts.join('\n\n')
+    // An attachment-only message whose download failed has neither text nor an
     // attachment block; keep a readable placeholder instead of an empty turn.
+    const imagePlaceholder = imageResourcesOf(item).length > 0
+    const filePlaceholder = fileResourcesOf(item).length > 0
     const turnRequestText =
-      !requestText.trim() && imageResourcesOf(item).length > 0 && !attachment
-        ? '[图片]'
+      !requestText.trim() && !attachment
+        ? imagePlaceholder && filePlaceholder
+          ? '[图片][文件]'
+          : imagePlaceholder
+            ? '[图片]'
+            : filePlaceholder
+              ? '[文件]'
+              : requestText
         : requestText
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
@@ -968,16 +1078,19 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    const hasText = prepared.text.trim() !== ''
-    if (!hasText && prepared.images.length === 0) return
+    const withFiles = config.fileTransferEnabled
+      ? await this.prepareOutboundFiles(prepared.text)
+      : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    const hasText = withFiles.text.trim() !== ''
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return
     const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    // An image-only late reply still carries the push header, so the owner
-    // sees which task finished before the pictures.
+    // An attachment-only late reply still carries the push header, so the
+    // owner sees which task finished before the pictures/files.
     if (
       !(await this.sendReplyText(
         target,
-        hasText ? `${prefix}${prepared.text}` : prefix.trimEnd(),
+        hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
         mode
       ))
     ) {
@@ -985,8 +1098,9 @@ export class Bridge {
       return
     }
     // Message-level key: `watch.key` is conversation-level, so reusing it
-    // would silently drop every later async image in the same chat.
+    // would silently drop every later async image/file in the same chat.
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`)
+    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`)
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
     // stopped/asyncPushEnabled/policy re-checks above and a successful send.
@@ -1538,18 +1652,31 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    const hasText = prepared.text.trim() !== ''
-    if (!hasText && prepared.images.length === 0) return false
+    const withFiles = config.fileTransferEnabled
+      ? await this.prepareOutboundFiles(prepared.text)
+      : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    const hasText = withFiles.text.trim() !== ''
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return false
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    const textOk = hasText ? await this.sendReplyText(target, prepared.text, mode) : true
+    const textOk = hasText ? await this.sendReplyText(target, withFiles.text, mode) : true
     const imagesOk = await this.sendImages(
       target,
       prepared.images,
       `forward:${item.messageId}`
     )
-    // A pure-image reply has no text to carry the owner-dm AppLink, so send it
-    // as its own short message after the pictures.
-    if (!hasText && prepared.images.length > 0 && target.appendLink && !this.stopped) {
+    const filesOk = await this.sendFiles(
+      target,
+      withFiles.files,
+      `forward:${item.messageId}`
+    )
+    // A pure-attachment reply has no text to carry the owner-dm AppLink, so
+    // send it as its own short message after the uploads.
+    if (
+      !hasText &&
+      (prepared.images.length > 0 || withFiles.files.length > 0) &&
+      target.appendLink &&
+      !this.stopped
+    ) {
       await this.sendWithFallback(
         target.chatId,
         `回到原群：${target.appendLink}`,
@@ -1557,11 +1684,11 @@ export class Bridge {
         target.replyInThread
       )
     }
-    // Text is the primary payload: an image upload failure is already logged
-    // (and reported to the user by sendImages) and must not turn a delivered
-    // reply into "转发失败". An image-only reply has nothing else to fall back
-    // on, so its upload result is the result.
-    return hasText ? textOk : imagesOk
+    // Text is the primary payload: an upload failure is already logged (and
+    // reported to the user by sendImages/sendFiles) and must not turn a
+    // delivered reply into "转发失败". A pure-attachment reply has nothing
+    // else to fall back on, so its upload result is the result.
+    return hasText ? textOk : imagesOk && filesOk
   }
 
   /**
@@ -1625,6 +1752,20 @@ export class Bridge {
     }
   }
 
+  /** Extracts and reads local file links; any failure keeps the text. */
+  private async prepareOutboundFiles(
+    text: string
+  ): Promise<{ text: string; files: Array<{ source: Buffer; fileName: string }> }> {
+    if (!this.outboundFiles) return { text, files: [] }
+    try {
+      const collected = await this.outboundFiles.collect(text)
+      return { text: collected.text, files: collected.files }
+    } catch (error) {
+      this.log(`解析回复中的本地文件失败，已降级为纯文字：${describeError(error)}`)
+      return { text, files: [] }
+    }
+  }
+
   /** Uploads up to four already-validated images; each failure is isolated. */
   private async sendImages(
     target: ReplyTarget,
@@ -1659,6 +1800,45 @@ export class Bridge {
         replyTo: target.replyTo,
         replyInThread: target.replyInThread,
         dedupeKey: `${dedupeBase}:image-failed`
+      })
+    }
+    return allSent
+  }
+
+  /** Uploads up to three already-validated files; each failure is isolated. */
+  private async sendFiles(
+    target: ReplyTarget,
+    files: ReadonlyArray<{ source: Buffer; fileName: string }>,
+    dedupeBase: string
+  ): Promise<boolean> {
+    let allSent = true
+    let permissionDenied = false
+    for (let index = 0; index < files.length; index += 1) {
+      const result = await this.delivery.send(
+        target.chatId,
+        { file: { source: files[index]!.source, fileName: files[index]!.fileName } },
+        {
+          replyTo: target.replyTo,
+          replyInThread: target.replyInThread,
+          dedupeKey: `${dedupeBase}:file:${index + 1}`
+        }
+      )
+      if (!result.delivered) {
+        allSent = false
+        permissionDenied ||= result.permissionDenied === true
+        this.log('文件上传失败，已保留文字回复。')
+      }
+    }
+    if (!allSent && !this.stopped) {
+      // The link marker was already removed from the text, so without this the
+      // Feishu user would see neither the file nor any explanation.
+      const hint = permissionDenied
+        ? '文件发送失败：应用缺少 im:resource 权限，请在飞书开发者后台开通后重新发布应用。'
+        : '文件发送失败，已保留文字回复。请稍后重试。'
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:file-failed`
       })
     }
     return allSent

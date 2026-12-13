@@ -85,7 +85,7 @@ export interface OutboundImagePort {
 const MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
 
 /** Converts one Markdown target to a local path, or null when it is not local. */
-function localPathOf(target: string): string | null {
+export function localPathOf(target: string): string | null {
   let value = target.trim()
   if (value.startsWith('<') && value.endsWith('>')) value = value.slice(1, -1).trim()
   if (!value) return null
@@ -138,7 +138,7 @@ export function isDeniedOutboundPath(path: string): boolean {
   return false
 }
 
-function isInsideRoot(root: string, target: string): boolean {
+export function isInsideRoot(root: string, target: string): boolean {
   let rel: string
   try {
     rel = relative(root, target)
@@ -347,16 +347,16 @@ export class OutboundImageCollector implements OutboundImagePort {
 }
 
 /** Stable key for equivalent path spellings; Windows is case-insensitive. */
-function normalizeRefKey(path: string): string {
+export function normalizeRefKey(path: string): string {
   const absolute = resolve(path)
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute
 }
 
-function positive(value: number | undefined, fallback: number): number {
+export function positive(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
 }
 
 /** Collapses the blank lines a removed image marker can leave behind. */
-function tidyText(text: string): string {
+export function tidyText(text: string): string {
   return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }

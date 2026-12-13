@@ -45,10 +45,12 @@ const ALLOWLIST_REASONS = new Set<RefusalReason>([
   'dm_not_allowed'
 ])
 
-/** One resource the SDK attached to a message (images are the only ones read). */
+/** One resource the SDK attached to a message. */
 export interface MessageResource {
   type?: string
   fileKey?: string
+  /** The sender-supplied display name; untrusted and never used as a path. */
+  fileName?: string
 }
 
 export interface PolicyMessage {
@@ -99,6 +101,20 @@ export function imageResourcesOf(
   return out
 }
 
+/** Usable file resources: a `file` descriptor with a non-empty key. */
+export function fileResourcesOf(
+  message: Pick<PolicyMessage, 'resources'>
+): MessageResource[] {
+  if (!Array.isArray(message.resources)) return []
+  const out: MessageResource[] = []
+  for (const resource of message.resources) {
+    if (!resource || resource.type !== 'file') continue
+    if (typeof resource.fileKey !== 'string' || resource.fileKey.trim() === '') continue
+    out.push(resource)
+  }
+  return out
+}
+
 export function isAllowlistRefusal(reason: RefusalReason): boolean {
   return ALLOWLIST_REASONS.has(reason)
 }
@@ -121,19 +137,31 @@ export function evaluatePolicy(
   if (typeof message.rawContentType !== 'string' || message.rawContentType.trim() === '') {
     return { allowed: false, reason: 'unknown_message_type' }
   }
-  const imageBearing =
-    message.rawContentType === 'image' || message.rawContentType === 'post'
+  const rawType = message.rawContentType
   if (
-    message.rawContentType !== 'text' &&
-    message.rawContentType !== 'merge_forward' &&
-    !imageBearing
+    rawType !== 'text' &&
+    rawType !== 'merge_forward' &&
+    rawType !== 'image' &&
+    rawType !== 'post' &&
+    rawType !== 'file'
   ) {
     return { allowed: false, reason: 'unsupported_type' }
   }
   // An image message carries no text; a rich-text `post` may carry text plus
-  // images. Both are admitted only when the SDK attached at least one usable
-  // image resource, so a malformed event cannot turn into an empty turn.
-  if (imageBearing && imageResourcesOf(message).length === 0) {
+  // images and/or files; a pure `file` message has no text either. Each is
+  // admitted only when the SDK attached at least one usable resource of the
+  // matching kind, so a malformed event cannot turn into an empty turn.
+  if (rawType === 'image' && imageResourcesOf(message).length === 0) {
+    return { allowed: false, reason: 'unsupported_type' }
+  }
+  if (
+    rawType === 'post' &&
+    imageResourcesOf(message).length === 0 &&
+    fileResourcesOf(message).length === 0
+  ) {
+    return { allowed: false, reason: 'unsupported_type' }
+  }
+  if (rawType === 'file' && fileResourcesOf(message).length === 0) {
     return { allowed: false, reason: 'unsupported_type' }
   }
   // A forwarded chat record legitimately has no text of its own; the bridge

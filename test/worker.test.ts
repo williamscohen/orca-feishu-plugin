@@ -69,6 +69,7 @@ const EMPTY_PROFILE = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  fileTransferEnabled: true,
   replyCardMode: 'smart',
   hasSecret: false
 }
@@ -262,6 +263,19 @@ test('a new profile has isolated secret, mapping and config entries', async () =
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
+    // Configure the default first: an untouched blank profile is reused by
+    // `profile.create` by design (Module F), so it would not yield a new app.
+    await worker.request('config.save', {
+      appId: 'cli_first',
+      botName: 'First',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
     const created = (await worker.request('profile.create', { name: 'Second' })) as {
       ok: boolean
       profile?: { id: string; name: string }
@@ -348,6 +362,18 @@ test('deleting a profile cleans its secret, mappings and refused history', async
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
+    // Keep one configured app so `profile.create` makes a second, deletable one.
+    await worker.request('config.save', {
+      appId: 'cli_keep',
+      botName: 'Keep',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
     const created = (await worker.request('profile.create', { name: 'Doomed' })) as {
       profile: { id: string }
     }
@@ -387,11 +413,39 @@ test('the app count is capped at MAX_APPS', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   try {
+    await worker.request('config.save', {
+      appId: 'cli_app_0',
+      name: 'App 0',
+      botName: 'Bot 0',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
     for (let index = 1; index < 10; index += 1) {
       const created = (await worker.request('profile.create', { name: `App ${index}` })) as {
         ok: boolean
+        profile?: { id: string }
       }
       assert.equal(created.ok, true)
+      // Mark the new profile non-blank; otherwise the next create would (by
+      // Module F design) reuse this leftover instead of adding another app.
+      await worker.request('config.save', {
+        profileId: created.profile!.id,
+        appId: `cli_app_${index}`,
+        name: `App ${index}`,
+        botName: `Bot ${index}`,
+        dmAllowlist: [],
+        groupsEnabled: false,
+        groupAllowlist: [],
+        groupSenderAllowlist: [],
+        showProgress: false,
+        replyTimeoutMinutes: 2,
+        skipReconnect: true
+      })
     }
     const rejected = (await worker.request('profile.create', { name: 'Too many' })) as {
       ok: boolean
@@ -1667,6 +1721,146 @@ test('chats.list sanitizes names and puts unnamed groups last', async () => {
     ])
   } finally {
     main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('profile.create reuses an untouched blank profile instead of piling up', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const first = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile: { id: string }
+      config: { apps: Array<{ id: string }> }
+    }
+    assert.equal(first.ok, true)
+    assert.equal(first.profile.id, 'default')
+    assert.equal(first.config.apps.length, 1)
+
+    // A double click (or a second panel) must not create another blank app.
+    const second = (await worker.request('profile.create', { name: 'Third' })) as {
+      ok: boolean
+      profile: { id: string }
+      config: { apps: Array<{ id: string }> }
+    }
+    assert.equal(second.profile.id, 'default')
+    assert.equal(second.config.apps.length, 1)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a blank leftover next to a configured app is reused before creating a new one', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_real',
+      botName: 'Real',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    // No custom name: an edited name alone makes a profile non-blank.
+    const leftover = (await worker.request('profile.create', {})) as {
+      profile: { id: string }
+    }
+    const leftoverId = leftover.profile.id
+    const reused = (await worker.request('profile.create', {})) as {
+      profile: { id: string }
+      config: { apps: Array<{ id: string }> }
+    }
+    assert.equal(reused.profile.id, leftoverId)
+    assert.equal(reused.config.apps.length, 2)
+
+    // Once that profile is configured it is no longer blank, so a new app is
+    // created instead of reusing it again.
+    await worker.request('config.save', {
+      profileId: leftoverId,
+      appId: 'cli_leftover',
+      name: 'Leftover',
+      botName: 'LeftoverBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    const created = (await worker.request('profile.create', { name: 'Fresh' })) as {
+      profile: { id: string }
+      config: { apps: Array<{ id: string }> }
+    }
+    assert.notEqual(created.profile.id, leftoverId)
+    assert.notEqual(created.profile.id, 'default')
+    assert.equal(created.config.apps.length, 3)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('pairing RPCs generate, read back and revoke an in-memory code', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const before = (await worker.request('pairing.get')) as {
+      ok: boolean
+      pairing: { active: boolean }
+    }
+    assert.equal(before.ok, true)
+    assert.deepEqual(before.pairing, { active: false })
+
+    const started = (await worker.request('pairing.generate')) as {
+      ok: boolean
+      pairing: { active: boolean; code?: string; expiresAt?: number; attemptsLeft?: number }
+    }
+    assert.equal(started.ok, true)
+    assert.equal(started.pairing.active, true)
+    assert.match(started.pairing.code ?? '', /^\d{6}$/)
+    assert.equal(started.pairing.attemptsLeft, 5)
+    assert.ok(
+      Math.abs((started.pairing.expiresAt ?? 0) - Date.now() - 10 * 60 * 1000) < 60_000
+    )
+
+    const read = (await worker.request('pairing.get')) as {
+      pairing: { code?: string }
+    }
+    assert.equal(read.pairing.code, started.pairing.code)
+
+    assert.equal(
+      worker.posts.some((post) => post.event === 'pairing.changed'),
+      true
+    )
+
+    const revoked = (await worker.request('pairing.revoke')) as {
+      ok: boolean
+      pairing: { active: boolean }
+    }
+    assert.equal(revoked.ok, true)
+    assert.deepEqual(revoked.pairing, { active: false })
+
+    // An unknown profile fails closed without leaking anything.
+    const missing = (await worker.request('pairing.generate', { profileId: 'app_nope' })) as {
+      ok: boolean
+      error?: string
+      pairing: { active: boolean }
+    }
+    assert.equal(missing.ok, false)
+    assert.match(missing.error ?? '', /不存在/)
+    assert.deepEqual(missing.pairing, { active: false })
+
+    // The code never enters storage.
+    assert.equal(JSON.stringify(host.data().storage).includes(started.pairing.code!), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
     await worker.deactivate()
   }
 })

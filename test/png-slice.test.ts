@@ -168,6 +168,16 @@ test('a damaged deflate stream is corrupt, not too-large', () => {
   assert.equal(corrupt.reason, 'corrupt')
 })
 
+test('a truncated but valid deflate stream is corrupt, not too-large', () => {
+  // A real deflate stream cut in half: zlib reports Z_BUF_ERROR (incomplete
+  // input), which is damage rather than an oversized output.
+  const full = deflateSync(Buffer.alloc((8 * 4 + 1) * 2300, 0))
+  const truncated = full.subarray(0, Math.max(2, Math.floor(full.length / 2)))
+  const result = slicePng(pngWithIdat(8, 2300, truncated))
+  assert.equal(result.sliced, false)
+  assert.equal(result.reason, 'corrupt')
+})
+
 test('a decompression bomb is reported as too-large, not corrupt', () => {
   // The IHDR fits every pre-inflate bound; only inflating past the output cap
   // reveals the bomb, so the zlib catch must map it to `too-large`.

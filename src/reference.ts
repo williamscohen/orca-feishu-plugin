@@ -348,6 +348,18 @@ export function scrubCardMentions(text: string): string {
     if (next === out) break
     out = next
   }
+  // A truncated tag has no closing `>`: either a tail cut off at end of text
+  // (`<at id=ou_12345`) or a tag broken by another `<` (`<at open_id="ou_1"
+  // <other>`). Strip the fragment but leave the following tag intact. Tags
+  // without an id-like attribute stay literal (they may be plain text).
+  out = out.replace(
+    /<at\b[^<>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s<>]+["']?[^<>]*(?=<)/gi,
+    ''
+  )
+  out = out.replace(
+    /<at\b[^<>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s<>]+["']?[^<>]*$/i,
+    ''
+  )
   // Self-closing (`<at id=ou_1/>`) and unclosed mention tags leave no label;
   // drop the tag itself so no open_id can reach the handoff.
   out = out.replace(

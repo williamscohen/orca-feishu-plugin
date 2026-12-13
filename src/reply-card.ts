@@ -525,14 +525,30 @@ function cardByteLength(elements: object[], summary: string): number {
   return utf8Length(JSON.stringify(makeCard(elements, summary)))
 }
 
-function hardSplit(content: string, limit: number): string[] {
+export function hardSplit(content: string, limit: number): string[] {
   const out: string[] = []
   let rest = content
   while (rest.length > limit) {
     let cut = limit
-    // Avoid splitting a surrogate pair.
+    // Never let the cut collapse to 0: with `limit === 1` and a leading
+    // surrogate, `cut -= 1` would make the loop spin forever.
+    if (cut < 1) cut = 1
     const code = rest.charCodeAt(cut - 1)
     if (code >= 0xd800 && code <= 0xdbff) cut -= 1
+    // A leading valid surrogate pair is kept together even when it briefly
+    // exceeds `limit` (`limit === 1`), and `cut` is never allowed to reach 0.
+    if (
+      cut <= 1 &&
+      rest.length > 1 &&
+      rest.charCodeAt(0) >= 0xd800 &&
+      rest.charCodeAt(0) <= 0xdbff &&
+      rest.charCodeAt(1) >= 0xdc00 &&
+      rest.charCodeAt(1) <= 0xdfff
+    ) {
+      cut = 2
+    } else if (cut < 1) {
+      cut = 1
+    }
     out.push(rest.slice(0, cut))
     rest = rest.slice(cut)
   }

@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import {
   Bridge,
   HANDOFF_STATIC_PREFIX,
+  NOTIFY,
   buildSubject,
   groupAppLink,
   sanitizeLabel,
@@ -17,6 +18,7 @@ import {
   type IncomingMessage,
   type ItemsPort,
   type MediaPort,
+  type OutboundFilePort,
   type OutboundImagePort,
   type ReferencePort
 } from '../src/bridge'
@@ -56,6 +58,7 @@ interface SentRecord {
     | { text: string }
     | { card: object }
     | { image: { source: Buffer } }
+    | { file: { source: Buffer; fileName: string } }
   options?: { replyTo?: string; replyInThread?: boolean }
 }
 
@@ -97,6 +100,10 @@ interface SetupOverrides {
   media?: MediaPort
   /** Provides outbound local-image extraction. */
   outboundImages?: OutboundImagePort
+  /** Provides outbound local-file extraction. */
+  outboundFiles?: OutboundFilePort
+  /** Redeems `/pair` attempts; the worker owns code verification. */
+  onPair?: (message: IncomingMessage) => Promise<boolean>
 }
 
 interface ReactionRecord {
@@ -221,6 +228,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     items: overrides.items,
     media: overrides.media,
     outboundImages: overrides.outboundImages,
+    outboundFiles: overrides.outboundFiles,
+    onPair: overrides.onPair,
     now,
     sleep
   })
@@ -3311,6 +3320,224 @@ test('groupThreadMode keeps command receipts inside the topic', async () => {
     // A command asked not to quote the trigger, but a thread receipt still must
     // carry replyTo or it would fall into the group's main timeline.
     assert.deepEqual(reset.options, { replyTo: 'cmd-new', replyInThread: true })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('outbound local file links are uploaded after the text', async () => {
+  const source = Buffer.from('# report')
+  const collected: string[] = []
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'see [report](/tmp/report.md)' },
+    {
+      outboundFiles: {
+        async collect(text) {
+          collected.push(text)
+          return { text: 'see', files: [{ source, fileName: 'report.md' }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-file')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(collected, ['see [report](/tmp/report.md)'])
+    assert.equal(ctx.sent.length, 2)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'see' })
+    assert.deepEqual(ctx.sent[1]!.input, { file: { source, fileName: 'report.md' } })
+    assert.equal(ctx.sent[1]!.options?.replyTo, 'm-file')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('file transfer off never extracts or sends local files', async () => {
+  let called = 0
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'see [report](/tmp/report.md)' },
+    {
+      config: { fileTransferEnabled: false },
+      outboundFiles: {
+        async collect() {
+          called += 1
+          return { text: 'see', files: [{ source: Buffer.from('x'), fileName: 'x.md' }] }
+        }
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m-file-off'))
+    await settle(ctx.bridge)
+    assert.equal(called, 0)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'see [report](/tmp/report.md)' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a failing outbound file collector keeps the text reply', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'see [report](/tmp/report.md)' },
+    {
+      outboundFiles: {
+        async collect() {
+          throw new Error('read failed')
+        }
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m-file-fail'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'see [report](/tmp/report.md)' })
+    assert.ok(ctx.logs.some((line) => line.includes('本地文件') && line.includes('降级')))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a /pair DM from a non-allowlisted sender redeems through the worker port', async () => {
+  const attempts: string[] = []
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'should not run' },
+    {
+      onPair: async (message) => {
+        attempts.push(message.senderId)
+        return true
+      }
+    }
+  )
+  try {
+    const decision = await ctx.bridge.handleMessage({
+      ...dm('m-pair', '/pair 123456'),
+      senderId: 'ou_new'
+    })
+    assert.deepEqual(decision, { allowed: false, reason: 'dm_not_allowed' })
+    await settle(ctx.bridge)
+    assert.deepEqual(attempts, ['ou_new'])
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.pairSuccess })
+    assert.equal(ctx.sent[0]!.options?.replyTo, 'm-pair')
+    // A pairing attempt is not an allowlist refusal to advertise.
+    assert.deepEqual(ctx.refused, [])
+    // The code never reaches a log line.
+    assert.equal(ctx.logs.join('\n').includes('123456'), false)
+    // And no bot turn ran.
+    assert.equal((ctx.stateFile.read<{ sent?: unknown[] }>().sent ?? []).length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a wrong /pair code gets the one generic failure text', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'should not run' },
+    { onPair: async () => false }
+  )
+  try {
+    await ctx.bridge.handleMessage({ ...dm('m-pair-bad', '/pair 000000'), senderId: 'ou_new' })
+    await settle(ctx.bridge)
+    assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.pairFailed })
+    assert.equal(ctx.logs.join('\n').includes('000000'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a throwing pair port fails closed with the generic text and a redacted log', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'should not run' },
+    {
+      onPair: async () => {
+        throw new Error('boom')
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage({ ...dm('m-pair-err', '/pair 111111'), senderId: 'ou_new' })
+    await settle(ctx.bridge)
+    assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.pairFailed })
+    assert.ok(ctx.logs.some((line) => line.includes('配对处理失败')))
+    assert.equal(ctx.logs.join('\n').includes('111111'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a replayed /pair message is deduplicated before spending an attempt', async () => {
+  let calls = 0
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'should not run' },
+    {
+      onPair: async () => {
+        calls += 1
+        return false
+      }
+    }
+  )
+  try {
+    const message = { ...dm('m-pair-dup', '/pair 222222'), senderId: 'ou_new' }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), {
+      allowed: false,
+      reason: 'dm_not_allowed'
+    })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), {
+      allowed: false,
+      reason: 'duplicate'
+    })
+    await settle(ctx.bridge)
+    assert.equal(calls, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an already-authorized DM /pair is answered without probing a code', async () => {
+  let calls = 0
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'should not run' },
+    {
+      onPair: async () => {
+        calls += 1
+        return true
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-pair-ok', '/pair 333333')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    assert.equal(calls, 0)
+    assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.pairAlreadyAllowed })
+    assert.equal((ctx.stateFile.read<{ sent?: unknown[] }>().sent ?? []).length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a group /pair only learns the command is DM-only', async () => {
+  let calls = 0
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'should not run' },
+    {
+      onPair: async () => {
+        calls += 1
+        return true
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m-pair-group', 'ou_stranger', '/pair 444444')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    assert.equal(calls, 0)
+    assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.privacyDmOnly })
+    assert.equal(ctx.logs.join('\n').includes('444444'), false)
   } finally {
     ctx.stateFile.cleanup()
   }

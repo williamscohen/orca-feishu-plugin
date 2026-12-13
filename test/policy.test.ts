@@ -349,6 +349,84 @@ test('a group image still needs both allowlists and a direct mention', () => {
   )
 })
 
+test('a file message is admitted only with a usable file resource', () => {
+  const resources = [{ type: 'file', fileKey: 'file_v1_1', fileName: 'report.md' }]
+  assert.deepEqual(
+    evaluatePolicy(message({ rawContentType: 'file', content: '', resources }), config, OPTIONS),
+    { allowed: true }
+  )
+  // A pure file message has no text, but an empty body is fine with a resource.
+  assert.deepEqual(
+    evaluatePolicy(message({ rawContentType: 'file', content: '', resources: [] }), config, OPTIONS),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'file', content: '', resources: [{ type: 'file', fileKey: '  ' }] }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+  // An image resource does not satisfy a file message.
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'file', content: '', resources: [{ type: 'image', fileKey: 'i' }] }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+})
+
+test('a post carrying only a file resource is admitted; an image message is not', () => {
+  const file = { type: 'file', fileKey: 'file_v1_2' }
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'post', content: '看附件', resources: [file] }),
+      config,
+      OPTIONS
+    ),
+    { allowed: true }
+  )
+  assert.deepEqual(
+    evaluatePolicy(
+      message({ rawContentType: 'image', content: '', resources: [file] }),
+      config,
+      OPTIONS
+    ),
+    { allowed: false, reason: 'unsupported_type' }
+  )
+})
+
+test('a group file still needs both allowlists and a direct mention', () => {
+  const base = {
+    chatType: 'group' as const,
+    chatId: 'oc_allowed',
+    senderId: 'ou_trusted',
+    rawContentType: 'file',
+    content: '',
+    resources: [{ type: 'file', fileKey: 'file_v1_3' }],
+    mentionedBot: true,
+    mentionAll: false,
+    senderType: 'user',
+    createTime: NOW - 1000
+  }
+  assert.deepEqual(evaluatePolicy(base, config, OPTIONS), { allowed: true })
+  assert.deepEqual(evaluatePolicy({ ...base, mentionedBot: false }, config, OPTIONS), {
+    allowed: false,
+    reason: 'no_mention'
+  })
+  assert.deepEqual(evaluatePolicy({ ...base, chatId: 'oc_other' }, config, OPTIONS), {
+    allowed: false,
+    reason: 'group_not_allowed'
+  })
+  assert.deepEqual(evaluatePolicy({ ...base, senderId: 'ou_intruder' }, config, OPTIONS), {
+    allowed: false,
+    reason: 'group_sender_not_allowed'
+  })
+})
+
 test('stale events are dropped; a seconds-based createTime is tolerated', () => {
   assert.deepEqual(evaluatePolicy(message({ createTime: NOW - 6 * 60 * 1000 }), config, OPTIONS), {
     allowed: false,

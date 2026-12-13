@@ -8,6 +8,7 @@ import type {
   ConfigInput,
   ConfigView,
   LastRefused,
+  ProfileMutationResult,
   QrDomain,
   RefusedEntry,
   StatusView
@@ -21,6 +22,7 @@ import {
   CONNECTION_TONE,
   SaveQueue,
   appendRefusedToDraft,
+  blankProfileIds,
   buildDiscreteSaveInput,
   buildRefusedSaveInput,
   buildTextSaveInput,
@@ -29,6 +31,7 @@ import {
   draftFromConfig,
   draftToInput,
   INITIAL_QR_STATE,
+  isBlankProfile,
   isDiscreteDraftKey,
   isSafeExternalUrl,
   isUnconfiguredProfile,
@@ -71,6 +74,7 @@ const EMPTY_PROFILE: AppProfileView = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  fileTransferEnabled: true,
   replyCardMode: 'smart',
   hasSecret: false
 }
@@ -150,6 +154,7 @@ export function App(): JSX.Element {
   const [botsLoading, setBotsLoading] = useState(false)
 
   const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmCleanup, setConfirmCleanup] = useState(false)
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null)
   const [pendingDelete, setPendingDelete] = useState<AppProfileView | null>(null)
   const [pendingImport, setPendingImport] = useState<{
@@ -373,6 +378,11 @@ export function App(): JSX.Element {
   const canOpenExternal = Boolean(frameApi()?.shell)
   const busyAny = busy || savingText
   const profiles = config.apps
+  /** Blank profiles other than the selected one; the batched cleanup target. */
+  const removableBlankCount = useMemo(
+    () => blankProfileIds(profiles).filter((id) => id !== activeProfileId).length,
+    [profiles, activeProfileId]
+  )
 
   const refreshConfig = useCallback(async (): Promise<ConfigView> => {
     const next = await request('config.get')
@@ -877,7 +887,13 @@ export function App(): JSX.Element {
       // Join the save queue: creating a profile rewrites the whole config list,
       // so it must not race an in-flight discrete auto-save.
       await runExclusive(async () => {
-        const result = await request('profile.create', { domain: 'feishu' })
+        // A leftover blank profile (created by an earlier "+ 添加机器人" that
+        // was abandoned) is reused instead of creating yet another one. The
+        // worker applies the same guard, so a race cannot duplicate it.
+        const existing = configRef.current.apps.find((app) => isBlankProfile(app))
+        const result: ProfileMutationResult = existing
+          ? { ok: true, profile: existing, config: configRef.current }
+          : await request('profile.create', { domain: 'feishu' })
         if (!result.ok || !result.profile) {
           showToast(result.error ?? '添加应用失败。', 'danger')
           return
@@ -1040,6 +1056,45 @@ export function App(): JSX.Element {
     }
   }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast])
 
+  /**
+   * Batched cleanup of leftover blank profiles. The selected profile and every
+   * non-blank profile are always kept; each deletion re-reads the latest config
+   * inside the serial queue and re-checks blankness, so a save that landed in
+   * between can never turn a now-configured app into a deletion target.
+   */
+  const cleanupBlankProfiles = useCallback(async (): Promise<void> => {
+    setConfirmCleanup(false)
+    setBusy(true)
+    try {
+      let removed = 0
+      await runExclusive(async () => {
+        for (const id of blankProfileIds(configRef.current.apps)) {
+          if (id === activeIdRef.current) continue
+          if (configRef.current.apps.length <= 1) break
+          const app = configRef.current.apps.find((candidate) => candidate.id === id)
+          if (!app || !isBlankProfile(app)) continue
+          const result = await request('profile.delete', { profileId: id })
+          if (!result.ok) continue
+          removed += 1
+          const next = result.config ?? (await request('config.get'))
+          resetFromServer(next, activeIdRef.current)
+        }
+        const next = await request('config.get')
+        const chosen = resetFromServer(next, activeIdRef.current)
+        if (chosen) setView(decideView(chosen))
+        await refreshStatus()
+      })
+      showToast(
+        removed > 0 ? `已清理 ${removed} 个未配置应用。` : '没有可清理的未配置应用。',
+        removed > 0 ? 'success' : 'info'
+      )
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [refreshStatus, resetFromServer, runExclusive, showToast])
+
   const exportBackup = useCallback(async (): Promise<void> => {
     try {
       const result = await request('backup.export')
@@ -1180,21 +1235,34 @@ export function App(): JSX.Element {
             {profiles.map((app) => {
               const appStatus = statusForProfile(status, app.id)
               const appState = appStatus?.state ?? 'disconnected'
+              const blank = isBlankProfile(app)
               return (
                 <button
                   key={app.id}
                   type="button"
-                  class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''}`}
+                  class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''} ${blank ? 'is-blank' : ''}`}
                   disabled={busyAny}
                   onClick={() => requestSwitch(app.id)}
                 >
                   <span class={`app-dot app-dot-${appState}`} />
                   <span class="app-chip-name">{profileLabel(app)}</span>
-                  <span class="app-chip-state">{CONNECTION_LABEL[appState]}</span>
+                  <span class="app-chip-state">
+                    {blank ? '未配置' : CONNECTION_LABEL[appState]}
+                  </span>
                 </button>
               )
             })}
           </div>
+          {removableBlankCount > 0 ? (
+            <button
+              type="button"
+              class="btn btn-sm app-cleanup"
+              disabled={busyAny}
+              onClick={() => setConfirmCleanup(true)}
+            >
+              清理未配置应用 ({removableBlankCount})
+            </button>
+          ) : null}
         </nav>
       ) : null}
 
@@ -1211,6 +1279,7 @@ export function App(): JSX.Element {
         ) : view === 'setup' ? (
           <Setup
             config={profile ?? EMPTY_PROFILE}
+            profiles={profiles}
             profileStatus={profileStatus}
             draft={draft}
             onDraftChange={patchDraft}
@@ -1235,6 +1304,7 @@ export function App(): JSX.Element {
             onSaveSecret={() => void saveSecret()}
             onClearSecret={() => setConfirmClear(true)}
             onSaveAndEnter={() => void saveAndEnter()}
+            onDeleteProfile={requestRemove}
           />
         ) : (
           <Settings
@@ -1338,6 +1408,20 @@ export function App(): JSX.Element {
           {pendingImport.preview.addedNames.length > 0 ? (
             <p class="field-hint">新增：{pendingImport.preview.addedNames.join('、')}</p>
           ) : null}
+        </Modal>
+      ) : null}
+
+      {confirmCleanup ? (
+        <Modal
+          title={`清理 ${removableBlankCount} 个未配置应用？`}
+          confirmLabel={busy ? '正在清理…' : '清理'}
+          danger
+          busy={busy}
+          onCancel={() => setConfirmCleanup(false)}
+          onConfirm={() => void cleanupBlankProfiles()}
+        >
+          只删除「未填写 App ID、未保存密钥、且没有任何白名单 / 群聊 / 路由 Bot
+          配置」的空白应用。当前选中的应用与所有已配置应用都会保留。
         </Modal>
       ) : null}
 

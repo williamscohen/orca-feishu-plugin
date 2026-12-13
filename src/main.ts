@@ -48,6 +48,7 @@ import {
   DEFAULT_APP_NAME,
   DEFAULT_PROFILE_ID,
   findDuplicateAppId,
+  isBlankAppProfile,
   isValidProfileId,
   mappingKeyForProfile,
   MAX_APPS,
@@ -68,8 +69,10 @@ import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import { MappingStore, type JsonStorage } from './mapping'
-import { inboundTextFor, MediaStore } from './media'
+import { cleanupDefaultMediaRoot, inboundTextFor, MediaStore } from './media'
 import { OutboundImageCollector } from './outbound-image'
+import { OutboundFileCollector } from './outbound-file'
+import { PairingStore } from './pairing'
 import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
 import { redactSecrets } from './redact'
 import {
@@ -78,6 +81,7 @@ import {
   RefusedRecorder
 } from './refused'
 import { ReferenceExpander } from './reference'
+import { resolveRoute } from './route'
 import { OwnMessageIds } from './own-message'
 import { installSystemCaTrust } from './system-ca'
 import type {
@@ -92,6 +96,7 @@ import type {
   ConfigView,
   ConnectionState,
   LastRefused,
+  PairingResult,
   ProfileStatusView,
   QrDomain,
   QrStartResult,
@@ -193,8 +198,12 @@ interface AppInstance {
   groupNames: GroupNameResolver
   /** Decision cards sent to owner DMs, keyed by Feishu message id. */
   decisionCards: DecisionCardRegistry
-  /** Bounded, isolated inbound-image cache for this profile. */
+  /** Bounded, isolated inbound media cache for this profile. */
   media: MediaStore
+  /** In-memory one-time DM pairing code; never persisted or logged. */
+  pairing: PairingStore
+  /** Serializes `/pair` verification and persistence per app. */
+  pairChain: Promise<void>
   /**
    * Long-lived answer service: card buttons, quoted cards and `/answer` share
    * one `(itemNumber, askEventId)` idempotence gate per app.
@@ -242,6 +251,8 @@ class FeishuBridgeRuntime {
    * turns, so one instance serves every profile.
    */
   private readonly outboundImages = new OutboundImageCollector()
+  /** Same guard chain and allowed roots as images, for local file links. */
+  private readonly outboundFiles = new OutboundFileCollector()
 
   private apps: AppProfileConfig[] = []
   private readonly instances = new Map<string, AppInstance>()
@@ -293,6 +304,11 @@ class FeishuBridgeRuntime {
       this.dismissRefused(profileId, kind, id)
     )
     orca.panels.handle('refused.clear', async (input) => this.clearRefused(input?.profileId))
+    orca.panels.handle('pairing.get', async (input) => this.pairingView(input?.profileId))
+    orca.panels.handle('pairing.generate', async (input) =>
+      this.generatePairing(input?.profileId)
+    )
+    orca.panels.handle('pairing.revoke', async (input) => this.revokePairing(input?.profileId))
     orca.panels.handle('backup.export', async () => this.exportBackupRpc())
     orca.panels.handle('backup.import', async (input) => this.importBackupRpc(input))
 
@@ -373,8 +389,12 @@ class FeishuBridgeRuntime {
       instance.ownMessages.clear()
       await this.closeChannel(instance)
       await instance.media.cleanup()
+      instance.pairing.clear()
       instance.state = 'disconnected'
     }
+    // Every profile cleaned its own subdirectory above; this removes only the
+    // per-process root this module created, and only when it is empty.
+    await cleanupDefaultMediaRoot()
   }
 
   private async loadState(): Promise<void> {
@@ -480,6 +500,8 @@ class FeishuBridgeRuntime {
       }),
       decisionCards,
       media,
+      pairing: new PairingStore(),
+      pairChain: Promise.resolve(),
       // Built once per app; `allowedBots`/`updateCard` read the live profile
       // and channel, so reconnects and config saves need no new instance.
       itemAnswers: new ItemAnswerService({
@@ -816,6 +838,7 @@ class FeishuBridgeRuntime {
         asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
         itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
         imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
+        fileTransferEnabled: payload.fileTransferEnabled ?? target?.fileTransferEnabled,
         replyCardMode: payload.replyCardMode ?? target?.replyCardMode
       },
       id
@@ -880,6 +903,21 @@ class FeishuBridgeRuntime {
   private async createProfile(
     input: { name?: string; domain?: QrDomain } | undefined
   ): Promise<{ ok: boolean; error?: string; profile?: AppProfileView; config?: ConfigView }> {
+    // Reuse a leftover blank profile instead of piling up more. The check runs
+    // here too (not only in the panel) so two panels or a double click cannot
+    // create duplicates; an existing secret also disqualifies a profile.
+    const reusable = this.apps.find(
+      (app) =>
+        isBlankAppProfile(app) && this.instances.get(app.id)?.hasSecret !== true
+    )
+    if (reusable) {
+      const instance = await this.materializeInstance(reusable)
+      return {
+        ok: true,
+        profile: { ...reusable, hasSecret: instance.hasSecret },
+        config: this.configView()
+      }
+    }
     if (this.apps.length >= MAX_APPS) {
       return { ok: false, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
     }
@@ -931,6 +969,7 @@ class FeishuBridgeRuntime {
       await this.disconnectInstance(instance)
       instance.itemAnswers.dispose()
       instance.decisionCards.clear()
+      instance.pairing.clear()
       await instance.media.cleanup()
       // The state is about to be discarded; keeping any own-card ids would leak
       // memory and could make a new profile skip a legitimate reference.
@@ -1359,7 +1398,9 @@ class FeishuBridgeRuntime {
         },
         ownMessages: instance.ownMessages,
         media: instance.media,
-        outboundImages: this.outboundImages
+        outboundImages: this.outboundImages,
+        outboundFiles: this.outboundFiles,
+        onPair: (message) => this.attemptPair(instance, message)
       })
       this.setInstanceState(instance, 'connected')
       return { ok: true }
@@ -1468,7 +1509,8 @@ class FeishuBridgeRuntime {
       const resources = Array.isArray(message.resources)
         ? message.resources.map((resource) => ({
             type: resource.type,
-            fileKey: resource.fileKey
+            fileKey: resource.fileKey,
+            ...(typeof resource.fileName === 'string' ? { fileName: resource.fileName } : {})
           }))
         : []
       const item: IncomingMessage = {
@@ -1489,7 +1531,8 @@ class FeishuBridgeRuntime {
             : inboundTextFor(
                 message.content,
                 resources,
-                config.imageTransferEnabled
+                config.imageTransferEnabled,
+                config.fileTransferEnabled
               ),
         resources,
         senderType: message.senderType,
@@ -1578,6 +1621,100 @@ class FeishuBridgeRuntime {
     if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
     const entries = await instance.refusedRecorder.clear()
     return { ok: true, entries }
+  }
+
+  private pairingView(profileId?: string): PairingResult {
+    const instance = this.instanceFor(profileId)
+    if (!instance) {
+      return { ok: false, error: '目标应用不存在。', pairing: { active: false } }
+    }
+    return { ok: true, pairing: instance.pairing.status(Date.now()) }
+  }
+
+  private generatePairing(profileId?: string): PairingResult {
+    const instance = this.instanceFor(profileId)
+    if (!instance) {
+      return { ok: false, error: '目标应用不存在。', pairing: { active: false } }
+    }
+    const pairing = instance.pairing.generate(Date.now())
+    this.postPairing(instance)
+    return { ok: true, pairing }
+  }
+
+  private revokePairing(profileId?: string): PairingResult {
+    const instance = this.instanceFor(profileId)
+    if (!instance) {
+      return { ok: false, error: '目标应用不存在。', pairing: { active: false } }
+    }
+    instance.pairing.revoke()
+    this.postPairing(instance)
+    return { ok: true, pairing: instance.pairing.status(Date.now()) }
+  }
+
+  /**
+   * Redeems one `/pair <code>` from a DM sender outside the allowlist. This is
+   * the only place a code is verified. The per-app chain serializes attempts
+   * so two concurrent messages cannot spend the same attempt twice. A success
+   * persists the new allowlist *before* touching memory; a failed write leaves
+   * the profile byte-identical. `/pair` only ever adds `dmAllowlist`: the
+   * strict group sender list stays under explicit owner control.
+   */
+  private attemptPair(instance: AppInstance, message: IncomingMessage): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : ''
+      if (!senderId.startsWith('ou_')) return false
+      const route = resolveRoute(message.content ?? '', '', [])
+      if (route.kind !== 'pair') return false
+      const config = instance.profile
+      if (config.dmAllowlist.includes(senderId)) return true
+      const result = instance.pairing.verify(route.code, Date.now())
+      if (!result.ok) {
+        // Attempts left changed (or the code was exhausted): let the panel
+        // update live, without ever reporting the code or the input.
+        this.postPairing(instance)
+        return false
+      }
+      const candidate = this.apps.map((app) =>
+        app.id === config.id ? { ...app, dmAllowlist: [...app.dmAllowlist, senderId] } : app
+      )
+      try {
+        await this.persistApps(candidate)
+      } catch (error) {
+        this.log(`保存配对结果失败：${describeError(error)}`)
+        this.postPairing(instance)
+        return false
+      }
+      this.apps = candidate
+      const updated = candidate.find((app) => app.id === config.id)
+      if (updated) instance.profile = updated
+      // The stranger is now authorized; a prior `dm` refusal row is noise.
+      try {
+        await instance.refusedRecorder.dismiss('dm', senderId)
+      } catch {
+        // Best effort; the allowlist change already succeeded.
+      }
+      this.postConfig()
+      this.postStatus()
+      this.postPairing(instance)
+      return true
+    }
+    const next = instance.pairChain.then(run, run)
+    instance.pairChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  private postPairing(instance: AppInstance): void {
+    try {
+      this.orca.panels.post('pairing.changed', {
+        profileId: instance.profile.id,
+        pairing: instance.pairing.status(Date.now())
+      })
+    } catch {
+      // No open panel.
+    }
   }
 
   private exportBackupRpc(): { ok: boolean; json?: string; filename?: string; error?: string } {

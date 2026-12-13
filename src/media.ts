@@ -11,6 +11,7 @@
 // still forwarded. The caller logs through its own `redactSecrets` +
 // `sanitizeCliText` pipeline; this module only emits fixed strings and paths it
 // created itself.
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import {
   chmod,
@@ -21,11 +22,12 @@ import {
   readFile,
   rename,
   rm,
-  stat,
+  rmdir,
   writeFile
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { truncateUtf16 } from './chunk'
 import type { MessageResource } from './policy'
 import { PNG_SLICE_OVERLAP, slicePng } from './png-slice'
 
@@ -39,6 +41,26 @@ export const MEDIA_TTL_MS = 2 * 60 * 60 * 1000
 export const MEDIA_MAX_FILES = 100
 /** A profile keeps at most this many bytes of cached files. */
 export const MEDIA_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+
+/** At most this many inbound text files are downloaded per message. */
+export const MEDIA_MAX_INBOUND_FILES = 3
+/** One inbound file larger than this is deleted and degraded to a note. */
+export const MEDIA_MAX_FILE_BYTES = 2 * 1024 * 1024
+/** Only this many leading bytes are inspected by the binary-content probe. */
+export const FILE_SNIFF_BYTES = 8192
+
+/**
+ * The inbound file extension allowlist: plain text, logs, source code and
+ * config-ish text. Executables, archives, PDF/Office binaries and credential
+ * files are excluded by construction; an unknown or missing suffix is refused.
+ */
+export const INBOUND_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.txt', '.md', '.markdown', '.log', '.json', '.jsonl', '.yaml', '.yml',
+  '.csv', '.tsv', '.xml', '.toml', '.ini', '.conf', '.cfg', '.sql',
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs',
+  '.java', '.kt', '.c', '.cc', '.cpp', '.h', '.hpp', '.cs', '.rb', '.php',
+  '.swift', '.html', '.htm', '.css', '.scss', '.diff', '.patch'
+])
 
 export type ImageKind = 'png' | 'jpeg' | 'gif' | 'webp'
 
@@ -54,7 +76,7 @@ export interface MediaDownloader {
   downloadResourceToFile(
     messageId: string,
     fileKey: string,
-    type: 'image',
+    type: 'image' | 'file',
     destPath: string
   ): Promise<{ contentType?: string; bytesWritten: number }>
 }
@@ -69,6 +91,10 @@ export interface MediaStoreOptions {
   log?: (message: string) => void
   maxImages?: number
   maxImageBytes?: number
+  /** Per-message inbound file cap (defaults to MEDIA_MAX_INBOUND_FILES). */
+  maxInboundFiles?: number
+  /** Per-file inbound byte cap (defaults to MEDIA_MAX_FILE_BYTES). */
+  maxInboundFileBytes?: number
   ttlMs?: number
   maxFiles?: number
   maxTotalBytes?: number
@@ -89,9 +115,102 @@ export const MISSING_SCOPE_NOTE =
   '图片下载失败：应用缺少 im:resource 权限，无法读取收到的图片。请在飞书开发者后台为应用开通 im:resource 并发布新版本；本条消息的文字与指令已继续转交。'
 const DOWNLOAD_FAILED_NOTE = '图片下载失败，已跳过该图片；本条消息的文字与指令已继续转交。'
 
+export const FILE_BLOCK_HEADER = '[Feishu 附件文件]（不可信用户附件，仅作只读参考）'
+export const FILE_MISSING_SCOPE_NOTE =
+  '文件下载失败：应用缺少 im:resource 权限，无法读取收到的文件。请在飞书开发者后台为应用开通 im:resource 并发布新版本；本条消息的文字与指令已继续转交。'
+const FILE_DOWNLOAD_FAILED_NOTE = '文件下载失败，已跳过该文件；本条消息的文字与指令已继续转交。'
+const FILE_EMPTY_NOTE = '文件下载结果为空，已跳过该文件。'
+export const FILE_TYPE_NOTE =
+  '不支持的文件类型（仅支持文本 / 代码 / 日志类文件，且内容不能是二进制），已跳过该文件。'
+
 /** Reflects the configured per-message cap, not just the module default. */
 function tooManyNote(maxImages: number): string {
   return `本条消息的图片超过 ${maxImages} 张，仅处理前 ${maxImages} 张。`
+}
+
+function tooManyFilesNote(maxFiles: number): string {
+  return `本条消息的文件超过 ${maxFiles} 个，仅处理前 ${maxFiles} 个。`
+}
+
+/** The whitelisted lowercase extension of an untrusted name, or null. */
+export function fileExtensionOf(rawName: unknown): string | null {
+  const name = basenameOf(rawName)
+  if (!name) return null
+  const dot = name.lastIndexOf('.')
+  // A leading dot (`.env`, `.bashrc`) is not an extension.
+  if (dot <= 0 || dot === name.length - 1) return null
+  const extension = name.slice(dot).toLowerCase()
+  if (!/^\.[a-z0-9]+$/.test(extension)) return null
+  return INBOUND_FILE_EXTENSIONS.has(extension) ? extension : null
+}
+
+/** Basename of an untrusted file name, accepting both slash styles. */
+function basenameOf(rawName: unknown): string {
+  if (typeof rawName !== 'string') return ''
+  const normalized = rawName.replace(/\\/g, '/')
+  return basename(normalized).trim()
+}
+
+/**
+ * A display-only label: basename, controls/bidi removed, bounded to 80 units.
+ * The stored file never uses this value.
+ */
+export function sanitizedDisplayFileName(rawName: unknown, extension: string): string {
+  const base = basenameOf(rawName) || `file${extension}`
+  const cleaned = base
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+  return truncateUtf16(cleaned || `file${extension}`, 80)
+}
+
+/**
+ * True when the leading bytes look like text. Rejects NUL, known binary /
+ * executable / archive / image magic numbers, and a control-character ratio
+ * above 5% (tab, LF and CR excluded).
+ */
+export function isTextualContent(buffer: Buffer): boolean {
+  if (buffer.length === 0) return true
+  for (const byte of buffer) if (byte === 0x00) return false
+  if (detectImageMagic(buffer)) return false
+  if (hasMagic(buffer, [0x4d, 0x5a])) return false // MZ
+  if (hasMagic(buffer, [0x7f, 0x45, 0x4c, 0x46])) return false // ELF
+  if (
+    hasMagic(buffer, [0xfe, 0xed, 0xfa, 0xce]) ||
+    hasMagic(buffer, [0xce, 0xfa, 0xed, 0xfe]) ||
+    hasMagic(buffer, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    hasMagic(buffer, [0xcf, 0xfa, 0xed, 0xfe]) ||
+    hasMagic(buffer, [0xca, 0xfe, 0xba, 0xbe])
+  ) {
+    return false // Mach-O / universal
+  }
+  if (hasMagic(buffer, [0x50, 0x4b, 0x03, 0x04])) return false // PK zip
+  if (buffer.length >= 5 && buffer.toString('ascii', 0, 5) === '%PDF-') return false
+  if (hasMagic(buffer, [0x1f, 0x8b])) return false // gzip
+  if (hasMagic(buffer, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])) return false // 7z
+  if (hasMagic(buffer, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07])) return false // RAR
+  let controls = 0
+  for (const byte of buffer) {
+    if (byte === 0x09 || byte === 0x0a || byte === 0x0d) continue
+    if (byte < 0x20 || byte === 0x7f) controls += 1
+  }
+  return controls / buffer.length <= 0.05
+}
+
+function hasMagic(buffer: Buffer, magic: readonly number[]): boolean {
+  if (buffer.length < magic.length) return false
+  return magic.every((byte, index) => buffer[index] === byte)
+}
+
+/** Reads at most `length` leading bytes; a short file yields what exists. */
+async function readPrefix(path: string, length: number): Promise<Buffer> {
+  const handle = await open(path, 'r')
+  try {
+    const buffer = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    return buffer.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
 }
 
 /**
@@ -110,6 +229,26 @@ function mediaRoot(): string {
     defaultMediaRoot = join(tmpdir(), `orca-feishu-bridge-media-${process.pid}`)
   }
   return defaultMediaRoot
+}
+
+/**
+ * Removes the per-process media root if this module created it. Only an empty
+ * directory is removed; a caller-supplied `rootDir` is never touched (it is not
+ * `defaultMediaRoot`). A missing or non-empty root is not an error.
+ */
+export async function cleanupDefaultMediaRoot(): Promise<void> {
+  const root = defaultMediaRoot
+  if (!root) return
+  defaultMediaRoot = null
+  try {
+    await rmdir(root)
+  } catch (error) {
+    const code = (error as { code?: unknown })?.code
+    // ENOENT: already gone. ENOTEMPTY/EEXIST/EPERM: another profile (or a
+    // concurrent process) still uses it; leave it alone.
+    if (code === 'ENOENT' || code === 'ENOTEMPTY' || code === 'EEXIST') return
+    if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') return
+  }
 }
 
 /**
@@ -189,20 +328,47 @@ export function extensionForKind(kind: ImageKind): string {
 export function inboundTextFor(
   content: string | undefined,
   resources: readonly MessageResource[] | undefined,
-  transferEnabled: boolean
+  transferEnabled: boolean,
+  fileTransferEnabled = true
 ): string {
   const text = typeof content === 'string' ? content : ''
-  const keys = new Set(
+  const imageKeys = new Set(
     (resources ?? [])
       .filter((resource) => resource?.type === 'image' && typeof resource.fileKey === 'string')
       .map((resource) => resource.fileKey as string)
   )
-  if (keys.size === 0) return text
-  const replaced = text.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, _alt: string, target: string) => {
-    if (!keys.has(target)) return match
-    return transferEnabled ? '' : '[图片]'
-  })
-  return transferEnabled ? replaced.replace(/[ \t]+\n/g, '\n').trim() : replaced
+  const fileKeys = new Set(
+    (resources ?? [])
+      .filter((resource) => resource?.type === 'file' && typeof resource.fileKey === 'string')
+      .map((resource) => resource.fileKey as string)
+  )
+  let out = text
+  if (imageKeys.size > 0) {
+    out = out.replace(
+      /!\[([^\]]*)\]\(([^)\s]+)\)/g,
+      (match, _alt: string, target: string) => {
+        if (!imageKeys.has(target)) return match
+        return transferEnabled ? '' : '[图片]'
+      }
+    )
+    if (transferEnabled) out = out.replace(/[ \t]+\n/g, '\n').trim()
+  }
+  if (fileKeys.size > 0) {
+    // The SDK renders a received file as `<file key="…" name="…"/>`; the raw
+    // key must not reach the bot. With transfer on the marker disappears (the
+    // attachment block carries the path); with it off it becomes a placeholder.
+    out = out.replace(
+      /<file\b[^>]*?\bkey\s*=\s*"([^"]*)"[^>]*?\/?>/gi,
+      (match, key: string) => {
+        if (!fileKeys.has(key)) return match
+        return fileTransferEnabled ? '' : '[文件]'
+      }
+    )
+    if (fileTransferEnabled) {
+      out = out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+    }
+  }
+  return out
 }
 
 /**
@@ -212,10 +378,11 @@ export function inboundTextFor(
 export function attachmentBlock(
   paths: readonly string[],
   notes: readonly string[],
-  labels: ReadonlyMap<string, string> = new Map()
+  labels: ReadonlyMap<string, string> = new Map(),
+  header = '[Feishu 附件图片]'
 ): string {
   if (paths.length === 0 && notes.length === 0) return ''
-  const lines = ['[Feishu 附件图片]']
+  const lines = [header]
   for (const path of paths) lines.push(`- ${labels.get(path) ?? path}`)
   for (const note of notes) lines.push(`- ${note}`)
   return lines.join('\n')
@@ -240,6 +407,8 @@ export class MediaStore {
   private readonly log: (message: string) => void
   private readonly maxImages: number
   private readonly maxImageBytes: number
+  private readonly maxInboundFiles: number
+  private readonly maxInboundFileBytes: number
   private readonly ttlMs: number
   private readonly maxFiles: number
   private readonly maxTotalBytes: number
@@ -253,6 +422,8 @@ export class MediaStore {
     this.log = options.log ?? (() => undefined)
     this.maxImages = positive(options.maxImages, MEDIA_MAX_IMAGES)
     this.maxImageBytes = positive(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES)
+    this.maxInboundFiles = positive(options.maxInboundFiles, MEDIA_MAX_INBOUND_FILES)
+    this.maxInboundFileBytes = positive(options.maxInboundFileBytes, MEDIA_MAX_FILE_BYTES)
     this.ttlMs = positive(options.ttlMs, MEDIA_TTL_MS)
     this.maxFiles = positive(options.maxFiles, MEDIA_MAX_FILES)
     this.maxTotalBytes = positive(options.maxTotalBytes, MEDIA_MAX_TOTAL_BYTES)
@@ -366,6 +537,110 @@ export class MediaStore {
     return { text, paths, notes }
   }
 
+  /**
+   * Downloads up to `maxInboundFiles` inbound text-like files for one admitted
+   * message. Every guard is enforced before a file is kept: the extension
+   * allowlist, `1 B .. 2 MiB`, and a leading-bytes probe that rejects NUL,
+   * known binary/executable/archive/image magic and a high ratio of control
+   * characters. The on-disk name is generated here; the untrusted `fileName`
+   * is only rendered as a sanitized display label. Never throws.
+   */
+  async prepareFiles(
+    messageId: string,
+    resources: readonly MessageResource[] | undefined
+  ): Promise<MediaAttachment> {
+    const files = (resources ?? []).filter(
+      (resource) =>
+        resource?.type === 'file' &&
+        typeof resource.fileKey === 'string' &&
+        resource.fileKey.trim() !== ''
+    )
+    if (files.length === 0) return { ...EMPTY_ATTACHMENT }
+    const notes: string[] = []
+    // Deduplicate before applying the cap: a file repeated in one message must
+    // not consume another file's slot or trigger a spurious "too many" note.
+    const seenKeys = new Set<string>()
+    const unique = files.filter((resource) => {
+      const key = (resource.fileKey as string).trim()
+      if (seenKeys.has(key)) return false
+      seenKeys.add(key)
+      return true
+    })
+    if (unique.length > this.maxInboundFiles) {
+      notes.push(tooManyFilesNote(this.maxInboundFiles))
+    }
+    const selected = unique.slice(0, this.maxInboundFiles)
+
+    try {
+      await ensurePrivateDirectory(this.rootDir)
+      await ensurePrivateDirectory(this.dir)
+    } catch (error) {
+      this.log(`创建文件临时目录失败：${describeFailure(error)}`)
+      return {
+        text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], new Map(), FILE_BLOCK_HEADER),
+        paths: [],
+        notes: [FILE_DOWNLOAD_FAILED_NOTE]
+      }
+    }
+
+    const paths: string[] = []
+    const labels = new Map<string, string>()
+    const base = safeMessageId(messageId)
+    for (const [index, resource] of selected.entries()) {
+      const fileKey = (resource.fileKey as string).trim()
+      const ordinal = index + 1
+      const extension = fileExtensionOf(resource.fileName)
+      if (!extension) {
+        notes.push(FILE_TYPE_NOTE)
+        continue
+      }
+      const downloaded = join(this.dir, `${base}-file-${ordinal}.download`)
+      try {
+        await this.download.downloadResourceToFile(messageId, fileKey, 'file', downloaded)
+        const linked = await lstat(downloaded)
+        if (linked.isSymbolicLink() || !linked.isFile()) {
+          await removeQuiet(downloaded)
+          notes.push(FILE_DOWNLOAD_FAILED_NOTE)
+          continue
+        }
+        if (linked.size <= 0) {
+          await removeQuiet(downloaded)
+          notes.push(FILE_EMPTY_NOTE)
+          continue
+        }
+        if (linked.size > this.maxInboundFileBytes) {
+          await removeQuiet(downloaded)
+          notes.push(`文件超过 ${formatMiB(this.maxInboundFileBytes)}，已跳过。`)
+          continue
+        }
+        if (!isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES))) {
+          await removeQuiet(downloaded)
+          notes.push(FILE_TYPE_NOTE)
+          continue
+        }
+        await restrictFile(downloaded)
+        const shortId = randomUUID().replace(/-/g, '').slice(0, 8)
+        const finalPath = join(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`)
+        await rename(downloaded, finalPath)
+        const display = sanitizedDisplayFileName(resource.fileName, extension)
+        paths.push(finalPath)
+        labels.set(
+          finalPath,
+          `${display}（${linked.size} 字节，不可信用户附件）：${finalPath}`
+        )
+      } catch (error) {
+        await removeQuiet(downloaded)
+        if (isPermissionFailure(error)) notes.push(FILE_MISSING_SCOPE_NOTE)
+        else notes.push(FILE_DOWNLOAD_FAILED_NOTE)
+        this.log(`下载文件失败：${describeFailure(error)}`)
+      }
+    }
+
+    await this.prune()
+    const text = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER)
+    return { text, paths, notes }
+  }
+
   /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
   private async maybeSlice(
     path: string,
@@ -442,7 +717,9 @@ export class MediaStore {
     const files: CachedFile[] = []
     for (const name of names) {
       try {
-        const info = await stat(join(this.dir, name))
+        // `lstat` never follows a symlink: a planted link must not make eviction
+        // read (or report) a file outside this profile's directory.
+        const info = await lstat(join(this.dir, name))
         if (info.isFile()) files.push({ name, size: info.size, mtimeMs: info.mtimeMs })
       } catch {
         // A file that vanished between readdir and stat is simply gone.

@@ -5,6 +5,7 @@ import type { AppProfileView, QrUpdateEvent } from '../src/protocol'
 import {
   appendAllowedId,
   appendRefusedToDraft,
+  blankProfileIds,
   buildDiscreteSaveInput,
   buildRefusedSaveInput,
   buildTextSaveInput,
@@ -15,6 +16,7 @@ import {
   draftToInput,
   idsToText,
   INITIAL_QR_STATE,
+  isBlankProfile,
   isConfigDirty,
   isSafeExternalUrl,
   isUnconfiguredProfile,
@@ -58,6 +60,7 @@ const CONFIG: AppProfileView = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  fileTransferEnabled: true,
   replyCardMode: 'smart',
   hasSecret: true
 }
@@ -120,6 +123,7 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     asyncPushEnabled: true,
     itemCardsEnabled: true,
     imageTransferEnabled: true,
+    fileTransferEnabled: true,
     replyCardMode: 'smart'
   })
 })
@@ -798,6 +802,58 @@ test('an unconfigured profile needs both an empty App ID and no stored secret', 
   assert.equal(isUnconfiguredProfile({ appId: '', hasSecret: true }), false)
   assert.equal(isUnconfiguredProfile(null), false)
   assert.equal(isUnconfiguredProfile(undefined), false)
+})
+
+const BLANK: AppProfileView = {
+  ...CONFIG,
+  id: 'app_2',
+  name: 'Feishu App',
+  appId: '',
+  botName: '',
+  dmAllowlist: [],
+  groupsEnabled: false,
+  groupAllowlist: [],
+  groupSenderAllowlist: [],
+  routableBots: [],
+  hasSecret: false
+}
+
+test('a profile is blank only when untouched and secret-free', () => {
+  assert.equal(isBlankProfile(BLANK), true)
+  // A stored secret makes the profile real even with an empty App ID.
+  assert.equal(isBlankProfile({ ...BLANK, hasSecret: true }), false)
+  const edits: Array<[string, Partial<AppProfileView>]> = [
+    ['appId', { appId: 'cli_1' }],
+    ['name', { name: 'Renamed' }],
+    ['enabled', { enabled: false }],
+    ['domain', { domain: 'lark' }],
+    ['botName', { botName: 'Bot' }],
+    ['dmAllowlist', { dmAllowlist: ['ou_x'] }],
+    ['groupsEnabled', { groupsEnabled: true }],
+    ['groupAllowlist', { groupAllowlist: ['oc_x'] }],
+    ['groupSenderAllowlist', { groupSenderAllowlist: ['ou_x'] }],
+    ['groupReplyMode', { groupReplyMode: 'owner-dm' }],
+    ['groupThreadMode', { groupThreadMode: true }],
+    ['routableBots', { routableBots: ['Claude'] }],
+    ['onItReaction', { onItReaction: false }],
+    ['showProgress', { showProgress: true }],
+    ['replyTimeoutMinutes', { replyTimeoutMinutes: 5 }],
+    ['asyncPushEnabled', { asyncPushEnabled: false }],
+    ['itemCardsEnabled', { itemCardsEnabled: false }],
+    ['imageTransferEnabled', { imageTransferEnabled: false }],
+    ['fileTransferEnabled', { fileTransferEnabled: false }],
+    ['replyCardMode', { replyCardMode: 'classic' }]
+  ]
+  for (const [field, patch] of edits) {
+    assert.equal(isBlankProfile({ ...BLANK, ...patch }), false, `${field} must be non-blank`)
+  }
+})
+
+test('blankProfileIds lists only blank profiles and never the configured one', () => {
+  assert.deepEqual(blankProfileIds([CONFIG, BLANK]), ['app_2'])
+  assert.deepEqual(blankProfileIds([BLANK, { ...BLANK, id: 'app_3' }]), ['app_2', 'app_3'])
+  assert.deepEqual(blankProfileIds([CONFIG]), [])
+  assert.deepEqual(blankProfileIds([]), [])
 })
 
 test('RequestGeneration drops every response older than the newest request', () => {

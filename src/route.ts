@@ -33,6 +33,8 @@ export type RouteCommand =
    * Bot this app does not configure instead of listing every configured bot. */
   | { kind: 'items'; bot: string | null; requested: string | null }
   | { kind: 'answer'; text: string }
+  /** `/pair [code]`: always intercepted, never forwarded to a bot. */
+  | { kind: 'pair'; code: string }
   | { kind: 'route'; bot: string; text: string }
   | { kind: 'message'; text: string }
 
@@ -106,6 +108,9 @@ export function resolveRoute(
     return { kind: 'items', bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null }
   }
   if (sameName(name, 'answer')) return { kind: 'answer', text: rest }
+  // `/pair` is a security boundary: it is always consumed here and never
+  // reaches a bot (a pairing code must not enter an LLM transcript).
+  if (sameName(name, 'pair')) return { kind: 'pair', code: rest }
 
   // A routable bot wins over the primary so an owner can also prefix the
   // primary explicitly; only configured names are ever matched.
@@ -181,6 +186,7 @@ export function isBuiltInCommand(content: string): boolean {
     sameName(name, 'help') ||
     sameName(name, 'bots') ||
     sameName(name, 'items') ||
-    sameName(name, 'answer')
+    sameName(name, 'answer') ||
+    sameName(name, 'pair')
   )
 }

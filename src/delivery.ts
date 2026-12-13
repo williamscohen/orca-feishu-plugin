@@ -36,6 +36,7 @@ export type DeliveryInput =
   | { text: string }
   | { card: object }
   | { image: { source: Buffer } }
+  | { file: { source: Buffer; fileName: string } }
 
 export interface DeliverySendOptions {
   replyTo?: string

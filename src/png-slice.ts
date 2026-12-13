@@ -330,11 +330,12 @@ export function slicePng(buffer: Buffer): PngSliceResult {
       maxOutputLength: PNG_MAX_RAW_BYTES
     })
   } catch (error) {
-    // Distinguish a decompression bomb (the output cap was hit) from a
-    // damaged deflate stream. Node reports the cap as `RangeError`
-    // (ERR_BUFFER_TOO_LARGE) or `Z_BUF_ERROR`; everything else is corrupt.
+    // Distinguish a decompression bomb (the output cap was hit) from a damaged
+    // deflate stream. Node reports the cap as a `RangeError`
+    // (ERR_BUFFER_TOO_LARGE). `Z_BUF_ERROR` means a truncated/incomplete
+    // stream, which is corruption, not an oversized output.
     const code = (error as { code?: unknown })?.code
-    const tooLarge = error instanceof RangeError || code === 'Z_BUF_ERROR'
+    const tooLarge = error instanceof RangeError || code === 'ERR_BUFFER_TOO_LARGE'
     return { ...base, sliced: false, reason: tooLarge ? 'too-large' : 'corrupt' }
   }
   const pixels = defilter(inflated, header.width, header.height, header.channels)

@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_APP_NAME,
   DEFAULT_CONFIG,
   DEFAULT_PROFILE_ID,
+  emptyAppProfile,
   findDuplicateAppId,
+  isBlankAppProfile,
   isValidProfileId,
   mappingKeyForProfile,
   MAX_APPS,
@@ -63,6 +66,7 @@ test('a valid config is normalised, including string textareas', () => {
       asyncPushEnabled: true,
       itemCardsEnabled: true,
       imageTransferEnabled: true,
+      fileTransferEnabled: true,
       replyCardMode: 'smart'
     }
   )
@@ -388,3 +392,47 @@ test('an app display name drops control characters and is capped at 80 units', (
 function emptyAppProfileName(): string {
   return normalizeAppProfiles(null).apps[0].name
 }
+
+test('file transfer defaults on and only an explicit false disables it', () => {
+  assert.equal(DEFAULT_CONFIG.fileTransferEnabled, true)
+  assert.equal(normalizeConfig({}).fileTransferEnabled, true)
+  assert.equal(normalizeConfig({ fileTransferEnabled: false }).fileTransferEnabled, false)
+  assert.equal(normalizeConfig({ fileTransferEnabled: 'no' }).fileTransferEnabled, true)
+  assert.equal(normalizeConfig({ fileTransferEnabled: 0 }).fileTransferEnabled, true)
+})
+
+test('a profile is blank only when every field is at its default', () => {
+  const blank = emptyAppProfile('app_1')
+  assert.equal(blank.name, DEFAULT_APP_NAME)
+  assert.equal(isBlankAppProfile(blank), true)
+  // A normalized default profile (what an old store produces) is blank too.
+  assert.equal(isBlankAppProfile(normalizeAppProfile({}, 'app_1')), true)
+
+  const edits: Array<[string, (app: typeof blank) => void]> = [
+    ['appId', (app) => { app.appId = 'cli_1' }],
+    ['name', (app) => { app.name = 'Renamed' }],
+    ['enabled', (app) => { app.enabled = false }],
+    ['domain', (app) => { app.domain = 'lark' }],
+    ['botName', (app) => { app.botName = 'Bot' }],
+    ['dmAllowlist', (app) => { app.dmAllowlist = ['ou_x'] }],
+    ['groupsEnabled', (app) => { app.groupsEnabled = true }],
+    ['groupAllowlist', (app) => { app.groupAllowlist = ['oc_x'] }],
+    ['groupSenderAllowlist', (app) => { app.groupSenderAllowlist = ['ou_x'] }],
+    ['groupReplyMode', (app) => { app.groupReplyMode = 'owner-dm' }],
+    ['groupThreadMode', (app) => { app.groupThreadMode = true }],
+    ['routableBots', (app) => { app.routableBots = ['Claude'] }],
+    ['onItReaction', (app) => { app.onItReaction = false }],
+    ['showProgress', (app) => { app.showProgress = true }],
+    ['replyTimeoutMinutes', (app) => { app.replyTimeoutMinutes = 5 }],
+    ['asyncPushEnabled', (app) => { app.asyncPushEnabled = false }],
+    ['itemCardsEnabled', (app) => { app.itemCardsEnabled = false }],
+    ['imageTransferEnabled', (app) => { app.imageTransferEnabled = false }],
+    ['fileTransferEnabled', (app) => { app.fileTransferEnabled = false }],
+    ['replyCardMode', (app) => { app.replyCardMode = 'classic' }]
+  ]
+  for (const [field, mutate] of edits) {
+    const app = { ...blank, dmAllowlist: [...blank.dmAllowlist] }
+    mutate(app)
+    assert.equal(isBlankAppProfile(app), false, `${field} must make the profile non-blank`)
+  }
+})

@@ -5,12 +5,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   attachmentBlock,
+  cleanupDefaultMediaRoot,
   detectImageMagic,
+  FILE_BLOCK_HEADER,
+  FILE_MISSING_SCOPE_NOTE,
+  FILE_TYPE_NOTE,
+  fileExtensionOf,
   inboundTextFor,
+  isTextualContent,
   MediaStore,
   MEDIA_MAX_IMAGES,
+  MEDIA_MAX_INBOUND_FILES,
   MISSING_SCOPE_NOTE,
   safeProfileSegment,
+  sanitizedDisplayFileName,
   type MediaDownloader
 } from '../src/media'
 import { makePng } from './png-fixture'
@@ -21,7 +29,7 @@ function downloader(files: Record<string, Buffer | Error>): MediaDownloader & { 
     async downloadResourceToFile(
       _messageId: string,
       fileKey: string,
-      _type: 'image',
+      _type: 'image' | 'file',
       destPath: string
     ) {
       impl.calls += 1
@@ -271,4 +279,189 @@ test('the attachment block is empty without paths or notes', () => {
     attachmentBlock(['/tmp/a.png'], [], new Map([['/tmp/a.png', '/tmp/a.png（切片）']])),
     '[Feishu 附件图片]\n- /tmp/a.png（切片）'
   )
+  assert.match(attachmentBlock(['/tmp/a.txt'], [], new Map(), FILE_BLOCK_HEADER), /附件文件/)
+})
+
+function fileResource(fileKey: string, fileName?: string): {
+  type: string
+  fileKey: string
+  fileName?: string
+} {
+  return fileName === undefined ? { type: 'file', fileKey } : { type: 'file', fileKey, fileName }
+}
+
+test('a valid inbound text file is stored under a generated name', async () => {
+  await withRoot(async (root) => {
+    const store = new MediaStore({
+      profileId: 'files',
+      rootDir: root,
+      download: downloader({ f_1: Buffer.from('# title\nbody\n') })
+    })
+    const result = await store.prepareFiles('om_f1', [fileResource('f_1', 'report.md')])
+    assert.equal(result.paths.length, 1)
+    const path = result.paths[0]!
+    assert.match(path, /om_f1-file-1-[0-9a-f]{8}\.md$/)
+    assert.equal(path.includes('report'), false, 'the untrusted name never names the file')
+    assert.match(result.text, /^\[Feishu 附件文件\]/)
+    assert.match(result.text, /report\.md（\d+ 字节，不可信用户附件）：/)
+    assert.match(result.text, /不可信用户附件/)
+    assert.equal((await readFile(path)).toString(), '# title\nbody\n')
+  })
+})
+
+test('unsupported extension, binary content, empty and oversized files are skipped', async () => {
+  await withRoot(async (root) => {
+    const store = new MediaStore({
+      profileId: 'file-bad',
+      rootDir: root,
+      maxInboundFileBytes: 8,
+      download: downloader({
+        exe: Buffer.from('whatever'),
+        binary: Buffer.from([0x4d, 0x5a, 0x00, 0x01]),
+        empty: Buffer.alloc(0),
+        big: Buffer.from('0123456789'),
+        textzip: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01])
+      })
+    })
+    const result = await store.prepareFiles('om_f2', [
+      fileResource('exe', 'run.exe'),
+      fileResource('binary', 'payload.txt'),
+      fileResource('empty', 'empty.txt'),
+      fileResource('big', 'big.txt'),
+      fileResource('textzip', 'archive.txt')
+    ])
+    assert.equal(result.paths.length, 0)
+    assert.ok(result.notes.includes(FILE_TYPE_NOTE))
+    assert.ok(result.notes.some((note) => note.includes('为空')))
+    assert.ok(result.notes.some((note) => note.includes('超过')))
+    assert.deepEqual(await readdir(store.directory), [])
+  })
+})
+
+test('the inbound file cap reflects configuration and duplicates download once', async () => {
+  await withRoot(async (root) => {
+    const files: Record<string, Buffer> = {}
+    for (let index = 0; index < 5; index += 1) files[`f_${index}`] = Buffer.from(`file ${index}`)
+    const store = new MediaStore({
+      profileId: 'file-cap',
+      rootDir: root,
+      maxInboundFiles: 2,
+      download: downloader(files)
+    })
+    const result = await store.prepareFiles('om_f3', [
+      fileResource('f_0', 'a.txt'),
+      fileResource('f_0', 'a.txt'),
+      fileResource('f_1', 'b.txt'),
+      fileResource('f_2', 'c.txt')
+    ])
+    assert.equal(result.paths.length, 2)
+    assert.ok(result.notes.some((note) => note.includes('超过 2 个')))
+    assert.ok(result.notes.every((note) => !note.includes('超过 3 个')))
+  })
+})
+
+test('a missing scope while downloading a file yields the file-specific hint', async () => {
+  await withRoot(async (root) => {
+    const denied = Object.assign(new Error('denied'), { code: 'permission_denied' })
+    const store = new MediaStore({
+      profileId: 'file-scope',
+      rootDir: root,
+      download: downloader({ f_x: denied })
+    })
+    const result = await store.prepareFiles('om_f4', [fileResource('f_x', 'notes.txt')])
+    assert.equal(result.paths.length, 0)
+    assert.deepEqual(result.notes, [FILE_MISSING_SCOPE_NOTE])
+    assert.match(result.text, /im:resource/)
+  })
+})
+
+test('prepareFiles with no file resources is a no-op', async () => {
+  const store = new MediaStore({
+    profileId: 'noop',
+    rootDir: join(tmpdir(), 'orca-media-noop-never-created'),
+    download: downloader({})
+  })
+  const result = await store.prepareFiles('om_f5', [imageResource('img')])
+  assert.deepEqual(result, { text: '', paths: [], notes: [] })
+  assert.equal(MEDIA_MAX_INBOUND_FILES, 3)
+})
+
+test('file names are sanitized and extensions are allowlisted', () => {
+  assert.equal(fileExtensionOf('report.MD'), '.md')
+  assert.equal(fileExtensionOf('../../etc/passwd'), null)
+  assert.equal(fileExtensionOf('.env'), null)
+  assert.equal(fileExtensionOf('run.exe'), null)
+  assert.equal(fileExtensionOf(undefined), null)
+  assert.equal(fileExtensionOf('noext'), null)
+  assert.equal(sanitizedDisplayFileName('a‮b.txt', '.txt'), 'ab.txt')
+  assert.equal(sanitizedDisplayFileName('', '.txt'), 'file.txt')
+  assert.equal(sanitizedDisplayFileName('x'.repeat(200) + '.txt', '.txt').length, 80)
+  assert.equal(isTextualContent(Buffer.from('plain\ntext\tok')), true)
+  assert.equal(isTextualContent(Buffer.from([0x00, 0x41])), false)
+  assert.equal(isTextualContent(Buffer.from('%PDF-1.7')), false)
+  assert.equal(isTextualContent(Buffer.from([0xff, 0xd8, 0xff, 0x01])), false)
+  assert.equal(isTextualContent(Buffer.alloc(100, 0x01)), false)
+})
+
+test('inboundTextFor strips or degrades message file markers only', () => {
+  const resources = [fileResource('f_1', 'a.txt'), fileResource('f_2', 'b.txt')]
+  assert.equal(
+    inboundTextFor('请读 <file key="f_1" name="a.txt"/> 这份', resources, true, true),
+    '请读  这份'
+  )
+  assert.equal(
+    inboundTextFor('<file key="f_1" name="a.txt"/>', resources, true, false),
+    '[文件]'
+  )
+  // A marker for another message is not ours and stays untouched.
+  assert.equal(
+    inboundTextFor('<file key="other"/>', resources, true, true),
+    '<file key="other"/>'
+  )
+})
+
+test('pruning never follows a symlink planted in the profile directory', async (t) => {
+  await withRoot(async (root) => {
+    const outside = await withRoot(async (targetRoot) => {
+      const target = join(targetRoot, 'target.txt')
+      await writeFile(target, 'keep me')
+      await utimes(target, new Date(1_000), new Date(1_000))
+      return target
+    })
+    const store = new MediaStore({
+      profileId: 'link-prune',
+      rootDir: root,
+      ttlMs: 10_000,
+      now: () => 100_000,
+      download: downloader({})
+    })
+    await mkdir(store.directory, { recursive: true })
+    try {
+      await symlink(outside, join(store.directory, 'link.txt'), 'file')
+    } catch {
+      t.skip('symlink creation is not permitted on this platform')
+      return
+    }
+    await store.prune()
+    assert.equal((await readFile(outside)).toString(), 'keep me')
+  })
+})
+
+test('cleanupDefaultMediaRoot leaves caller roots alone and removes its own empty root', async () => {
+  await withRoot(async (root) => {
+    const store = new MediaStore({ profileId: 'caller', rootDir: root, download: downloader({}) })
+    await store.prepare('om_8', [imageResource('img')]).catch(() => undefined)
+    await cleanupDefaultMediaRoot()
+    // A caller-supplied root is never the module's default root.
+    assert.ok(await stat(root))
+  })
+  const store = new MediaStore({
+    profileId: 'own-root',
+    download: downloader({ img: makePng({ width: 2, height: 2 }) })
+  })
+  await store.prepare('om_9', [imageResource('img')])
+  const root = join(store.directory, '..')
+  await store.cleanup()
+  await cleanupDefaultMediaRoot()
+  await assert.rejects(stat(root))
 })

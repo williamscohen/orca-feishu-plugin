@@ -186,6 +186,24 @@ test('/items optionally names a configured bot and /answer keeps its text', () =
   })
 })
 
+test('/pair is consumed as a built-in and never routed to a bot', () => {
+  assert.deepEqual(resolveRoute('/pair 123456', 'Primary', ROUTABLE), {
+    kind: 'pair',
+    code: '123456'
+  })
+  assert.deepEqual(resolveRoute('/PAIR', 'Primary', ROUTABLE), { kind: 'pair', code: '' })
+  // A bot literally named `pair` cannot shadow the built-in.
+  assert.deepEqual(resolveRoute('/pair hello', 'Primary', ['pair']), {
+    kind: 'pair',
+    code: 'hello'
+  })
+  // `/pair` inside a larger request is ordinary text.
+  assert.deepEqual(resolveRoute('please /pair 1', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: 'please /pair 1'
+  })
+})
+
 test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/new'), true)
   assert.equal(isBuiltInCommand('/STATUS'), true)
@@ -193,6 +211,9 @@ test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/bots'), true)
   assert.equal(isBuiltInCommand('/items'), true)
   assert.equal(isBuiltInCommand('/answer'), true)
+  assert.equal(isBuiltInCommand('/pair'), true)
+  assert.equal(isBuiltInCommand('/PAIR'), true)
+  assert.equal(isBuiltInCommand('/pair 123456'), false)
   assert.equal(isBuiltInCommand('/new task'), false)
   assert.equal(isBuiltInCommand('/status Claude'), false)
   assert.equal(isBuiltInCommand('/help me'), false)
