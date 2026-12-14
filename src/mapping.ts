@@ -14,6 +14,60 @@ export interface JsonStorage {
 }
 
 /**
+ * Serializes storage operations by key, across every instance that shares it.
+ *
+ * Refused history and pushed-item dedupe are scoped to a profile id, but a
+ * profile can be deleted and rebuilt with the same id. Those are different
+ * component instances talking to the same storage key, so a per-instance
+ * queue cannot order an old write against the delete cleanup or the rebuild's
+ * first read. The runtime owns one of these for the whole worker lifetime and
+ * passes it only to the per-profile history/dedupe stores.
+ *
+ * A delete enqueued after a write therefore runs after that write settles,
+ * even when the write is the one that was already handed to storage before
+ * the delete commit. Reads join the same chain, so a same-id rebuild cannot
+ * observe a value that a queued delete is about to remove.
+ *
+ * The stored tail always resolves: one failed operation rejects its caller
+ * but never blocks the next operation for that key.
+ */
+export class KeyedStorage implements JsonStorage {
+  private readonly tails = new Map<string, Promise<void>>()
+
+  constructor(private readonly storage: JsonStorage) {}
+
+  get(key: string): Promise<unknown> {
+    return this.withKey(key, () => this.storage.get(key))
+  }
+
+  set(key: string, value: unknown): Promise<void> {
+    return this.withKey(key, () => this.storage.set(key, value))
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.withKey(key, async () => {
+      await this.storage.delete?.(key)
+    })
+  }
+
+  private withKey<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.tails.get(key) ?? Promise.resolve()
+    const next = previous.then(run, run)
+    const settled = next.then(
+      () => undefined,
+      () => undefined
+    )
+    this.tails.set(key, settled)
+    // Keep the map bounded by long-lived profiles. A newer operation replaces
+    // the tail first, so this cleanup only removes an already-finished chain.
+    void settled.then(() => {
+      if (this.tails.get(key) === settled) this.tails.delete(key)
+    })
+    return next
+  }
+}
+
+/**
  * Bounded conversation map. `groupThreadMode` multiplies the entries of an
  * active group (one per topic), so the cap is higher than the pre-0.5.0 value
  * to keep LRU eviction from dropping an active thread's context.

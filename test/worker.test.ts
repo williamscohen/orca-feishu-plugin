@@ -2121,6 +2121,58 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
+/**
+ * Lets a test own the storage state instead of only counting calls. The first
+ * set for `gateKey` parks after it was handed to storage; a later delete of
+ * that key must either wait behind it (fixed) or erase the key and then be
+ * overwritten when the set is released (stale). Tests read `store` directly to
+ * assert the final key state.
+ */
+function takeoverStorage(
+  host: ReturnType<typeof mockHost>,
+  gateKey?: string
+): {
+  store: Map<string, unknown>
+  deletedKeys: string[]
+  writeEntered: Promise<void>
+  releaseWrite: () => void
+} {
+  const store = new Map<string, unknown>(Object.entries(host.data().storage))
+  const deletedKeys: string[] = []
+  const entered = deferred()
+  const release = deferred()
+  let armed = gateKey !== undefined
+
+  host.respond('storage.get', async (call: { key?: string }) =>
+    call.key && store.has(call.key) ? store.get(call.key) : null
+  )
+  host.respond('storage.set', async (call: { key?: string; value?: unknown }) => {
+    if (armed && call.key === gateKey) {
+      armed = false
+      entered.resolve()
+      await release.promise
+    }
+    if (call.key) store.set(call.key, call.value)
+    return { ok: true }
+  })
+  host.respond('storage.delete', async (call: { key?: string }) => {
+    if (call.key) {
+      deletedKeys.push(call.key)
+      store.delete(call.key)
+    }
+    return { ok: true }
+  })
+
+  return { store, deletedKeys, writeEntered: entered.promise, releaseWrite: release.resolve }
+}
+
+/** Runs immediate turns until `condition`; no timers, so it cannot sleep. */
+async function flushUntil(condition: () => boolean, turns = 50): Promise<void> {
+  for (let turn = 0; turn < turns && !condition(); turn += 1) {
+    await flushAsyncWork()
+  }
+}
+
 async function saveKeepConfig(worker: ReturnType<typeof mountWorker> extends Promise<infer T> ? T : never, overrides: Record<string, unknown> = {}): Promise<void> {
   const saved = (await worker.request('config.save', {
     appId: 'cli_keep',
@@ -3569,19 +3621,8 @@ test('B2 a /pair whose refusal dismiss is in flight posts nothing after delete',
     assert.equal(pairing.pairing.active, true)
     const code = pairing.pairing.code!
 
-    let gateArmed = true
-    const dismissEntered = deferred()
-    const release = deferred()
-    releaseWrite = release.resolve
-    host.respond('storage.set', async (call: { key?: string }) => {
-      const key = call.key
-      if (gateArmed && key === 'refusedHistory') {
-        gateArmed = false
-        dismissEntered.resolve()
-        await release.promise
-      }
-      return { ok: true }
-    })
+    const storage = takeoverStorage(host, 'refusedHistory')
+    releaseWrite = storage.releaseWrite
 
     channel.emit('message', {
       messageId: 'm-pair-dismiss-delete',
@@ -3599,17 +3640,21 @@ test('B2 a /pair whose refusal dismiss is in flight posts nothing after delete',
     })
     // The allowlist write has committed and attemptPair is now parked in the
     // best-effort refusal dismiss, outside the lifecycle queue.
-    await dismissEntered.promise
-    const deleted = (await rawRequest(host, 'profile.delete', {
-      profileId: 'default'
-    })) as { ok: boolean; error?: string }
-    assert.equal(deleted.ok, true, deleted.error)
-    await flushAsyncWork()
+    await storage.writeEntered
 
     const sentBefore = channel.sent.length
+    const configPostsBefore = worker.posts.filter((post) => post.event === 'config.changed').length
     const pairingPostsBefore = worker.posts.filter((post) => post.event === 'pairing.changed').length
     const statusBefore = host.callsOf('statusBar.update').length
-    release.resolve()
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    // The mapping delete is the first cleanup step after the delete commit.
+    // On the fixed code the history delete is still queued behind the parked
+    // dismiss write; release only once the commit is known.
+    await flushUntil(() => storage.deletedKeys.includes('mappings'))
+    storage.releaseWrite()
+    const deleted = (await deleting) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
     await flushAsyncWork()
     await flushAsyncWork()
 
@@ -3619,14 +3664,19 @@ test('B2 a /pair whose refusal dismiss is in flight posts nothing after delete',
       'a pair attempt that lost its instance during dismiss must not send a receipt'
     )
     assert.equal(
+      worker.posts.filter((post) => post.event === 'config.changed').length,
+      configPostsBefore + 1,
+      'only the delete itself may post config after the pair attempt loses its instance'
+    )
+    assert.equal(
       worker.posts.filter((post) => post.event === 'pairing.changed').length,
       pairingPostsBefore,
       'a deleted instance must not post pairing state after its dismiss finishes'
     )
     assert.equal(
       host.callsOf('statusBar.update').length,
-      statusBefore,
-      'a deleted instance must not notify the panel or status bar after its dismiss finishes'
+      statusBefore + 1,
+      'only the delete itself may refresh the status bar after the pair attempt'
     )
   } finally {
     releaseWrite()
@@ -3763,50 +3813,41 @@ test('B2 a group-name lookup finishing after delete records no refusal or notifi
   }
 })
 
-test('B2 a refused.dismiss waiting on storage writes and notifies nothing after delete', async () => {
+test('B2 a refused.dismiss waiting on storage is removed by the queued delete', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   let releaseWrite = (): void => {}
   try {
     await saveKeepConfig(worker)
     await createBlank(worker)
-    let gateArmed = true
-    const writeEntered = deferred()
-    const release = deferred()
-    releaseWrite = release.resolve
-    host.respond('storage.set', async () => {
-      if (gateArmed) {
-        gateArmed = false
-        writeEntered.resolve()
-        await release.promise
-      }
-      return { ok: true }
-    })
+    const storage = takeoverStorage(host, 'refusedHistory')
+    releaseWrite = storage.releaseWrite
 
-    const dismissing = rawRequest(host, 'refused.dismiss', { kind: 'dm', id: 'ou_1' })
-    await writeEntered.promise
-    const deleted = (await rawRequest(host, 'profile.delete', {
-      profileId: 'default'
-    })) as { ok: boolean; error?: string }
-    assert.equal(deleted.ok, true, deleted.error)
-
-    const writesBefore = host.callsOf('storage.set').filter(
-      (call) => (call as { key?: string }).key === 'refusedHistory'
-    ).length
+    const configBefore = worker.posts.filter((post) => post.event === 'config.changed').length
     const statusBefore = host.callsOf('statusBar.update').length
-    release.resolve()
-    const dismissed = (await dismissing) as { ok: boolean; entries: unknown[] }
+    const dismissing = rawRequest(host, 'refused.dismiss', { kind: 'dm', id: 'ou_1' })
+    await storage.writeEntered
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await flushUntil(() => storage.deletedKeys.includes('mappings'))
+    storage.releaseWrite()
+    const [deleted, dismissed] = (await Promise.all([deleting, dismissing])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; entries: unknown[] }
+    ]
     await flushAsyncWork()
 
+    assert.equal(deleted.ok, true, deleted.error)
     assert.equal(dismissed.ok, false, 'a deleted instance answered a dismiss request')
-    const writesAfter = host.callsOf('storage.set').filter(
-      (call) => (call as { key?: string }).key === 'refusedHistory'
-    ).length
-    assert.equal(writesAfter, writesBefore, 'a deleted instance wrote refused history')
+    assert.equal(storage.store.has('refusedHistory'), false, 'the delete must be the final write')
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'config.changed').length,
+      configBefore + 1,
+      'only the delete itself may post config'
+    )
     assert.equal(
       host.callsOf('statusBar.update').length,
-      statusBefore,
-      'a deleted instance notified the panel/status bar after dismiss'
+      statusBefore + 1,
+      'only the delete itself may refresh the status bar'
     )
   } finally {
     releaseWrite()
@@ -3832,19 +3873,9 @@ test('B2 a refusal record waiting on storage writes nothing after delete', async
   let releaseWrite = (): void => {}
   try {
     await createBlank(worker)
-    let gateArmed = true
-    const writeEntered = deferred()
-    const release = deferred()
-    releaseWrite = release.resolve
-    host.respond('storage.set', async (call: { key?: string }) => {
-      const key = call.key
-      if (gateArmed && key === 'refusedHistory') {
-        gateArmed = false
-        writeEntered.resolve()
-        await release.promise
-      }
-      return { ok: true }
-    })
+    const storage = takeoverStorage(host, 'refusedHistory')
+    releaseWrite = storage.releaseWrite
+    const statusBefore = host.callsOf('statusBar.update').length
 
     channel.emit('message', {
       messageId: 'm-record-delete',
@@ -3860,30 +3891,194 @@ test('B2 a refusal record waiting on storage writes nothing after delete', async
       mentionAll: false,
       createTime: Date.now()
     })
-    await writeEntered.promise
-    const deleted = (await rawRequest(host, 'profile.delete', {
-      profileId: 'default'
-    })) as { ok: boolean; error?: string }
+    await storage.writeEntered
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await flushUntil(() => storage.deletedKeys.includes('mappings'))
+    storage.releaseWrite()
+    const deleted = (await deleting) as { ok: boolean; error?: string }
     assert.equal(deleted.ok, true, deleted.error)
     await flushAsyncWork()
 
-    const writesBefore = host.callsOf('storage.set').filter(
-      (call) => (call as { key?: string }).key === 'refusedHistory'
-    ).length
-    const statusBefore = host.callsOf('statusBar.update').length
-    release.resolve()
-    await flushAsyncWork()
-    await flushAsyncWork()
-
-    const writesAfter = host.callsOf('storage.set').filter(
-      (call) => (call as { key?: string }).key === 'refusedHistory'
-    ).length
-    assert.equal(writesAfter, writesBefore, 'a deleted instance wrote refused history')
+    assert.equal(storage.store.has('refusedHistory'), false, 'the delete must be the final write')
     assert.equal(
       host.callsOf('statusBar.update').length,
-      statusBefore,
-      'a deleted instance notified the panel/status bar after its record write'
+      statusBefore + 1,
+      'only the delete itself may refresh the status bar'
     )
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a delete queued behind a dismiss write leaves no refused history for a same-id rebuild', async () => {
+  const historyKey = 'refusedHistory'
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: {
+      refusedHistory: [{ kind: 'dm', id: 'ou_old', count: 1, firstAt: 1, lastAt: 1 }]
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  let releaseWrite = (): void => {}
+  try {
+    await saveKeepConfig(worker, { appId: 'cli_default', botName: 'Old Default' })
+    await createBlank(worker)
+    const storage = takeoverStorage(host, historyKey)
+    releaseWrite = storage.releaseWrite
+
+    const dismissing = rawRequest(host, 'refused.dismiss', { kind: 'dm', id: 'ou_old' })
+    await storage.writeEntered
+    let deleteSettled = false
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' }).then(
+      (result) => {
+        deleteSettled = true
+        return result
+      }
+    )
+    // On the old code the delete finishes while the write is parked and is
+    // then overwritten by the released set. With the key queue it stays
+    // pending until the write lands, then removes the key.
+    await flushUntil(() => deleteSettled)
+    storage.releaseWrite()
+    const [deleted, dismissed] = (await Promise.all([deleting, dismissing])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; entries: unknown[] }
+    ]
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(storage.store.has(historyKey), false, 'the final storage must not hold stale history')
+    assert.equal(dismissed.ok, false, 'a deleted instance answered a dismiss request')
+
+    // Same id, fresh instance: its first read joins the same key chain after
+    // the delete and must start empty.
+    const imported = (await rawRequest(host, 'backup.import', {
+      json: JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: '2026-12-14T00:00:00.000Z',
+        apps: [
+          {
+            id: 'default',
+            name: 'Rebuilt',
+            appId: 'cli_rebuilt',
+            botName: 'Rebuilt',
+            dmAllowlist: [],
+            groupsEnabled: false,
+            showProgress: false,
+            replyTimeoutMinutes: 2
+          }
+        ]
+      })
+    })) as { ok: boolean; error?: string }
+    assert.equal(imported.ok, true, imported.error)
+    const list = (await rawRequest(host, 'refused.list', {
+      profileId: 'default'
+    })) as { ok: boolean; entries: unknown[] }
+    assert.deepEqual(list.entries, [], 'a same-id rebuild loaded deleted refused history')
+  } finally {
+    releaseWrite()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a delete queued behind a record write leaves no refused history', async () => {
+  const historyKey = 'refusedHistory'
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-record-final',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  let releaseWrite = (): void => {}
+  try {
+    await createBlank(worker)
+    const storage = takeoverStorage(host, historyKey)
+    releaseWrite = storage.releaseWrite
+
+    channel.emit('message', {
+      messageId: 'm-record-final',
+      chatId: 'oc_record_final',
+      chatType: 'p2p',
+      senderId: 'ou_intruder',
+      senderName: 'Intruder',
+      content: 'hello',
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    await storage.writeEntered
+    let deleteSettled = false
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' }).then(
+      (result) => {
+        deleteSettled = true
+        return result
+      }
+    )
+    await flushUntil(() => deleteSettled)
+    storage.releaseWrite()
+    const deleted = (await deleting) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+    await flushAsyncWork()
+
+    assert.equal(storage.store.has(historyKey), false, 'the final storage must not hold stale history')
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a delete queued behind a remember write leaves no pushed history', async () => {
+  const pushedKey = 'pushedItems'
+  const row = {
+    uid: 'u1',
+    number: 9,
+    owner: { name: 'TestBot' },
+    title: 'Final item',
+    status: 'needs_you',
+    chat: { id: 'chat-9', title: 'Home' },
+    question: null,
+    version: 1,
+    lastEventId: 'evt-final-item',
+    updatedAt: 1
+  }
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli(row)
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: true })
+  let releaseWrite = (): void => {}
+  try {
+    await createBlank(worker)
+    const storage = takeoverStorage(host, pushedKey)
+    releaseWrite = storage.releaseWrite
+
+    const polling = main.pollItemsOnceForTest()
+    await storage.writeEntered
+    let deleteSettled = false
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' }).then(
+      (result) => {
+        deleteSettled = true
+        return result
+      }
+    )
+    await flushUntil(() => deleteSettled)
+    storage.releaseWrite()
+    const deleted = (await deleting) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+    await polling
+    await flushAsyncWork()
+
+    assert.equal(storage.store.has(pushedKey), false, 'the final storage must not hold stale pushed history')
   } finally {
     releaseWrite()
     main.resetRuntimeOverrides()

@@ -140977,6 +140977,12 @@ var PushedItemsTracker = class {
   items = [];
   loaded = false;
   loading = null;
+  /**
+   * Serializes `remember` read-modify-write cycles. Two scans can overlap (a
+   * manual poll next to the timer); without this, one failed save could roll
+   * `items` back over a newer successful save's keys.
+   */
+  writeChain = Promise.resolve();
   /** Set synchronously when the owning profile is deleted. */
   retired = false;
   get key() {
@@ -141009,7 +141015,19 @@ var PushedItemsTracker = class {
     return this.items.includes(key);
   }
   /** Appends new keys and persists the bounded list. No-op when nothing is new. */
-  async remember(keys) {
+  remember(keys) {
+    if (this.retired) return Promise.resolve();
+    const next = this.writeChain.then(
+      () => this.rememberNow(keys),
+      () => this.rememberNow(keys)
+    );
+    this.writeChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  async rememberNow(keys) {
     if (this.retired) return;
     await this.load();
     if (this.retired) return;
@@ -143461,6 +143479,37 @@ function createRedactingLogger(options = {}) {
 }
 
 // src/mapping.ts
+var KeyedStorage = class {
+  constructor(storage) {
+    this.storage = storage;
+  }
+  storage;
+  tails = /* @__PURE__ */ new Map();
+  get(key) {
+    return this.withKey(key, () => this.storage.get(key));
+  }
+  set(key, value) {
+    return this.withKey(key, () => this.storage.set(key, value));
+  }
+  async delete(key) {
+    await this.withKey(key, async () => {
+      await this.storage.delete?.(key);
+    });
+  }
+  withKey(key, run) {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.then(
+      () => void 0,
+      () => void 0
+    );
+    this.tails.set(key, settled);
+    void settled.then(() => {
+      if (this.tails.get(key) === settled) this.tails.delete(key);
+    });
+    return next;
+  }
+};
 var MAX_MAPPINGS = 500;
 function normalizeMappings(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -145342,6 +145391,12 @@ function aggregateTone(states) {
 var FeishuBridgeRuntime = class {
   orca;
   storage;
+  /**
+   * Key-level FIFO for refused history and pushed-item dedupe. It lives on the
+   * runtime, not an AppInstance, so a delete and a same-id rebuild share the
+   * same chain even after the old instance is gone.
+   */
+  profileStorage;
   cliInstance = null;
   qrAuth;
   /** Every secret seen this run, so logs and panel errors can redact all of them. */
@@ -145403,6 +145458,7 @@ var FeishuBridgeRuntime = class {
       set: (key, value) => orca.storage.set(key, value),
       delete: (key) => orca.storage.delete(key)
     };
+    this.profileStorage = new KeyedStorage(this.storage);
     this.qrAuth = new QrAuthManager({
       register: qrRuntimeOverrides.register,
       renderQr: qrRuntimeOverrides.renderQr,
@@ -145564,9 +145620,9 @@ var FeishuBridgeRuntime = class {
     let rawHistory = null;
     const historyKey = refusedHistoryKeyForProfile(profile.id);
     try {
-      rawHistory = await this.storage.get(historyKey);
+      rawHistory = await this.profileStorage.get(historyKey);
       if (rawHistory == null && profile.id === DEFAULT_PROFILE_ID) {
-        rawHistory = await this.storage.get(STORAGE_KEYS.lastRefused);
+        rawHistory = await this.profileStorage.get(STORAGE_KEYS.lastRefused);
       }
     } catch {
       rawHistory = null;
@@ -145602,7 +145658,7 @@ var FeishuBridgeRuntime = class {
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
           if (instance.retired || !this.isCurrentInstance(instance)) return;
-          await this.storage.set(historyKey, entries);
+          await this.profileStorage.set(historyKey, entries);
         },
         notify: () => {
           this.postStatus();
@@ -145631,7 +145687,7 @@ var FeishuBridgeRuntime = class {
         allowedBots: () => configuredBots(instance.profile),
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
       }),
-      pushedItems: new PushedItemsTracker(this.storage, profile.id),
+      pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
       ownMessages: new OwnMessageIds(),
       itemSnapshots: /* @__PURE__ */ new Map()
     };
@@ -146175,10 +146231,10 @@ var FeishuBridgeRuntime = class {
       try {
         if (this.storage.delete) {
           await this.storage.delete(mappingKeyForProfile(target.id));
-          await this.storage.delete(refusedHistoryKeyForProfile(target.id));
-          await this.storage.delete(pushedItemsKeyForProfile(target.id));
+          await this.profileStorage.delete(refusedHistoryKeyForProfile(target.id));
+          await this.profileStorage.delete(pushedItemsKeyForProfile(target.id));
           if (target.id === DEFAULT_PROFILE_ID) {
-            await this.storage.delete(STORAGE_KEYS.lastRefused);
+            await this.profileStorage.delete(STORAGE_KEYS.lastRefused);
           }
         }
       } catch (error) {

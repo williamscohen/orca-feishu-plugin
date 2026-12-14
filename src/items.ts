@@ -204,6 +204,12 @@ export class PushedItemsTracker {
   private items: string[] = []
   private loaded = false
   private loading: Promise<void> | null = null
+  /**
+   * Serializes `remember` read-modify-write cycles. Two scans can overlap (a
+   * manual poll next to the timer); without this, one failed save could roll
+   * `items` back over a newer successful save's keys.
+   */
+  private writeChain: Promise<void> = Promise.resolve()
   /** Set synchronously when the owning profile is deleted. */
   private retired = false
 
@@ -250,7 +256,22 @@ export class PushedItemsTracker {
   }
 
   /** Appends new keys and persists the bounded list. No-op when nothing is new. */
-  async remember(keys: readonly string[]): Promise<void> {
+  remember(keys: readonly string[]): Promise<void> {
+    if (this.retired) return Promise.resolve()
+    const next = this.writeChain.then(
+      () => this.rememberNow(keys),
+      () => this.rememberNow(keys)
+    )
+    // The stored tail always resolves, so one failed save cannot block later
+    // cards; the caller still receives its own rejection through `next`.
+    this.writeChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  private async rememberNow(keys: readonly string[]): Promise<void> {
     if (this.retired) return
     await this.load()
     // The load may have waited on storage while a delete committed. Do not

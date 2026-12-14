@@ -68,7 +68,7 @@ import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
-import { MappingStore, type JsonStorage } from './mapping'
+import { KeyedStorage, MappingStore, type JsonStorage } from './mapping'
 import { cleanupDefaultMediaRoot, inboundTextFor, MediaStore } from './media'
 import { OutboundImageCollector } from './outbound-image'
 import { OutboundFileCollector } from './outbound-file'
@@ -253,6 +253,12 @@ function aggregateTone(states: readonly ConnectionState[]): 'neutral' | 'accent'
 class FeishuBridgeRuntime {
   private readonly orca: OrcaWorkerApi
   private readonly storage: JsonStorage
+  /**
+   * Key-level FIFO for refused history and pushed-item dedupe. It lives on the
+   * runtime, not an AppInstance, so a delete and a same-id rebuild share the
+   * same chain even after the old instance is gone.
+   */
+  private readonly profileStorage: KeyedStorage
   private cliInstance: OrcaCli | null = null
   private readonly qrAuth: QrAuthManager
   /** Every secret seen this run, so logs and panel errors can redact all of them. */
@@ -318,6 +324,7 @@ class FeishuBridgeRuntime {
       set: (key, value) => orca.storage.set(key, value as JsonValue),
       delete: (key) => orca.storage.delete(key)
     }
+    this.profileStorage = new KeyedStorage(this.storage)
     this.qrAuth = new QrAuthManager({
       register: qrRuntimeOverrides.register,
       renderQr: qrRuntimeOverrides.renderQr,
@@ -506,9 +513,12 @@ class FeishuBridgeRuntime {
     let rawHistory: unknown = null
     const historyKey = refusedHistoryKeyForProfile(profile.id)
     try {
-      rawHistory = await this.storage.get(historyKey)
+      // A queued delete for this same key runs before this read, so a same-id
+      // rebuild can never initialize itself from a value the delete is about
+      // to remove.
+      rawHistory = await this.profileStorage.get(historyKey)
       if (rawHistory == null && profile.id === DEFAULT_PROFILE_ID) {
-        rawHistory = await this.storage.get(STORAGE_KEYS.lastRefused)
+        rawHistory = await this.profileStorage.get(STORAGE_KEYS.lastRefused)
       }
     } catch {
       rawHistory = null
@@ -551,7 +561,7 @@ class FeishuBridgeRuntime {
           // a retired instance must not write history a same-id rebuild could
           // later inherit.
           if (instance.retired || !this.isCurrentInstance(instance)) return
-          await this.storage.set(historyKey, entries as unknown as JsonValue)
+          await this.profileStorage.set(historyKey, entries as unknown as JsonValue)
         },
         notify: () => {
           this.postStatus()
@@ -580,7 +590,7 @@ class FeishuBridgeRuntime {
         allowedBots: () => configuredBots(instance.profile),
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
       }),
-      pushedItems: new PushedItemsTracker(this.storage, profile.id),
+      pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
       ownMessages: new OwnMessageIds(),
       itemSnapshots: new Map<string, string>()
     }
@@ -1271,12 +1281,16 @@ class FeishuBridgeRuntime {
       try {
         if (this.storage.delete) {
           await this.storage.delete(mappingKeyForProfile(target.id))
-          await this.storage.delete(refusedHistoryKeyForProfile(target.id))
+          // These two keys share their runtime key chains with the recorders.
+          // Each delete therefore runs after a write that was already handed
+          // to storage, and the delete RPC does not return until it landed.
+          // The same-id rebuild's first read is queued behind that delete.
+          await this.profileStorage.delete(refusedHistoryKeyForProfile(target.id))
           // Local runtime state: the next (possibly new) profile with this id
           // must start with a clean item history.
-          await this.storage.delete(pushedItemsKeyForProfile(target.id))
+          await this.profileStorage.delete(pushedItemsKeyForProfile(target.id))
           if (target.id === DEFAULT_PROFILE_ID) {
-            await this.storage.delete(STORAGE_KEYS.lastRefused)
+            await this.profileStorage.delete(STORAGE_KEYS.lastRefused)
           }
         }
       } catch (error) {
