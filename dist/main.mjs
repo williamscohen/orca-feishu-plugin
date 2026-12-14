@@ -143458,6 +143458,14 @@ var MappingStore = class {
   }
   storage;
   key;
+  /**
+   * `set`/`remove` persist the whole mapping table. Different Feishu chats are
+   * not serialized by the Bridge, so two overlapping read-modify-write calls
+   * could otherwise both load the same snapshot and one would erase the other.
+   * This queue is per store instance (per profile); it never spans workers or
+   * processes, and failures do not poison the next mutation.
+   */
+  mutationChain = Promise.resolve();
   async load() {
     return normalizeMappings(await this.storage.get(this.key));
   }
@@ -143466,14 +143474,26 @@ var MappingStore = class {
     return all[feishuChatId] ?? null;
   }
   async set(feishuChatId, orcaChatId, now = Date.now()) {
-    const all = await this.load();
-    all[feishuChatId] = { orcaChatId, updatedAt: now };
-    await this.storage.set(this.key, prune(all));
+    await this.withMutation(async () => {
+      const all = await this.load();
+      all[feishuChatId] = { orcaChatId, updatedAt: now };
+      await this.storage.set(this.key, prune(all));
+    });
   }
   async remove(feishuChatId) {
-    const all = await this.load();
-    delete all[feishuChatId];
-    await this.storage.set(this.key, all);
+    await this.withMutation(async () => {
+      const all = await this.load();
+      delete all[feishuChatId];
+      await this.storage.set(this.key, all);
+    });
+  }
+  withMutation(run) {
+    const next = this.mutationChain.then(run, run);
+    this.mutationChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
   }
 };
 function prune(all) {

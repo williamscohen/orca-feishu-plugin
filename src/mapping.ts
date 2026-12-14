@@ -35,6 +35,15 @@ function normalizeMappings(raw: unknown): Record<string, ChatMapping> {
 }
 
 export class MappingStore {
+  /**
+   * `set`/`remove` persist the whole mapping table. Different Feishu chats are
+   * not serialized by the Bridge, so two overlapping read-modify-write calls
+   * could otherwise both load the same snapshot and one would erase the other.
+   * This queue is per store instance (per profile); it never spans workers or
+   * processes, and failures do not poison the next mutation.
+   */
+  private mutationChain: Promise<void> = Promise.resolve()
+
   constructor(
     private readonly storage: JsonStorage,
     private readonly key: string = STORAGE_KEYS.mappings
@@ -50,15 +59,30 @@ export class MappingStore {
   }
 
   async set(feishuChatId: string, orcaChatId: string, now = Date.now()): Promise<void> {
-    const all = await this.load()
-    all[feishuChatId] = { orcaChatId, updatedAt: now }
-    await this.storage.set(this.key, prune(all))
+    await this.withMutation(async () => {
+      const all = await this.load()
+      all[feishuChatId] = { orcaChatId, updatedAt: now }
+      await this.storage.set(this.key, prune(all))
+    })
   }
 
   async remove(feishuChatId: string): Promise<void> {
-    const all = await this.load()
-    delete all[feishuChatId]
-    await this.storage.set(this.key, all)
+    await this.withMutation(async () => {
+      const all = await this.load()
+      delete all[feishuChatId]
+      await this.storage.set(this.key, all)
+    })
+  }
+
+  private withMutation(run: () => Promise<void>): Promise<void> {
+    const next = this.mutationChain.then(run, run)
+    // The stored tail always resolves, so one failed write cannot block later
+    // mappings; the caller still receives its own rejection through `next`.
+    this.mutationChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
   }
 }
 
