@@ -104,6 +104,8 @@ interface SetupOverrides {
   outboundFiles?: OutboundFilePort
   /** Redeems `/pair` attempts; the worker owns code verification. */
   onPair?: (message: IncomingMessage) => Promise<boolean>
+  /** Owner-validity gate; returning false simulates a committed delete. */
+  isActive?: () => boolean
 }
 
 interface ReactionRecord {
@@ -230,6 +232,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     outboundImages: overrides.outboundImages,
     outboundFiles: overrides.outboundFiles,
     onPair: overrides.onPair,
+    isActive: overrides.isActive,
     now,
     sleep
   })
@@ -3538,6 +3541,225 @@ test('a group /pair only learns the command is DM-only', async () => {
     assert.equal(calls, 0)
     assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.privacyDmOnly })
     assert.equal(ctx.logs.join('\n').includes('444444'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+// --- Stop/delete revoke of a turn already in flight (P2-1) -------------------
+//
+// Every case below interleaves a real deferred promise with a synchronous
+// `stop()` (or an owner retire via `isActive`) and then flushes the event loop.
+// Nothing sleeps and nothing waits on `host.idle`; the bridge queue is drained
+// only by resolving the exact promise the turn is parked on.
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+}
+
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+/** Drains all pending promise continuations; no timer, no arbitrary delay. */
+function flushEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve))
+}
+
+function openChat(id: string): BotChatView {
+  return { id, title: `Feishu: ${id}`, lastActivityAt: 0, lastSaid: null, closed: false }
+}
+
+function emptyRead(state: string | null = 'done'): {
+  text: string | null
+  state: string | null
+  entries: TranscriptEntry[]
+  limited: boolean
+} {
+  return { text: null, state, entries: [], limited: false }
+}
+
+test('a stop after the mapping read prevents the handoff', async () => {
+  const listed = deferred()
+  const releaseList = deferred()
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listed.resolve()
+      await releaseList.promise
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    { gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-before-handoff')), {
+      allowed: true
+    })
+    await listed.promise
+    // The turn now holds the old mapping and is parked inside listChats.
+    ctx.bridge.stop()
+    releaseList.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(handoffs, 0, 'no handoff may start after the stop commit')
+    assert.equal(ctx.sent.length, 0)
+    assert.equal(ctx.updates.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop while waiting for the reply sends no timeout notice or card finish', async () => {
+  const polling = deferred()
+  const releasePoll = deferred()
+  let readCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      readCalls += 1
+      // First read is the pre-send baseline; the first poll is held open so
+      // the stop lands exactly between the read and its result handling.
+      if (readCalls === 1) return emptyRead()
+      polling.resolve()
+      await releasePoll.promise
+      return emptyRead('working')
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      progress: true,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-during-wait')), {
+      allowed: true
+    })
+    await polling.promise
+    const sentAtStop = ctx.sent.length
+    const updatesAtStop = ctx.updates.length
+    ctx.bridge.stop()
+    releasePoll.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(ctx.updates.length, updatesAtStop, 'no card finish/update after stop')
+    assert.equal(ctx.sent.length, sentAtStop, 'no timeout/queued notice after stop')
+    const notices = ctx.sent
+      .map((record) => textOf(record))
+      .filter((text): text is string => text !== null)
+    assert.ok(!notices.includes(NOTIFY.timedOut))
+    assert.ok(!notices.includes(NOTIFY.asyncQueued))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop while the handoff is in flight prevents the progress card', async () => {
+  const handoffStarted = deferred()
+  const releaseHandoff = deferred()
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+      handoffStarted.resolve()
+      await releaseHandoff.promise
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      progress: true,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-before-card')), {
+      allowed: true
+    })
+    await handoffStarted.promise
+    assert.equal(handoffs, 1)
+    ctx.bridge.stop()
+    releaseHandoff.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(ctx.sent.length, 0, 'no progress card may be posted after stop')
+    assert.equal(ctx.updates.length, 0)
+    // The pre-fix path still entered startProgressCard and logged its delivery
+    // failure; the gate now skips the attempt entirely.
+    assert.ok(!ctx.logs.some((line) => line.includes('进度卡片发送失败')))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a retired owner stops new handoffs without a stop() call', async () => {
+  let current = true
+  const listed = deferred()
+  const releaseList = deferred()
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listed.resolve()
+      await releaseList.promise
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      isActive: () => current
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-retired-turn')), {
+      allowed: true
+    })
+    await listed.promise
+    // The delete commit retires the owner; no Bridge.stop() is involved.
+    current = false
+    releaseList.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(handoffs, 0, 'a retired instance must not start a handoff')
+    assert.equal(ctx.sent.length, 0)
+    assert.equal(ctx.updates.length, 0)
+    // The stale instance also refuses any new admission.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-retired-later')), {
+      allowed: false,
+      reason: 'stale'
+    })
+    await flushEventLoop()
+    assert.equal(handoffs, 0)
   } finally {
     ctx.stateFile.cleanup()
   }

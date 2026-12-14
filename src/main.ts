@@ -1781,6 +1781,10 @@ class FeishuBridgeRuntime {
         getConfig: () => instance.profile,
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
         onRefused: (refused) => this.recordRefused(instance, refused),
+        // Second gate next to `bridge.stop()`: a delete/retire that commits
+        // while a turn is awaiting a mapping/handoff/poll stops every later
+        // outbound side effect even if the stop call was missed.
+        isActive: () => this.isCurrentInstance(instance),
         dedup: instance.dedup,
         references: new ReferenceExpander(
           { fetchRawMessage: (messageId) => channel!.fetchRawMessage(messageId) },

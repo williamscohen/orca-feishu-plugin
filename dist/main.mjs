@@ -142154,6 +142154,8 @@ var Bridge = class {
   outboundImages;
   outboundFiles;
   onPair;
+  /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
+  ownerActive;
   /** Every outbound send goes through this one seam. */
   delivery;
   asyncWatches;
@@ -142192,8 +142194,9 @@ var Bridge = class {
     this.outboundImages = deps.outboundImages ?? null;
     this.outboundFiles = deps.outboundFiles ?? null;
     this.onPair = deps.onPair;
+    this.ownerActive = deps.isActive ?? (() => true);
     this.delivery = new Delivery(deps.channel, {
-      isStopped: () => this.stopped,
+      isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
       log: (message) => this.log(message)
     });
@@ -142212,12 +142215,23 @@ var Bridge = class {
     this.journalResolved = deps.journal !== void 0;
   }
   /**
+   * The one synchronous gate before every outbound side effect. `stop()` is set
+   * synchronously by shutdown, reconnect and the delete commit; `ownerActive`
+   * additionally covers an owner that was retired without going through this
+   * object. Both are read at call time, never snapshotted, so a turn that
+   * waited on a mapping read, a handoff or a reply poll cannot send after the
+   * stop commits. Already-handed-to-the-network calls are not recalled.
+   */
+  active() {
+    return !this.stopped && this.ownerActive();
+  }
+  /**
    * Applies policy and dedup, then admits the message to its Feishu chat's
    * queue. Returns the decision so callers and tests can see why a message was
    * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message) {
-    if (this.stopped) return { allowed: false, reason: "stale" };
+    if (!this.active()) return { allowed: false, reason: "stale" };
     const decision = evaluatePolicy(message, this.getConfig(), {
       now: this.now(),
       staleMs: this.staleMs
@@ -142276,7 +142290,7 @@ var Bridge = class {
     } catch (error) {
       this.log(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`);
     }
-    if (this.stopped || cancelled) return;
+    if (!this.active() || cancelled) return;
     await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true);
   }
   /** The background watches; exposed so tests can poll deterministically. */
@@ -142382,7 +142396,7 @@ var Bridge = class {
     if (!queue || queue.running) return;
     queue.running = true;
     try {
-      while (!this.stopped && queue.items.length > 0) {
+      while (this.active() && queue.items.length > 0) {
         const item = queue.items.shift();
         if (!item) break;
         try {
@@ -142483,6 +142497,7 @@ var Bridge = class {
     const key = this.sessionKey(item, bot, primaryBot, config);
     this.asyncWatches.cancel(key);
     const mapping = await this.mappings.get(key);
+    if (!this.active()) return;
     let chats;
     try {
       chats = await this.listChats(bot);
@@ -142491,6 +142506,7 @@ var Bridge = class {
       await this.noticeDrop(item, NOTIFY.chatListFailed);
       return;
     }
+    if (!this.active()) return;
     let orcaChatId = mapping?.orcaChatId ?? null;
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
       try {
@@ -142546,8 +142562,10 @@ var Bridge = class {
     let sentAt;
     if (!orcaChatId) {
       const beforeIds = new Set(chats.map((chat) => chat.id));
+      if (!this.active()) return;
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
+      if (!this.active()) return;
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -142557,6 +142575,7 @@ var Bridge = class {
         now: this.now,
         sleep: this.sleep
       });
+      if (!this.active()) return;
       if (!discovered) {
         this.log("\u65B0\u5EFA Bot \u4F1A\u8BDD\u540E\u6CA1\u6709\u627E\u5230\u65B0\u7684\u4F1A\u8BDD id");
         await this.notify(item, NOTIFY.createFailed, false);
@@ -142567,8 +142586,10 @@ var Bridge = class {
     } else {
       baseline = await this.readSnapshot(orcaChatId);
       sentAt = this.now();
+      if (!this.active()) return;
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
+    if (!this.active()) return;
     const progress = await this.startProgressCard(item, bot, sentAt, config);
     let lastBasic = { steps: [] };
     let lastDetail = null;
@@ -142579,14 +142600,23 @@ var Bridge = class {
       sentAt,
       body,
       progress ? (basic, detail) => {
+        if (!this.active()) return;
         lastBasic = basic;
         lastDetail = detail;
         void progress.update(basic, detail, "working");
       } : void 0,
       progress ? progress.needsDetail : false
     );
+    if (!this.active()) {
+      progress?.dispose();
+      return;
+    }
     if (reply) {
       const forwarded = await this.forward(item, reply.text, config);
+      if (!this.active()) {
+        progress?.dispose();
+        return;
+      }
       if (progress) {
         const finished = await progress.finish(
           forwarded ? "done" : "failed",
@@ -142607,7 +142637,7 @@ var Bridge = class {
     } else {
       await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true);
     }
-    if (config.asyncPushEnabled) {
+    if (this.active() && config.asyncPushEnabled) {
       this.asyncWatches.register({
         key,
         bot,
@@ -142639,7 +142669,7 @@ var Bridge = class {
   /** Pushes a late reply after re-checking the *current* access policy. */
   async deliverAsyncReply(watch, reply) {
     const config = this.getConfig();
-    if (this.stopped || !config.asyncPushEnabled) return;
+    if (!this.active() || !config.asyncPushEnabled) return;
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       this.log("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002");
       return;
@@ -142855,6 +142885,7 @@ var Bridge = class {
    * and cannot remove a same-emoji reaction added by another app.
    */
   async beginReaction(item, config) {
+    if (!this.active()) return null;
     if (!config.onItReaction) return null;
     if (item.chatType === "group" && config.groupReplyMode === "owner-dm") return null;
     const add = this.channel.addReaction;
@@ -142894,6 +142925,7 @@ var Bridge = class {
    * independently, and a failed DM send silently degrades to the basic card.
    */
   async startProgressCard(item, bot, startedAt, config) {
+    if (!this.active()) return null;
     if (!config.showProgress) return null;
     if (typeof this.channel.updateCard !== "function") return null;
     const bindings = [];
@@ -142941,6 +142973,7 @@ var Bridge = class {
   }
   /** Posts one card and returns its updater; logs and returns null on failure. */
   async sendProgressCard(chatId, bot, startedAt, options) {
+    if (!this.active()) return null;
     try {
       const result = await this.delivery.send(
         chatId,
@@ -143002,7 +143035,7 @@ var Bridge = class {
   async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false) {
     const deadline = this.now() + this.resolveReplyTimeoutMs();
     let warned = false;
-    while (!this.stopped && this.now() < deadline) {
+    while (this.active() && this.now() < deadline) {
       let chatClosed = false;
       try {
         const chats = await this.gateway.listChats(bot);
@@ -143093,6 +143126,7 @@ var Bridge = class {
   }
   /** Forwards the reply in chunks to the turn's reply target. */
   async forward(item, reply, config) {
+    if (!this.active()) return false;
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable);
@@ -143114,7 +143148,7 @@ var Bridge = class {
       withFiles.files,
       `forward:${item.messageId}`
     );
-    if (!hasText && (prepared.images.length > 0 || withFiles.files.length > 0) && target.appendLink && !this.stopped) {
+    if (!hasText && (prepared.images.length > 0 || withFiles.files.length > 0) && target.appendLink && this.active()) {
       await this.sendWithFallback(
         target.chatId,
         `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
@@ -143205,7 +143239,7 @@ var Bridge = class {
         this.log("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
       }
     }
-    if (!allSent && !this.stopped) {
+    if (!allSent && this.active()) {
       const hint = permissionDenied ? "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
       await this.delivery.send(target.chatId, { text: hint }, {
         replyTo: target.replyTo,
@@ -143235,7 +143269,7 @@ var Bridge = class {
         this.log("\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
       }
     }
-    if (!allSent && !this.stopped) {
+    if (!allSent && this.active()) {
       const hint = permissionDenied ? "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
       await this.delivery.send(target.chatId, { text: hint }, {
         replyTo: target.replyTo,
@@ -143264,6 +143298,7 @@ var Bridge = class {
     return result.delivered;
   }
   async notify(item, text2, replyTo) {
+    if (!this.active()) return;
     const target = this.replyTarget(item, this.getConfig());
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable);
@@ -146638,6 +146673,10 @@ var FeishuBridgeRuntime = class {
         getConfig: () => instance.profile,
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
         onRefused: (refused) => this.recordRefused(instance, refused),
+        // Second gate next to `bridge.stop()`: a delete/retire that commits
+        // while a turn is awaiting a mapping/handoff/poll stops every later
+        // outbound side effect even if the stop call was missed.
+        isActive: () => this.isCurrentInstance(instance),
         dedup: instance.dedup,
         references: new ReferenceExpander(
           { fetchRawMessage: (messageId) => channel.fetchRawMessage(messageId) },

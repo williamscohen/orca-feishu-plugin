@@ -349,6 +349,13 @@ export interface BridgeDeps {
   log: (message: string) => void
   onRefused?: (refused: LastRefused) => void | Promise<void>
   dedup?: Deduper
+  /**
+   * Whether the owner (app instance/profile) that created this Bridge is still
+   * current. The delete commit retires the instance and stops the Bridge
+   * synchronously; this second, independent gate also covers a late turn that
+   * captured the object after retirement. Absent means always current.
+   */
+  isActive?: () => boolean
   options?: BridgeOptions
   now?: () => number
   sleep?: (ms: number) => Promise<void>
@@ -414,6 +421,8 @@ export class Bridge {
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
+  /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
+  private readonly ownerActive: () => boolean
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
@@ -456,8 +465,9 @@ export class Bridge {
     this.outboundImages = deps.outboundImages ?? null
     this.outboundFiles = deps.outboundFiles ?? null
     this.onPair = deps.onPair
+    this.ownerActive = deps.isActive ?? (() => true)
     this.delivery = new Delivery(deps.channel, {
-      isStopped: () => this.stopped,
+      isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
       log: (message) => this.log(message)
     })
@@ -477,12 +487,24 @@ export class Bridge {
   }
 
   /**
+   * The one synchronous gate before every outbound side effect. `stop()` is set
+   * synchronously by shutdown, reconnect and the delete commit; `ownerActive`
+   * additionally covers an owner that was retired without going through this
+   * object. Both are read at call time, never snapshotted, so a turn that
+   * waited on a mapping read, a handoff or a reply poll cannot send after the
+   * stop commits. Already-handed-to-the-network calls are not recalled.
+   */
+  private active(): boolean {
+    return !this.stopped && this.ownerActive()
+  }
+
+  /**
    * Applies policy and dedup, then admits the message to its Feishu chat's
    * queue. Returns the decision so callers and tests can see why a message was
    * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message: IncomingMessage): Promise<Decision> {
-    if (this.stopped) return { allowed: false, reason: 'stale' }
+    if (!this.active()) return { allowed: false, reason: 'stale' }
     const decision = evaluatePolicy(message, this.getConfig(), {
       now: this.now(),
       staleMs: this.staleMs
@@ -563,7 +585,7 @@ export class Bridge {
     // A delete commit retires the instance and stops this exact Bridge
     // synchronously. `cancelled` also covers an old Bridge object that is no
     // longer the one registered for the profile. Neither receipt may leave.
-    if (this.stopped || cancelled) return
+    if (!this.active() || cancelled) return
     await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true)
   }
 
@@ -685,7 +707,7 @@ export class Bridge {
     if (!queue || queue.running) return
     queue.running = true
     try {
-      while (!this.stopped && queue.items.length > 0) {
+      while (this.active() && queue.items.length > 0) {
         const item = queue.items.shift()
         if (!item) break
         try {
@@ -836,6 +858,9 @@ export class Bridge {
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
     const mapping = await this.mappings.get(key)
+    // The mapping read may have waited behind a delete commit (or the owner was
+    // retired meanwhile). Re-check before this turn touches any network.
+    if (!this.active()) return
     // A handoff may only proceed after a successful read of the pre-send chat
     // list. Without it there is no trustworthy `beforeIds` baseline, so a
     // later title match could bind an older same-title chat. A read failure
@@ -850,6 +875,9 @@ export class Bridge {
       await this.noticeDrop(item, NOTIFY.chatListFailed)
       return
     }
+    // `listChats` is a local CLI read, but a stop/delete that committed while
+    // it waited must still end the turn before any handoff or card.
+    if (!this.active()) return
 
     let orcaChatId = mapping?.orcaChatId ?? null
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
@@ -949,8 +977,14 @@ export class Bridge {
     if (!orcaChatId) {
       // The successful read above is the pre-send baseline; never guess one.
       const beforeIds = new Set(chats.map((chat) => chat.id))
+      // Everything before this point may have awaited a local read or an
+      // attachment download; a committed stop retires the handoff itself.
+      if (!this.active()) return
       sentAt = this.now()
       await this.gateway.sendHandoff({ bot, chat: 'new', subject, body })
+      // The handoff is now in flight; do not start discovery, write the
+      // mapping, or send a failure notice for a turn that was stopped.
+      if (!this.active()) return
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -960,6 +994,7 @@ export class Bridge {
         now: this.now,
         sleep: this.sleep
       })
+      if (!this.active()) return
       if (!discovered) {
         this.log('新建 Bot 会话后没有找到新的会话 id')
         await this.notify(item, NOTIFY.createFailed, false)
@@ -970,9 +1005,13 @@ export class Bridge {
     } else {
       baseline = await this.readSnapshot(orcaChatId)
       sentAt = this.now()
+      if (!this.active()) return
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
+    // The handoff may have been the call that was already in flight; the card
+    // and every later side effect stay behind the same synchronous gate.
+    if (!this.active()) return
     const progress = await this.startProgressCard(item, bot, sentAt, config)
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
@@ -984,6 +1023,9 @@ export class Bridge {
       body,
       progress
         ? (basic, detail) => {
+            // The poll may have been in flight when the stop committed; a
+            // progress card update is still an outbound side effect.
+            if (!this.active()) return
             lastBasic = basic
             lastDetail = detail
             void progress.update(basic, detail, 'working')
@@ -992,8 +1034,22 @@ export class Bridge {
       progress ? progress.needsDetail : false
     )
 
+    // `waitForReply` exits as soon as `stopped` is set, but it can also return
+    // a reply found in the same poll. Neither a card finish nor a timeout queued
+    // notice may go out after the stop/delete commit.
+    if (!this.active()) {
+      progress?.dispose()
+      return
+    }
+
     if (reply) {
       const forwarded = await this.forward(item, reply.text, config)
+      // The forward itself may have been stopped midway; never mark the card
+      // done/failed or send a fallback notice for a retired turn.
+      if (!this.active()) {
+        progress?.dispose()
+        return
+      }
       if (progress) {
         const finished = await progress.finish(
           forwarded ? 'done' : 'failed',
@@ -1017,7 +1073,7 @@ export class Bridge {
       await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
     }
 
-    if (config.asyncPushEnabled) {
+    if (this.active() && config.asyncPushEnabled) {
       // Keep watching in the background. Registration replaces any older watch
       // for this same (Feishu chat, bot) pair, so a later turn cannot cause two
       // pushes, and `Bridge.stop()` drops every timer.
@@ -1073,7 +1129,7 @@ export class Bridge {
     // Re-check the live switch: a user who turns "auto async push" off (or a
     // bridge that is shutting down) must not receive a task result that was
     // still in flight when the setting changed.
-    if (this.stopped || !config.asyncPushEnabled) return
+    if (!this.active() || !config.asyncPushEnabled) return
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
       this.log('异步回推已取消：访问策略已变更。')
@@ -1331,6 +1387,9 @@ export class Bridge {
     item: IncomingMessage,
     config: BridgeConfig
   ): Promise<ReactionHandle | null> {
+    // Adding the reaction is an outbound platform call; after a stop it must
+    // not start (removing an already-added reaction stays best-effort cleanup).
+    if (!this.active()) return null
     if (!config.onItReaction) return null
     // `owner-dm` promises the group sees no reaction; respect it.
     if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') return null
@@ -1382,6 +1441,8 @@ export class Bridge {
     startedAt: number,
     config: BridgeConfig
   ): Promise<ProgressCards | null> {
+    // A stop during the preceding handoff/discovery must not post a card.
+    if (!this.active()) return null
     if (!config.showProgress) return null
     // Without updateCard the card could never leave "processing"; don't post it.
     if (typeof this.channel.updateCard !== 'function') return null
@@ -1453,6 +1514,9 @@ export class Bridge {
       dedupeKey?: string
     }
   ): Promise<ProgressCard | null> {
+    // Each card of a group turn is posted in sequence; the stop may land
+    // between them. Check immediately before handing the card to the network.
+    if (!this.active()) return null
     try {
       const result = await this.delivery.send(
         chatId,
@@ -1532,7 +1596,7 @@ export class Bridge {
   ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
     const deadline = this.now() + this.resolveReplyTimeoutMs()
     let warned = false
-    while (!this.stopped && this.now() < deadline) {
+    while (this.active() && this.now() < deadline) {
       // `listChats` only confirms the chat is still open; a failure here must
       // not stop us from reading the transcript.
       let chatClosed = false
@@ -1650,6 +1714,8 @@ export class Bridge {
     reply: string,
     config: BridgeConfig
   ): Promise<boolean> {
+    // A reply found in the last poll can be returned after the stop commit.
+    if (!this.active()) return false
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable)
@@ -1684,7 +1750,7 @@ export class Bridge {
       !hasText &&
       (prepared.images.length > 0 || withFiles.files.length > 0) &&
       target.appendLink &&
-      !this.stopped
+      this.active()
     ) {
       await this.sendWithFallback(
         target.chatId,
@@ -1799,7 +1865,7 @@ export class Bridge {
         this.log('图片上传失败，已保留文字回复。')
       }
     }
-    if (!allSent && !this.stopped) {
+    if (!allSent && this.active()) {
       // The image marker was already removed from the text, so without this
       // the Feishu user would see neither the picture nor any explanation.
       const hint = permissionDenied
@@ -1838,7 +1904,7 @@ export class Bridge {
         this.log('文件上传失败，已保留文字回复。')
       }
     }
-    if (!allSent && !this.stopped) {
+    if (!allSent && this.active()) {
       // The link marker was already removed from the text, so without this the
       // Feishu user would see neither the file nor any explanation.
       const hint = permissionDenied
@@ -1883,6 +1949,9 @@ export class Bridge {
   }
 
   private async notify(item: IncomingMessage, text: string, replyTo: boolean): Promise<void> {
+    // The single entry point for every plain-text notice; a notice started from
+    // an already-resolved await must not outlive the stop/delete commit.
+    if (!this.active()) return
     const target = this.replyTarget(item, this.getConfig())
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable)
