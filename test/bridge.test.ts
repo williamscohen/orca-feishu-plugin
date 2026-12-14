@@ -3827,6 +3827,8 @@ test('a stop after the async push send prevents the completed card update', asyn
   let state = 'working'
   let pushSent = false
   let stopNow: (() => void) | null = null
+  const pushCompleted = deferred()
+  const resumeSend = deferred()
   const gateway: BridgeGateway = {
     async listChats() {
       return [openChat('chat-1')]
@@ -3845,12 +3847,15 @@ test('a stop after the async push send prevents the completed card update', asyn
       progress: true,
       mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
       options: { replyTimeoutMs: 30 },
-      onSend(_chatId, input) {
-        // The platform send has completed and been recorded; the caller has
-        // not resumed yet, so this is exactly the window before completeProgress.
+      async onSend(_chatId, input) {
+        // The platform send has completed and been recorded. Hold its promise
+        // open so the stop commits before deliverAsyncReply resumes and can
+        // reach completeProgress; the release is an explicit deferred.
         if ('markdown' in input && input.markdown.includes('late answer')) {
           pushSent = true
+          pushCompleted.resolve()
           stopNow?.()
+          await resumeSend.promise
         }
       }
     }
@@ -3875,9 +3880,14 @@ test('a stop after the async push send prevents the completed card update', asyn
     ]
     state = 'done'
     stopNow = () => ctx.bridge.stop()
-    await ctx.bridge.asyncWatcher.pollOnce()
-
+    const poll = ctx.bridge.asyncWatcher.pollOnce()
+    // Wait until the push send has completed and the stop has been committed,
+    // then let deliverAsyncReply resume into the completeProgress window.
+    await pushCompleted.promise
     assert.equal(pushSent, true, 'the async push itself must be delivered')
+    resumeSend.resolve(undefined)
+    await poll
+
     assert.equal(
       ctx.updates.length,
       updatesAfterTimeout,
