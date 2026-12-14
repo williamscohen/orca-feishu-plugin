@@ -140494,6 +140494,7 @@ var ProgressCard = class {
   maxSteps;
   detail;
   context;
+  isActive;
   lastSummary = null;
   lastAttemptAt = Number.NEGATIVE_INFINITY;
   failures = 0;
@@ -140513,6 +140514,7 @@ var ProgressCard = class {
     this.maxSteps = options.maxSteps ?? DEFAULTS2.maxSteps;
     this.detail = options.detail !== false;
     this.context = options.context;
+    this.isActive = options.isActive ?? (() => true);
   }
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
   update(view, status = "working") {
@@ -140576,6 +140578,7 @@ var ProgressCard = class {
   async apply(status, view, summary, force) {
     if (this.stopped && !force) return false;
     if (this.recalled) return false;
+    if (!this.isActive()) return false;
     const updateCard = this.channel.updateCard;
     if (typeof updateCard !== "function") {
       this.stopped = true;
@@ -142697,6 +142700,7 @@ var Bridge = class {
     }
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`);
     await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`);
+    if (!this.active()) return;
     if (watch.completeProgress) {
       try {
         await watch.completeProgress();
@@ -142891,6 +142895,7 @@ var Bridge = class {
     const add = this.channel.addReaction;
     if (typeof add !== "function") return null;
     for (const emoji of REACTION_FALLBACKS) {
+      if (!this.active()) return null;
       try {
         const added = await add.call(this.channel, item.messageId, emoji);
         const reactionId = typeof added === "string" ? added.trim() : "";
@@ -143012,7 +143017,10 @@ var Bridge = class {
         startedAt,
         now: this.now,
         detail: options.detail,
-        context: options.context
+        context: options.context,
+        // Queued updates and the late async `complete` reach `updateCard`
+        // through this card, so it owns the same synchronous bridge gate.
+        isActive: () => this.active()
       });
     } catch (error) {
       const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";

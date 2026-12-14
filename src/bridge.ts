@@ -1166,9 +1166,15 @@ export class Bridge {
     // would silently drop every later async image/file in the same chat.
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`)
     await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`)
+    // The sends above may have been the last work before a stop/delete. The
+    // entry check is not enough: the push can complete after the stop commits,
+    // and `completeProgress` writes the card directly through `updateCard`.
+    if (!this.active()) return
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
     // stopped/asyncPushEnabled/policy re-checks above and a successful send.
+    // `ProgressCard.complete` also re-checks the same gate immediately before
+    // its `updateCard`, so a stop inside this window cannot force a write.
     if (watch.completeProgress) {
       try {
         await watch.completeProgress()
@@ -1396,6 +1402,9 @@ export class Bridge {
     const add = this.channel.addReaction
     if (typeof add !== 'function') return null
     for (const emoji of REACTION_FALLBACKS) {
+      // The first add may reject (or wait) while a stop/delete commits. The
+      // fallback is a new platform call, so it must pass the same gate again.
+      if (!this.active()) return null
       try {
         const added = await add.call(this.channel, item.messageId, emoji)
         const reactionId = typeof added === 'string' ? added.trim() : ''
@@ -1557,7 +1566,10 @@ export class Bridge {
         startedAt,
         now: this.now,
         detail: options.detail,
-        context: options.context
+        context: options.context,
+        // Queued updates and the late async `complete` reach `updateCard`
+        // through this card, so it owns the same synchronous bridge gate.
+        isActive: () => this.active()
       })
     } catch (error) {
       const label = options.label ?? '进度卡片'

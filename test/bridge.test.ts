@@ -92,6 +92,10 @@ interface SetupOverrides {
   reactions?: boolean
   /** Emoji types the fake channel rejects, to exercise the fallback chain. */
   failReactions?: string[]
+  /** Replaces channel methods after the built-in fakes (to hold a call open). */
+  channelOverrides?: Partial<ChannelPort>
+  /** Runs after a fake send is recorded but before it resolves. */
+  onSend?: (chatId: string, input: SentRecord['input']) => void | Promise<void>
   /** Provides quoted/forwarded reference expansion. */
   references?: ReferencePort
   /** Provides Orca item queries/answers (/items, /answer, quoted cards). */
@@ -152,6 +156,9 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
         throw new Error('text rejected')
       }
       sent.push({ chatId, input, options })
+      // Lets a test commit a stop/retire at the exact boundary where the
+      // platform send has completed but its caller has not resumed yet.
+      if (overrides.onSend) await overrides.onSend(chatId, input)
       return { messageId: 'card' in input ? `card-${(cardSeq += 1)}` : 'out-1' }
     }
   }
@@ -175,6 +182,9 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
       reactionRemoves.push({ messageId, reactionId })
     }
   }
+  // Applied last so a test can replace `send`/`updateCard`/`addReaction` with
+  // a deferred implementation while keeping the recorded arrays above.
+  if (overrides.channelOverrides) Object.assign(channel, overrides.channelOverrides)
   const config: BridgeConfig = {
     ...DEFAULT_CONFIG,
     botName: 'TestBot',
@@ -3760,6 +3770,202 @@ test('a retired owner stops new handoffs without a stop() call', async () => {
     })
     await flushEventLoop()
     assert.equal(handoffs, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop between reaction fallbacks prevents the next addReaction', async () => {
+  const firstStarted = deferred()
+  const releaseFirst = deferred()
+  const calls: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return []
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      channelOverrides: {
+        async addReaction(_messageId: string, emoji: string) {
+          calls.push(emoji)
+          if (emoji === 'OnIt') {
+            firstStarted.resolve()
+            await releaseFirst.promise
+            throw new Error('first reaction rejected')
+          }
+          return 'reaction-after-stop'
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-reaction-stop')), {
+      allowed: true
+    })
+    await firstStarted.promise
+    // The first fallback failed on the platform; the loop is about to try the
+    // next emoji. The stop commits exactly between the two calls.
+    ctx.bridge.stop()
+    releaseFirst.resolve(undefined)
+    await flushEventLoop()
+    assert.deepEqual(calls, ['OnIt'], 'no fallback reaction may start after stop')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop after the async push send prevents the completed card update', async () => {
+  let handoffBody = ''
+  let entries: TranscriptEntry[] = []
+  let state = 'working'
+  let pushSent = false
+  let stopNow: (() => void) | null = null
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      progress: true,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      options: { replyTimeoutMs: 30 },
+      onSend(_chatId, input) {
+        // The platform send has completed and been recorded; the caller has
+        // not resumed yet, so this is exactly the window before completeProgress.
+        if ('markdown' in input && input.markdown.includes('late answer')) {
+          pushSent = true
+          stopNow?.()
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-async-stop')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    const updatesAfterTimeout = ctx.updates.length
+    assert.match(
+      cardHeader(ctx.updates.at(-1)!.card).title.content,
+      /等待超时/
+    )
+
+    const dynamic = handoffBody
+      .replace(HANDOFF_STATIC_PREFIX, '')
+      .replace(/\n\[ref: m-async-stop\]$/, '')
+    entries = [
+      handoffEntry(dynamic, 'user-1', 'm-async-stop'),
+      { kind: 'message', role: 'assistant', text: 'late answer' }
+    ]
+    state = 'done'
+    stopNow = () => ctx.bridge.stop()
+    await ctx.bridge.asyncWatcher.pollOnce()
+
+    assert.equal(pushSent, true, 'the async push itself must be delivered')
+    assert.equal(
+      ctx.updates.length,
+      updatesAfterTimeout,
+      'no completed card update may start after stop'
+    )
+    assert.ok(
+      !ctx.updates.some((update) =>
+        cardHeader(update.card).title.content.includes('已完成')
+      )
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a queued progress update applies nothing after a stop', async () => {
+  const firstUpdateStarted = deferred()
+  const releaseFirst = deferred()
+  const parked = deferred()
+  const parkedStarted = deferred()
+  const repaints: object[] = []
+  let readCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      readCalls += 1
+      if (readCalls === 1) return emptyRead()
+      if (readCalls === 2) {
+        return {
+          text: null,
+          state: 'working',
+          entries: [{ kind: 'tool', name: 'Read', state: 'running' }],
+          limited: false
+        }
+      }
+      if (readCalls === 3) {
+        return {
+          text: null,
+          state: 'working',
+          entries: [
+            { kind: 'tool', name: 'Read', state: 'running' },
+            { kind: 'tool', name: 'Bash', state: 'running' }
+          ],
+          limited: false
+        }
+      }
+      // Park the turn after the second progress summary has been enqueued.
+      parkedStarted.resolve()
+      await parked.promise
+      return emptyRead('working')
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      progress: true,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      channelOverrides: {
+        async updateCard(_messageId: string, card: object) {
+          repaints.push(card)
+          if (repaints.length === 1) {
+            firstUpdateStarted.resolve()
+            await releaseFirst.promise
+          }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-queued-update')), {
+      allowed: true
+    })
+    await firstUpdateStarted.promise
+    await parkedStarted.promise
+    assert.equal(repaints.length, 1, 'the first update is in flight')
+    // A second update is already queued behind the held one.
+    ctx.bridge.stop()
+    releaseFirst.resolve(undefined)
+    parked.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(repaints.length, 1, 'the queued apply must not call updateCard')
+    // No timeout notice either: the only send is the initial progress card.
+    assert.equal(ctx.sent.length, 1)
+    assert.ok('card' in ctx.sent[0]!.input)
   } finally {
     ctx.stateFile.cleanup()
   }
