@@ -143538,7 +143538,14 @@ var MappingStore = class {
    * processes, and failures do not poison the next mutation.
    */
   mutationChain = Promise.resolve();
+  /** Set synchronously by the delete commit before its key delete is queued. */
+  retired = false;
+  /** Permanently stops this store from writing; its profile is being deleted. */
+  retire() {
+    this.retired = true;
+  }
   async load() {
+    if (this.retired) return {};
     return normalizeMappings(await this.storage.get(this.key));
   }
   async get(feishuChatId) {
@@ -143546,16 +143553,24 @@ var MappingStore = class {
     return all[feishuChatId] ?? null;
   }
   async set(feishuChatId, orcaChatId, now = Date.now()) {
+    if (this.retired) return;
     await this.withMutation(async () => {
+      if (this.retired) return;
       const all = await this.load();
+      if (this.retired) return;
       all[feishuChatId] = { orcaChatId, updatedAt: now };
+      if (this.retired) return;
       await this.storage.set(this.key, prune(all));
     });
   }
   async remove(feishuChatId) {
+    if (this.retired) return;
     await this.withMutation(async () => {
+      if (this.retired) return;
       const all = await this.load();
+      if (this.retired) return;
       delete all[feishuChatId];
+      if (this.retired) return;
       await this.storage.set(this.key, all);
     });
   }
@@ -145653,7 +145668,7 @@ var FeishuBridgeRuntime = class {
       cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: /* @__PURE__ */ new Map(),
-      mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
+      mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
@@ -146208,6 +146223,7 @@ var FeishuBridgeRuntime = class {
       let runtimeCleanupFailed = false;
       if (instance) {
         instance.retired = true;
+        instance.mappings.retire();
         instance.refusedRecorder.retire();
         instance.pushedItems.retire();
         try {
@@ -146230,7 +146246,7 @@ var FeishuBridgeRuntime = class {
       }
       try {
         if (this.storage.delete) {
-          await this.storage.delete(mappingKeyForProfile(target.id));
+          await this.profileStorage.delete(mappingKeyForProfile(target.id));
           await this.profileStorage.delete(refusedHistoryKeyForProfile(target.id));
           await this.profileStorage.delete(pushedItemsKeyForProfile(target.id));
           if (target.id === DEFAULT_PROFILE_ID) {

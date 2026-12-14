@@ -2143,9 +2143,9 @@ function takeoverStorage(
   const release = deferred()
   let armed = gateKey !== undefined
 
-  host.respond('storage.get', async (call: { key?: string }) =>
-    call.key && store.has(call.key) ? store.get(call.key) : null
-  )
+  host.respond('storage.get', async (call: { key?: string }) => ({
+    value: call.key && store.has(call.key) ? store.get(call.key) : null
+  }))
   host.respond('storage.set', async (call: { key?: string; value?: unknown }) => {
     if (armed && call.key === gateKey) {
       armed = false
@@ -4079,6 +4079,71 @@ test('B2 a delete queued behind a remember write leaves no pushed history', asyn
     await flushAsyncWork()
 
     assert.equal(storage.store.has(pushedKey), false, 'the final storage must not hold stale pushed history')
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a delete queued behind a mapping write leaves no conversation mapping', async () => {
+  const mappingKey = 'mappings'
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-mapping-final',
+    updatedAt: 0
+  })
+  // The handoff creates a fresh chat; discovery then records its mapping.
+  const chats: Array<{ id: string; title: string; closed: boolean }> = []
+  const gateway = cli.cli as unknown as Record<string, unknown>
+  gateway.listChats = async () => chats
+  gateway.sendHandoff = async (input: { subject: string }) => {
+    chats.push({ id: 'oc_handoff', title: input.subject, closed: false })
+  }
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  let releaseWrite = (): void => {}
+  try {
+    await createBlank(worker)
+    const storage = takeoverStorage(host, mappingKey)
+    releaseWrite = storage.releaseWrite
+
+    channel.emit('message', {
+      messageId: 'm-mapping-final',
+      chatId: 'oc_mapping_final',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      content: 'hello',
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    await storage.writeEntered
+    let deleteSettled = false
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' }).then(
+      (result) => {
+        deleteSettled = true
+        return result
+      }
+    )
+    await flushUntil(() => deleteSettled)
+    storage.releaseWrite()
+    const deleted = (await deleting) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+    await flushAsyncWork()
+
+    assert.equal(storage.store.has(mappingKey), false, 'the final storage must not hold a stale mapping')
   } finally {
     releaseWrite()
     main.resetRuntimeOverrides()

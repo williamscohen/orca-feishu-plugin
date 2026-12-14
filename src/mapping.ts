@@ -16,12 +16,13 @@ export interface JsonStorage {
 /**
  * Serializes storage operations by key, across every instance that shares it.
  *
- * Refused history and pushed-item dedupe are scoped to a profile id, but a
- * profile can be deleted and rebuilt with the same id. Those are different
- * component instances talking to the same storage key, so a per-instance
- * queue cannot order an old write against the delete cleanup or the rebuild's
- * first read. The runtime owns one of these for the whole worker lifetime and
- * passes it only to the per-profile history/dedupe stores.
+ * Refused history, pushed-item dedupe and conversation mappings are scoped to
+ * a profile id, but a profile can be deleted and rebuilt with the same id.
+ * Those are different component instances talking to the same storage key, so
+ * a per-instance queue cannot order an old write against the delete cleanup or
+ * the rebuild's first read. The runtime owns one of these for the whole worker
+ * lifetime and passes it to the per-profile mappings, history and dedupe
+ * stores.
  *
  * A delete enqueued after a write therefore runs after that write settles,
  * even when the write is the one that was already handed to storage before
@@ -97,13 +98,21 @@ export class MappingStore {
    * processes, and failures do not poison the next mutation.
    */
   private mutationChain: Promise<void> = Promise.resolve()
+  /** Set synchronously by the delete commit before its key delete is queued. */
+  private retired = false
 
   constructor(
     private readonly storage: JsonStorage,
     private readonly key: string = STORAGE_KEYS.mappings
   ) {}
 
+  /** Permanently stops this store from writing; its profile is being deleted. */
+  retire(): void {
+    this.retired = true
+  }
+
   async load(): Promise<Record<string, ChatMapping>> {
+    if (this.retired) return {}
     return normalizeMappings(await this.storage.get(this.key))
   }
 
@@ -113,17 +122,28 @@ export class MappingStore {
   }
 
   async set(feishuChatId: string, orcaChatId: string, now = Date.now()): Promise<void> {
+    if (this.retired) return
     await this.withMutation(async () => {
+      // The load can wait behind storage. A delete may commit in that window;
+      // its key delete is already queued, so a write appended after this load
+      // would land behind the delete and resurrect the mapping. Abort instead.
+      if (this.retired) return
       const all = await this.load()
+      if (this.retired) return
       all[feishuChatId] = { orcaChatId, updatedAt: now }
+      if (this.retired) return
       await this.storage.set(this.key, prune(all))
     })
   }
 
   async remove(feishuChatId: string): Promise<void> {
+    if (this.retired) return
     await this.withMutation(async () => {
+      if (this.retired) return
       const all = await this.load()
+      if (this.retired) return
       delete all[feishuChatId]
+      if (this.retired) return
       await this.storage.set(this.key, all)
     })
   }

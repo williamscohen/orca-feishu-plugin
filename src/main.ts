@@ -552,7 +552,7 @@ class FeishuBridgeRuntime {
       cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: new Map<string, string | undefined>(),
-      mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
+      mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
@@ -1254,6 +1254,7 @@ class FeishuBridgeRuntime {
         // removed. A connect waiting on the network or an SDK handler already
         // queued by the old Bridge must not process anything after this point.
         instance.retired = true
+        instance.mappings.retire()
         instance.refusedRecorder.retire()
         instance.pushedItems.retire()
         try {
@@ -1280,11 +1281,12 @@ class FeishuBridgeRuntime {
       }
       try {
         if (this.storage.delete) {
-          await this.storage.delete(mappingKeyForProfile(target.id))
-          // These two keys share their runtime key chains with the recorders.
-          // Each delete therefore runs after a write that was already handed
-          // to storage, and the delete RPC does not return until it landed.
-          // The same-id rebuild's first read is queued behind that delete.
+          // All three keys share their runtime key chains with the stores that
+          // write them. Each delete therefore runs after a write that was
+          // already handed to storage, and the delete RPC does not return
+          // until it landed. The same-id rebuild's first read is queued
+          // behind that delete.
+          await this.profileStorage.delete(mappingKeyForProfile(target.id))
           await this.profileStorage.delete(refusedHistoryKeyForProfile(target.id))
           // Local runtime state: the next (possibly new) profile with this id
           // must start with a clean item history.

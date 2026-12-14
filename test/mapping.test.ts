@@ -204,6 +204,104 @@ test('a same-id read waits behind the queued delete and sees no old value', asyn
   assert.equal(await reading, null)
 })
 
+test('a mapping set already handed to storage is cleared by the queued delete', async () => {
+  const base = memoryStorage()
+  const writeEntered = deferred()
+  const releaseWrite = deferred()
+  const gated: JsonStorage = {
+    get: (key) => base.get(key),
+    async set(key, value) {
+      writeEntered.resolve()
+      await releaseWrite.promise
+      await base.set(key, value)
+    },
+    delete: (key) => base.delete!(key)
+  }
+  const keyed = new KeyedStorage(gated)
+  const store = new MappingStore(keyed)
+
+  const writing = store.set('oc_a', 'chat-a', 1)
+  await writeEntered.promise
+
+  // Delete commit: retire synchronously, then queue the key delete. The set is
+  // already inside storage, so only the shared key queue can order the delete
+  // after it.
+  store.retire()
+  const deleting = keyed.delete('mappings')
+  releaseWrite.resolve()
+  await Promise.all([writing, deleting])
+
+  assert.equal(await keyed.get('mappings'), null)
+  const rebuilt = new MappingStore(keyed)
+  assert.deepEqual(await rebuilt.load(), {})
+})
+
+test('a mapping remove already handed to storage is cleared by the queued delete', async () => {
+  const base = memoryStorage({
+    mappings: { oc_a: { orcaChatId: 'chat-a', updatedAt: 1 } }
+  })
+  const writeEntered = deferred()
+  const releaseWrite = deferred()
+  const gated: JsonStorage = {
+    get: (key) => base.get(key),
+    async set(key, value) {
+      writeEntered.resolve()
+      await releaseWrite.promise
+      await base.set(key, value)
+    },
+    delete: (key) => base.delete!(key)
+  }
+  const keyed = new KeyedStorage(gated)
+  const store = new MappingStore(keyed)
+
+  const removing = store.remove('oc_a')
+  await writeEntered.promise
+  store.retire()
+  const deleting = keyed.delete('mappings')
+  releaseWrite.resolve()
+  await Promise.all([removing, deleting])
+
+  assert.equal(await keyed.get('mappings'), null)
+  const rebuilt = new MappingStore(keyed)
+  assert.deepEqual(await rebuilt.load(), {})
+})
+
+test('a set whose load was parked when delete committed writes nothing back', async () => {
+  const base = memoryStorage({
+    mappings: { oc_a: { orcaChatId: 'chat-a', updatedAt: 1 } }
+  })
+  const readEntered = deferred()
+  const releaseRead = deferred()
+  let writes = 0
+  const gated: JsonStorage = {
+    async get(key) {
+      readEntered.resolve()
+      await releaseRead.promise
+      return base.get(key)
+    },
+    async set(key, value) {
+      writes += 1
+      await base.set(key, value)
+    },
+    delete: (key) => base.delete!(key)
+  }
+  const keyed = new KeyedStorage(gated)
+  const store = new MappingStore(keyed)
+
+  const writing = store.set('oc_b', 'chat-b', 2)
+  await readEntered.promise
+  // The set has passed its first retired check but has not enqueued its write
+  // yet; without the generation gate it would enqueue behind this delete.
+  store.retire()
+  const deleting = keyed.delete('mappings')
+  releaseRead.resolve()
+  await Promise.all([writing, deleting])
+
+  assert.equal(writes, 0)
+  assert.equal(await keyed.get('mappings'), null)
+  assert.deepEqual(await new MappingStore(keyed).load(), {})
+})
+
 test('a failed keyed operation does not block the next one', async () => {
   const base = memoryStorage()
   let failNext = true
