@@ -22,6 +22,7 @@ import {
   CONNECTION_TONE,
   SaveQueue,
   appendRefusedToDraft,
+  blankCleanupNotice,
   blankProfileIds,
   buildDiscreteSaveInput,
   buildRefusedSaveInput,
@@ -43,6 +44,7 @@ import {
   revertTextDraft,
   rollbackDiscreteDraft,
   saveTargetProfile,
+  setupDeleteNeedsOwnerConfirm,
   statusForProfile,
   textKeyForRefused,
   withTextDraft,
@@ -157,6 +159,12 @@ export function App(): JSX.Element {
   const [confirmCleanup, setConfirmCleanup] = useState(false)
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null)
   const [pendingDelete, setPendingDelete] = useState<AppProfileView | null>(null)
+  /**
+   * Setup deletion refused because the app became partially configured between
+   * render and click. This second, explicit owner confirmation performs the
+   * unconditional delete that the unreachable settings page would have done.
+   */
+  const [pendingForceDelete, setPendingForceDelete] = useState<AppProfileView | null>(null)
   const [pendingImport, setPendingImport] = useState<{
     json: string
     preview: BackupPreview
@@ -1050,6 +1058,14 @@ export function App(): JSX.Element {
             ? await request('profile.delete', { profileId: target.id, onlyIfBlank: true })
             : await request('profile.delete', { profileId: target.id })
         if (!result.ok) {
+          if (setupDeleteNeedsOwnerConfirm(view, result.error)) {
+            // The cached setup view said blank; the worker saw a partially
+            // configured app. Do not strand the owner on an unreachable
+            // settings page: ask once more, explicitly.
+            setPendingDelete(null)
+            setPendingForceDelete(target)
+            return
+          }
           showToast(result.error ?? '删除应用失败。', 'danger')
           return
         }
@@ -1069,6 +1085,32 @@ export function App(): JSX.Element {
     }
   }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, view])
 
+  const confirmForceDelete = useCallback(async (): Promise<void> => {
+    const target = pendingForceDelete
+    if (!target) return
+    setBusy(true)
+    try {
+      await runExclusive(async () => {
+        const result = await request('profile.delete', { profileId: target.id })
+        if (!result.ok) {
+          showToast(result.error ?? '删除应用失败。', 'danger')
+          return
+        }
+        setPendingForceDelete(null)
+        const next = result.config ?? (await request('config.get'))
+        const chosen = resetFromServer(next, null)
+        if (chosen) setView(decideView(chosen))
+        await refreshStatus()
+        if (result.warning) showToast(result.warning, 'danger')
+        else showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+      })
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [pendingForceDelete, refreshStatus, resetFromServer, runExclusive, showToast])
+
   /**
    * Batched cleanup of leftover blank profiles. The selected profile and every
    * non-blank profile are always kept; each deletion re-reads the latest config
@@ -1082,6 +1124,7 @@ export function App(): JSX.Element {
       let removed = 0
       let skippedConfigured = 0
       let failed = 0
+      let warned = 0
       await runExclusive(async () => {
         for (const id of blankProfileIds(configRef.current.apps)) {
           if (id === activeIdRef.current) continue
@@ -1098,6 +1141,7 @@ export function App(): JSX.Element {
             continue
           }
           removed += 1
+          if (result.warning) warned += 1
           const next = result.config ?? (await request('config.get'))
           resetFromServer(next, activeIdRef.current)
         }
@@ -1106,15 +1150,13 @@ export function App(): JSX.Element {
         if (chosen) setView(decideView(chosen))
         await refreshStatus()
       })
-      const skippedNote = skippedConfigured > 0 ? `，${skippedConfigured} 个应用已配置，已跳过` : ''
-      const failedNote = failed > 0 ? `，${failed} 个删除失败` : ''
-      if (removed > 0) {
-        showToast(`已清理 ${removed} 个未配置应用${skippedNote}${failedNote}。`, 'success')
-      } else if (skippedConfigured > 0 || failed > 0) {
-        showToast(`没有删除任何应用${skippedNote}${failedNote}。`, 'info')
-      } else {
-        showToast('没有可清理的未配置应用。', 'info')
-      }
+      const notice = blankCleanupNotice({
+        removed,
+        skipped: skippedConfigured,
+        failed,
+        warned
+      })
+      showToast(notice.text, notice.tone)
     } catch (error) {
       showToast(describeError(error), 'danger')
     } finally {
@@ -1412,8 +1454,22 @@ export function App(): JSX.Element {
           onConfirm={() => void confirmDelete()}
         >
           {view === 'setup'
-            ? '该应用尚未完成配置。删除会移除这个空白应用；如果它在此期间已被配置，服务端会拒绝删除，请到设置页显式删除。其它应用不受影响。'
+            ? '该应用尚未完成配置。删除前服务端会再次确认；如果它在此期间已被部分配置，会再出现一次明确确认，确认后才删除该应用及其密钥与映射。其它应用不受影响。'
             : '会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。'}
+        </Modal>
+      ) : null}
+
+      {pendingForceDelete ? (
+        <Modal
+          title={`该应用已部分配置，仍要删除「${profileLabel(pendingForceDelete)}」？`}
+          confirmLabel={busy ? '正在删除…' : '确认删除'}
+          danger
+          busy={busy}
+          onCancel={() => setPendingForceDelete(null)}
+          onConfirm={() => void confirmForceDelete()}
+        >
+          该应用已有 App ID 或密钥，不再属于空白应用。继续会删除它、断开可能存在的连接，并清理其 App
+          Secret、会话映射与拒绝记录；其它应用不受影响。
         </Modal>
       ) : null}
 

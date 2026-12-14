@@ -268,6 +268,34 @@ test('four-space indented code blocks hide file links too', () => {
   ])
 })
 
+test('indented code directly after a fence or heading is masked, including CRLF', () => {
+  for (const eol of ['\n', '\r\n']) {
+    const text = [
+      '[real](/tmp/real.txt)',
+      '```md',
+      '[inside](/tmp/inside.txt)',
+      '```',
+      '    [after-fence](/tmp/after-fence.txt)',
+      '',
+      '# Heading',
+      '    [after-heading](/tmp/after-heading.txt)',
+      '',
+      '[after](/tmp/after.txt)'
+    ].join(eol)
+    assert.deepEqual(
+      extractLocalFileRefs(text).map((ref) => ref.path),
+      ['/tmp/real.txt', '/tmp/after.txt'],
+      JSON.stringify(eol)
+    )
+    const masked = maskCodeSpans(text)
+    assert.equal(masked.includes('/tmp/after-fence.txt'), false)
+    assert.equal(masked.includes('/tmp/after-heading.txt'), false)
+    // Masks preserve every newline and the total length exactly.
+    assert.equal(masked.length, text.length)
+    assert.equal(masked.split('\n').length, text.split('\n').length)
+  }
+})
+
 test('well-known credential file names are refused case-insensitively', async () => {
   await withRoot(async (root) => {
     for (const name of [

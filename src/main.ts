@@ -191,6 +191,18 @@ interface AppInstance {
   connectedAppId: string
   /** One connect/disconnect queue per profile: apps never block each other. */
   connectChain: Promise<ActionResult>
+  /**
+   * Set inside the delete commit before the map entry is removed. A connect
+   * handler that captured this object may still be waiting on the network; it
+   * must never install a channel/Bridge or process a message after this flips.
+   * A replacement profile with the same id gets a new object, never this one.
+   */
+  retired: boolean
+  /**
+   * A late-channel close failure observed by an aborted connect, surfaced by
+   * the delete teardown as a visible warning instead of being only logged.
+   */
+  cleanupFailure: string | null
   dedup: Deduper
   chatNames: Map<string, string | undefined>
   mappings: MappingStore
@@ -272,6 +284,15 @@ class FeishuBridgeRuntime {
    * Secret-only writes leave it alone: they never change a profile's fields.
    */
   private configGeneration = 0
+  /**
+   * Per-profile revision, bumped only when that profile's stored fields change
+   * (or it is deleted). A full-form save captures its target's revision at call
+   * entry, so a queued stale snapshot for B is refused while an unrelated
+   * delete A no longer rejects a fresh save of B. `configGeneration` remains
+   * the whole-list guard for backup import.
+   */
+  private profileRevisions = new Map<string, number>()
+  private profileRevisionCounter = 0
   private disposed = false
   private loggedDrop = 0
   private itemPollTimer: ReturnType<typeof setInterval> | null = null
@@ -448,10 +469,13 @@ class FeishuBridgeRuntime {
    */
   private async materializeInstance(profile: AppProfileConfig): Promise<AppInstance> {
     const existing = this.instances.get(profile.id)
-    if (existing) {
+    if (existing && !existing.retired) {
       existing.profile = profile
       return existing
     }
+    // A retired object is never handed back to a profile, even if a caller
+    // somehow left it in the map. The replacement gets a fresh instance.
+    if (existing) this.instances.delete(profile.id)
 
     let hasSecret = false
     try {
@@ -500,6 +524,8 @@ class FeishuBridgeRuntime {
       bridge: null,
       connectedAppId: '',
       connectChain: Promise.resolve({ ok: true }),
+      retired: false,
+      cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: new Map<string, string | undefined>(),
       mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
@@ -639,6 +665,29 @@ class FeishuBridgeRuntime {
   private instanceFor(profileId: string | undefined): AppInstance | undefined {
     const profile = this.findProfile(profileId)
     return profile ? this.instances.get(profile.id) : undefined
+  }
+
+  /**
+   * The only identity checks that may protect async connect/message work: the
+   * profile must still be in `apps`, the map must still point at this exact
+   * object, and the delete commit must not have retired it. Checking only
+   * `instance.bridge` would let a just-deleted object keep processing.
+   */
+  private isCurrentInstance(instance: AppInstance): boolean {
+    return (
+      !instance.retired &&
+      this.instances.get(instance.profile.id) === instance &&
+      this.apps.some((app) => app.id === instance.profile.id)
+    )
+  }
+
+  private profileRevision(profileId: string): number {
+    return this.profileRevisions.get(profileId) ?? 0
+  }
+
+  private bumpProfileRevision(profileId: string): void {
+    this.profileRevisionCounter += 1
+    this.profileRevisions.set(profileId, this.profileRevisionCounter)
   }
 
   /** Starts the 20 s item scan; the timer never keeps the worker alive. */
@@ -800,6 +849,9 @@ class FeishuBridgeRuntime {
     instance: AppInstance,
     event: CardActionEvent
   ): Promise<CardActionResponse | void> {
+    // A delete commit retires the object synchronously. Card events already
+    // queued by the SDK must not be answered with the old profile.
+    if (!this.isCurrentInstance(instance)) return
     const config = instance.profile
     const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
       profileId: config.id,
@@ -843,7 +895,11 @@ class FeishuBridgeRuntime {
     // while this save waits for the queue, the save must fail instead of
     // silently editing whatever profile happens to be first by then.
     const intendedId = payload.profileId || (creating ? undefined : this.apps[0]?.id)
-    const entryGeneration = this.configGeneration
+    // Per-target revision, not the global list generation: deleting an
+    // unrelated profile must not reject a queued save of this one. A delete or
+    // newer write of this same profile bumps this value and refuses the stale
+    // full-form snapshot instead.
+    const entryRevision = intendedId ? this.profileRevision(intendedId) : 0
 
     const committed = await this.withProfileMutation(async () => {
       let target: AppProfileConfig | undefined
@@ -860,7 +916,7 @@ class FeishuBridgeRuntime {
       // A non-creating save carries a full form snapshot taken before it
       // entered the queue. Another commit in between means applying it would
       // overwrite that newer write; refuse visibly instead of losing an edit.
-      if (!creating && entryGeneration !== this.configGeneration) {
+      if (!creating && target && entryRevision !== this.profileRevision(target.id)) {
         return { ok: false as const, error: '配置已被其他操作修改，请重新保存。' }
       }
       const id = target?.id ?? this.newProfileId()
@@ -916,6 +972,7 @@ class FeishuBridgeRuntime {
       }
       this.apps = candidate
       this.configGeneration += 1
+      this.bumpProfileRevision(id)
       const instance = await this.materializeInstance(next)
       return { ok: true as const, next, target, instance }
     })
@@ -1006,6 +1063,7 @@ class FeishuBridgeRuntime {
       }
       this.apps = candidate
       this.configGeneration += 1
+      this.bumpProfileRevision(id)
       const instance = await this.materializeInstance(profile)
       return { ok: true as const, profile, instance }
     })
@@ -1059,7 +1117,24 @@ class FeishuBridgeRuntime {
       }
       this.apps = candidate
       this.configGeneration += 1
+      // A stale full-form save captured before this delete must not recreate or
+      // overwrite the profile, even if a new profile later reuses the same id.
+      this.bumpProfileRevision(target.id)
       const instance = this.instances.get(target.id)
+      let runtimeCleanupFailed = false
+      if (instance) {
+        // Retire and synchronously stop the old Bridge before the map entry is
+        // removed. A connect waiting on the network or an SDK handler already
+        // queued by the old Bridge must not process anything after this point.
+        instance.retired = true
+        try {
+          instance.bridge?.stop()
+        } catch (error) {
+          this.log(`停止已删除应用的旧连接失败：${describeError(error)}`)
+          runtimeCleanupFailed = true
+        }
+        instance.bridge = null
+      }
       // Remove the runtime map entry in the same commit: a later mutation for
       // this id fails at its target lookup instead of reviving a half-state.
       this.instances.delete(target.id)
@@ -1089,32 +1164,38 @@ class FeishuBridgeRuntime {
         this.log(`清理应用存储失败：${describeError(error)}`)
         cleanupFailed = true
       }
-      return { ok: true as const, instance, cleanupFailed }
+      return { ok: true as const, instance, cleanupFailed, runtimeCleanupFailed }
     })
 
     if (!deleted.ok) return { ok: false, error: deleted.error }
 
     // Connection and media teardown are never inside the lifecycle queue: they
     // can wait on the connect chain or the network and would block every other
-    // profile's secret/config write. The profile is already gone from `apps`
-    // and `instances`, and the captured instance cannot be reused by a new
-    // profile, so this cleanup is safe to finish out of order.
+    // profile's secret/config write. Only the captured old instance is touched
+    // here; never look a profile id up again for teardown, because a new
+    // profile with the same id may already own a fresh instance.
     let warning: string | undefined = deleted.cleanupFailed
       ? '应用已删除，但部分密钥或映射清理失败；详见插件日志。'
       : undefined
+    if (deleted.runtimeCleanupFailed && !warning) {
+      warning = '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
+    }
     if (deleted.instance) {
       try {
-        await this.disconnectInstance(deleted.instance)
+        const disconnected = await this.disconnectInstance(deleted.instance)
+        if (!disconnected.ok) {
+          this.log(`断开已删除应用的旧连接失败：${disconnected.error ?? '未知错误'}`)
+          warning ??= '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
+        }
         deleted.instance.itemAnswers.dispose()
         deleted.instance.decisionCards.clear()
         deleted.instance.pairing.clear()
-        await deleted.instance.media.cleanup()
         // The state is about to be discarded; keeping any own-card ids would
         // leak memory and could make a new profile skip a legitimate reference.
         deleted.instance.ownMessages.clear()
       } catch (error) {
         this.log(`清理已删除应用的运行时状态失败：${describeError(error)}`)
-        warning = '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
+        warning ??= '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
       }
     }
     this.postConfig()
@@ -1315,6 +1396,7 @@ class FeishuBridgeRuntime {
       // The write landed: only now commit the new config and instance state.
       this.apps = candidate
       this.configGeneration += 1
+      this.bumpProfileRevision(updated.id)
       const instance = await this.materializeInstance(updated)
       instance.hasSecret = true
       return updated.id
@@ -1437,6 +1519,9 @@ class FeishuBridgeRuntime {
 
   private connectInstance(instance: AppInstance): Promise<ActionResult> {
     const run = async (): Promise<ActionResult> => {
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: '目标应用不存在。' }
+      }
       // A disabled profile never keeps a long connection; match the panel text
       // instead of opening one and only failing later.
       if (!instance.profile.enabled) {
@@ -1448,6 +1533,9 @@ class FeishuBridgeRuntime {
       instance.bridge = null
       instance.chatNames.clear()
       await this.closeChannel(instance)
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: '应用已删除，连接已取消。' }
+      }
 
       const profile = instance.profile
       const appId = profile.appId.trim()
@@ -1458,6 +1546,9 @@ class FeishuBridgeRuntime {
       } catch (error) {
         this.log(`读取密钥失败：${describeError(error)}`)
         return this.connectFailed(instance, '无法读取已保存的 App Secret。')
+      }
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: '应用已删除，连接已取消。' }
       }
       if (!appId) return this.connectFailed(instance, '请填写 App ID。')
       if (!secret) return this.connectFailed(instance, '请先保存 App Secret。')
@@ -1486,6 +1577,17 @@ class FeishuBridgeRuntime {
           // would also drop @all + @bot, so that combination reaches policy,
           // which refuses @all-only explicitly and allows a direct @bot.
           policy: { dmMode: 'open', requireMention: true, respondToMentionAll: true },
+          // The SDK defaults to a 600 ms debounce and merges a burst into one
+          // NormalizedMessage that keeps only the last messageId. Every resource
+          // would then be downloaded with the wrong id. Keep the SDK's dedup and
+          // per-chat serialization, but disable only message/media batching so
+          // each attachment keeps its own source id.
+          safety: {
+            batch: {
+              text: { delayMs: 0 },
+              media: { delayMs: 0 }
+            }
+          },
           outbound: { textChunkLimit: 5000 },
           // The SDK logs the raw AxiosError on a failed tenant_access_token
           // request, including the request body with app_secret. Redact it
@@ -1497,20 +1599,32 @@ class FeishuBridgeRuntime {
         channel = (runtimeOverrides.channelFactory ?? createLarkChannel)(channelOptions)
         this.attachChannelHandlers(instance, channel)
         await channel.connect()
+        // The delete may have committed while `connect` waited. Never install
+        // the late channel/Bridge or mark the retired object connected.
+        if (!this.isCurrentInstance(instance)) {
+          await this.closeLateChannel(instance, channel)
+          return { ok: false, error: '应用已删除，连接已取消。' }
+        }
         if (this.disposed) {
           // The plugin stopped while we were connecting.
-          await channel.disconnect().catch(() => {})
+          await this.closeLateChannel(instance, channel)
           return { ok: false, error: '插件正在停止。' }
         }
       } catch (error) {
-        try {
-          await channel?.disconnect()
-        } catch {
-          // Ignore cleanup failure.
+        if (!this.isCurrentInstance(instance)) {
+          if (channel) await this.closeLateChannel(instance, channel)
+          return { ok: false, error: '应用已删除，连接已取消。' }
         }
+        if (channel) await this.closeLateChannel(instance, channel)
         return this.connectFailed(instance, describeError(error))
       }
 
+      // Last synchronous identity check before the commit point. There is no
+      // await between this check and the channel/Bridge/connected assignment.
+      if (!this.isCurrentInstance(instance)) {
+        await this.closeLateChannel(instance, channel)
+        return { ok: false, error: '应用已删除，连接已取消。' }
+      }
       instance.channel = channel
       instance.connectedAppId = appId
       const port: ChannelPort = {
@@ -1574,33 +1688,68 @@ class FeishuBridgeRuntime {
 
   private disconnectInstance(instance: AppInstance): Promise<ActionResult> {
     const run = async (): Promise<ActionResult> => {
-      instance.bridge?.stop()
+      let failure: string | null = instance.cleanupFailure
+      instance.cleanupFailure = null
+      try {
+        instance.bridge?.stop()
+      } catch (error) {
+        this.log(`停止 Bridge 失败：${describeError(error)}`)
+        failure ??= '停止 Bridge 失败。'
+      }
       instance.bridge = null
       instance.ownMessages.clear()
-      await this.closeChannel(instance)
+      const closeError = await this.closeChannel(instance)
+      if (closeError) failure ??= closeError
       // Downloaded images outlive one turn but never a connection: drop this
-      // profile's cache so a reconnect starts from an empty directory.
-      await instance.media.cleanup()
+      // profile's cache so a reconnect starts from an empty directory. Never
+      // delete the shared directory when a new instance with the same id has
+      // already replaced this one.
+      const replacement = this.instances.get(instance.profile.id)
+      if (!replacement || replacement === instance) {
+        await instance.media.cleanup()
+      }
       this.setInstanceState(instance, 'disconnected')
-      return { ok: true }
+      return failure ? { ok: false, error: failure } : { ok: true }
     }
     const next = instance.connectChain.then(run, run)
     instance.connectChain = next.catch(() => ({ ok: false, error: '断开失败。' }))
     return next
   }
 
-  private async closeChannel(instance: AppInstance): Promise<void> {
-    const channel = instance.channel
-    instance.channel = null
-    if (!channel) return
+  /**
+   * Closes a channel that was created but never installed because its instance
+   * was retired first. A failure is recorded on the instance so the delete
+   * teardown can report an incomplete cleanup instead of a clean success.
+   */
+  private async closeLateChannel(instance: AppInstance, channel: LarkChannel): Promise<void> {
     try {
       await channel.disconnect()
     } catch (error) {
+      const message =
+        this.redactSecrets(sanitizeCliText(describeError(error))) || '断开连接失败。'
+      this.log(`断开迟到的连接失败：${message}`)
+      instance.cleanupFailure ??= message
+    }
+  }
+
+  /** Returns a sanitized error when the channel could not be closed. */
+  private async closeChannel(instance: AppInstance): Promise<string | null> {
+    const channel = instance.channel
+    instance.channel = null
+    if (!channel) return null
+    try {
+      await channel.disconnect()
+      return null
+    } catch (error) {
       this.log(`断开连接失败：${describeError(error)}`)
+      return this.redactSecrets(sanitizeCliText(describeError(error))) || '断开连接失败。'
     }
   }
 
   private connectFailed(instance: AppInstance, error: string): ActionResult {
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '应用已删除，连接已取消。' }
+    }
     const message = this.redactSecrets(sanitizeCliText(error)) || '连接失败。'
     this.setInstanceState(instance, 'error', message)
     return { ok: false, error: message }
@@ -1609,7 +1758,7 @@ class FeishuBridgeRuntime {
   private attachChannelHandlers(instance: AppInstance, channel: LarkChannel): void {
     channel.on('message', (message) => this.onMessage(instance, channel, message))
     channel.on('error', (error) => {
-      if (this.disposed) return
+      if (this.disposed || !this.isCurrentInstance(instance)) return
       this.setInstanceState(
         instance,
         'error',
@@ -1618,14 +1767,17 @@ class FeishuBridgeRuntime {
     })
     // Card buttons are the WebSocket half of the decision loop. The handler
     // returns a toast so Feishu gives the clicking owner immediate feedback.
-    channel.on('cardAction', (event) => this.onCardAction(instance, event))
+    channel.on('cardAction', (event) => {
+      if (!this.isCurrentInstance(instance)) return
+      return this.onCardAction(instance, event)
+    })
     channel.on('reconnecting', () => {
-      if (this.disposed) return
+      if (this.disposed || !this.isCurrentInstance(instance)) return
       // The SDK owns reconnection; never open a second channel here.
       this.setInstanceState(instance, 'connecting')
     })
     channel.on('reconnected', () => {
-      if (this.disposed) return
+      if (this.disposed || !this.isCurrentInstance(instance)) return
       this.setInstanceState(instance, 'connected')
     })
   }
@@ -1635,7 +1787,8 @@ class FeishuBridgeRuntime {
     channel: LarkChannel,
     message: NormalizedMessage
   ): void {
-    if (this.disposed || !instance.bridge) return
+    if (this.disposed || instance.retired || !instance.bridge) return
+    if (!this.isCurrentInstance(instance)) return
     if (!message?.messageId || !message.chatId) return
 
     try {
@@ -1695,7 +1848,10 @@ class FeishuBridgeRuntime {
         rootId: message.rootId,
         createTime: message.createTime
       }
-      const decision = await instance.bridge?.handleMessage(item)
+      // Chat-name resolution awaited above. The delete may have committed in
+      // that window; never hand the old profile to the Bridge afterwards.
+      if (!this.isCurrentInstance(instance) || !instance.bridge) return
+      const decision = await instance.bridge.handleMessage(item)
       if (decision && !decision.allowed && decision.reason !== 'duplicate') {
         this.logDrop(decision.reason)
       }
@@ -1741,6 +1897,7 @@ class FeishuBridgeRuntime {
    * own 60 s window, cache, timeout and sanitisation.
    */
   private async recordRefused(instance: AppInstance, refused: LastRefused): Promise<void> {
+    if (!this.isCurrentInstance(instance)) return
     let name: string | undefined
     if (refused.kind === 'group') {
       name = await instance.groupNames.resolve(refused.id)
@@ -1810,6 +1967,7 @@ class FeishuBridgeRuntime {
    */
   private attemptPair(instance: AppInstance, message: IncomingMessage): Promise<boolean> {
     const run = async (): Promise<boolean> => {
+      if (!this.isCurrentInstance(instance)) return false
       const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : ''
       if (!senderId.startsWith('ou_')) return false
       const route = resolveRoute(message.content ?? '', '', [])
@@ -1850,6 +2008,7 @@ class FeishuBridgeRuntime {
         }
         this.apps = candidate
         this.configGeneration += 1
+        this.bumpProfileRevision(current.id)
         const updated = candidate.find((app) => app.id === current.id)
         if (updated) instance.profile = updated
         return { kind: 'persisted' as const }
@@ -1960,6 +2119,12 @@ class FeishuBridgeRuntime {
       this.apps = merged.apps
       this.configGeneration += 1
       for (const app of this.apps) {
+        const previous = previousById.get(app.id)
+        if (!previous || JSON.stringify(previous) !== JSON.stringify(app)) {
+          this.bumpProfileRevision(app.id)
+        }
+      }
+      for (const app of this.apps) {
         await this.materializeInstance(app)
       }
       return { ok: true as const, apps: [...this.apps], previousById, preview }
@@ -2009,6 +2174,7 @@ class FeishuBridgeRuntime {
     state: ConnectionState,
     error: string | null = null
   ): void {
+    if (!this.isCurrentInstance(instance)) return
     instance.state = state
     instance.lastError = error === null ? null : this.redactSecrets(error)
     this.postStatus()

@@ -204,6 +204,36 @@ test('/pair is consumed as a built-in and never routed to a bot', () => {
   })
 })
 
+test('nested /pair after a bot prefix or /new is still consumed', () => {
+  const cases = [
+    '/Claude /pair 123456',
+    '/claude   /PAIR   123456',
+    '/new /pair 123456',
+    '/NEW   /PAIR   123456',
+    '/Claude /new /pair 123456',
+    '/codex-review /new /PAIR 123456',
+    '/new Claude /pair 123456'
+  ]
+  for (const text of cases) {
+    assert.deepEqual(
+      resolveRoute(text, 'Primary', ROUTABLE),
+      { kind: 'pair', code: '123456' },
+      text
+    )
+  }
+  // Only an exact command token is consumed; a longer word stays routed text.
+  assert.deepEqual(resolveRoute('/Claude /pairing 123', 'Primary', ROUTABLE), {
+    kind: 'route',
+    bot: 'Claude',
+    text: '/pairing 123'
+  })
+  assert.deepEqual(resolveRoute('/new /pairing 123', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: null,
+    text: '/pairing 123'
+  })
+})
+
 test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/new'), true)
   assert.equal(isBuiltInCommand('/STATUS'), true)

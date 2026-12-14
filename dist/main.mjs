@@ -139877,6 +139877,11 @@ function splitToken(content) {
 function sameName(left, right) {
   return left.toLowerCase() === right.toLowerCase();
 }
+function pairCommand(text2) {
+  const { token, rest } = splitToken(text2);
+  if (!token.startsWith("/") || token.length < 2) return null;
+  return sameName(token.slice(1), "pair") ? { kind: "pair", code: rest } : null;
+}
 function matchBot(token, names) {
   for (const name of names) {
     if (name.trim() && sameName(token, name.trim())) return name.trim();
@@ -139896,8 +139901,10 @@ function resolveRoute(content, primaryBot, routableBots) {
   if (sameName(name, "new")) {
     const nested = rest ? splitToken(rest) : { token: "", rest: "" };
     const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null;
-    if (routed) return { kind: "new", bot: routed, text: nested.rest };
-    return { kind: "new", bot: null, text: rest };
+    if (routed) {
+      return pairCommand(nested.rest) ?? { kind: "new", bot: routed, text: nested.rest };
+    }
+    return pairCommand(rest) ?? { kind: "new", bot: null, text: rest };
   }
   if (sameName(name, "status")) {
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? "", routableBots) : null;
@@ -139917,8 +139924,10 @@ function resolveRoute(content, primaryBot, routableBots) {
     const nested = splitToken(rest);
     const nestedName = nested.token.slice(1);
     if (nested.token.startsWith("/") && sameName(nestedName, "new")) {
-      return { kind: "new", bot, text: nested.rest };
+      return pairCommand(nested.rest) ?? { kind: "new", bot, text: nested.rest };
     }
+    const pair = pairCommand(rest);
+    if (pair) return pair;
   }
   return { kind: "route", bot, text: rest };
 }
@@ -144258,7 +144267,7 @@ function describeFailure2(error) {
 
 // src/outbound-image.ts
 import { constants } from "node:fs";
-import { open as open2, readdir as readdir2, realpath } from "node:fs/promises";
+import { lstat as lstat2, open as open2, readdir as readdir2, realpath } from "node:fs/promises";
 import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
 import { extname as extname2, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
 
@@ -144283,8 +144292,11 @@ function maskCodeSpans(text2) {
       const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax);
       if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
         fence = null;
+        indented = false;
+        previousBlank = true;
+      } else {
+        previousBlank = false;
       }
-      previousBlank = false;
       continue;
     }
     const open4 = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(syntax);
@@ -144296,6 +144308,11 @@ function maskCodeSpans(text2) {
       continue;
     }
     if (line.trim() === "") {
+      previousBlank = true;
+      continue;
+    }
+    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
+      indented = false;
       previousBlank = true;
       continue;
     }
@@ -144422,10 +144439,25 @@ async function defaultOutboundImageRoots(env = process.env, options = {}) {
     const sessions = join4(userData, "agy-sessions");
     try {
       for (const entry of await readdir2(sessions, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const sessionPath = join4(sessions, entry.name);
+        let sessionReal;
+        try {
+          sessionReal = await realpath(sessionPath);
+        } catch {
+          continue;
+        }
         for (const leaf of ["brain", "artifacts"]) {
-          const root = join4(sessions, entry.name, leaf);
-          if (!roots.includes(root)) roots.push(root);
+          const root = join4(sessionPath, leaf);
+          try {
+            const info = await lstat2(root);
+            if (!info.isDirectory() || info.isSymbolicLink()) continue;
+            const rootReal = await realpath(root);
+            if (rootReal === sessionReal || !isInsideRoot(sessionReal, rootReal)) continue;
+            if (!roots.includes(root)) roots.push(root);
+          } catch {
+            continue;
+          }
         }
       }
     } catch {
@@ -145276,6 +145308,15 @@ var FeishuBridgeRuntime = class {
    * Secret-only writes leave it alone: they never change a profile's fields.
    */
   configGeneration = 0;
+  /**
+   * Per-profile revision, bumped only when that profile's stored fields change
+   * (or it is deleted). A full-form save captures its target's revision at call
+   * entry, so a queued stale snapshot for B is refused while an unrelated
+   * delete A no longer rejects a fresh save of B. `configGeneration` remains
+   * the whole-list guard for backup import.
+   */
+  profileRevisions = /* @__PURE__ */ new Map();
+  profileRevisionCounter = 0;
   disposed = false;
   loggedDrop = 0;
   itemPollTimer = null;
@@ -145429,10 +145470,11 @@ var FeishuBridgeRuntime = class {
    */
   async materializeInstance(profile) {
     const existing = this.instances.get(profile.id);
-    if (existing) {
+    if (existing && !existing.retired) {
       existing.profile = profile;
       return existing;
     }
+    if (existing) this.instances.delete(profile.id);
     let hasSecret = false;
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(profile.id));
@@ -145476,6 +145518,8 @@ var FeishuBridgeRuntime = class {
       bridge: null,
       connectedAppId: "",
       connectChain: Promise.resolve({ ok: true }),
+      retired: false,
+      cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: /* @__PURE__ */ new Map(),
       mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
@@ -145603,6 +145647,22 @@ var FeishuBridgeRuntime = class {
   instanceFor(profileId) {
     const profile = this.findProfile(profileId);
     return profile ? this.instances.get(profile.id) : void 0;
+  }
+  /**
+   * The only identity checks that may protect async connect/message work: the
+   * profile must still be in `apps`, the map must still point at this exact
+   * object, and the delete commit must not have retired it. Checking only
+   * `instance.bridge` would let a just-deleted object keep processing.
+   */
+  isCurrentInstance(instance) {
+    return !instance.retired && this.instances.get(instance.profile.id) === instance && this.apps.some((app) => app.id === instance.profile.id);
+  }
+  profileRevision(profileId) {
+    return this.profileRevisions.get(profileId) ?? 0;
+  }
+  bumpProfileRevision(profileId) {
+    this.profileRevisionCounter += 1;
+    this.profileRevisions.set(profileId, this.profileRevisionCounter);
   }
   /** Starts the 20 s item scan; the timer never keeps the worker alive. */
   startItemPolling() {
@@ -145742,6 +145802,7 @@ var FeishuBridgeRuntime = class {
    * item/round no longer matches is stale, so it is refused.
    */
   async onCardAction(instance, event) {
+    if (!this.isCurrentInstance(instance)) return;
     const config = instance.profile;
     const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
       profileId: config.id,
@@ -145781,7 +145842,7 @@ var FeishuBridgeRuntime = class {
     const payload = input ?? {};
     const creating = payload.createProfile === true;
     const intendedId = payload.profileId || (creating ? void 0 : this.apps[0]?.id);
-    const entryGeneration = this.configGeneration;
+    const entryRevision = intendedId ? this.profileRevision(intendedId) : 0;
     const committed = await this.withProfileMutation(async () => {
       let target2;
       if (payload.profileId) {
@@ -145794,7 +145855,7 @@ var FeishuBridgeRuntime = class {
       if (creating && this.apps.length >= MAX_APPS) {
         return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
       }
-      if (!creating && entryGeneration !== this.configGeneration) {
+      if (!creating && target2 && entryRevision !== this.profileRevision(target2.id)) {
         return { ok: false, error: "\u914D\u7F6E\u5DF2\u88AB\u5176\u4ED6\u64CD\u4F5C\u4FEE\u6539\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u3002" };
       }
       const id = target2?.id ?? this.newProfileId();
@@ -145845,6 +145906,7 @@ var FeishuBridgeRuntime = class {
       }
       this.apps = candidate;
       this.configGeneration += 1;
+      this.bumpProfileRevision(id);
       const instance2 = await this.materializeInstance(next2);
       return { ok: true, next: next2, target: target2, instance: instance2 };
     });
@@ -145913,6 +145975,7 @@ var FeishuBridgeRuntime = class {
       }
       this.apps = candidate;
       this.configGeneration += 1;
+      this.bumpProfileRevision(id);
       const instance = await this.materializeInstance(profile);
       return { ok: true, profile, instance };
     });
@@ -145955,7 +146018,19 @@ var FeishuBridgeRuntime = class {
       }
       this.apps = candidate;
       this.configGeneration += 1;
+      this.bumpProfileRevision(target.id);
       const instance = this.instances.get(target.id);
+      let runtimeCleanupFailed = false;
+      if (instance) {
+        instance.retired = true;
+        try {
+          instance.bridge?.stop();
+        } catch (error) {
+          this.log(`\u505C\u6B62\u5DF2\u5220\u9664\u5E94\u7528\u7684\u65E7\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+          runtimeCleanupFailed = true;
+        }
+        instance.bridge = null;
+      }
       this.instances.delete(target.id);
       let cleanupFailed = false;
       try {
@@ -145979,21 +146054,27 @@ var FeishuBridgeRuntime = class {
         this.log(`\u6E05\u7406\u5E94\u7528\u5B58\u50A8\u5931\u8D25\uFF1A${describeError3(error)}`);
         cleanupFailed = true;
       }
-      return { ok: true, instance, cleanupFailed };
+      return { ok: true, instance, cleanupFailed, runtimeCleanupFailed };
     });
     if (!deleted.ok) return { ok: false, error: deleted.error };
     let warning = deleted.cleanupFailed ? "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u5BC6\u94A5\u6216\u6620\u5C04\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002" : void 0;
+    if (deleted.runtimeCleanupFailed && !warning) {
+      warning = "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
+    }
     if (deleted.instance) {
       try {
-        await this.disconnectInstance(deleted.instance);
+        const disconnected = await this.disconnectInstance(deleted.instance);
+        if (!disconnected.ok) {
+          this.log(`\u65AD\u5F00\u5DF2\u5220\u9664\u5E94\u7528\u7684\u65E7\u8FDE\u63A5\u5931\u8D25\uFF1A${disconnected.error ?? "\u672A\u77E5\u9519\u8BEF"}`);
+          warning ??= "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
+        }
         deleted.instance.itemAnswers.dispose();
         deleted.instance.decisionCards.clear();
         deleted.instance.pairing.clear();
-        await deleted.instance.media.cleanup();
         deleted.instance.ownMessages.clear();
       } catch (error) {
         this.log(`\u6E05\u7406\u5DF2\u5220\u9664\u5E94\u7528\u7684\u8FD0\u884C\u65F6\u72B6\u6001\u5931\u8D25\uFF1A${describeError3(error)}`);
-        warning = "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
+        warning ??= "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
       }
     }
     this.postConfig();
@@ -146139,6 +146220,7 @@ var FeishuBridgeRuntime = class {
       }
       this.apps = candidate;
       this.configGeneration += 1;
+      this.bumpProfileRevision(updated.id);
       const instance = await this.materializeInstance(updated);
       instance.hasSecret = true;
       return updated.id;
@@ -146237,6 +146319,9 @@ var FeishuBridgeRuntime = class {
   }
   connectInstance(instance) {
     const run = async () => {
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      }
       if (!instance.profile.enabled) {
         return { ok: false, error: "\u8BE5\u5E94\u7528\u5DF2\u505C\u7528\uFF0C\u8BF7\u5148\u542F\u7528\u540E\u518D\u8FDE\u63A5\u3002" };
       }
@@ -146246,6 +146331,9 @@ var FeishuBridgeRuntime = class {
       instance.bridge = null;
       instance.chatNames.clear();
       await this.closeChannel(instance);
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+      }
       const profile = instance.profile;
       const appId = profile.appId.trim();
       let secret = "";
@@ -146255,6 +146343,9 @@ var FeishuBridgeRuntime = class {
       } catch (error) {
         this.log(`\u8BFB\u53D6\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
         return this.connectFailed(instance, "\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 App Secret\u3002");
+      }
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
       }
       if (!appId) return this.connectFailed(instance, "\u8BF7\u586B\u5199 App ID\u3002");
       if (!secret) return this.connectFailed(instance, "\u8BF7\u5148\u4FDD\u5B58 App Secret\u3002");
@@ -146281,6 +146372,17 @@ var FeishuBridgeRuntime = class {
           // would also drop @all + @bot, so that combination reaches policy,
           // which refuses @all-only explicitly and allows a direct @bot.
           policy: { dmMode: "open", requireMention: true, respondToMentionAll: true },
+          // The SDK defaults to a 600 ms debounce and merges a burst into one
+          // NormalizedMessage that keeps only the last messageId. Every resource
+          // would then be downloaded with the wrong id. Keep the SDK's dedup and
+          // per-chat serialization, but disable only message/media batching so
+          // each attachment keeps its own source id.
+          safety: {
+            batch: {
+              text: { delayMs: 0 },
+              media: { delayMs: 0 }
+            }
+          },
           outbound: { textChunkLimit: 5e3 },
           // The SDK logs the raw AxiosError on a failed tenant_access_token
           // request, including the request body with app_secret. Redact it
@@ -146292,17 +146394,25 @@ var FeishuBridgeRuntime = class {
         channel = (runtimeOverrides.channelFactory ?? createLarkChannel)(channelOptions);
         this.attachChannelHandlers(instance, channel);
         await channel.connect();
+        if (!this.isCurrentInstance(instance)) {
+          await this.closeLateChannel(instance, channel);
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+        }
         if (this.disposed) {
-          await channel.disconnect().catch(() => {
-          });
+          await this.closeLateChannel(instance, channel);
           return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
         }
       } catch (error) {
-        try {
-          await channel?.disconnect();
-        } catch {
+        if (!this.isCurrentInstance(instance)) {
+          if (channel) await this.closeLateChannel(instance, channel);
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
         }
+        if (channel) await this.closeLateChannel(instance, channel);
         return this.connectFailed(instance, describeError3(error));
+      }
+      if (!this.isCurrentInstance(instance)) {
+        await this.closeLateChannel(instance, channel);
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
       }
       instance.channel = channel;
       instance.connectedAppId = appId;
@@ -146364,29 +146474,60 @@ var FeishuBridgeRuntime = class {
   }
   disconnectInstance(instance) {
     const run = async () => {
-      instance.bridge?.stop();
+      let failure = instance.cleanupFailure;
+      instance.cleanupFailure = null;
+      try {
+        instance.bridge?.stop();
+      } catch (error) {
+        this.log(`\u505C\u6B62 Bridge \u5931\u8D25\uFF1A${describeError3(error)}`);
+        failure ??= "\u505C\u6B62 Bridge \u5931\u8D25\u3002";
+      }
       instance.bridge = null;
       instance.ownMessages.clear();
-      await this.closeChannel(instance);
-      await instance.media.cleanup();
+      const closeError = await this.closeChannel(instance);
+      if (closeError) failure ??= closeError;
+      const replacement = this.instances.get(instance.profile.id);
+      if (!replacement || replacement === instance) {
+        await instance.media.cleanup();
+      }
       this.setInstanceState(instance, "disconnected");
-      return { ok: true };
+      return failure ? { ok: false, error: failure } : { ok: true };
     };
     const next = instance.connectChain.then(run, run);
     instance.connectChain = next.catch(() => ({ ok: false, error: "\u65AD\u5F00\u5931\u8D25\u3002" }));
     return next;
   }
-  async closeChannel(instance) {
-    const channel = instance.channel;
-    instance.channel = null;
-    if (!channel) return;
+  /**
+   * Closes a channel that was created but never installed because its instance
+   * was retired first. A failure is recorded on the instance so the delete
+   * teardown can report an incomplete cleanup instead of a clean success.
+   */
+  async closeLateChannel(instance, channel) {
     try {
       await channel.disconnect();
     } catch (error) {
+      const message = this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\u3002";
+      this.log(`\u65AD\u5F00\u8FDF\u5230\u7684\u8FDE\u63A5\u5931\u8D25\uFF1A${message}`);
+      instance.cleanupFailure ??= message;
+    }
+  }
+  /** Returns a sanitized error when the channel could not be closed. */
+  async closeChannel(instance) {
+    const channel = instance.channel;
+    instance.channel = null;
+    if (!channel) return null;
+    try {
+      await channel.disconnect();
+      return null;
+    } catch (error) {
       this.log(`\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+      return this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\u3002";
     }
   }
   connectFailed(instance, error) {
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+    }
     const message = this.redactSecrets(sanitizeCliText(error)) || "\u8FDE\u63A5\u5931\u8D25\u3002";
     this.setInstanceState(instance, "error", message);
     return { ok: false, error: message };
@@ -146394,25 +146535,29 @@ var FeishuBridgeRuntime = class {
   attachChannelHandlers(instance, channel) {
     channel.on("message", (message) => this.onMessage(instance, channel, message));
     channel.on("error", (error) => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(
         instance,
         "error",
         sanitizeCliText(error.message) || "Feishu \u8FDE\u63A5\u9519\u8BEF\u3002"
       );
     });
-    channel.on("cardAction", (event) => this.onCardAction(instance, event));
+    channel.on("cardAction", (event) => {
+      if (!this.isCurrentInstance(instance)) return;
+      return this.onCardAction(instance, event);
+    });
     channel.on("reconnecting", () => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(instance, "connecting");
     });
     channel.on("reconnected", () => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(instance, "connected");
     });
   }
   onMessage(instance, channel, message) {
-    if (this.disposed || !instance.bridge) return;
+    if (this.disposed || instance.retired || !instance.bridge) return;
+    if (!this.isCurrentInstance(instance)) return;
     if (!message?.messageId || !message.chatId) return;
     try {
       const identity = channel.getBotIdentity();
@@ -146460,7 +146605,8 @@ var FeishuBridgeRuntime = class {
         rootId: message.rootId,
         createTime: message.createTime
       };
-      const decision = await instance.bridge?.handleMessage(item);
+      if (!this.isCurrentInstance(instance) || !instance.bridge) return;
+      const decision = await instance.bridge.handleMessage(item);
       if (decision && !decision.allowed && decision.reason !== "duplicate") {
         this.logDrop(decision.reason);
       }
@@ -146496,6 +146642,7 @@ var FeishuBridgeRuntime = class {
    * own 60 s window, cache, timeout and sanitisation.
    */
   async recordRefused(instance, refused) {
+    if (!this.isCurrentInstance(instance)) return;
     let name;
     if (refused.kind === "group") {
       name = await instance.groupNames.resolve(refused.id);
@@ -146554,6 +146701,7 @@ var FeishuBridgeRuntime = class {
    */
   attemptPair(instance, message) {
     const run = async () => {
+      if (!this.isCurrentInstance(instance)) return false;
       const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
       if (!senderId.startsWith("ou_")) return false;
       const route = resolveRoute(message.content ?? "", "", []);
@@ -146584,6 +146732,7 @@ var FeishuBridgeRuntime = class {
         }
         this.apps = candidate;
         this.configGeneration += 1;
+        this.bumpProfileRevision(current.id);
         const updated = candidate.find((app) => app.id === current.id);
         if (updated) instance.profile = updated;
         return { kind: "persisted" };
@@ -146673,6 +146822,12 @@ var FeishuBridgeRuntime = class {
       this.apps = merged.apps;
       this.configGeneration += 1;
       for (const app of this.apps) {
+        const previous = previousById.get(app.id);
+        if (!previous || JSON.stringify(previous) !== JSON.stringify(app)) {
+          this.bumpProfileRevision(app.id);
+        }
+      }
+      for (const app of this.apps) {
         await this.materializeInstance(app);
       }
       return { ok: true, apps: [...this.apps], previousById, preview };
@@ -146709,6 +146864,7 @@ var FeishuBridgeRuntime = class {
     return redactSecrets2(text2, this.redactedSecrets);
   }
   setInstanceState(instance, state, error = null) {
+    if (!this.isCurrentInstance(instance)) return;
     instance.state = state;
     instance.lastError = error === null ? null : this.redactSecrets(error);
     this.postStatus();

@@ -9,7 +9,7 @@
 // number. A rejected image never blocks the reply: its Markdown is replaced by
 // a short readable notice and the rest of the text is still delivered.
 import { constants } from 'node:fs'
-import { open, readdir, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { maskCodeSpans } from './code-mask'
@@ -190,10 +190,30 @@ export async function defaultOutboundImageRoots(
     const sessions = join(userData, 'agy-sessions')
     try {
       for (const entry of await readdir(sessions, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
+        // A session entry that is itself a link is not a session we can trust.
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        const sessionPath = join(sessions, entry.name)
+        let sessionReal: string
+        try {
+          sessionReal = await realpath(sessionPath)
+        } catch {
+          continue
+        }
         for (const leaf of ['brain', 'artifacts']) {
-          const root = join(sessions, entry.name, leaf)
-          if (!roots.includes(root)) roots.push(root)
+          const root = join(sessionPath, leaf)
+          // `readdir`'s Dirent does not follow links, but Windows junctions and
+          // other reparse points still need an explicit lstat. A real directory
+          // whose realpath escapes the session would widen the allowed roots to
+          // userData/home, so reject it here instead of adding it.
+          try {
+            const info = await lstat(root)
+            if (!info.isDirectory() || info.isSymbolicLink()) continue
+            const rootReal = await realpath(root)
+            if (rootReal === sessionReal || !isInsideRoot(sessionReal, rootReal)) continue
+            if (!roots.includes(root)) roots.push(root)
+          } catch {
+            continue
+          }
         }
       }
     } catch {

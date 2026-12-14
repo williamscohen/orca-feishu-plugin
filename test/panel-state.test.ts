@@ -5,6 +5,7 @@ import type { AppProfileView, QrUpdateEvent } from '../src/protocol'
 import {
   appendAllowedId,
   appendRefusedToDraft,
+  blankCleanupNotice,
   blankProfileIds,
   buildDiscreteSaveInput,
   buildRefusedSaveInput,
@@ -32,6 +33,7 @@ import {
   rollbackDiscreteDraft,
   saveTargetProfile,
   SaveQueue,
+  setupDeleteNeedsOwnerConfirm,
   statusForProfile,
   withTextDraft,
   type DiscreteDraftKey,
@@ -71,6 +73,30 @@ test('decideView needs both an app id and a stored secret', () => {
   assert.equal(decideView({ appId: '', hasSecret: true }), 'setup')
   assert.equal(decideView({ appId: '   ', hasSecret: true }), 'setup')
   assert.equal(decideView({ appId: 'cli_1', hasSecret: true }), 'settings')
+})
+
+test('a partially configured setup app gets one explicit owner delete confirm', () => {
+  assert.equal(
+    setupDeleteNeedsOwnerConfirm('setup', '该应用已配置，未删除。'),
+    true
+  )
+  assert.equal(setupDeleteNeedsOwnerConfirm('settings', '该应用已配置，未删除。'), false)
+  assert.equal(setupDeleteNeedsOwnerConfirm('setup', '目标应用不存在。'), false)
+  assert.equal(setupDeleteNeedsOwnerConfirm('setup', undefined), false)
+})
+
+test('blank cleanup reports incomplete cleanup instead of a clean success', () => {
+  assert.deepEqual(blankCleanupNotice({ removed: 0, skipped: 0, failed: 0, warned: 0 }), {
+    text: '没有可清理的未配置应用。',
+    tone: 'info'
+  })
+  assert.deepEqual(blankCleanupNotice({ removed: 2, skipped: 1, failed: 0, warned: 0 }), {
+    text: '已清理 2 个未配置应用，1 个应用已配置，已跳过。',
+    tone: 'success'
+  })
+  const partial = blankCleanupNotice({ removed: 2, skipped: 0, failed: 0, warned: 1 })
+  assert.equal(partial.text, '已清理 2 个未配置应用，1 个清理不完整。')
+  assert.equal(partial.tone, 'danger')
 })
 
 test('parseIdLines trims, drops blanks and comments, and dedupes', () => {

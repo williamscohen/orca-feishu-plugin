@@ -312,6 +312,34 @@ test('default roots discover both env vars and platform Orca directories', async
   }
 })
 
+test('default session roots reject a brain/artifacts leaf that links outside', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-root-link-'))
+  try {
+    const userData = join(root, 'user-data')
+    const sessions = join(userData, 'agy-sessions')
+    await mkdir(join(sessions, 'good', 'brain'), { recursive: true })
+    await mkdir(join(sessions, 'good', 'artifacts'), { recursive: true })
+    await mkdir(join(sessions, 'linked'), { recursive: true })
+    const outside = join(root, 'outside')
+    await mkdir(outside, { recursive: true })
+    try {
+      await symlink(outside, join(sessions, 'linked', 'brain'), process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      t.skip('directory link creation is not permitted on this platform')
+      return
+    }
+
+    const roots = await defaultOutboundImageRoots({ ORCA_USER_DATA_PATH: userData })
+    assert.equal(roots.includes(join(sessions, 'good', 'brain')), true)
+    assert.equal(roots.includes(join(sessions, 'good', 'artifacts')), true)
+    assert.equal(roots.includes(join(sessions, 'linked', 'brain')), false)
+    assert.equal(roots.includes(outside), false)
+    assert.equal(roots.includes(userData), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('images in fenced, inline and indented code are not extracted', () => {
   const refs = extractLocalImageRefs(
     [

@@ -41,8 +41,13 @@ export function maskCodeSpans(text: string): string {
       const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax)
       if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) {
         fence = null
+        indented = false
+        // A closed fence is a block boundary: an indented code block may start
+        // on the very next line without a blank line in between.
+        previousBlank = true
+      } else {
+        previousBlank = false
       }
-      previousBlank = false
       continue
     }
 
@@ -57,6 +62,14 @@ export function maskCodeSpans(text: string): string {
 
     if (line.trim() === '') {
       // Blank lines may sit inside an indented block and do not end it.
+      previousBlank = true
+      continue
+    }
+
+    // An ATX heading is also a block boundary, so a four-space line directly
+    // after it is an indented code block, not paragraph continuation.
+    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
+      indented = false
       previousBlank = true
       continue
     }

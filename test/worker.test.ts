@@ -1459,6 +1459,42 @@ function fakeChannel(chats: Array<{ id: string; name: string }>): {
   }
 }
 
+/**
+ * A channel whose `connect`/`disconnect` are observable and can be held open.
+ * `gateConnect` parks `connect` on a deferred so a lifecycle delete can commit
+ * while the connect handler is still waiting; `failDisconnect` lets a delete's
+ * lock-external teardown fail visibly.
+ */
+function controlledChannel(options: { gateConnect?: boolean; failDisconnect?: boolean } = {}) {
+  const base = fakeChannel([])
+  const entered = deferred()
+  const release = deferred()
+  const state = { connects: 0, disconnects: 0, connected: false }
+  base.channel.connect = async () => {
+    state.connects += 1
+    entered.resolve()
+    if (options.gateConnect !== false) await release.promise
+    state.connected = true
+  }
+  base.channel.disconnect = async () => {
+    state.disconnects += 1
+    state.connected = false
+    if (options.failDisconnect) throw new Error('disconnect failed')
+  }
+  return {
+    ...base,
+    state,
+    connectEntered: entered.promise,
+    releaseConnect: release.resolve
+  }
+}
+
+/** Lets handler microtasks and queued bridge work run without sleeping. */
+async function flushAsyncWork(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+}
+
 function fakeCli(row: Record<string, unknown>, options: { questionCount?: number; multiSelect?: boolean } = {}) {
   const calls = { listItems: 0, showItem: 0, handoffs: [] as Array<{ bot: string; subject: string; body: string }> }
   const ask = {
@@ -2831,6 +2867,749 @@ test('a failed post-commit secret cleanup is a visible warning, not a clean succ
     )
     assert.equal(deleted.config?.apps.some((app) => app.id === id), false)
     assert.ok(worker.logs.some((line) => line.includes('清除应用密钥失败')))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// B2: delete retires the live instance before it leaves `instances`
+//
+// These tests overlap a delete with the connect handler and with handlers that
+// the SDK may still call after a delete commits. A deleted instance must never
+// install a channel/Bridge, never process a message/card action, and never be
+// re-fetched by id from the lock-external teardown. The interleavings use
+// deferred host/channel promises; no sleep orders the two operations.
+// ---------------------------------------------------------------------------
+
+test('B2 connect waiting on channel.connect is refused after delete commits', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const channel = controlledChannel({ gateConnect: true })
+  let factoryCalls = 0
+  main.setRuntimeOverrides({
+    channelFactory: () => {
+      factoryCalls += 1
+      return channel.channel
+    },
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    await worker.request('secret.set', { value: 'pending-connect-secret' })
+    await createBlank(worker)
+
+    // The first storage.delete runs after the delete committed: `apps` no
+    // longer lists `default`, the instance has been retired, and the map entry
+    // is gone. Holding it here pins that exact window while connect is still
+    // waiting on `channel.connect`.
+    let gateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.delete', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const connecting = rawRequest(host, 'bridge.connect', { profileId: 'default' })
+    await channel.connectEntered
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await deleteCommitted.promise
+
+    channel.releaseConnect()
+    releaseDelete.resolve()
+    const [connected, deleted] = (await Promise.all([connecting, deleting])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; warning?: string }
+    ]
+
+    assert.equal(connected.ok, false, 'the late connect must not silently succeed')
+    assert.match(connected.error ?? '', /应用已删除，连接已取消/)
+    assert.equal(deleted.ok, true)
+    assert.equal(factoryCalls, 1)
+    assert.equal(channel.state.connected, false)
+    assert.ok(channel.state.disconnects >= 1, 'the late channel must be closed')
+    assert.equal(channel.sent.length, 0)
+
+    // The deleted profile is not revived by the late connection, and a later
+    // connect fails at the target lookup without creating another channel.
+    const late = (await rawRequest(host, 'bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '目标应用不存在。')
+    assert.equal(factoryCalls, 1)
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === 'default'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a connect that arrives after delete completes is refused before a channel exists', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  let factoryCalls = 0
+  main.setRuntimeOverrides({
+    channelFactory: () => {
+      factoryCalls += 1
+      return fakeChannel([]).channel
+    },
+    cli: () => fakeCli({ uid: 'u1', number: 1, owner: { name: 'TestBot' } }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+    const deleted = (await worker.request('profile.delete', { profileId: id })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true)
+
+    const late = (await rawRequest(host, 'bridge.connect', { profileId: id })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '目标应用不存在。')
+    assert.equal(factoryCalls, 0, 'no channel may be created for a deleted profile')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 delete after a completed connect closes the old channel', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const channel = controlledChannel({ gateConnect: false })
+  main.setRuntimeOverrides({
+    channelFactory: () => channel.channel,
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    await worker.request('secret.set', { value: 'connected-secret' })
+    await createBlank(worker)
+    const connected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(connected.ok, true, connected.error)
+    assert.equal(channel.state.connected, true)
+
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      warning?: string
+    }
+    assert.equal(deleted.ok, true)
+    assert.ok(channel.state.disconnects >= 1)
+    assert.equal(channel.state.connected, false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a deleted instance message handler records no refusal', async () => {
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-idle',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli })
+  try {
+    await createBlank(worker)
+    let gateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.delete', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+    const refusedBefore = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await deleteCommitted.promise
+    // The old instance still has its Bridge object here; only retirement and
+    // the map check can stop this handler.
+    channel.emit('message', {
+      messageId: 'm-b2-deleted',
+      chatId: 'oc_b2_dm',
+      chatType: 'p2p',
+      senderId: 'ou_intruder',
+      senderName: 'Intruder',
+      content: 'hello after delete',
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    await flushAsyncWork()
+    releaseDelete.resolve()
+    const deleted = (await deleting) as { ok: boolean }
+    assert.equal(deleted.ok, true)
+    await flushAsyncWork()
+
+    const refusedAfter = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    assert.equal(
+      refusedAfter,
+      refusedBefore,
+      'a deleted instance must not evaluate policy or record a refusal'
+    )
+    assert.equal(channel.sent.length, 0, 'a deleted instance must not reply or route')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a deleted instance card action does not answer', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship the release?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  }
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli(row, { questionCount: 2, multiSelect: true })
+  const { worker, host } = await connectedWorker({ channel, cli })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    await createBlank(worker)
+
+    let gateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.delete', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+    const handoffsBefore = cli.calls.handoffs.length
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await deleteCommitted.promise
+    channel.emit('cardAction', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })
+    await flushAsyncWork()
+    releaseDelete.resolve()
+    const deleted = (await deleting) as { ok: boolean }
+    assert.equal(deleted.ok, true)
+    await flushAsyncWork()
+
+    assert.equal(
+      cli.calls.handoffs.length,
+      handoffsBefore,
+      'a deleted instance must not answer a card action'
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 same-id rebuild: old connect and cleanup never touch the new instance', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const oldChannel = controlledChannel({ gateConnect: true })
+  const newChannel = controlledChannel({ gateConnect: false })
+  const channels = [oldChannel, newChannel]
+  main.setRuntimeOverrides({
+    channelFactory: () => {
+      const next = channels.shift()
+      if (!next) throw new Error('unexpected extra channel')
+      return next.channel
+    },
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      profile: { id: string }
+    }
+    const id = created.profile.id
+    const saved = (await worker.request('config.save', {
+      profileId: id,
+      appId: 'cli_second',
+      botName: 'Second',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    await worker.request('secret.set', { value: 'second-secret', profileId: id })
+
+    const backup = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-12-13T00:00:00.000Z',
+      apps: [
+        {
+          id,
+          name: 'Second',
+          appId: 'cli_second',
+          dmAllowlist: ['ou_user']
+        }
+      ]
+    })
+
+    let gateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.delete', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const oldConnecting = rawRequest(host, 'bridge.connect', { profileId: id })
+    await oldChannel.connectEntered
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id })
+    await deleteCommitted.promise
+    releaseDelete.resolve()
+
+    const imported = (await rawRequest(host, 'backup.import', { json: backup })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(imported.ok, true, imported.error)
+    const secret = (await rawRequest(host, 'secret.set', {
+      profileId: id,
+      value: 'second-secret-rebuilt'
+    })) as { ok: boolean; error?: string }
+    assert.equal(secret.ok, true, secret.error)
+
+    const newConnecting = (await rawRequest(host, 'bridge.connect', { profileId: id })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(newConnecting.ok, true, newConnecting.error)
+    assert.equal(newChannel.state.connected, true)
+    assert.equal(newChannel.state.disconnects, 0)
+
+    oldChannel.releaseConnect()
+    const [oldConnected, deleted] = (await Promise.all([oldConnecting, deleting])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; warning?: string }
+    ]
+    assert.equal(oldConnected.ok, false, 'the retired instance must not install its late channel')
+    assert.match(oldConnected.error ?? '', /应用已删除，连接已取消/)
+    assert.equal(oldChannel.state.connected, false)
+    assert.ok(oldChannel.state.disconnects >= 1)
+    assert.equal(deleted.ok, true)
+    // The old cleanup only touched the captured old instance: the rebuilt
+    // instance keeps its own connected channel.
+    assert.equal(newChannel.state.connected, true)
+    assert.equal(newChannel.state.disconnects, 0)
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id && app.appId === 'cli_second'), true)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 QR lock-external connect for a profile deleted after commit is refused', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  // QrAuthManager captures register/renderQr when the worker is constructed.
+  main.setQrRuntimeOverrides({
+    renderQr: async () => 'QR',
+    register: async (options) => {
+      options.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/race', expireIn: 300 })
+      return {
+        client_id: 'cli_qr_race',
+        client_secret: 'qr-race-secret',
+        user_info: { open_id: 'ou_qr_race', tenant_brand: 'feishu' }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  let factoryCalls = 0
+  main.setRuntimeOverrides({
+    channelFactory: () => {
+      factoryCalls += 1
+      return fakeChannel([]).channel
+    },
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    const created = (await worker.request('profile.create', { name: 'QR Target' })) as {
+      profile: { id: string }
+    }
+    const id = created.profile.id
+
+    let gateStatusBar = false
+    const qrCommitted = deferred()
+    const releaseStatusBar = deferred()
+    host.respond('statusBar.update', async () => {
+      if (gateStatusBar) {
+        gateStatusBar = false
+        qrCommitted.resolve()
+        await releaseStatusBar.promise
+      }
+      return { ok: true }
+    })
+
+    // Drain the setup's status-bar posts before arming the QR gate.
+    await worker.request('config.get')
+    gateStatusBar = true
+    // rawRequest avoids worker.request's trailing host.idle(), which would wait
+    // on the deliberately gated status-bar update inside completeQrAuth.
+    const started = (await rawRequest(host, 'qr.start', {
+      domain: 'feishu',
+      profileId: id
+    })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(started.ok, true, started.error)
+    await qrCommitted.promise
+    // The credential commit already ran; the lock-external connect has not.
+
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: id })) as {
+      ok: boolean
+    }
+    assert.equal(deleted.ok, true)
+    releaseStatusBar.resolve()
+    await flushAsyncWork()
+
+    assert.equal(factoryCalls, 0, 'QR must not open a channel for an already deleted profile')
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id), false)
+    assert.equal(host.data().secrets[`appSecret.${id}`], undefined)
+    const late = (await rawRequest(host, 'bridge.connect', { profileId: id })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '目标应用不存在。')
+  } finally {
+    main.resetQrRuntimeOverrides()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a failed disconnect in delete teardown is a visible warning', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const channel = controlledChannel({ gateConnect: false, failDisconnect: true })
+  main.setRuntimeOverrides({
+    channelFactory: () => channel.channel,
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    await worker.request('secret.set', { value: 'warning-secret' })
+    await createBlank(worker)
+    const connected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(connected.ok, true, connected.error)
+
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      warning?: string
+    }
+    assert.equal(deleted.ok, true)
+    assert.equal(
+      deleted.warning,
+      '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('H1 connect disables the SDK text/media batch debounce', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const channel = controlledChannel({ gateConnect: false })
+  let captured: unknown
+  main.setRuntimeOverrides({
+    channelFactory: (options) => {
+      captured = options
+      return channel.channel
+    },
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    await saveKeepConfig(worker)
+    await worker.request('secret.set', { value: 'batch-secret' })
+    const connected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(connected.ok, true, connected.error)
+    const safety = (
+      captured as {
+        safety?: {
+          batch?: { text?: { delayMs?: number }; media?: { delayMs?: number } }
+        }
+      }
+    ).safety
+    assert.equal(safety?.batch?.text?.delayMs, 0)
+    assert.equal(safety?.batch?.media?.delayMs, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('M3 delete A does not reject a queued save of unrelated profile B', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, { appId: 'cli_a', botName: 'A' })
+    const created = (await worker.request('profile.create', { name: 'B' })) as {
+      profile: { id: string }
+    }
+    const bId = created.profile.id
+    const firstSave = (await worker.request('config.save', {
+      profileId: bId,
+      appId: 'cli_b',
+      botName: 'B',
+      dmAllowlist: ['ou_b'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(firstSave.ok, true, firstSave.error)
+
+    let gateArmed = true
+    const deleteEntered = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        deleteEntered.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await deleteEntered.promise
+    const saving = rawRequest(host, 'config.save', {
+      profileId: bId,
+      appId: 'cli_b2',
+      botName: 'B2',
+      dmAllowlist: ['ou_b2'],
+      groupsEnabled: true,
+      groupAllowlist: ['oc_b'],
+      groupSenderAllowlist: [],
+      showProgress: true,
+      replyTimeoutMinutes: 3,
+      skipReconnect: true
+    })
+    releaseDelete.resolve()
+    const [deleted, saved] = (await Promise.all([deleting, saving])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(saved.ok, true, saved.error)
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{
+        id: string
+        appId: string
+        botName: string
+        dmAllowlist: string[]
+        groupsEnabled: boolean
+        showProgress: boolean
+      }>
+    }
+    assert.equal(config.apps.some((app) => app.id === 'default'), false)
+    const b = config.apps.find((app) => app.id === bId)!
+    assert.equal(b.appId, 'cli_b2')
+    assert.equal(b.botName, 'B2')
+    assert.deepEqual(b.dmAllowlist, ['ou_b2'])
+    assert.equal(b.groupsEnabled, true)
+    assert.equal(b.showProgress, true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('M3 a secret.set that queues first makes a later blank-only delete refuse', async () => {
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+
+    let gateArmed = true
+    const secretEntered = deferred()
+    const releaseSecret = deferred()
+    host.respond('secrets.protection', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        secretEntered.resolve()
+        await releaseSecret.promise
+      }
+      return { status: 'os-keyring' }
+    })
+
+    const setting = rawRequest(host, 'secret.set', {
+      profileId: id,
+      value: 'first-secret-value'
+    })
+    await secretEntered.promise
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id, onlyIfBlank: true })
+    releaseSecret.resolve()
+    const [saved, deleted] = (await Promise.all([setting, deleting])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(saved.ok, true, saved.error)
+    assert.equal(deleted.ok, false)
+    assert.equal(deleted.error, '该应用已配置，未删除。')
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string }>
+    }
+    assert.equal(config.apps.some((app) => app.id === id), true)
+    assert.equal(host.data().secrets[`appSecret.${id}`], 'first-secret-value')
   } finally {
     await worker.deactivate()
   }

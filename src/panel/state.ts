@@ -21,6 +21,43 @@ export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>):
   return config.appId.trim() !== '' && config.hasSecret ? 'settings' : 'setup'
 }
 
+/**
+ * A setup-view delete first lets the worker re-check blankness. When it refuses
+ * because the app became partially configured (for example an App ID without a
+ * secret), the panel must ask the owner once more before an unconditional
+ * delete; the settings page is not reachable for that shape.
+ */
+export function setupDeleteNeedsOwnerConfirm(
+  view: PanelView,
+  error: string | undefined
+): boolean {
+  return view === 'setup' && error === '该应用已配置，未删除。'
+}
+
+export function blankCleanupNotice(input: {
+  removed: number
+  skipped: number
+  failed: number
+  warned: number
+}): { text: string; tone: 'success' | 'info' | 'danger' } {
+  const skipped = input.skipped > 0 ? `，${input.skipped} 个应用已配置，已跳过` : ''
+  const failed = input.failed > 0 ? `，${input.failed} 个删除失败` : ''
+  const warned = input.warned > 0 ? `，${input.warned} 个清理不完整` : ''
+  if (input.removed > 0) {
+    return {
+      text: `已清理 ${input.removed} 个未配置应用${skipped}${failed}${warned}。`,
+      tone: input.warned > 0 || input.failed > 0 ? 'danger' : 'success'
+    }
+  }
+  if (input.skipped > 0 || input.failed > 0) {
+    return { text: `没有删除任何应用${skipped}${failed}${warned}。`, tone: 'info' }
+  }
+  if (input.warned > 0) {
+    return { text: `没有删除任何应用${warned}。`, tone: 'danger' }
+  }
+  return { text: '没有可清理的未配置应用。', tone: 'info' }
+}
+
 export const CONNECTION_LABEL: Record<ConnectionState, string> = {
   connected: '已连接',
   connecting: '连接中',

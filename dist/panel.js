@@ -466,6 +466,27 @@
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
   }
+  function setupDeleteNeedsOwnerConfirm(view, error) {
+    return view === "setup" && error === "\u8BE5\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u672A\u5220\u9664\u3002";
+  }
+  function blankCleanupNotice(input) {
+    const skipped = input.skipped > 0 ? `\uFF0C${input.skipped} \u4E2A\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u5DF2\u8DF3\u8FC7` : "";
+    const failed = input.failed > 0 ? `\uFF0C${input.failed} \u4E2A\u5220\u9664\u5931\u8D25` : "";
+    const warned = input.warned > 0 ? `\uFF0C${input.warned} \u4E2A\u6E05\u7406\u4E0D\u5B8C\u6574` : "";
+    if (input.removed > 0) {
+      return {
+        text: `\u5DF2\u6E05\u7406 ${input.removed} \u4E2A\u672A\u914D\u7F6E\u5E94\u7528${skipped}${failed}${warned}\u3002`,
+        tone: input.warned > 0 || input.failed > 0 ? "danger" : "success"
+      };
+    }
+    if (input.skipped > 0 || input.failed > 0) {
+      return { text: `\u6CA1\u6709\u5220\u9664\u4EFB\u4F55\u5E94\u7528${skipped}${failed}${warned}\u3002`, tone: "info" };
+    }
+    if (input.warned > 0) {
+      return { text: `\u6CA1\u6709\u5220\u9664\u4EFB\u4F55\u5E94\u7528${warned}\u3002`, tone: "danger" };
+    }
+    return { text: "\u6CA1\u6709\u53EF\u6E05\u7406\u7684\u672A\u914D\u7F6E\u5E94\u7528\u3002", tone: "info" };
+  }
   var CONNECTION_LABEL = {
     connected: "\u5DF2\u8FDE\u63A5",
     connecting: "\u8FDE\u63A5\u4E2D",
@@ -2529,6 +2550,7 @@ ${value}` : value;
     const [confirmCleanup, setConfirmCleanup] = d2(false);
     const [pendingLeave, setPendingLeave] = d2(null);
     const [pendingDelete, setPendingDelete] = d2(null);
+    const [pendingForceDelete, setPendingForceDelete] = d2(null);
     const [pendingImport, setPendingImport] = d2(null);
     const [backupText, setBackupText] = d2(null);
     const [toast, setToast] = d2(null);
@@ -3272,6 +3294,11 @@ ${value}` : value;
         await runExclusive(async () => {
           const result = view === "setup" ? await request("profile.delete", { profileId: target.id, onlyIfBlank: true }) : await request("profile.delete", { profileId: target.id });
           if (!result.ok) {
+            if (setupDeleteNeedsOwnerConfirm(view, result.error)) {
+              setPendingDelete(null);
+              setPendingForceDelete(target);
+              return;
+            }
             showToast(result.error ?? "\u5220\u9664\u5E94\u7528\u5931\u8D25\u3002", "danger");
             return;
           }
@@ -3289,6 +3316,31 @@ ${value}` : value;
         setBusy(false);
       }
     }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, view]);
+    const confirmForceDelete = q2(async () => {
+      const target = pendingForceDelete;
+      if (!target) return;
+      setBusy(true);
+      try {
+        await runExclusive(async () => {
+          const result = await request("profile.delete", { profileId: target.id });
+          if (!result.ok) {
+            showToast(result.error ?? "\u5220\u9664\u5E94\u7528\u5931\u8D25\u3002", "danger");
+            return;
+          }
+          setPendingForceDelete(null);
+          const next = result.config ?? await request("config.get");
+          const chosen = resetFromServer(next, null);
+          if (chosen) setView(decideView(chosen));
+          await refreshStatus();
+          if (result.warning) showToast(result.warning, "danger");
+          else showToast("\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u76F8\u5173\u5BC6\u94A5\u3001\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u5DF2\u6E05\u7406\u3002", "success");
+        });
+      } catch (error) {
+        showToast(describeError(error), "danger");
+      } finally {
+        setBusy(false);
+      }
+    }, [pendingForceDelete, refreshStatus, resetFromServer, runExclusive, showToast]);
     const cleanupBlankProfiles = q2(async () => {
       setConfirmCleanup(false);
       setBusy(true);
@@ -3296,6 +3348,7 @@ ${value}` : value;
         let removed = 0;
         let skippedConfigured = 0;
         let failed = 0;
+        let warned = 0;
         await runExclusive(async () => {
           for (const id of blankProfileIds(configRef.current.apps)) {
             if (id === activeIdRef.current) continue;
@@ -3309,6 +3362,7 @@ ${value}` : value;
               continue;
             }
             removed += 1;
+            if (result.warning) warned += 1;
             const next2 = result.config ?? await request("config.get");
             resetFromServer(next2, activeIdRef.current);
           }
@@ -3317,15 +3371,13 @@ ${value}` : value;
           if (chosen) setView(decideView(chosen));
           await refreshStatus();
         });
-        const skippedNote = skippedConfigured > 0 ? `\uFF0C${skippedConfigured} \u4E2A\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u5DF2\u8DF3\u8FC7` : "";
-        const failedNote = failed > 0 ? `\uFF0C${failed} \u4E2A\u5220\u9664\u5931\u8D25` : "";
-        if (removed > 0) {
-          showToast(`\u5DF2\u6E05\u7406 ${removed} \u4E2A\u672A\u914D\u7F6E\u5E94\u7528${skippedNote}${failedNote}\u3002`, "success");
-        } else if (skippedConfigured > 0 || failed > 0) {
-          showToast(`\u6CA1\u6709\u5220\u9664\u4EFB\u4F55\u5E94\u7528${skippedNote}${failedNote}\u3002`, "info");
-        } else {
-          showToast("\u6CA1\u6709\u53EF\u6E05\u7406\u7684\u672A\u914D\u7F6E\u5E94\u7528\u3002", "info");
-        }
+        const notice = blankCleanupNotice({
+          removed,
+          skipped: skippedConfigured,
+          failed,
+          warned
+        });
+        showToast(notice.text, notice.tone);
       } catch (error) {
         showToast(describeError(error), "danger");
       } finally {
@@ -3592,7 +3644,19 @@ ${value}` : value;
           busy,
           onCancel: () => setPendingDelete(null),
           onConfirm: () => void confirmDelete(),
-          children: view === "setup" ? "\u8BE5\u5E94\u7528\u5C1A\u672A\u5B8C\u6210\u914D\u7F6E\u3002\u5220\u9664\u4F1A\u79FB\u9664\u8FD9\u4E2A\u7A7A\u767D\u5E94\u7528\uFF1B\u5982\u679C\u5B83\u5728\u6B64\u671F\u95F4\u5DF2\u88AB\u914D\u7F6E\uFF0C\u670D\u52A1\u7AEF\u4F1A\u62D2\u7EDD\u5220\u9664\uFF0C\u8BF7\u5230\u8BBE\u7F6E\u9875\u663E\u5F0F\u5220\u9664\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002" : "\u4F1A\u65AD\u5F00\u8BE5\u5E94\u7528\u7684\u957F\u8FDE\u63A5\uFF0C\u5E76\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\u5B83\u7684 App Secret\uFF0C\u540C\u65F6\u6E05\u7406\u5B83\u7684\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002"
+          children: view === "setup" ? "\u8BE5\u5E94\u7528\u5C1A\u672A\u5B8C\u6210\u914D\u7F6E\u3002\u5220\u9664\u524D\u670D\u52A1\u7AEF\u4F1A\u518D\u6B21\u786E\u8BA4\uFF1B\u5982\u679C\u5B83\u5728\u6B64\u671F\u95F4\u5DF2\u88AB\u90E8\u5206\u914D\u7F6E\uFF0C\u4F1A\u518D\u51FA\u73B0\u4E00\u6B21\u660E\u786E\u786E\u8BA4\uFF0C\u786E\u8BA4\u540E\u624D\u5220\u9664\u8BE5\u5E94\u7528\u53CA\u5176\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002" : "\u4F1A\u65AD\u5F00\u8BE5\u5E94\u7528\u7684\u957F\u8FDE\u63A5\uFF0C\u5E76\u4ECE\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u5220\u9664\u5B83\u7684 App Secret\uFF0C\u540C\u65F6\u6E05\u7406\u5B83\u7684\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\u3002\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002"
+        }
+      ) : null,
+      pendingForceDelete ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: `\u8BE5\u5E94\u7528\u5DF2\u90E8\u5206\u914D\u7F6E\uFF0C\u4ECD\u8981\u5220\u9664\u300C${profileLabel(pendingForceDelete)}\u300D\uFF1F`,
+          confirmLabel: busy ? "\u6B63\u5728\u5220\u9664\u2026" : "\u786E\u8BA4\u5220\u9664",
+          danger: true,
+          busy,
+          onCancel: () => setPendingForceDelete(null),
+          onConfirm: () => void confirmForceDelete(),
+          children: "\u8BE5\u5E94\u7528\u5DF2\u6709 App ID \u6216\u5BC6\u94A5\uFF0C\u4E0D\u518D\u5C5E\u4E8E\u7A7A\u767D\u5E94\u7528\u3002\u7EE7\u7EED\u4F1A\u5220\u9664\u5B83\u3001\u65AD\u5F00\u53EF\u80FD\u5B58\u5728\u7684\u8FDE\u63A5\uFF0C\u5E76\u6E05\u7406\u5176 App Secret\u3001\u4F1A\u8BDD\u6620\u5C04\u4E0E\u62D2\u7EDD\u8BB0\u5F55\uFF1B\u5176\u5B83\u5E94\u7528\u4E0D\u53D7\u5F71\u54CD\u3002"
         }
       ) : null,
       pendingImport ? /* @__PURE__ */ u3(

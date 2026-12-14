@@ -50,6 +50,16 @@ function sameName(left: string, right: string): boolean {
   return left.toLowerCase() === right.toLowerCase()
 }
 
+/**
+ * Recognizes `/pair ...` only as the first command token of `text`. Nesting
+ * through an optional bot prefix or `/new` must not leak the code to a bot.
+ */
+function pairCommand(text: string): { kind: 'pair'; code: string } | null {
+  const { token, rest } = splitToken(text)
+  if (!token.startsWith('/') || token.length < 2) return null
+  return sameName(token.slice(1), 'pair') ? { kind: 'pair', code: rest } : null
+}
+
 /** Finds the configured name whose case-insensitive spelling matches `token`. */
 function matchBot(token: string, names: readonly string[]): string | null {
   for (const name of names) {
@@ -92,8 +102,10 @@ export function resolveRoute(
     // primary's mapping plus an optional request that follows the reset.
     const nested = rest ? splitToken(rest) : { token: '', rest: '' }
     const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null
-    if (routed) return { kind: 'new', bot: routed, text: nested.rest }
-    return { kind: 'new', bot: null, text: rest }
+    if (routed) {
+      return pairCommand(nested.rest) ?? { kind: 'new', bot: routed, text: nested.rest }
+    }
+    return pairCommand(rest) ?? { kind: 'new', bot: null, text: rest }
   }
   if (sameName(name, 'status')) {
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? '', routableBots) : null
@@ -122,8 +134,12 @@ export function resolveRoute(
     const nested = splitToken(rest)
     const nestedName = nested.token.slice(1)
     if (nested.token.startsWith('/') && sameName(nestedName, 'new')) {
-      return { kind: 'new', bot, text: nested.rest }
+      return pairCommand(nested.rest) ?? { kind: 'new', bot, text: nested.rest }
     }
+    // `/<Bot> /pair <code>` is the same security boundary as `/pair`: consume
+    // it here so a pairing code can never be forwarded to a bot turn.
+    const pair = pairCommand(rest)
+    if (pair) return pair
   }
   return { kind: 'route', bot, text: rest }
 }
