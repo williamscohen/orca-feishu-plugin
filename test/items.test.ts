@@ -27,6 +27,14 @@ import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpe
 
 const BOT = 'TestBot'
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 function item(overrides: Partial<OrcaItem> = {}): OrcaItem {
   return {
     uid: 'uid-1',
@@ -154,6 +162,79 @@ test('pushed-item history is normalized, persisted, bounded and deletable', asyn
 
   assert.equal(pushedItemsKeyForProfile('app_x'), 'pushedItems.app_x')
   assert.equal(itemPushKey(3, 'e8'), '3:e8')
+})
+
+test('a remember waiting on its load writes nothing after retire', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let writes = 0
+  const tracker = new PushedItemsTracker(
+    {
+      async get() {
+        entered.resolve()
+        await release.promise
+        return null
+      },
+      async set() {
+        writes += 1
+      }
+    },
+    'default'
+  )
+
+  const remembering = tracker.remember(['2:e2'])
+  await entered.promise
+  tracker.retire()
+  release.resolve()
+  await remembering
+
+  assert.equal(writes, 0)
+  assert.equal(tracker.has('2:e2'), false)
+})
+
+test('retire suppresses remember without touching storage', async () => {
+  let writes = 0
+  const tracker = new PushedItemsTracker(
+    {
+      async get() {
+        return null
+      },
+      async set() {
+        writes += 1
+      }
+    },
+    'default'
+  )
+  tracker.retire()
+  await tracker.remember(['2:e2'])
+  assert.equal(writes, 0)
+  assert.equal(tracker.has('2:e2'), false)
+})
+
+test('a failed pushed-history save does not mark dedupe and can be retried', async () => {
+  const base = memoryStorage()
+  let failNext = true
+  const tracker = new PushedItemsTracker(
+    {
+      get: (key) => base.get(key),
+      async set(key, value) {
+        if (failNext) {
+          failNext = false
+          throw new Error('disk full')
+        }
+        await base.set(key, value)
+      }
+    },
+    'default'
+  )
+
+  await assert.rejects(tracker.remember(['2:e2']), /disk full/)
+  assert.equal(tracker.has('2:e2'), false)
+  assert.deepEqual(tracker.entries, [])
+
+  await tracker.remember(['2:e2'])
+  assert.equal(tracker.has('2:e2'), true)
+  assert.deepEqual(await base.get(pushedItemsKeyForProfile('default')), ['2:e2'])
 })
 
 function service(

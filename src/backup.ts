@@ -64,6 +64,7 @@ const APP_FIELDS = [
   'asyncPushEnabled',
   'itemCardsEnabled',
   'imageTransferEnabled',
+  'fileTransferEnabled',
   'replyCardMode'
 ] as const
 
@@ -77,7 +78,11 @@ const FORBIDDEN_FIELDS = [
   'mappings',
   // Runtime dedupe history for pushed decision cards: local state, never a
   // portable setting, so neither direction accepts it.
-  'pushedItems'
+  'pushedItems',
+  // A pairing code lives only in worker memory; it must never round-trip
+  // through a backup file.
+  'pairing',
+  'pairingCode'
 ] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,6 +115,7 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     asyncPushEnabled: app.asyncPushEnabled,
     itemCardsEnabled: app.itemCardsEnabled,
     imageTransferEnabled: app.imageTransferEnabled,
+    fileTransferEnabled: app.fileTransferEnabled,
     replyCardMode: app.replyCardMode
   }
 }

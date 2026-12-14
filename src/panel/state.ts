@@ -12,12 +12,50 @@ import type {
   StatusView
 } from '../protocol'
 import type { ReplyCardMode } from '../reply-card'
+import { isBlankAppProfile } from '../config'
 
 export type PanelView = 'setup' | 'settings'
 
 /** Setup is the first-run view until an app id and a stored secret both exist. */
 export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>): PanelView {
   return config.appId.trim() !== '' && config.hasSecret ? 'settings' : 'setup'
+}
+
+/**
+ * A setup-view delete first lets the worker re-check blankness. When it refuses
+ * because the app became partially configured (for example an App ID without a
+ * secret), the panel must ask the owner once more before an unconditional
+ * delete; the settings page is not reachable for that shape.
+ */
+export function setupDeleteNeedsOwnerConfirm(
+  view: PanelView,
+  error: string | undefined
+): boolean {
+  return view === 'setup' && error === '该应用已配置，未删除。'
+}
+
+export function blankCleanupNotice(input: {
+  removed: number
+  skipped: number
+  failed: number
+  warned: number
+}): { text: string; tone: 'success' | 'info' | 'danger' } {
+  const skipped = input.skipped > 0 ? `，${input.skipped} 个应用已配置，已跳过` : ''
+  const failed = input.failed > 0 ? `，${input.failed} 个删除失败` : ''
+  const warned = input.warned > 0 ? `，${input.warned} 个清理不完整` : ''
+  if (input.removed > 0) {
+    return {
+      text: `已清理 ${input.removed} 个未配置应用${skipped}${failed}${warned}。`,
+      tone: input.warned > 0 || input.failed > 0 ? 'danger' : 'success'
+    }
+  }
+  if (input.skipped > 0 || input.failed > 0) {
+    return { text: `没有删除任何应用${skipped}${failed}${warned}。`, tone: 'info' }
+  }
+  if (input.warned > 0) {
+    return { text: `没有删除任何应用${warned}。`, tone: 'danger' }
+  }
+  return { text: '没有可清理的未配置应用。', tone: 'info' }
 }
 
 export const CONNECTION_LABEL: Record<ConnectionState, string> = {
@@ -66,6 +104,8 @@ export interface DraftConfig {
   itemCardsEnabled: boolean
   /** Inbound image download and outbound local-image upload. */
   imageTransferEnabled: boolean
+  /** Inbound text/file download and outbound local-file upload. */
+  fileTransferEnabled: boolean
   /** Card 2.0 reply reading mode; saved as soon as it changes. */
   replyCardMode: ReplyCardMode
 }
@@ -91,6 +131,7 @@ export type DiscreteDraftKey =
   | 'asyncPushEnabled'
   | 'itemCardsEnabled'
   | 'imageTransferEnabled'
+  | 'fileTransferEnabled'
   | 'replyCardMode'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
@@ -113,6 +154,7 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'asyncPushEnabled',
   'itemCardsEnabled',
   'imageTransferEnabled',
+  'fileTransferEnabled',
   'replyCardMode'
 ]
 
@@ -140,6 +182,7 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     asyncPushEnabled: config.asyncPushEnabled,
     itemCardsEnabled: config.itemCardsEnabled,
     imageTransferEnabled: config.imageTransferEnabled,
+    fileTransferEnabled: config.fileTransferEnabled,
     replyCardMode: config.replyCardMode
   }
 }
@@ -239,6 +282,7 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     asyncPushEnabled: draft.asyncPushEnabled,
     itemCardsEnabled: draft.itemCardsEnabled,
     imageTransferEnabled: draft.imageTransferEnabled,
+    fileTransferEnabled: draft.fileTransferEnabled,
     replyCardMode: draft.replyCardMode
   }
 }
@@ -264,6 +308,7 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.asyncPushEnabled !== saved.asyncPushEnabled ||
     draft.itemCardsEnabled !== saved.itemCardsEnabled ||
     draft.imageTransferEnabled !== saved.imageTransferEnabled ||
+    draft.fileTransferEnabled !== saved.fileTransferEnabled ||
     draft.replyCardMode !== saved.replyCardMode
   )
 }
@@ -333,6 +378,9 @@ export function buildDiscreteSaveInput(
   if (patch.itemCardsEnabled !== undefined) merged.itemCardsEnabled = patch.itemCardsEnabled
   if (patch.imageTransferEnabled !== undefined) {
     merged.imageTransferEnabled = patch.imageTransferEnabled
+  }
+  if (patch.fileTransferEnabled !== undefined) {
+    merged.fileTransferEnabled = patch.fileTransferEnabled
   }
   if (patch.replyCardMode !== undefined) merged.replyCardMode = patch.replyCardMode
   return draftToInput(merged)
@@ -433,6 +481,9 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('imageTransferEnabled')) {
     merged.imageTransferEnabled = draft.imageTransferEnabled
   }
+  if (pendingDiscreteKeys.has('fileTransferEnabled')) {
+    merged.fileTransferEnabled = draft.fileTransferEnabled
+  }
   if (pendingDiscreteKeys.has('replyCardMode')) merged.replyCardMode = draft.replyCardMode
   return merged
 }
@@ -469,6 +520,8 @@ function discreteValueMatches(
       return draft.itemCardsEnabled === values.itemCardsEnabled
     case 'imageTransferEnabled':
       return draft.imageTransferEnabled === values.imageTransferEnabled
+    case 'fileTransferEnabled':
+      return draft.fileTransferEnabled === values.fileTransferEnabled
     case 'replyCardMode':
       return draft.replyCardMode === values.replyCardMode
   }
@@ -526,6 +579,9 @@ export function rollbackDiscreteDraft(
         break
       case 'imageTransferEnabled':
         next = { ...next, imageTransferEnabled: saved.imageTransferEnabled }
+        break
+      case 'fileTransferEnabled':
+        next = { ...next, fileTransferEnabled: saved.fileTransferEnabled }
         break
       case 'replyCardMode':
         next = { ...next, replyCardMode: saved.replyCardMode }
@@ -676,6 +732,21 @@ export class PendingDiscreteTracker {
   get empty(): boolean {
     return this.byProfile.size === 0
   }
+}
+
+/**
+ * True only for a profile that was created by "+ 添加机器人" and never
+ * configured. The test is deliberately strict: an App ID, a stored secret, an
+ * edited name or any non-default access/routing switch makes a profile real.
+ * Only such a profile may ever be cleaned up automatically.
+ */
+export function isBlankProfile(app: AppProfileView): boolean {
+  return app.hasSecret === false && isBlankAppProfile(app)
+}
+
+/** Every blank profile id; used by the add guard and the cleanup action. */
+export function blankProfileIds(apps: readonly AppProfileView[]): string[] {
+  return apps.filter((app) => isBlankProfile(app)).map((app) => app.id)
 }
 
 /** The profile the panel is editing: the requested id, else the first one. */

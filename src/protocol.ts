@@ -70,8 +70,14 @@ export interface AppProfileView {
   asyncPushEnabled: boolean
   itemCardsEnabled: boolean
   imageTransferEnabled: boolean
+  fileTransferEnabled: boolean
   replyCardMode: ReplyCardMode
   hasSecret: boolean
+  /**
+   * Monotonic per-profile revision. It is assigned once per id and survives a
+   * delete, so a same-id rebuild can never look like the old profile.
+   */
+  revision: number
 }
 
 /** Every profile, in display order. The panel keeps its own selection. */
@@ -105,12 +111,33 @@ export interface ConfigInput {
   asyncPushEnabled?: boolean
   itemCardsEnabled?: boolean
   imageTransferEnabled?: boolean
+  fileTransferEnabled?: boolean
   replyCardMode?: ReplyCardMode
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.
    */
   skipReconnect?: boolean
+  /**
+   * The profile revision the panel had seen when this form snapshot was built.
+   * A request without it keeps the legacy strict entry-revision check.
+   */
+  baseRevision?: number
+  /**
+   * Stable panel instance id, together with `clientSeq`. Only consecutive
+   * writes from the same panel queue may treat an older base as sequential
+   * rather than a stale snapshot from another panel.
+   */
+  clientId?: string
+  /** Monotonic per-panel, per-profile save sequence. Not persisted. */
+  clientSeq?: number
+  /**
+   * The config fields this queued write intends to change. A sequential write
+   * seen after an earlier commit applies only these fields to the current
+   * committed profile, so a full-form snapshot cannot revert its sibling's
+   * field. Ignored for a fresh snapshot.
+   */
+  changedFields?: string[]
 }
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
@@ -144,6 +171,24 @@ export interface StatusView {
   totalCount: number
 }
 
+/**
+ * The one-time DM pairing code, as shown only in the panel. The code lives in
+ * worker memory and is never persisted, logged or included in a backup.
+ */
+export interface PairingView {
+  active: boolean
+  /** The current 6-digit code; present only while active. */
+  code?: string
+  /** Epoch milliseconds when the code expires. */
+  expiresAt?: number
+  /** Wrong-code attempts left before the code becomes void. */
+  attemptsLeft?: number
+}
+
+export interface PairingResult extends ActionResult {
+  pairing: PairingView
+}
+
 export interface ActionResult {
   ok: boolean
   /** A sanitized message when `ok` is false. */
@@ -154,6 +199,12 @@ export interface ActionResult {
 export interface ProfileMutationResult extends ActionResult {
   profile?: AppProfileView
   config?: ConfigView
+  /**
+   * The committed profile/list state is correct, but a post-commit
+   * cleanup step (connection/media teardown) failed. The panel must not
+   * claim a complete cleanup when this is present.
+   */
+  warning?: string
 }
 
 export interface RefusedListResult extends ActionResult {
@@ -223,7 +274,18 @@ declare module 'orca' {
       input: { name?: string; domain?: QrDomain } | undefined
       output: ProfileMutationResult
     }
-    'profile.delete': { input: { profileId: string }; output: ProfileMutationResult }
+    'profile.delete': {
+      input: {
+        profileId: string
+        /**
+         * Refuse unless the worker's current in-memory state still says the
+         * profile is blank and has no stored secret. Used by panel cleanup
+         * paths; an owner's explicit delete leaves it unset.
+         */
+        onlyIfBlank?: boolean
+      }
+      output: ProfileMutationResult
+    }
     'secret.set': { input: { value: string; profileId?: string }; output: ActionResult }
     'secret.clear': { input: { profileId?: string } | undefined; output: ActionResult }
     'bots.list': { output: { bots: BotView[]; error?: string } }
@@ -233,6 +295,12 @@ declare module 'orca' {
     'bridge.disconnect': { input: { profileId?: string } | undefined; output: ActionResult }
     'qr.start': { input: { domain: QrDomain; profileId?: string }; output: QrStartResult }
     'qr.cancel': { input: { sessionId: string }; output: { ok: boolean } }
+    'pairing.get': { input: { profileId?: string } | undefined; output: PairingResult }
+    'pairing.generate': {
+      input: { profileId?: string } | undefined
+      output: PairingResult
+    }
+    'pairing.revoke': { input: { profileId?: string } | undefined; output: PairingResult }
     'refused.list': { input: { profileId?: string } | undefined; output: RefusedListResult }
     'refused.dismiss': {
       input: { profileId?: string; kind: RefusedKind; id: string }
@@ -249,5 +317,6 @@ declare module 'orca' {
     'status.changed': StatusView
     'config.changed': ConfigView
     'qr.update': QrUpdateEvent
+    'pairing.changed': { profileId: string; pairing: PairingView }
   }
 }

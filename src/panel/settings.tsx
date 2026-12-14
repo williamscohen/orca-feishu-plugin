@@ -12,10 +12,11 @@ import type {
   BotView,
   ChatSummaryView,
   LastRefused,
+  PairingView,
   ProfileStatusView,
   RefusedEntry
 } from '../protocol'
-import { describeError, request } from './api'
+import { describeError, frameApi, request } from './api'
 import { Alert, Card, Chevron, EmptyState, Field, Modal, StatusPill, Switch } from './components'
 import {
   CONNECTION_LABEL,
@@ -367,14 +368,21 @@ function ConnectionTab({
       </Card>
 
       <Card
-        title="图片"
-        description="默认开启。入站图片下载到受限制的临时目录，Bot 回复中的本地图片可回传飞书。"
+        title="图片与文件"
+        description="默认开启。入站媒体下载到受限制的临时目录，Bot 回复中的本地图片 / 文件可回传飞书。"
       >
         <Switch
           checked={draft.imageTransferEnabled}
           onChange={(checked) => onAutoSave({ imageTransferEnabled: checked })}
           label="允许图片双向传输"
           hint="独立于自动保存：开启后，白名单消息里的图片会下载到本机临时目录（单条最多 4 张、每张 10 MB、2 小时清理），并在转交时附上路径；Bot 回复可用 ![说明](本地绝对路径) 直接发图。关闭后不下载入站图片（显示占位），也不解析或上传出站图片。"
+        />
+        <div class="divider" />
+        <Switch
+          checked={draft.fileTransferEnabled}
+          onChange={(checked) => onAutoSave({ fileTransferEnabled: checked })}
+          label="允许文件双向传输"
+          hint="独立于自动保存：开启后，仅入站文本 / 代码 / 日志类文件（单条最多 3 个、每个不超过 2 MB、后缀白名单校验、二进制内容探测）会下载到本机临时目录并在转交时附上路径；Bot 回复可用 [说明](本地绝对路径) 直接发文件（仅限受控目录，单个不超过 20 MB，每轮最多 3 个）。关闭后不下载入站文件（显示占位），也不解析或上传出站文件。"
         />
       </Card>
 
@@ -427,6 +435,169 @@ function ConnectionTab({
         </Field>
       </Card>
     </>
+  )
+}
+
+const EMPTY_PAIRING: PairingView = { active: false }
+
+/** `mm:ss` left before a code expires; never negative. */
+function countdownLabel(expiresAt: number | undefined, now: number): string {
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return '--:--'
+  const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1000))
+  const minutes = Math.floor(seconds / 60)
+  return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+/**
+ * The DM pairing code controls. The code lives only in worker memory and is
+ * shown only here; clicking it copies `/pair <code>` without sending anything.
+ */
+function PairingPanel(props: {
+  profileId: string
+  busy: boolean
+}): JSX.Element {
+  const [pairing, setPairing] = useState<PairingView>(EMPTY_PAIRING)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+  const [tick, setTick] = useState(() => Date.now())
+
+  useEffect(() => {
+    let mounted = true
+    setPairing(EMPTY_PAIRING)
+    setError(null)
+    setCopied(false)
+    void (async () => {
+      try {
+        const result = await request(
+          'pairing.get',
+          props.profileId ? { profileId: props.profileId } : undefined
+        )
+        if (mounted && result.ok) setPairing(result.pairing)
+      } catch {
+        // A closed panel or an older worker simply leaves the code inactive.
+      }
+    })()
+    const frame = frameApi()
+    const subscription = frame?.plugin.on('pairing.changed', (event) => {
+      if (!mounted || event.profileId !== props.profileId) return
+      setPairing(event.pairing)
+      setCopied(false)
+    })
+    return () => {
+      mounted = false
+      subscription?.dispose()
+    }
+  }, [props.profileId])
+
+  useEffect(() => {
+    if (!pairing.active) return
+    const timer = setInterval(() => setTick(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [pairing.active, pairing.expiresAt])
+
+  const run = async (
+    action: 'pairing.generate' | 'pairing.revoke'
+  ): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await request(
+        action,
+        props.profileId ? { profileId: props.profileId } : undefined
+      )
+      if (!result.ok) {
+        setError(result.error ?? '操作失败，请稍后重试。')
+        return
+      }
+      setPairing(result.pairing)
+      setCopied(false)
+      setTick(Date.now())
+    } catch (failure) {
+      setError(describeError(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copy = async (): Promise<void> => {
+    if (!pairing.active || !pairing.code) return
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard) {
+        setError('当前环境无法访问剪贴板，请手动复制。')
+        return
+      }
+      await navigator.clipboard.writeText(`/pair ${pairing.code}`)
+      setCopied(true)
+      setError(null)
+    } catch {
+      setError('复制失败，请手动复制。')
+    }
+  }
+
+  const disabled = busy || props.busy
+  return (
+    <div class="pairing-panel">
+      {pairing.active && pairing.code ? (
+        <>
+          <div class="pairing-code-row">
+            <code class="pairing-code">{pairing.code}</code>
+            <span class="field-hint">
+              剩余 {countdownLabel(pairing.expiresAt, tick)} · 剩余尝试 {pairing.attemptsLeft ?? 0} 次
+            </span>
+          </div>
+          <p class="field-hint">
+            让需要私聊访问的人在私聊中发送 <code>/pair {pairing.code}</code>。配对码 10
+            分钟内有效，成功使用或输错 5 次后立即作废。
+          </p>
+          <p class="field-hint">
+            配对成功后，该账号会加入私聊允许名单。该名单同时用于事项卡推送与答复授权；在事项卡开启时（默认开启），配对者也能查看并答复本应用目标
+            Bot 的事项卡。如不需要，可在设置中关闭事项卡，或在允许名单中移除该账号。
+          </p>
+          <div class="actions">
+            <button type="button" class="btn btn-sm" disabled={disabled} onClick={() => void copy()}>
+              {copied ? '已复制 /pair 指令' : '复制 /pair 指令'}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={disabled}
+              onClick={() => void run('pairing.generate')}
+            >
+              重新生成
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={disabled}
+              onClick={() => void run('pairing.revoke')}
+            >
+              作废
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p class="field-hint">
+            生成一次性 6 位配对码后，未在名单中的用户可在与机器人的私聊里发送
+            <code> /pair &lt;配对码&gt;</code> 自助加入私聊允许名单（只加入私聊名单，不影响群聊名单）。
+            该名单同时用于事项卡推送与答复授权：事项卡开启时（默认开启），配对者也会获得本应用目标
+            Bot 的事项卡查看与答复权限。可在设置中关闭事项卡，或从允许名单移除该账号。
+          </p>
+          <div class="actions">
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={disabled}
+              onClick={() => void run('pairing.generate')}
+            >
+              生成 6 位配对码
+            </button>
+          </div>
+        </>
+      )}
+      {error ? <Alert tone="warning">{error}</Alert> : null}
+    </div>
   )
 }
 
@@ -532,6 +703,8 @@ function AccessTab(props: SettingsProps): JSX.Element {
             onInput={(event) => onDraftChange({ dmAllowlist: event.currentTarget.value })}
           />
         </Field>
+
+        <PairingPanel profileId={config.id} busy={busy} />
 
         <div class="divider" />
 

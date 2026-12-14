@@ -12,6 +12,7 @@ import { discoverNewChat } from './discovery'
 import { MappingStore } from './mapping'
 import {
   evaluatePolicy,
+  fileResourcesOf,
   imageResourcesOf,
   isAllowlistRefusal,
   type Decision,
@@ -91,7 +92,8 @@ export interface ChannelPort {
       | { markdown: string }
       | { text: string }
       | { card: object }
-      | { image: { source: Buffer } },
+      | { image: { source: Buffer } }
+      | { file: { source: Buffer; fileName: string } },
     options?: {
       replyTo?: string
       /** Native Feishu topic reply; only used by `groupThreadMode`. */
@@ -118,9 +120,14 @@ export interface ReferencePort {
   expand(request: ReferenceRequest): Promise<ReferenceContext>
 }
 
-/** The inbound image seam; `MediaStore` implements it. */
+/** The inbound media seam; `MediaStore` implements it. */
 export interface MediaPort {
   prepare(
+    messageId: string,
+    resources: readonly MessageResource[] | undefined
+  ): Promise<{ text: string }>
+  /** Absent in older fakes/tests: inbound files are then simply not handled. */
+  prepareFiles?(
     messageId: string,
     resources: readonly MessageResource[] | undefined
   ): Promise<{ text: string }>
@@ -131,6 +138,14 @@ export interface OutboundImagePort {
   collect(text: string): Promise<{
     text: string
     images: Array<{ source: Buffer }>
+  }>
+}
+
+/** The outbound file seam; `OutboundFileCollector` implements it. */
+export interface OutboundFilePort {
+  collect(text: string): Promise<{
+    text: string
+    files: Array<{ source: Buffer; fileName: string }>
   }>
 }
 
@@ -208,6 +223,14 @@ export const NOTIFY = {
   newChatStarted: '已重置当前会话映射。下一条消息会新建一个 Orca 聊天。',
   emptyRoutedRequest: '请在 /Bot 名称后写明需求，例如 /BotName 帮我总结这段内容。',
   privateUnavailable: '无法私聊原消息发送者（缺少 ou_ open_id），本次群聊触发不回复。',
+  pairAlreadyAllowed: '你的账号已在私聊允许名单中，无需重复配对。',
+  pairSuccess: '配对成功！你的账号已加入私聊允许名单，现在可以直接发消息给 Bot。',
+  /**
+   * The single failure text for every `/pair` outcome (no code, expired,
+   * wrong, exhausted). It deliberately reveals nothing about whether a code
+   * exists and never echoes the input.
+   */
+  pairFailed: '配对码无效或已过期，请在 Orca 面板重新生成后重试。',
   mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
 } as const
 
@@ -326,6 +349,13 @@ export interface BridgeDeps {
   log: (message: string) => void
   onRefused?: (refused: LastRefused) => void | Promise<void>
   dedup?: Deduper
+  /**
+   * Whether the owner (app instance/profile) that created this Bridge is still
+   * current. The delete commit retires the instance and stops the Bridge
+   * synchronously; this second, independent gate also covers a late turn that
+   * captured the object after retirement. Absent means always current.
+   */
+  isActive?: () => boolean
   options?: BridgeOptions
   now?: () => number
   sleep?: (ms: number) => Promise<void>
@@ -341,6 +371,14 @@ export interface BridgeDeps {
   media?: MediaPort
   /** Outbound local-image extraction; absent disables uploads. */
   outboundImages?: OutboundImagePort
+  /** Outbound local-file extraction; absent disables uploads. */
+  outboundFiles?: OutboundFilePort
+  /**
+   * Redeems a `/pair <code>` attempt. The worker owns verification and the
+   * persisted allowlist update; the bridge only reports success/failure. The
+   * raw code is never logged by either side.
+   */
+  onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -381,6 +419,10 @@ export class Bridge {
   private readonly items: ItemsPort | null
   private readonly media: MediaPort | null
   private readonly outboundImages: OutboundImagePort | null
+  private readonly outboundFiles: OutboundFilePort | null
+  private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
+  /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
+  private readonly ownerActive: () => boolean
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
@@ -421,8 +463,11 @@ export class Bridge {
     this.items = deps.items ?? null
     this.media = deps.media ?? null
     this.outboundImages = deps.outboundImages ?? null
+    this.outboundFiles = deps.outboundFiles ?? null
+    this.onPair = deps.onPair
+    this.ownerActive = deps.isActive ?? (() => true)
     this.delivery = new Delivery(deps.channel, {
-      isStopped: () => this.stopped,
+      isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
       log: (message) => this.log(message)
     })
@@ -442,17 +487,46 @@ export class Bridge {
   }
 
   /**
+   * The one synchronous gate before every outbound side effect. `stop()` is set
+   * synchronously by shutdown, reconnect and the delete commit; `ownerActive`
+   * additionally covers an owner that was retired without going through this
+   * object. Both are read at call time, never snapshotted, so a turn that
+   * waited on a mapping read, a handoff or a reply poll cannot send after the
+   * stop commits. Already-handed-to-the-network calls are not recalled.
+   */
+  private active(): boolean {
+    return !this.stopped && this.ownerActive()
+  }
+
+  /**
    * Applies policy and dedup, then admits the message to its Feishu chat's
    * queue. Returns the decision so callers and tests can see why a message was
    * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message: IncomingMessage): Promise<Decision> {
-    if (this.stopped) return { allowed: false, reason: 'stale' }
+    if (!this.active()) return { allowed: false, reason: 'stale' }
     const decision = evaluatePolicy(message, this.getConfig(), {
       now: this.now(),
       staleMs: this.staleMs
     })
     if (!decision.allowed) {
+      // `/pair` from a DM sender who failed only the DM allowlist is a pairing
+      // attempt, not a refusal to record. Dedup and the sender bucket apply
+      // first so a replay or a flood cannot burn attempts or spam replies.
+      if (
+        decision.reason === 'dm_not_allowed' &&
+        message.chatType === 'p2p' &&
+        resolveRoute(message.content ?? '', '', []).kind === 'pair'
+      ) {
+        if (!this.dedup.first(message.messageId, this.now())) {
+          return { allowed: false, reason: 'duplicate' }
+        }
+        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+          return { allowed: false, reason: 'rate_limited' }
+        }
+        await this.handlePairAttempt(message)
+        return { allowed: false, reason: 'dm_not_allowed' }
+      }
       if (isAllowlistRefusal(decision.reason)) {
         // A sender blocked by the strict group sender list is the one worth
         // adding there; a blocked group names its chat id instead.
@@ -489,6 +563,30 @@ export class Bridge {
     }
     await this.noticeDrop(message, NOTIFY.senderRateLimited)
     return { allowed: false, reason: 'rate_limited' }
+  }
+
+  /**
+   * Redeems one `/pair` attempt through the worker port and replies with the
+   * success or the one generic failure text. Neither the code nor the message
+   * text ever enters a log line.
+   */
+  private async handlePairAttempt(message: IncomingMessage): Promise<void> {
+    let paired = false
+    let cancelled = false
+    try {
+      if (this.onPair) {
+        const outcome = await this.onPair(message)
+        if (outcome === 'cancelled') cancelled = true
+        else paired = outcome === true
+      }
+    } catch (error) {
+      this.log(`配对处理失败：${describeError(error)}`)
+    }
+    // A delete commit retires the instance and stops this exact Bridge
+    // synchronously. `cancelled` also covers an old Bridge object that is no
+    // longer the one registered for the profile. Neither receipt may leave.
+    if (!this.active() || cancelled) return
+    await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true)
   }
 
   /** The background watches; exposed so tests can poll deterministically. */
@@ -609,7 +707,7 @@ export class Bridge {
     if (!queue || queue.running) return
     queue.running = true
     try {
-      while (!this.stopped && queue.items.length > 0) {
+      while (this.active() && queue.items.length > 0) {
         const item = queue.items.shift()
         if (!item) break
         try {
@@ -629,6 +727,18 @@ export class Bridge {
     const config = this.getConfig()
     const primaryBot = config.botName.trim()
     const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
+
+    // `/pair` is always internal: a group trigger only learns it is DM-only,
+    // and an already-authorized DM is told so without probing or consuming a
+    // live code. Neither path touches a bot turn.
+    if (route.kind === 'pair') {
+      if (item.chatType === 'group') {
+        await this.notify(item, NOTIFY.privacyDmOnly, false)
+      } else {
+        await this.notify(item, NOTIFY.pairAlreadyAllowed, false)
+      }
+      return
+    }
 
     // Commands are answered directly and never reach a bot turn.
     if (route.kind === 'status') {
@@ -701,8 +811,16 @@ export class Bridge {
     // request is refused plainly.
     const mergeForward = item.rawContentType === 'merge_forward'
     const imageResources = imageResourcesOf(item)
-    const hasImages = config.imageTransferEnabled && imageResources.length > 0
-    if (!requestText.trim() && !mergeForward && !hasImages && imageResources.length === 0) {
+    const fileResources = fileResourcesOf(item)
+    // An image-only or file-only message is admitted even when its transfer
+    // switch is off: `runTurn` then emits a readable placeholder instead of
+    // refusing the turn outright.
+    if (
+      !requestText.trim() &&
+      !mergeForward &&
+      imageResources.length === 0 &&
+      fileResources.length === 0
+    ) {
       await this.notify(
         item,
         route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
@@ -710,8 +828,8 @@ export class Bridge {
       )
       return
     }
-    // With image transfer off an image-only message has no text and no
-    // attachment block; keep a readable placeholder instead of an empty turn.
+    // With transfer off an attachment-only message has no text; keep a
+    // readable placeholder instead of an empty turn.
     const turnText =
       !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
         ? '[图片]'
@@ -740,6 +858,9 @@ export class Bridge {
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
     const mapping = await this.mappings.get(key)
+    // The mapping read may have waited behind a delete commit (or the owner was
+    // retired meanwhile). Re-check before this turn touches any network.
+    if (!this.active()) return
     // A handoff may only proceed after a successful read of the pre-send chat
     // list. Without it there is no trustworthy `beforeIds` baseline, so a
     // later title match could bind an older same-title chat. A read failure
@@ -754,6 +875,9 @@ export class Bridge {
       await this.noticeDrop(item, NOTIFY.chatListFailed)
       return
     }
+    // `listChats` is a local CLI read, but a stop/delete that committed while
+    // it waited must still end the turn before any handoff or card.
+    if (!this.active()) return
 
     let orcaChatId = mapping?.orcaChatId ?? null
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
@@ -793,10 +917,10 @@ export class Bridge {
     // Images are downloaded only after policy admitted the message. A missing
     // `im:resource` scope or any other failure becomes a note in the body and
     // never blocks the rest of the turn.
-    let attachment = ''
+    const attachmentParts: string[] = []
     // A forwarded chat record is expanded as reference data, never as an
-    // attachment: downloading its child images would bypass the anonymized
-    // reference boundary and could pull a stranger's files.
+    // attachment: downloading its child images/files would bypass the
+    // anonymized reference boundary and could pull a stranger's content.
     if (
       config.imageTransferEnabled &&
       this.media &&
@@ -804,16 +928,39 @@ export class Bridge {
       imageResourcesOf(item).length > 0
     ) {
       try {
-        attachment = (await this.media.prepare(item.messageId, item.resources)).text
+        const text = (await this.media.prepare(item.messageId, item.resources)).text
+        if (text) attachmentParts.push(text)
       } catch (error) {
         this.log(`图片附件处理失败，已降级：${describeError(error)}`)
       }
     }
-    // An image-only message whose download failed has neither text nor an
+    if (
+      config.fileTransferEnabled &&
+      this.media?.prepareFiles &&
+      item.rawContentType !== 'merge_forward' &&
+      fileResourcesOf(item).length > 0
+    ) {
+      try {
+        const text = (await this.media.prepareFiles(item.messageId, item.resources)).text
+        if (text) attachmentParts.push(text)
+      } catch (error) {
+        this.log(`文件附件处理失败，已降级：${describeError(error)}`)
+      }
+    }
+    const attachment = attachmentParts.join('\n\n')
+    // An attachment-only message whose download failed has neither text nor an
     // attachment block; keep a readable placeholder instead of an empty turn.
+    const imagePlaceholder = imageResourcesOf(item).length > 0
+    const filePlaceholder = fileResourcesOf(item).length > 0
     const turnRequestText =
-      !requestText.trim() && imageResourcesOf(item).length > 0 && !attachment
-        ? '[图片]'
+      !requestText.trim() && !attachment
+        ? imagePlaceholder && filePlaceholder
+          ? '[图片][文件]'
+          : imagePlaceholder
+            ? '[图片]'
+            : filePlaceholder
+              ? '[文件]'
+              : requestText
         : requestText
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
@@ -830,8 +977,14 @@ export class Bridge {
     if (!orcaChatId) {
       // The successful read above is the pre-send baseline; never guess one.
       const beforeIds = new Set(chats.map((chat) => chat.id))
+      // Everything before this point may have awaited a local read or an
+      // attachment download; a committed stop retires the handoff itself.
+      if (!this.active()) return
       sentAt = this.now()
       await this.gateway.sendHandoff({ bot, chat: 'new', subject, body })
+      // The handoff is now in flight; do not start discovery, write the
+      // mapping, or send a failure notice for a turn that was stopped.
+      if (!this.active()) return
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -841,6 +994,7 @@ export class Bridge {
         now: this.now,
         sleep: this.sleep
       })
+      if (!this.active()) return
       if (!discovered) {
         this.log('新建 Bot 会话后没有找到新的会话 id')
         await this.notify(item, NOTIFY.createFailed, false)
@@ -851,9 +1005,13 @@ export class Bridge {
     } else {
       baseline = await this.readSnapshot(orcaChatId)
       sentAt = this.now()
+      if (!this.active()) return
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
+    // The handoff may have been the call that was already in flight; the card
+    // and every later side effect stay behind the same synchronous gate.
+    if (!this.active()) return
     const progress = await this.startProgressCard(item, bot, sentAt, config)
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
@@ -865,6 +1023,9 @@ export class Bridge {
       body,
       progress
         ? (basic, detail) => {
+            // The poll may have been in flight when the stop committed; a
+            // progress card update is still an outbound side effect.
+            if (!this.active()) return
             lastBasic = basic
             lastDetail = detail
             void progress.update(basic, detail, 'working')
@@ -873,8 +1034,22 @@ export class Bridge {
       progress ? progress.needsDetail : false
     )
 
+    // `waitForReply` exits as soon as `stopped` is set, but it can also return
+    // a reply found in the same poll. Neither a card finish nor a timeout queued
+    // notice may go out after the stop/delete commit.
+    if (!this.active()) {
+      progress?.dispose()
+      return
+    }
+
     if (reply) {
       const forwarded = await this.forward(item, reply.text, config)
+      // The forward itself may have been stopped midway; never mark the card
+      // done/failed or send a fallback notice for a retired turn.
+      if (!this.active()) {
+        progress?.dispose()
+        return
+      }
       if (progress) {
         const finished = await progress.finish(
           forwarded ? 'done' : 'failed',
@@ -898,7 +1073,7 @@ export class Bridge {
       await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
     }
 
-    if (config.asyncPushEnabled) {
+    if (this.active() && config.asyncPushEnabled) {
       // Keep watching in the background. Registration replaces any older watch
       // for this same (Feishu chat, bot) pair, so a later turn cannot cause two
       // pushes, and `Bridge.stop()` drops every timer.
@@ -954,7 +1129,7 @@ export class Bridge {
     // Re-check the live switch: a user who turns "auto async push" off (or a
     // bridge that is shutting down) must not receive a task result that was
     // still in flight when the setting changed.
-    if (this.stopped || !config.asyncPushEnabled) return
+    if (!this.active() || !config.asyncPushEnabled) return
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
       this.log('异步回推已取消：访问策略已变更。')
@@ -968,16 +1143,19 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    const hasText = prepared.text.trim() !== ''
-    if (!hasText && prepared.images.length === 0) return
+    const withFiles = config.fileTransferEnabled
+      ? await this.prepareOutboundFiles(prepared.text)
+      : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    const hasText = withFiles.text.trim() !== ''
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return
     const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    // An image-only late reply still carries the push header, so the owner
-    // sees which task finished before the pictures.
+    // An attachment-only late reply still carries the push header, so the
+    // owner sees which task finished before the pictures/files.
     if (
       !(await this.sendReplyText(
         target,
-        hasText ? `${prefix}${prepared.text}` : prefix.trimEnd(),
+        hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
         mode
       ))
     ) {
@@ -985,11 +1163,18 @@ export class Bridge {
       return
     }
     // Message-level key: `watch.key` is conversation-level, so reusing it
-    // would silently drop every later async image in the same chat.
+    // would silently drop every later async image/file in the same chat.
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`)
+    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`)
+    // The sends above may have been the last work before a stop/delete. The
+    // entry check is not enough: the push can complete after the stop commits,
+    // and `completeProgress` writes the card directly through `updateCard`.
+    if (!this.active()) return
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
     // stopped/asyncPushEnabled/policy re-checks above and a successful send.
+    // `ProgressCard.complete` also re-checks the same gate immediately before
+    // its `updateCard`, so a stop inside this window cannot force a write.
     if (watch.completeProgress) {
       try {
         await watch.completeProgress()
@@ -1208,12 +1393,18 @@ export class Bridge {
     item: IncomingMessage,
     config: BridgeConfig
   ): Promise<ReactionHandle | null> {
+    // Adding the reaction is an outbound platform call; after a stop it must
+    // not start (removing an already-added reaction stays best-effort cleanup).
+    if (!this.active()) return null
     if (!config.onItReaction) return null
     // `owner-dm` promises the group sees no reaction; respect it.
     if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') return null
     const add = this.channel.addReaction
     if (typeof add !== 'function') return null
     for (const emoji of REACTION_FALLBACKS) {
+      // The first add may reject (or wait) while a stop/delete commits. The
+      // fallback is a new platform call, so it must pass the same gate again.
+      if (!this.active()) return null
       try {
         const added = await add.call(this.channel, item.messageId, emoji)
         const reactionId = typeof added === 'string' ? added.trim() : ''
@@ -1259,6 +1450,8 @@ export class Bridge {
     startedAt: number,
     config: BridgeConfig
   ): Promise<ProgressCards | null> {
+    // A stop during the preceding handoff/discovery must not post a card.
+    if (!this.active()) return null
     if (!config.showProgress) return null
     // Without updateCard the card could never leave "processing"; don't post it.
     if (typeof this.channel.updateCard !== 'function') return null
@@ -1330,6 +1523,9 @@ export class Bridge {
       dedupeKey?: string
     }
   ): Promise<ProgressCard | null> {
+    // Each card of a group turn is posted in sequence; the stop may land
+    // between them. Check immediately before handing the card to the network.
+    if (!this.active()) return null
     try {
       const result = await this.delivery.send(
         chatId,
@@ -1370,7 +1566,10 @@ export class Bridge {
         startedAt,
         now: this.now,
         detail: options.detail,
-        context: options.context
+        context: options.context,
+        // Queued updates and the late async `complete` reach `updateCard`
+        // through this card, so it owns the same synchronous bridge gate.
+        isActive: () => this.active()
       })
     } catch (error) {
       const label = options.label ?? '进度卡片'
@@ -1409,7 +1608,7 @@ export class Bridge {
   ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
     const deadline = this.now() + this.resolveReplyTimeoutMs()
     let warned = false
-    while (!this.stopped && this.now() < deadline) {
+    while (this.active() && this.now() < deadline) {
       // `listChats` only confirms the chat is still open; a failure here must
       // not stop us from reading the transcript.
       let chatClosed = false
@@ -1527,6 +1726,8 @@ export class Bridge {
     reply: string,
     config: BridgeConfig
   ): Promise<boolean> {
+    // A reply found in the last poll can be returned after the stop commit.
+    if (!this.active()) return false
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable)
@@ -1538,18 +1739,31 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    const hasText = prepared.text.trim() !== ''
-    if (!hasText && prepared.images.length === 0) return false
+    const withFiles = config.fileTransferEnabled
+      ? await this.prepareOutboundFiles(prepared.text)
+      : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    const hasText = withFiles.text.trim() !== ''
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return false
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    const textOk = hasText ? await this.sendReplyText(target, prepared.text, mode) : true
+    const textOk = hasText ? await this.sendReplyText(target, withFiles.text, mode) : true
     const imagesOk = await this.sendImages(
       target,
       prepared.images,
       `forward:${item.messageId}`
     )
-    // A pure-image reply has no text to carry the owner-dm AppLink, so send it
-    // as its own short message after the pictures.
-    if (!hasText && prepared.images.length > 0 && target.appendLink && !this.stopped) {
+    const filesOk = await this.sendFiles(
+      target,
+      withFiles.files,
+      `forward:${item.messageId}`
+    )
+    // A pure-attachment reply has no text to carry the owner-dm AppLink, so
+    // send it as its own short message after the uploads.
+    if (
+      !hasText &&
+      (prepared.images.length > 0 || withFiles.files.length > 0) &&
+      target.appendLink &&
+      this.active()
+    ) {
       await this.sendWithFallback(
         target.chatId,
         `回到原群：${target.appendLink}`,
@@ -1557,11 +1771,11 @@ export class Bridge {
         target.replyInThread
       )
     }
-    // Text is the primary payload: an image upload failure is already logged
-    // (and reported to the user by sendImages) and must not turn a delivered
-    // reply into "转发失败". An image-only reply has nothing else to fall back
-    // on, so its upload result is the result.
-    return hasText ? textOk : imagesOk
+    // Text is the primary payload: an upload failure is already logged (and
+    // reported to the user by sendImages/sendFiles) and must not turn a
+    // delivered reply into "转发失败". A pure-attachment reply has nothing
+    // else to fall back on, so its upload result is the result.
+    return hasText ? textOk : imagesOk && filesOk
   }
 
   /**
@@ -1625,6 +1839,20 @@ export class Bridge {
     }
   }
 
+  /** Extracts and reads local file links; any failure keeps the text. */
+  private async prepareOutboundFiles(
+    text: string
+  ): Promise<{ text: string; files: Array<{ source: Buffer; fileName: string }> }> {
+    if (!this.outboundFiles) return { text, files: [] }
+    try {
+      const collected = await this.outboundFiles.collect(text)
+      return { text: collected.text, files: collected.files }
+    } catch (error) {
+      this.log(`解析回复中的本地文件失败，已降级为纯文字：${describeError(error)}`)
+      return { text, files: [] }
+    }
+  }
+
   /** Uploads up to four already-validated images; each failure is isolated. */
   private async sendImages(
     target: ReplyTarget,
@@ -1649,7 +1877,7 @@ export class Bridge {
         this.log('图片上传失败，已保留文字回复。')
       }
     }
-    if (!allSent && !this.stopped) {
+    if (!allSent && this.active()) {
       // The image marker was already removed from the text, so without this
       // the Feishu user would see neither the picture nor any explanation.
       const hint = permissionDenied
@@ -1659,6 +1887,45 @@ export class Bridge {
         replyTo: target.replyTo,
         replyInThread: target.replyInThread,
         dedupeKey: `${dedupeBase}:image-failed`
+      })
+    }
+    return allSent
+  }
+
+  /** Uploads up to three already-validated files; each failure is isolated. */
+  private async sendFiles(
+    target: ReplyTarget,
+    files: ReadonlyArray<{ source: Buffer; fileName: string }>,
+    dedupeBase: string
+  ): Promise<boolean> {
+    let allSent = true
+    let permissionDenied = false
+    for (let index = 0; index < files.length; index += 1) {
+      const result = await this.delivery.send(
+        target.chatId,
+        { file: { source: files[index]!.source, fileName: files[index]!.fileName } },
+        {
+          replyTo: target.replyTo,
+          replyInThread: target.replyInThread,
+          dedupeKey: `${dedupeBase}:file:${index + 1}`
+        }
+      )
+      if (!result.delivered) {
+        allSent = false
+        permissionDenied ||= result.permissionDenied === true
+        this.log('文件上传失败，已保留文字回复。')
+      }
+    }
+    if (!allSent && this.active()) {
+      // The link marker was already removed from the text, so without this the
+      // Feishu user would see neither the file nor any explanation.
+      const hint = permissionDenied
+        ? '文件发送失败：应用缺少 im:resource 权限，请在飞书开发者后台开通后重新发布应用。'
+        : '文件发送失败，已保留文字回复。请稍后重试。'
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:file-failed`
       })
     }
     return allSent
@@ -1694,6 +1961,9 @@ export class Bridge {
   }
 
   private async notify(item: IncomingMessage, text: string, replyTo: boolean): Promise<void> {
+    // The single entry point for every plain-text notice; a notice started from
+    // an already-resolved await must not outlive the stop/delete commit.
+    if (!this.active()) return
     const target = this.replyTarget(item, this.getConfig())
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable)

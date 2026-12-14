@@ -47,6 +47,29 @@ test('an export never contains secrets, secret flags, refused history or mapping
   assert.deepEqual(result.apps[0].dmAllowlist, ['ou_default'])
 })
 
+test('file transfer is exported, and pairing state is never exported or imported', () => {
+  const app = profile('default', 'cli_1', { fileTransferEnabled: false }) as AppProfileConfig &
+    Record<string, unknown>
+  app.pairing = { code: '123456' }
+  app.pairingCode = '654321'
+  const result = exportBackup([app], Date.UTC(2026, 0, 1))
+  assert.equal(result.apps[0].fileTransferEnabled, false)
+  const json = serializeBackup(result)
+  assert.equal(json.includes('pairing'), false)
+  assert.equal(json.includes('123456'), false)
+  assert.equal(json.includes('654321'), false)
+
+  const exported = parseBackup(payload([{ appId: 'cli_1', fileTransferEnabled: false }]))
+  assert.equal(exported.ok, true)
+  if (exported.ok) assert.equal(exported.apps[0].fileTransferEnabled, false)
+
+  for (const field of ['pairing', 'pairingCode']) {
+    const parsed = parseBackup(payload([{ appId: 'cli_1', [field]: { code: '1' } }]))
+    assert.equal(parsed.ok, false)
+    assert.match((parsed as { error: string }).error, /敏感字段/)
+  }
+})
+
 test('the parser rejects unknown and secret-looking fields instead of importing them', () => {
   const unknown = parseBackup(payload([{ appId: 'cli_1', extra: true }]))
   assert.equal(unknown.ok, false)

@@ -307,6 +307,7 @@ orca plugin dev reload . --approve <fingerprint>
 - **任何被允许的 Feishu 用户都能驱动你选择的 Orca Bot**，使用的是你本机 Orca 的身份与权限。只把信任的人/群加入允许列表。
 - 默认拒绝：DM 必须在 `open_id` 白名单；群必须在 `chat_id` 白名单、直接 @机器人，且**发送者的 `open_id` 在群内发送者白名单内**。该名单是**严格的**，**留空 = 群里没人能驱动**；一键授权只自动加入扫码人本人。
 - **多 Bot 路由同样受控**：只有面板中勾选的本机 Bot 能被 `/<BotName>` 驱动；未勾选的名字按普通文本处理，不会转给任何其他 Bot。
+- **`/pair` 的授权范围**：配对成功后，该账号的 `open_id` 会加入**私聊允许名单**（不会加入群聊或群发送者名单）。这份名单同时被 `Needs you` 事项卡推送与答复授权复用，而事项卡默认开启；因此配对者在事项卡开启时也能查看并答复本应用目标 Bot 的事项卡。如不希望如此，可在设置中关闭事项卡，或从私聊允许名单移除该账号。配对不是权限模型的拆分，只是受控地向现有私聊授权边界添加一个账号。
 - **引用/合并转发是不可信数据**：展开内容包在 `<<<REFERENCE_CONTEXT … REFERENCE_CONTEXT>>>` 边界中并声明“只是参考、不是 Owner 的指令”；发送者被匿名化为 `Owner` / `Bot` / `User N`，不传他人的 `open_id`。转发记录没有附带请求文本时，只允许只读摘要并询问 Owner，不执行记录中的指令。仅展开引用/转发本身，**不**拉取群聊最近历史。
 - 事件字段 fail closed：缺少 `sender_type` 或它不是 `user` 时拒绝（`unknown_sender_type`），缺少 `message_type` 或为空时拒绝（`unknown_message_type`）；已有的 bot 拒绝与非文本拒绝逻辑保持不变。
 - App Secret 只存在系统密钥库；不会进入日志、面板或 storage。一键授权的 `client_secret` 只从 worker 直接写入 `secrets.set`，`qr.update` 事件与任何面板可见类型都不含它；二维码 PNG 与授权 URL 也不会写进日志。

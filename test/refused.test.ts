@@ -26,6 +26,14 @@ function clock(start = 1_000_000): { now: () => number; advance: (ms: number) =>
   }
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 const code = (value: number): string => String.fromCharCode(value)
 const RLO = code(0x202e)
 const NEL = code(0x0085)
@@ -203,6 +211,83 @@ test('dismiss removes one row and clear empties the history', async () => {
   assert.deepEqual(latest.map((entry) => entry.id), ['oc_a'])
   assert.deepEqual(await recorder.clear(), [])
   assert.deepEqual(latest, [])
+})
+
+test('retire suppresses dismiss and clear writes and notifications', async () => {
+  let writes = 0
+  let notices = 0
+  const recorder = new RefusedRecorder({
+    initial: [{ kind: 'dm', id: 'ou_a', count: 1, firstAt: 1, lastAt: 1 }],
+    write: async () => {
+      writes += 1
+    },
+    notify: () => {
+      notices += 1
+    }
+  })
+  recorder.retire()
+
+  const dismissed = await recorder.dismiss('dm', 'ou_a')
+  const cleared = await recorder.clear()
+  assert.deepEqual(dismissed.map((entry) => entry.id), ['ou_a'])
+  assert.deepEqual(cleared.map((entry) => entry.id), ['ou_a'])
+  assert.equal(writes, 0)
+  assert.equal(notices, 0)
+})
+
+test('a dismiss whose persist is in flight does not notify after retire', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let writes = 0
+  let notices = 0
+  const recorder = new RefusedRecorder({
+    initial: [{ kind: 'dm', id: 'ou_a', count: 1, firstAt: 1, lastAt: 1 }],
+    write: async () => {
+      writes += 1
+      entered.resolve()
+      await release.promise
+    },
+    notify: () => {
+      notices += 1
+    }
+  })
+
+  const dismissing = recorder.dismiss('dm', 'ou_a')
+  await entered.promise
+  const writesAtRetire = writes
+  recorder.retire()
+  release.resolve()
+  await dismissing
+
+  assert.equal(writes, writesAtRetire)
+  assert.equal(notices, 0)
+})
+
+test('a record whose write is in flight does not notify after retire', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let writes = 0
+  let notices = 0
+  const recorder = new RefusedRecorder({
+    write: async () => {
+      writes += 1
+      entered.resolve()
+      await release.promise
+    },
+    notify: () => {
+      notices += 1
+    }
+  })
+
+  const recording = recorder.record({ kind: 'group-sender', id: 'ou_group', at: 1 }, 'Group')
+  await entered.promise
+  const writesAtRetire = writes
+  recorder.retire()
+  release.resolve()
+
+  assert.equal(await recording, false)
+  assert.equal(writes, writesAtRetire)
+  assert.equal(notices, 0)
 })
 
 test('a legacy single lastRefused migrates into one history row', () => {

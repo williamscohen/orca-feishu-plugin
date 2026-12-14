@@ -214,6 +214,16 @@ export interface ProgressCardOptions {
   detail?: boolean
   /** Extra context line for a detail card (group name, original message). */
   context?: string
+  /**
+   * Rechecked synchronously immediately before every `updateCard`. A queued
+   * update, a forced `finish` or a late `complete` must not write after the
+   * Bridge stopped or its owner was retired. Absent means always active.
+   *
+   * This is deliberately separate from the card's own `stopped`: `complete`
+   * still bypasses a local `finish(timeout)`/`dispose`, but never an owner
+   * stop/retire.
+   */
+  isActive?: () => boolean
 }
 
 /**
@@ -234,6 +244,7 @@ export class ProgressCard {
   private readonly maxSteps: number
   private readonly detail: boolean
   private readonly context: string | undefined
+  private readonly isActive: () => boolean
 
   private lastSummary: string | null = null
   private lastAttemptAt = Number.NEGATIVE_INFINITY
@@ -266,6 +277,7 @@ export class ProgressCard {
     this.maxSteps = options.maxSteps ?? DEFAULTS.maxSteps
     this.detail = options.detail !== false
     this.context = options.context
+    this.isActive = options.isActive ?? (() => true)
   }
 
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
@@ -346,6 +358,11 @@ export class ProgressCard {
   ): Promise<boolean> {
     if (this.stopped && !force) return false
     if (this.recalled) return false
+    // The owner gate is independent of `force`: a queued update or a late
+    // `complete` that was enqueued before a stop/retire still runs through the
+    // card chain, so the decision must be made here, immediately before the
+    // direct `updateCard` call — not when the operation was enqueued.
+    if (!this.isActive()) return false
     const updateCard = this.channel.updateCard
     if (typeof updateCard !== 'function') {
       this.stopped = true

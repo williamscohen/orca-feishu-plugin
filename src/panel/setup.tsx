@@ -16,6 +16,8 @@ export type SetupTab = 'qr' | 'manual'
 
 export interface SetupProps {
   config: AppProfileView
+  /** Every app: the deletion guard needs the total count. */
+  profiles: AppProfileView[]
   profileStatus: ProfileStatusView | null
   draft: DraftConfig
   onDraftChange: (patch: Partial<DraftConfig>) => void
@@ -38,6 +40,8 @@ export interface SetupProps {
   onSaveSecret: () => void
   onClearSecret: () => void
   onSaveAndEnter: () => void
+  /** Reuses the settings tab's confirm-then-`profile.delete` flow. */
+  onDeleteProfile: (profile: AppProfileView) => void
 }
 
 function formatExpiry(expireIn: number | undefined): string {
@@ -107,6 +111,27 @@ export function Setup(props: SetupProps): JSX.Element {
         </div>
 
         {tab === 'qr' ? <QrForm {...props} /> : <ManualForm {...props} />}
+      </Card>
+
+      <Card
+        title="应用管理"
+        description="删除这个尚未完成配置的应用，不会影响其它应用。"
+      >
+        <div class="actions">
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={props.busy || props.profiles.length <= 1}
+            onClick={() => props.onDeleteProfile(props.config)}
+          >
+            删除此应用
+          </button>
+          <span class="field-hint">
+            {props.profiles.length <= 1
+              ? '至少保留一个应用；请先添加新应用再删除这个。'
+              : '会清理该应用的密钥、会话映射、拒绝记录与临时文件。'}
+          </span>
+        </div>
       </Card>
 
       <p class="footnote">

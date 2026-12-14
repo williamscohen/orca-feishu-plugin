@@ -8,6 +8,7 @@ import type {
   ConfigInput,
   ConfigView,
   LastRefused,
+  ProfileMutationResult,
   QrDomain,
   RefusedEntry,
   StatusView
@@ -21,6 +22,8 @@ import {
   CONNECTION_TONE,
   SaveQueue,
   appendRefusedToDraft,
+  blankCleanupNotice,
+  blankProfileIds,
   buildDiscreteSaveInput,
   buildRefusedSaveInput,
   buildTextSaveInput,
@@ -29,6 +32,7 @@ import {
   draftFromConfig,
   draftToInput,
   INITIAL_QR_STATE,
+  isBlankProfile,
   isDiscreteDraftKey,
   isSafeExternalUrl,
   isUnconfiguredProfile,
@@ -40,6 +44,7 @@ import {
   revertTextDraft,
   rollbackDiscreteDraft,
   saveTargetProfile,
+  setupDeleteNeedsOwnerConfirm,
   statusForProfile,
   textKeyForRefused,
   withTextDraft,
@@ -71,8 +76,10 @@ const EMPTY_PROFILE: AppProfileView = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  fileTransferEnabled: true,
   replyCardMode: 'smart',
-  hasSecret: false
+  hasSecret: false,
+  revision: 0
 }
 
 type ToastTone = 'success' | 'danger' | 'info'
@@ -150,8 +157,15 @@ export function App(): JSX.Element {
   const [botsLoading, setBotsLoading] = useState(false)
 
   const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmCleanup, setConfirmCleanup] = useState(false)
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null)
   const [pendingDelete, setPendingDelete] = useState<AppProfileView | null>(null)
+  /**
+   * Setup deletion refused because the app became partially configured between
+   * render and click. This second, explicit owner confirmation performs the
+   * unconditional delete that the unreachable settings page would have done.
+   */
+  const [pendingForceDelete, setPendingForceDelete] = useState<AppProfileView | null>(null)
   const [pendingImport, setPendingImport] = useState<{
     json: string
     preview: BackupPreview
@@ -169,6 +183,18 @@ export function App(): JSX.Element {
   statusRef.current = status
   /** Saves run one at a time so rapid toggles cannot overwrite each other. */
   const saveQueue = useRef(new SaveQueue())
+  /**
+   * Stable identity and per-profile sequence for this panel's save queue. The
+   * server uses both to recognize a queued sibling write as sequential, not as
+   * a stale snapshot from another panel.
+   */
+  const saveClientIdRef = useRef('')
+  if (!saveClientIdRef.current) {
+    saveClientIdRef.current = `panel-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2)}`
+  }
+  const saveSeqRef = useRef(new Map<string, number>())
   /** Synchronous re-entry guard: state alone can lag behind a double click. */
   const savingTextRef = useRef(false)
   /** Synchronous guard for the connection buttons (D3). */
@@ -373,6 +399,11 @@ export function App(): JSX.Element {
   const canOpenExternal = Boolean(frameApi()?.shell)
   const busyAny = busy || savingText
   const profiles = config.apps
+  /** Blank profiles other than the selected one; the batched cleanup target. */
+  const removableBlankCount = useMemo(
+    () => blankProfileIds(profiles).filter((id) => id !== activeProfileId).length,
+    [profiles, activeProfileId]
+  )
 
   const refreshConfig = useCallback(async (): Promise<ConfigView> => {
     const next = await request('config.get')
@@ -418,9 +449,17 @@ export function App(): JSX.Element {
         onFailure?: (message: string) => void
         /** Discrete keys this save carries; released before the refresh. */
         pendingKeys?: readonly DiscreteDraftKey[]
+        /** Config fields whose values this queued write actually owns. */
+        changedFields?: readonly string[]
       } = {}
     ): Promise<boolean> => {
       const profileId = activeIdRef.current
+      // Assigned when the write is queued, not when it finally runs: two saves
+      // started before the first commit share a base revision but have strict
+      // consecutive sequence numbers.
+      const clientId = saveClientIdRef.current
+      const clientSeq = (saveSeqRef.current.get(profileId) ?? 0) + 1
+      saveSeqRef.current.set(profileId, clientSeq)
       return runExclusive(async (): Promise<boolean> => {
         let released = false
         const release = (): void => {
@@ -442,7 +481,11 @@ export function App(): JSX.Element {
           }
           const saved = await request('config.save', {
             ...built,
-            ...(profileId ? { profileId } : {})
+            ...(profileId ? { profileId } : {}),
+            baseRevision: savedProfile.revision ?? 0,
+            clientId,
+            clientSeq,
+            ...(options.changedFields ? { changedFields: [...options.changedFields] } : {})
           })
           // The request is settled: later server reads must see the server's
           // value, so the optimistic hold is dropped before the refresh.
@@ -481,6 +524,7 @@ export function App(): JSX.Element {
       void enqueueSave((saved) => buildDiscreteSaveInput(saved, patch), {
         successToast: '已自动保存',
         pendingKeys: keys,
+        changedFields: keys,
         onFailure: (message) => {
           // Roll back only while that app is still on screen; a failure for app
           // A must not rewrite the draft of app B the user has switched to.
@@ -515,6 +559,7 @@ export function App(): JSX.Element {
       (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
       {
         successToast: '已保存',
+        changedFields: ['dmAllowlist', 'groupAllowlist', 'groupSenderAllowlist'],
         onFailure: (message) => setSettingsError(message)
       }
     ).finally(() => {
@@ -543,6 +588,7 @@ export function App(): JSX.Element {
       setSettingsError(null)
       return enqueueSave((saved) => buildRefusedSaveInput(saved, refused.kind, refused.id), {
         successToast: '已加入白名单并立即生效',
+        changedFields: [field],
         onFailure: (message) => {
           if (activeIdRef.current === profileId && draftRef.current[field] === appended) {
             commitDraft(withTextDraft(draftRef.current, field, before))
@@ -877,7 +923,13 @@ export function App(): JSX.Element {
       // Join the save queue: creating a profile rewrites the whole config list,
       // so it must not race an in-flight discrete auto-save.
       await runExclusive(async () => {
-        const result = await request('profile.create', { domain: 'feishu' })
+        // A leftover blank profile (created by an earlier "+ 添加机器人" that
+        // was abandoned) is reused instead of creating yet another one. The
+        // worker applies the same guard, so a race cannot duplicate it.
+        const existing = configRef.current.apps.find((app) => isBlankProfile(app))
+        const result: ProfileMutationResult = existing
+          ? { ok: true, profile: existing, config: configRef.current }
+          : await request('profile.create', { domain: 'feishu' })
         if (!result.ok || !result.profile) {
           showToast(result.error ?? '添加应用失败。', 'danger')
           return
@@ -928,7 +980,10 @@ export function App(): JSX.Element {
         const latest = configRef.current.apps.find((app) => app.id === addedId)
         if (isUnconfiguredProfile(latest) && configRef.current.apps.length >= 2) {
           try {
-            const result = await request('profile.delete', { profileId: addedId })
+            const result = await request('profile.delete', {
+              profileId: addedId,
+              onlyIfBlank: true
+            })
             if (result.ok) {
               const next = result.config ?? (await request('config.get'))
               const chosen = resetFromServer(next, null)
@@ -1021,8 +1076,24 @@ export function App(): JSX.Element {
     try {
       // Deletion must not interleave with an in-flight config.save.
       await runExclusive(async () => {
-        const result = await request('profile.delete', { profileId: target.id })
+        // The setup view only cancels/removes an app that has not finished
+        // configuring. Always let the worker re-check blankness server-side:
+        // the panel's cached view may predate a config.save or QR completion
+        // from another panel. The settings view is an explicit owner delete
+        // and keeps its full effect.
+        const result =
+          view === 'setup'
+            ? await request('profile.delete', { profileId: target.id, onlyIfBlank: true })
+            : await request('profile.delete', { profileId: target.id })
         if (!result.ok) {
+          if (setupDeleteNeedsOwnerConfirm(view, result.error)) {
+            // The cached setup view said blank; the worker saw a partially
+            // configured app. Do not strand the owner on an unreachable
+            // settings page: ask once more, explicitly.
+            setPendingDelete(null)
+            setPendingForceDelete(target)
+            return
+          }
           showToast(result.error ?? '删除应用失败。', 'danger')
           return
         }
@@ -1031,14 +1102,95 @@ export function App(): JSX.Element {
         const chosen = resetFromServer(next, null)
         if (chosen) setView(decideView(chosen))
         await refreshStatus()
-        showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+        // Never claim a complete cleanup when teardown reported a warning.
+        if (result.warning) showToast(result.warning, 'danger')
+        else showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
       })
     } catch (error) {
       showToast(describeError(error), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast])
+  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, view])
+
+  const confirmForceDelete = useCallback(async (): Promise<void> => {
+    const target = pendingForceDelete
+    if (!target) return
+    setBusy(true)
+    try {
+      await runExclusive(async () => {
+        const result = await request('profile.delete', { profileId: target.id })
+        if (!result.ok) {
+          showToast(result.error ?? '删除应用失败。', 'danger')
+          return
+        }
+        setPendingForceDelete(null)
+        const next = result.config ?? (await request('config.get'))
+        const chosen = resetFromServer(next, null)
+        if (chosen) setView(decideView(chosen))
+        await refreshStatus()
+        if (result.warning) showToast(result.warning, 'danger')
+        else showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+      })
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [pendingForceDelete, refreshStatus, resetFromServer, runExclusive, showToast])
+
+  /**
+   * Batched cleanup of leftover blank profiles. The selected profile and every
+   * non-blank profile are always kept; each deletion re-reads the latest config
+   * inside the serial queue and re-checks blankness, so a save that landed in
+   * between can never turn a now-configured app into a deletion target.
+   */
+  const cleanupBlankProfiles = useCallback(async (): Promise<void> => {
+    setConfirmCleanup(false)
+    setBusy(true)
+    try {
+      let removed = 0
+      let skippedConfigured = 0
+      let failed = 0
+      let warned = 0
+      await runExclusive(async () => {
+        for (const id of blankProfileIds(configRef.current.apps)) {
+          if (id === activeIdRef.current) continue
+          if (configRef.current.apps.length <= 1) break
+          const app = configRef.current.apps.find((candidate) => candidate.id === id)
+          if (!app || !isBlankProfile(app)) continue
+          // The server re-checks blankness against its own current state, so a
+          // profile configured by another panel or the QR flow after this
+          // panel's last refresh is refused instead of being deleted.
+          const result = await request('profile.delete', { profileId: id, onlyIfBlank: true })
+          if (!result.ok) {
+            if (result.error === '该应用已配置，未删除。') skippedConfigured += 1
+            else failed += 1
+            continue
+          }
+          removed += 1
+          if (result.warning) warned += 1
+          const next = result.config ?? (await request('config.get'))
+          resetFromServer(next, activeIdRef.current)
+        }
+        const next = await request('config.get')
+        const chosen = resetFromServer(next, activeIdRef.current)
+        if (chosen) setView(decideView(chosen))
+        await refreshStatus()
+      })
+      const notice = blankCleanupNotice({
+        removed,
+        skipped: skippedConfigured,
+        failed,
+        warned
+      })
+      showToast(notice.text, notice.tone)
+    } catch (error) {
+      showToast(describeError(error), 'danger')
+    } finally {
+      setBusy(false)
+    }
+  }, [refreshStatus, resetFromServer, runExclusive, showToast])
 
   const exportBackup = useCallback(async (): Promise<void> => {
     try {
@@ -1180,21 +1332,34 @@ export function App(): JSX.Element {
             {profiles.map((app) => {
               const appStatus = statusForProfile(status, app.id)
               const appState = appStatus?.state ?? 'disconnected'
+              const blank = isBlankProfile(app)
               return (
                 <button
                   key={app.id}
                   type="button"
-                  class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''}`}
+                  class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''} ${blank ? 'is-blank' : ''}`}
                   disabled={busyAny}
                   onClick={() => requestSwitch(app.id)}
                 >
                   <span class={`app-dot app-dot-${appState}`} />
                   <span class="app-chip-name">{profileLabel(app)}</span>
-                  <span class="app-chip-state">{CONNECTION_LABEL[appState]}</span>
+                  <span class="app-chip-state">
+                    {blank ? '未配置' : CONNECTION_LABEL[appState]}
+                  </span>
                 </button>
               )
             })}
           </div>
+          {removableBlankCount > 0 ? (
+            <button
+              type="button"
+              class="btn btn-sm app-cleanup"
+              disabled={busyAny}
+              onClick={() => setConfirmCleanup(true)}
+            >
+              清理未配置应用 ({removableBlankCount})
+            </button>
+          ) : null}
         </nav>
       ) : null}
 
@@ -1211,6 +1376,7 @@ export function App(): JSX.Element {
         ) : view === 'setup' ? (
           <Setup
             config={profile ?? EMPTY_PROFILE}
+            profiles={profiles}
             profileStatus={profileStatus}
             draft={draft}
             onDraftChange={patchDraft}
@@ -1235,6 +1401,7 @@ export function App(): JSX.Element {
             onSaveSecret={() => void saveSecret()}
             onClearSecret={() => setConfirmClear(true)}
             onSaveAndEnter={() => void saveAndEnter()}
+            onDeleteProfile={requestRemove}
           />
         ) : (
           <Settings
@@ -1314,7 +1481,23 @@ export function App(): JSX.Element {
           onCancel={() => setPendingDelete(null)}
           onConfirm={() => void confirmDelete()}
         >
-          会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。
+          {view === 'setup'
+            ? '该应用尚未完成配置。删除前服务端会再次确认；如果它在此期间已被部分配置，会再出现一次明确确认，确认后才删除该应用及其密钥与映射。其它应用不受影响。'
+            : '会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。'}
+        </Modal>
+      ) : null}
+
+      {pendingForceDelete ? (
+        <Modal
+          title={`该应用已部分配置，仍要删除「${profileLabel(pendingForceDelete)}」？`}
+          confirmLabel={busy ? '正在删除…' : '确认删除'}
+          danger
+          busy={busy}
+          onCancel={() => setPendingForceDelete(null)}
+          onConfirm={() => void confirmForceDelete()}
+        >
+          该应用已有 App ID 或密钥，不再属于空白应用。继续会删除它、断开可能存在的连接，并清理其 App
+          Secret、会话映射与拒绝记录；其它应用不受影响。
         </Modal>
       ) : null}
 
@@ -1338,6 +1521,20 @@ export function App(): JSX.Element {
           {pendingImport.preview.addedNames.length > 0 ? (
             <p class="field-hint">新增：{pendingImport.preview.addedNames.join('、')}</p>
           ) : null}
+        </Modal>
+      ) : null}
+
+      {confirmCleanup ? (
+        <Modal
+          title={`清理 ${removableBlankCount} 个未配置应用？`}
+          confirmLabel={busy ? '正在清理…' : '清理'}
+          danger
+          busy={busy}
+          onCancel={() => setConfirmCleanup(false)}
+          onConfirm={() => void cleanupBlankProfiles()}
+        >
+          只删除「未填写 App ID、未保存密钥、且没有任何白名单 / 群聊 / 路由 Bot
+          配置」的空白应用。当前选中的应用与所有已配置应用都会保留。
         </Modal>
       ) : null}
 

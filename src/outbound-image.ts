@@ -9,9 +9,10 @@
 // number. A rejected image never blocks the reply: its Markdown is replaced by
 // a short readable notice and the rest of the text is still delivered.
 import { constants } from 'node:fs'
-import { open, readdir, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { maskCodeSpans } from './code-mask'
 import { fileURLToPath } from 'node:url'
 import { detectImageMagic, MEDIA_MAX_IMAGE_BYTES, type ImageKind } from './media'
 
@@ -25,6 +26,9 @@ export interface LocalImageRef {
   alt: string
   /** A local absolute path (after `file://` conversion). */
   path: string
+  /** Offsets of `raw` in the original reply, so only this occurrence changes. */
+  start: number
+  end: number
 }
 
 export type OutboundRejectReason =
@@ -85,7 +89,7 @@ export interface OutboundImagePort {
 const MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
 
 /** Converts one Markdown target to a local path, or null when it is not local. */
-function localPathOf(target: string): string | null {
+export function localPathOf(target: string): string | null {
   let value = target.trim()
   if (value.startsWith('<') && value.endsWith('>')) value = value.slice(1, -1).trim()
   if (!value) return null
@@ -111,14 +115,18 @@ function localPathOf(target: string): string | null {
  * Remote URLs, bare paths and relative paths are ignored on purpose.
  */
 export function extractLocalImageRefs(text: string): LocalImageRef[] {
+  const masked = maskCodeSpans(text)
   const out: LocalImageRef[] = []
-  for (const match of text.matchAll(MARKDOWN_IMAGE)) {
-    const raw = match[0]
+  for (const match of masked.matchAll(MARKDOWN_IMAGE)) {
+    const start = match.index ?? 0
+    // The mask preserves offsets; slice the original so the raw marker is exact
+    // even if the masked copy differs (it never does outside code).
+    const raw = text.slice(start, start + match[0].length)
     const alt = match[1] ?? ''
     const target = match[2] ?? ''
     const path = localPathOf(target)
     if (!path || !isAbsolute(path)) continue
-    out.push({ raw, alt, path })
+    out.push({ raw, alt, path, start, end: start + match[0].length })
   }
   return out
 }
@@ -138,7 +146,7 @@ export function isDeniedOutboundPath(path: string): boolean {
   return false
 }
 
-function isInsideRoot(root: string, target: string): boolean {
+export function isInsideRoot(root: string, target: string): boolean {
   let rel: string
   try {
     rel = relative(root, target)
@@ -182,10 +190,30 @@ export async function defaultOutboundImageRoots(
     const sessions = join(userData, 'agy-sessions')
     try {
       for (const entry of await readdir(sessions, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
+        // A session entry that is itself a link is not a session we can trust.
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        const sessionPath = join(sessions, entry.name)
+        let sessionReal: string
+        try {
+          sessionReal = await realpath(sessionPath)
+        } catch {
+          continue
+        }
         for (const leaf of ['brain', 'artifacts']) {
-          const root = join(sessions, entry.name, leaf)
-          if (!roots.includes(root)) roots.push(root)
+          const root = join(sessionPath, leaf)
+          // `readdir`'s Dirent does not follow links, but Windows junctions and
+          // other reparse points still need an explicit lstat. A real directory
+          // whose realpath escapes the session would widen the allowed roots to
+          // userData/home, so reject it here instead of adding it.
+          try {
+            const info = await lstat(root)
+            if (!info.isDirectory() || info.isSymbolicLink()) continue
+            const rootReal = await realpath(root)
+            if (rootReal === sessionReal || !isInsideRoot(sessionReal, rootReal)) continue
+            if (!roots.includes(root)) roots.push(root)
+          } catch {
+            continue
+          }
         }
       }
     } catch {
@@ -313,9 +341,11 @@ export class OutboundImageCollector implements OutboundImagePort {
     // Resolve the allowed roots once per collect: a reply with several images
     // must not re-scan the session directory for each one.
     const roots = this.roots ?? (await this.rootsProvider())
-    let text = source
+    // Replace by offset, not by `raw` text: an identical-looking image inside
+    // a code block is not a ref at all, and must survive untouched.
+    const edits: Array<{ start: number; end: number; replacement: string }> = []
     const strip = (group: readonly LocalImageRef[], replacement: string): void => {
-      for (const ref of group) text = text.split(ref.raw).join(replacement)
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement })
     }
     for (const group of groups.values()) {
       if (images.length >= this.maxImages) {
@@ -333,6 +363,11 @@ export class OutboundImageCollector implements OutboundImagePort {
       }
       strip(group, '')
     }
+    let text = source
+    edits.sort((left, right) => right.start - left.start)
+    for (const edit of edits) {
+      text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end)
+    }
     return { text: tidyText(text), images }
   }
 
@@ -347,16 +382,16 @@ export class OutboundImageCollector implements OutboundImagePort {
 }
 
 /** Stable key for equivalent path spellings; Windows is case-insensitive. */
-function normalizeRefKey(path: string): string {
+export function normalizeRefKey(path: string): string {
   const absolute = resolve(path)
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute
 }
 
-function positive(value: number | undefined, fallback: number): number {
+export function positive(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
 }
 
 /** Collapses the blank lines a removed image marker can leave behind. */
-function tidyText(text: string): string {
+export function tidyText(text: string): string {
   return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }

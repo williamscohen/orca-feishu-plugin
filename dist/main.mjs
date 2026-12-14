@@ -8838,7 +8838,7 @@ var require_mime_types = __commonJS({
   "node_modules/mime-types/index.js"(exports) {
     "use strict";
     var db = require_mime_db();
-    var extname3 = __require("path").extname;
+    var extname4 = __require("path").extname;
     var EXTRACT_TYPE_REGEXP = /^\s*([^;\s]*)(?:;|\s|$)/;
     var TEXT_TYPE_REGEXP = /^text\//i;
     exports.charset = charset;
@@ -8892,7 +8892,7 @@ var require_mime_types = __commonJS({
       if (!path2 || typeof path2 !== "string") {
         return false;
       }
-      var extension2 = extname3("x." + path2).toLowerCase().substr(1);
+      var extension2 = extname4("x." + path2).toLowerCase().substr(1);
       if (!extension2) {
         return false;
       }
@@ -10071,12 +10071,12 @@ var require_form_data = __commonJS({
         if (value.end != void 0 && value.end != Infinity && value.start != void 0) {
           callback(null, value.end + 1 - (value.start ? value.start : 0));
         } else {
-          fs2.stat(value.path, function(err, stat3) {
+          fs2.stat(value.path, function(err, stat2) {
             if (err) {
               callback(err);
               return;
             }
-            var fileSize = stat3.size - (value.start ? value.start : 0);
+            var fileSize = stat2.size - (value.start ? value.start : 0);
             callback(null, fileSize);
           });
         }
@@ -19892,11 +19892,11 @@ var require_parse = __commonJS({
         segments[segments.length] = parent;
       }
       var n = key.length;
-      var open3 = first;
+      var open4 = first;
       var collected = 0;
-      while (open3 >= 0 && collected < options.depth) {
+      while (open4 >= 0 && collected < options.depth) {
         var level = 1;
-        var i = open3 + 1;
+        var i = open4 + 1;
         var close = -1;
         while (i < n && close < 0) {
           var cu = key.charCodeAt(i);
@@ -19911,23 +19911,23 @@ var require_parse = __commonJS({
           i += 1;
         }
         if (close < 0) {
-          segments[segments.length] = "[" + key.slice(open3) + "]";
+          segments[segments.length] = "[" + key.slice(open4) + "]";
           return segments;
         }
-        var seg = key.slice(open3, close + 1);
+        var seg = key.slice(open4, close + 1);
         var content = seg.slice(1, -1);
         if (!options.plainObjects && has.call(Object.prototype, content) && !options.allowPrototypes) {
           return;
         }
         segments[segments.length] = seg;
         collected += 1;
-        open3 = key.indexOf("[", close + 1);
+        open4 = key.indexOf("[", close + 1);
       }
-      if (open3 >= 0) {
+      if (open4 >= 0) {
         if (options.strictDepth === true) {
           throw new RangeError("Input depth exceeded depth option of " + options.depth + " and strictDepth is true");
         }
-        segments[segments.length] = "[" + key.slice(open3) + "]";
+        segments[segments.length] = "[" + key.slice(open4) + "]";
       }
       return segments;
     };
@@ -24894,7 +24894,7 @@ var require_stream = __commonJS({
       };
       duplex._final = function(callback) {
         if (ws.readyState === ws.CONNECTING) {
-          ws.once("open", function open3() {
+          ws.once("open", function open4() {
             duplex._final(callback);
           });
           return;
@@ -24915,7 +24915,7 @@ var require_stream = __commonJS({
       };
       duplex._write = function(chunk2, encoding, callback) {
         if (ws.readyState === ws.CONNECTING) {
-          ws.once("open", function open3() {
+          ws.once("open", function open4() {
             duplex._write(chunk2, encoding, callback);
           });
           return;
@@ -128405,11 +128405,11 @@ var require_dijkstra = __commonJS({
         var predecessors = {};
         var costs = {};
         costs[s] = 0;
-        var open3 = dijkstra.PriorityQueue.make();
-        open3.push(s, 0);
+        var open4 = dijkstra.PriorityQueue.make();
+        open4.push(s, 0);
         var closest, u, v, cost_of_s_to_u, adjacent_nodes, cost_of_e, cost_of_s_to_u_plus_cost_of_e, cost_of_s_to_v, first_visit;
-        while (!open3.empty()) {
-          closest = open3.pop();
+        while (!open4.empty()) {
+          closest = open4.pop();
           u = closest.value;
           cost_of_s_to_u = closest.cost;
           adjacent_nodes = graph[u] || {};
@@ -128421,7 +128421,7 @@ var require_dijkstra = __commonJS({
               first_visit = typeof costs[v] === "undefined";
               if (first_visit || cost_of_s_to_v > cost_of_s_to_u_plus_cost_of_e) {
                 costs[v] = cost_of_s_to_u_plus_cost_of_e;
-                open3.push(v, cost_of_s_to_u_plus_cost_of_e);
+                open4.push(v, cost_of_s_to_u_plus_cost_of_e);
                 predecessors[v] = u;
               }
             }
@@ -129431,7 +129431,7 @@ var require_crc = __commonJS({
 var require_parser = __commonJS({
   "node_modules/pngjs/lib/parser.js"(exports, module) {
     "use strict";
-    var constants2 = require_constants2();
+    var constants3 = require_constants2();
     var CrcCalculator = require_crc();
     var Parser = module.exports = function(options, dependencies) {
       this._options = options;
@@ -129442,12 +129442,12 @@ var require_parser = __commonJS({
       this._palette = [];
       this._colorType = 0;
       this._chunks = {};
-      this._chunks[constants2.TYPE_IHDR] = this._handleIHDR.bind(this);
-      this._chunks[constants2.TYPE_IEND] = this._handleIEND.bind(this);
-      this._chunks[constants2.TYPE_IDAT] = this._handleIDAT.bind(this);
-      this._chunks[constants2.TYPE_PLTE] = this._handlePLTE.bind(this);
-      this._chunks[constants2.TYPE_tRNS] = this._handleTRNS.bind(this);
-      this._chunks[constants2.TYPE_gAMA] = this._handleGAMA.bind(this);
+      this._chunks[constants3.TYPE_IHDR] = this._handleIHDR.bind(this);
+      this._chunks[constants3.TYPE_IEND] = this._handleIEND.bind(this);
+      this._chunks[constants3.TYPE_IDAT] = this._handleIDAT.bind(this);
+      this._chunks[constants3.TYPE_PLTE] = this._handlePLTE.bind(this);
+      this._chunks[constants3.TYPE_tRNS] = this._handleTRNS.bind(this);
+      this._chunks[constants3.TYPE_gAMA] = this._handleGAMA.bind(this);
       this.read = dependencies.read;
       this.error = dependencies.error;
       this.metadata = dependencies.metadata;
@@ -129462,10 +129462,10 @@ var require_parser = __commonJS({
       };
     };
     Parser.prototype.start = function() {
-      this.read(constants2.PNG_SIGNATURE.length, this._parseSignature.bind(this));
+      this.read(constants3.PNG_SIGNATURE.length, this._parseSignature.bind(this));
     };
     Parser.prototype._parseSignature = function(data) {
-      let signature = constants2.PNG_SIGNATURE;
+      let signature = constants3.PNG_SIGNATURE;
       for (let i = 0; i < signature.length; i++) {
         if (data[i] !== signature[i]) {
           this.error(new Error("Invalid file signature"));
@@ -129482,7 +129482,7 @@ var require_parser = __commonJS({
         name += String.fromCharCode(data[i]);
       }
       let ancillary = Boolean(data[4] & 32);
-      if (!this._hasIHDR && type !== constants2.TYPE_IHDR) {
+      if (!this._hasIHDR && type !== constants3.TYPE_IHDR) {
         this.error(new Error("Expected IHDR on beggining"));
         return;
       }
@@ -129530,7 +129530,7 @@ var require_parser = __commonJS({
         this.error(new Error("Unsupported bit depth " + depth));
         return;
       }
-      if (!(colorType in constants2.COLORTYPE_TO_BPP_MAP)) {
+      if (!(colorType in constants3.COLORTYPE_TO_BPP_MAP)) {
         this.error(new Error("Unsupported color type"));
         return;
       }
@@ -129547,16 +129547,16 @@ var require_parser = __commonJS({
         return;
       }
       this._colorType = colorType;
-      let bpp = constants2.COLORTYPE_TO_BPP_MAP[this._colorType];
+      let bpp = constants3.COLORTYPE_TO_BPP_MAP[this._colorType];
       this._hasIHDR = true;
       this.metadata({
         width,
         height,
         depth,
         interlace: Boolean(interlace),
-        palette: Boolean(colorType & constants2.COLORTYPE_PALETTE),
-        color: Boolean(colorType & constants2.COLORTYPE_COLOR),
-        alpha: Boolean(colorType & constants2.COLORTYPE_ALPHA),
+        palette: Boolean(colorType & constants3.COLORTYPE_PALETTE),
+        color: Boolean(colorType & constants3.COLORTYPE_COLOR),
+        alpha: Boolean(colorType & constants3.COLORTYPE_ALPHA),
         bpp,
         colorType
       });
@@ -129580,7 +129580,7 @@ var require_parser = __commonJS({
     };
     Parser.prototype._parseTRNS = function(data) {
       this._crc.write(data);
-      if (this._colorType === constants2.COLORTYPE_PALETTE_COLOR) {
+      if (this._colorType === constants3.COLORTYPE_PALETTE_COLOR) {
         if (this._palette.length === 0) {
           this.error(new Error("Transparency chunk must be after palette"));
           return;
@@ -129594,10 +129594,10 @@ var require_parser = __commonJS({
         }
         this.palette(this._palette);
       }
-      if (this._colorType === constants2.COLORTYPE_GRAYSCALE) {
+      if (this._colorType === constants3.COLORTYPE_GRAYSCALE) {
         this.transColor([data.readUInt16BE(0)]);
       }
-      if (this._colorType === constants2.COLORTYPE_COLOR) {
+      if (this._colorType === constants3.COLORTYPE_COLOR) {
         this.transColor([
           data.readUInt16BE(0),
           data.readUInt16BE(2),
@@ -129611,7 +129611,7 @@ var require_parser = __commonJS({
     };
     Parser.prototype._parseGAMA = function(data) {
       this._crc.write(data);
-      this.gamma(data.readUInt32BE(0) / constants2.GAMMA_DIVISION);
+      this.gamma(data.readUInt32BE(0) / constants3.GAMMA_DIVISION);
       this._handleChunkEnd();
     };
     Parser.prototype._handleIDAT = function(length) {
@@ -129623,7 +129623,7 @@ var require_parser = __commonJS({
     };
     Parser.prototype._parseIDAT = function(length, data) {
       this._crc.write(data);
-      if (this._colorType === constants2.COLORTYPE_PALETTE_COLOR && this._palette.length === 0) {
+      if (this._colorType === constants3.COLORTYPE_PALETTE_COLOR && this._palette.length === 0) {
         throw new Error("Expected palette not found");
       }
       this.inflateData(data);
@@ -130107,9 +130107,9 @@ var require_parser_async = __commonJS({
 var require_bitpacker = __commonJS({
   "node_modules/pngjs/lib/bitpacker.js"(exports, module) {
     "use strict";
-    var constants2 = require_constants2();
+    var constants3 = require_constants2();
     module.exports = function(dataIn, width, height, options) {
-      let outHasAlpha = [constants2.COLORTYPE_COLOR_ALPHA, constants2.COLORTYPE_ALPHA].indexOf(
+      let outHasAlpha = [constants3.COLORTYPE_COLOR_ALPHA, constants3.COLORTYPE_ALPHA].indexOf(
         options.colorType
       ) !== -1;
       if (options.colorType === options.inputColorType) {
@@ -130129,11 +130129,11 @@ var require_bitpacker = __commonJS({
       }
       let data = options.bitDepth !== 16 ? dataIn : new Uint16Array(dataIn.buffer);
       let maxValue = 255;
-      let inBpp = constants2.COLORTYPE_TO_BPP_MAP[options.inputColorType];
+      let inBpp = constants3.COLORTYPE_TO_BPP_MAP[options.inputColorType];
       if (inBpp === 4 && !options.inputHasAlpha) {
         inBpp = 3;
       }
-      let outBpp = constants2.COLORTYPE_TO_BPP_MAP[options.colorType];
+      let outBpp = constants3.COLORTYPE_TO_BPP_MAP[options.colorType];
       if (options.bitDepth === 16) {
         maxValue = 65535;
         outBpp *= 2;
@@ -130157,24 +130157,24 @@ var require_bitpacker = __commonJS({
         let blue;
         let alpha = maxValue;
         switch (options.inputColorType) {
-          case constants2.COLORTYPE_COLOR_ALPHA:
+          case constants3.COLORTYPE_COLOR_ALPHA:
             alpha = data[inIndex + 3];
             red = data[inIndex];
             green = data[inIndex + 1];
             blue = data[inIndex + 2];
             break;
-          case constants2.COLORTYPE_COLOR:
+          case constants3.COLORTYPE_COLOR:
             red = data[inIndex];
             green = data[inIndex + 1];
             blue = data[inIndex + 2];
             break;
-          case constants2.COLORTYPE_ALPHA:
+          case constants3.COLORTYPE_ALPHA:
             alpha = data[inIndex + 1];
             red = data[inIndex];
             green = red;
             blue = red;
             break;
-          case constants2.COLORTYPE_GRAYSCALE:
+          case constants3.COLORTYPE_GRAYSCALE:
             red = data[inIndex];
             green = red;
             blue = red;
@@ -130207,8 +130207,8 @@ var require_bitpacker = __commonJS({
         for (let x = 0; x < width; x++) {
           let rgba = getRGBA(data, inIndex);
           switch (options.colorType) {
-            case constants2.COLORTYPE_COLOR_ALPHA:
-            case constants2.COLORTYPE_COLOR:
+            case constants3.COLORTYPE_COLOR_ALPHA:
+            case constants3.COLORTYPE_COLOR:
               if (options.bitDepth === 8) {
                 outData[outIndex] = rgba.red;
                 outData[outIndex + 1] = rgba.green;
@@ -130225,8 +130225,8 @@ var require_bitpacker = __commonJS({
                 }
               }
               break;
-            case constants2.COLORTYPE_ALPHA:
-            case constants2.COLORTYPE_GRAYSCALE: {
+            case constants3.COLORTYPE_ALPHA:
+            case constants3.COLORTYPE_GRAYSCALE: {
               let grayscale = (rgba.red + rgba.green + rgba.blue) / 3;
               if (options.bitDepth === 8) {
                 outData[outIndex] = grayscale;
@@ -130399,7 +130399,7 @@ var require_filter_pack = __commonJS({
 var require_packer = __commonJS({
   "node_modules/pngjs/lib/packer.js"(exports, module) {
     "use strict";
-    var constants2 = require_constants2();
+    var constants3 = require_constants2();
     var CrcStream = require_crc();
     var bitPacker = require_bitpacker();
     var filter = require_filter_pack();
@@ -130412,23 +130412,23 @@ var require_packer = __commonJS({
       options.inputHasAlpha = options.inputHasAlpha != null ? options.inputHasAlpha : true;
       options.deflateFactory = options.deflateFactory || zlib.createDeflate;
       options.bitDepth = options.bitDepth || 8;
-      options.colorType = typeof options.colorType === "number" ? options.colorType : constants2.COLORTYPE_COLOR_ALPHA;
-      options.inputColorType = typeof options.inputColorType === "number" ? options.inputColorType : constants2.COLORTYPE_COLOR_ALPHA;
+      options.colorType = typeof options.colorType === "number" ? options.colorType : constants3.COLORTYPE_COLOR_ALPHA;
+      options.inputColorType = typeof options.inputColorType === "number" ? options.inputColorType : constants3.COLORTYPE_COLOR_ALPHA;
       if ([
-        constants2.COLORTYPE_GRAYSCALE,
-        constants2.COLORTYPE_COLOR,
-        constants2.COLORTYPE_COLOR_ALPHA,
-        constants2.COLORTYPE_ALPHA
+        constants3.COLORTYPE_GRAYSCALE,
+        constants3.COLORTYPE_COLOR,
+        constants3.COLORTYPE_COLOR_ALPHA,
+        constants3.COLORTYPE_ALPHA
       ].indexOf(options.colorType) === -1) {
         throw new Error(
           "option color type:" + options.colorType + " is not supported at present"
         );
       }
       if ([
-        constants2.COLORTYPE_GRAYSCALE,
-        constants2.COLORTYPE_COLOR,
-        constants2.COLORTYPE_COLOR_ALPHA,
-        constants2.COLORTYPE_ALPHA
+        constants3.COLORTYPE_GRAYSCALE,
+        constants3.COLORTYPE_COLOR,
+        constants3.COLORTYPE_COLOR_ALPHA,
+        constants3.COLORTYPE_ALPHA
       ].indexOf(options.inputColorType) === -1) {
         throw new Error(
           "option input color type:" + options.inputColorType + " is not supported at present"
@@ -130452,7 +130452,7 @@ var require_packer = __commonJS({
     };
     Packer.prototype.filterData = function(data, width, height) {
       let packedData = bitPacker(data, width, height, this._options);
-      let bpp = constants2.COLORTYPE_TO_BPP_MAP[this._options.colorType];
+      let bpp = constants3.COLORTYPE_TO_BPP_MAP[this._options.colorType];
       let filteredData = filter(packedData, width, height, this._options, bpp);
       return filteredData;
     };
@@ -130472,8 +130472,8 @@ var require_packer = __commonJS({
     };
     Packer.prototype.packGAMA = function(gamma) {
       let buf = Buffer.alloc(4);
-      buf.writeUInt32BE(Math.floor(gamma * constants2.GAMMA_DIVISION), 0);
-      return this._packChunk(constants2.TYPE_gAMA, buf);
+      buf.writeUInt32BE(Math.floor(gamma * constants3.GAMMA_DIVISION), 0);
+      return this._packChunk(constants3.TYPE_gAMA, buf);
     };
     Packer.prototype.packIHDR = function(width, height) {
       let buf = Buffer.alloc(13);
@@ -130484,13 +130484,13 @@ var require_packer = __commonJS({
       buf[10] = 0;
       buf[11] = 0;
       buf[12] = 0;
-      return this._packChunk(constants2.TYPE_IHDR, buf);
+      return this._packChunk(constants3.TYPE_IHDR, buf);
     };
     Packer.prototype.packIDAT = function(data) {
-      return this._packChunk(constants2.TYPE_IDAT, data);
+      return this._packChunk(constants3.TYPE_IDAT, data);
     };
     Packer.prototype.packIEND = function() {
-      return this._packChunk(constants2.TYPE_IEND, null);
+      return this._packChunk(constants3.TYPE_IEND, null);
     };
   }
 });
@@ -130501,7 +130501,7 @@ var require_packer_async = __commonJS({
     "use strict";
     var util = __require("util");
     var Stream = __require("stream");
-    var constants2 = require_constants2();
+    var constants3 = require_constants2();
     var Packer = require_packer();
     var PackerAsync = module.exports = function(opt) {
       Stream.call(this);
@@ -130512,7 +130512,7 @@ var require_packer_async = __commonJS({
     };
     util.inherits(PackerAsync, Stream);
     PackerAsync.prototype.pack = function(data, width, height, gamma) {
-      this.emit("data", Buffer.from(constants2.PNG_SIGNATURE));
+      this.emit("data", Buffer.from(constants3.PNG_SIGNATURE));
       this.emit("data", this._packer.packIHDR(width, height));
       if (gamma) {
         this.emit("data", this._packer.packGAMA(gamma));
@@ -130836,7 +130836,7 @@ var require_packer_sync = __commonJS({
     if (!zlib.deflateSync) {
       hasSyncZlib = false;
     }
-    var constants2 = require_constants2();
+    var constants3 = require_constants2();
     var Packer = require_packer();
     module.exports = function(metaData, opt) {
       if (!hasSyncZlib) {
@@ -130847,7 +130847,7 @@ var require_packer_sync = __commonJS({
       let options = opt || {};
       let packer = new Packer(options);
       let chunks = [];
-      chunks.push(Buffer.from(constants2.PNG_SIGNATURE));
+      chunks.push(Buffer.from(constants3.PNG_SIGNATURE));
       chunks.push(packer.packIHDR(metaData.width, metaData.height));
       if (metaData.gamma) {
         chunks.push(packer.packGAMA(metaData.gamma));
@@ -137804,6 +137804,8 @@ var RefusedRecorder = class {
   windowMs;
   lastWriteAt = /* @__PURE__ */ new Map();
   history;
+  /** Set synchronously when the owning profile is deleted. */
+  retired = false;
   constructor(options) {
     this.writeValue = options.write;
     this.notify = options.notify;
@@ -137827,6 +137829,7 @@ var RefusedRecorder = class {
    * merged when provided.
    */
   async record(input, name) {
+    if (this.retired) return false;
     const now = this.now();
     const value = normalizeRefusedValue(input, now);
     if (!value) return false;
@@ -137856,18 +137859,29 @@ var RefusedRecorder = class {
     };
     this.history = touchNewest(this.history, entry);
     const snapshot = this.entries;
+    if (this.retired) return false;
     try {
       await this.writeValue(snapshot);
     } catch {
     }
+    if (this.retired) return false;
     try {
       this.notify?.(snapshot);
     } catch {
     }
     return true;
   }
+  /**
+   * Permanently disables this recorder. Called synchronously from the delete
+   * commit before the instance leaves the registry. An in-flight record can no
+   * longer notify after this point.
+   */
+  retire() {
+    this.retired = true;
+  }
   /** Removes one row (the panel's "忽略") and persists the result. */
   async dismiss(kind, id) {
+    if (this.retired) return this.entries;
     const cleanId = sanitizeRefusedId(id);
     this.history = this.history.filter(
       (entry) => !(entry.kind === kind && entry.id === cleanId)
@@ -137876,15 +137890,18 @@ var RefusedRecorder = class {
   }
   /** Empties the history (the panel's "清空记录"). */
   async clear() {
+    if (this.retired) return this.entries;
     this.history = [];
     return this.persist();
   }
   async persist() {
     const snapshot = this.entries;
+    if (this.retired) return snapshot;
     try {
       await this.writeValue(snapshot);
     } catch {
     }
+    if (this.retired) return snapshot;
     try {
       this.notify?.(snapshot);
     } catch {
@@ -138262,32 +138279,32 @@ function splitOversizedBlock(block, budget) {
     return chunks2.length > 0 ? chunks2 : [block];
   }
   if (block.kind === "fence" && lines.length >= 2) {
-    const open3 = lines[0];
+    const open4 = lines[0];
     const last = lines[lines.length - 1];
     const closed = /^\s{0,3}(`{3,}|~{3,})\s*$/.test(last);
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(open3)?.[1] ?? "```";
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(open4)?.[1] ?? "```";
     const inner = closed ? lines.slice(1, -1) : lines.slice(1);
     const chunks2 = [];
     let current2 = [];
-    let size2 = open3.length + 1;
+    let size2 = open4.length + 1;
     const flush2 = () => {
       if (current2.length === 0) return;
       chunks2.push({
         kind: "fence",
-        text: [open3, ...current2, marker].join("\n"),
+        text: [open4, ...current2, marker].join("\n"),
         lineCount: current2.length + 2
       });
       current2 = [];
-      size2 = open3.length + 1;
+      size2 = open4.length + 1;
     };
-    const innerBudget = Math.max(1, budget - open3.length - marker.length - 2);
+    const innerBudget = Math.max(1, budget - open4.length - marker.length - 2);
     for (const line of inner) {
       if (line.length > innerBudget) {
         if (current2.length > 0) flush2();
         for (const piece of hardSplit(line, innerBudget)) {
           chunks2.push({
             kind: "fence",
-            text: [open3, piece, marker].join("\n"),
+            text: [open4, piece, marker].join("\n"),
             lineCount: 3
           });
         }
@@ -138419,8 +138436,14 @@ function hardSplit(content, limit) {
   let rest = content;
   while (rest.length > limit) {
     let cut = limit;
+    if (cut < 1) cut = 1;
     const code = rest.charCodeAt(cut - 1);
     if (code >= 55296 && code <= 56319) cut -= 1;
+    if (cut <= 1 && rest.length > 1 && rest.charCodeAt(0) >= 55296 && rest.charCodeAt(0) <= 56319 && rest.charCodeAt(1) >= 56320 && rest.charCodeAt(1) <= 57343) {
+      cut = 2;
+    } else if (cut < 1) {
+      cut = 1;
+    }
     out.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }
@@ -138741,6 +138764,7 @@ var DEFAULT_CONFIG = {
   asyncPushEnabled: true,
   itemCardsEnabled: true,
   imageTransferEnabled: true,
+  fileTransferEnabled: true,
   replyCardMode: "smart"
 };
 function normalizeStringList(raw) {
@@ -138799,6 +138823,9 @@ function normalizeConfig(raw) {
     // On by default: only an explicit `false` opts out, so an older config
     // keeps the new image capability without any migration.
     imageTransferEnabled: value.imageTransferEnabled !== false,
+    // On by default for the same reason as images: an older config keeps the
+    // new capability without a migration, and only an explicit `false` opts out.
+    fileTransferEnabled: value.fileTransferEnabled !== false,
     // An older config (field absent) or a damaged value reads as the
     // recommended `smart` mode; a plain setting change never reconnects.
     replyCardMode: normalizeReplyCardMode(value.replyCardMode)
@@ -138810,6 +138837,9 @@ function sanitizeAppName(value) {
   const text2 = asString2(value);
   const cleaned = collapseInlineUnrenderable(text2).replace(/\s+/g, " ").trim();
   return truncateUtf16(cleaned, MAX_APP_NAME_LENGTH).trimEnd();
+}
+function isBlankAppProfile(app) {
+  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode;
 }
 function emptyAppProfile(id, name = "") {
   return {
@@ -138914,6 +138944,7 @@ var APP_FIELDS = [
   "asyncPushEnabled",
   "itemCardsEnabled",
   "imageTransferEnabled",
+  "fileTransferEnabled",
   "replyCardMode"
 ];
 var TOP_LEVEL_FIELDS = ["schemaVersion", "exportedAt", "apps"];
@@ -138924,7 +138955,11 @@ var FORBIDDEN_FIELDS = [
   "mappings",
   // Runtime dedupe history for pushed decision cards: local state, never a
   // portable setting, so neither direction accepts it.
-  "pushedItems"
+  "pushedItems",
+  // A pairing code lives only in worker memory; it must never round-trip
+  // through a backup file.
+  "pairing",
+  "pairingCode"
 ];
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -138953,6 +138988,7 @@ function exportApp(app) {
     asyncPushEnabled: app.asyncPushEnabled,
     itemCardsEnabled: app.itemCardsEnabled,
     imageTransferEnabled: app.imageTransferEnabled,
+    fileTransferEnabled: app.fileTransferEnabled,
     replyCardMode: app.replyCardMode
   };
 }
@@ -139198,6 +139234,16 @@ function imageResourcesOf(message) {
   }
   return out;
 }
+function fileResourcesOf(message) {
+  if (!Array.isArray(message.resources)) return [];
+  const out = [];
+  for (const resource of message.resources) {
+    if (!resource || resource.type !== "file") continue;
+    if (typeof resource.fileKey !== "string" || resource.fileKey.trim() === "") continue;
+    out.push(resource);
+  }
+  return out;
+}
 function isAllowlistRefusal(reason) {
   return ALLOWLIST_REASONS.has(reason);
 }
@@ -139211,11 +139257,17 @@ function evaluatePolicy(message, config, options) {
   if (typeof message.rawContentType !== "string" || message.rawContentType.trim() === "") {
     return { allowed: false, reason: "unknown_message_type" };
   }
-  const imageBearing = message.rawContentType === "image" || message.rawContentType === "post";
-  if (message.rawContentType !== "text" && message.rawContentType !== "merge_forward" && !imageBearing) {
+  const rawType = message.rawContentType;
+  if (rawType !== "text" && rawType !== "merge_forward" && rawType !== "image" && rawType !== "post" && rawType !== "file") {
     return { allowed: false, reason: "unsupported_type" };
   }
-  if (imageBearing && imageResourcesOf(message).length === 0) {
+  if (rawType === "image" && imageResourcesOf(message).length === 0) {
+    return { allowed: false, reason: "unsupported_type" };
+  }
+  if (rawType === "post" && imageResourcesOf(message).length === 0 && fileResourcesOf(message).length === 0) {
+    return { allowed: false, reason: "unsupported_type" };
+  }
+  if (rawType === "file" && fileResourcesOf(message).length === 0) {
     return { allowed: false, reason: "unsupported_type" };
   }
   if (message.rawContentType === "text" && (!message.content || !message.content.trim())) {
@@ -139842,6 +139894,11 @@ function splitToken(content) {
 function sameName(left, right) {
   return left.toLowerCase() === right.toLowerCase();
 }
+function pairCommand(text2) {
+  const { token, rest } = splitToken(text2);
+  if (!token.startsWith("/") || token.length < 2) return null;
+  return sameName(token.slice(1), "pair") ? { kind: "pair", code: rest } : null;
+}
 function matchBot(token, names) {
   for (const name of names) {
     if (name.trim() && sameName(token, name.trim())) return name.trim();
@@ -139861,8 +139918,10 @@ function resolveRoute(content, primaryBot, routableBots) {
   if (sameName(name, "new")) {
     const nested = rest ? splitToken(rest) : { token: "", rest: "" };
     const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null;
-    if (routed) return { kind: "new", bot: routed, text: nested.rest };
-    return { kind: "new", bot: null, text: rest };
+    if (routed) {
+      return pairCommand(nested.rest) ?? { kind: "new", bot: routed, text: nested.rest };
+    }
+    return pairCommand(rest) ?? { kind: "new", bot: null, text: rest };
   }
   if (sameName(name, "status")) {
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? "", routableBots) : null;
@@ -139875,14 +139934,17 @@ function resolveRoute(content, primaryBot, routableBots) {
     return { kind: "items", bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null };
   }
   if (sameName(name, "answer")) return { kind: "answer", text: rest };
+  if (sameName(name, "pair")) return { kind: "pair", code: rest };
   const bot = knownBot(name, primary, routableBots);
   if (!bot) return { kind: "message", text: text2 };
   if (rest.startsWith("/")) {
     const nested = splitToken(rest);
     const nestedName = nested.token.slice(1);
     if (nested.token.startsWith("/") && sameName(nestedName, "new")) {
-      return { kind: "new", bot, text: nested.rest };
+      return pairCommand(nested.rest) ?? { kind: "new", bot, text: nested.rest };
     }
+    const pair = pairCommand(rest);
+    if (pair) return pair;
   }
   return { kind: "route", bot, text: rest };
 }
@@ -140432,6 +140494,7 @@ var ProgressCard = class {
   maxSteps;
   detail;
   context;
+  isActive;
   lastSummary = null;
   lastAttemptAt = Number.NEGATIVE_INFINITY;
   failures = 0;
@@ -140451,6 +140514,7 @@ var ProgressCard = class {
     this.maxSteps = options.maxSteps ?? DEFAULTS2.maxSteps;
     this.detail = options.detail !== false;
     this.context = options.context;
+    this.isActive = options.isActive ?? (() => true);
   }
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
   update(view, status = "working") {
@@ -140514,6 +140578,7 @@ var ProgressCard = class {
   async apply(status, view, summary, force) {
     if (this.stopped && !force) return false;
     if (this.recalled) return false;
+    if (!this.isActive()) return false;
     const updateCard = this.channel.updateCard;
     if (typeof updateCard !== "function") {
       this.stopped = true;
@@ -140915,11 +140980,23 @@ var PushedItemsTracker = class {
   items = [];
   loaded = false;
   loading = null;
+  /**
+   * Serializes `remember` read-modify-write cycles. Two scans can overlap (a
+   * manual poll next to the timer); without this, one failed save could roll
+   * `items` back over a newer successful save's keys.
+   */
+  writeChain = Promise.resolve();
+  /** Set synchronously when the owning profile is deleted. */
+  retired = false;
   get key() {
     return pushedItemsKeyForProfile(this.profileId);
   }
   get entries() {
     return this.items;
+  }
+  /** Permanently disables this tracker; its instance is being deleted. */
+  retire() {
+    this.retired = true;
   }
   async load() {
     if (this.loaded) return;
@@ -140930,6 +141007,7 @@ var PushedItemsTracker = class {
         } catch {
           this.items = [];
         }
+        if (this.retired) this.items = [];
         this.loaded = true;
         this.loading = null;
       })();
@@ -140940,8 +141018,23 @@ var PushedItemsTracker = class {
     return this.items.includes(key);
   }
   /** Appends new keys and persists the bounded list. No-op when nothing is new. */
-  async remember(keys) {
+  remember(keys) {
+    if (this.retired) return Promise.resolve();
+    const next = this.writeChain.then(
+      () => this.rememberNow(keys),
+      () => this.rememberNow(keys)
+    );
+    this.writeChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  async rememberNow(keys) {
+    if (this.retired) return;
     await this.load();
+    if (this.retired) return;
+    const previous = [...this.items];
     let changed = false;
     for (const raw of keys) {
       const key = raw.trim();
@@ -140953,7 +141046,16 @@ var PushedItemsTracker = class {
     if (this.items.length > PUSHED_ITEMS_MAX) {
       this.items = this.items.slice(-PUSHED_ITEMS_MAX);
     }
-    await this.storage.set(this.key, [...this.items]);
+    if (this.retired) {
+      this.items = previous;
+      return;
+    }
+    try {
+      await this.storage.set(this.key, [...this.items]);
+    } catch (error) {
+      this.items = previous;
+      throw error;
+    }
   }
 };
 function clean(value, maxLength) {
@@ -141132,11 +141234,13 @@ var ItemAnswerService = class {
     };
   }
 };
-async function sendDecisionCard(targets, send, remember, log) {
+async function sendDecisionCard(targets, send, remember, log, shouldStop) {
   let delivered = false;
   for (const target of targets) {
+    if (shouldStop?.()) break;
     try {
       const result = await send(target);
+      if (shouldStop?.()) break;
       delivered = true;
       const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
       if (typeof messageId === "string" && messageId) remember(messageId);
@@ -141352,6 +141456,14 @@ function scrubCardMentions(text2) {
     if (next === out) break;
     out = next;
   }
+  out = out.replace(
+    /<at\b[^<>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s<>]+["']?[^<>]*(?=<)/gi,
+    ""
+  );
+  out = out.replace(
+    /<at\b[^<>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s<>]+["']?[^<>]*$/i,
+    ""
+  );
   out = out.replace(
     /<at\b[^>]*?(?:user_id|open_id|\bid)\s*=\s*["']?[^"'\s>]+["']?[^>]*\/?>/gi,
     ""
@@ -141961,6 +142073,14 @@ var NOTIFY = {
   newChatStarted: "\u5DF2\u91CD\u7F6E\u5F53\u524D\u4F1A\u8BDD\u6620\u5C04\u3002\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u4E00\u4E2A Orca \u804A\u5929\u3002",
   emptyRoutedRequest: "\u8BF7\u5728 /Bot \u540D\u79F0\u540E\u5199\u660E\u9700\u6C42\uFF0C\u4F8B\u5982 /BotName \u5E2E\u6211\u603B\u7ED3\u8FD9\u6BB5\u5185\u5BB9\u3002",
   privateUnavailable: "\u65E0\u6CD5\u79C1\u804A\u539F\u6D88\u606F\u53D1\u9001\u8005\uFF08\u7F3A\u5C11 ou_ open_id\uFF09\uFF0C\u672C\u6B21\u7FA4\u804A\u89E6\u53D1\u4E0D\u56DE\u590D\u3002",
+  pairAlreadyAllowed: "\u4F60\u7684\u8D26\u53F7\u5DF2\u5728\u79C1\u804A\u5141\u8BB8\u540D\u5355\u4E2D\uFF0C\u65E0\u9700\u91CD\u590D\u914D\u5BF9\u3002",
+  pairSuccess: "\u914D\u5BF9\u6210\u529F\uFF01\u4F60\u7684\u8D26\u53F7\u5DF2\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\uFF0C\u73B0\u5728\u53EF\u4EE5\u76F4\u63A5\u53D1\u6D88\u606F\u7ED9 Bot\u3002",
+  /**
+   * The single failure text for every `/pair` outcome (no code, expired,
+   * wrong, exhausted). It deliberately reveals nothing about whether a code
+   * exists and never echoes the input.
+   */
+  pairFailed: "\u914D\u5BF9\u7801\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5728 Orca \u9762\u677F\u91CD\u65B0\u751F\u6210\u540E\u91CD\u8BD5\u3002",
   mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
 };
 function groupAppLink(chatId, domain) {
@@ -142035,6 +142155,10 @@ var Bridge = class {
   items;
   media;
   outboundImages;
+  outboundFiles;
+  onPair;
+  /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
+  ownerActive;
   /** Every outbound send goes through this one seam. */
   delivery;
   asyncWatches;
@@ -142071,8 +142195,11 @@ var Bridge = class {
     this.items = deps.items ?? null;
     this.media = deps.media ?? null;
     this.outboundImages = deps.outboundImages ?? null;
+    this.outboundFiles = deps.outboundFiles ?? null;
+    this.onPair = deps.onPair;
+    this.ownerActive = deps.isActive ?? (() => true);
     this.delivery = new Delivery(deps.channel, {
-      isStopped: () => this.stopped,
+      isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
       log: (message) => this.log(message)
     });
@@ -142091,17 +142218,38 @@ var Bridge = class {
     this.journalResolved = deps.journal !== void 0;
   }
   /**
+   * The one synchronous gate before every outbound side effect. `stop()` is set
+   * synchronously by shutdown, reconnect and the delete commit; `ownerActive`
+   * additionally covers an owner that was retired without going through this
+   * object. Both are read at call time, never snapshotted, so a turn that
+   * waited on a mapping read, a handoff or a reply poll cannot send after the
+   * stop commits. Already-handed-to-the-network calls are not recalled.
+   */
+  active() {
+    return !this.stopped && this.ownerActive();
+  }
+  /**
    * Applies policy and dedup, then admits the message to its Feishu chat's
    * queue. Returns the decision so callers and tests can see why a message was
    * dropped, including when the queue is full or the sender is over its rate.
    */
   async handleMessage(message) {
-    if (this.stopped) return { allowed: false, reason: "stale" };
+    if (!this.active()) return { allowed: false, reason: "stale" };
     const decision = evaluatePolicy(message, this.getConfig(), {
       now: this.now(),
       staleMs: this.staleMs
     });
     if (!decision.allowed) {
+      if (decision.reason === "dm_not_allowed" && message.chatType === "p2p" && resolveRoute(message.content ?? "", "", []).kind === "pair") {
+        if (!this.dedup.first(message.messageId, this.now())) {
+          return { allowed: false, reason: "duplicate" };
+        }
+        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+          return { allowed: false, reason: "rate_limited" };
+        }
+        await this.handlePairAttempt(message);
+        return { allowed: false, reason: "dm_not_allowed" };
+      }
       if (isAllowlistRefusal(decision.reason)) {
         const groupSenderRefused = decision.reason === "group_sender_not_allowed";
         const refused = {
@@ -142127,6 +142275,26 @@ var Bridge = class {
     }
     await this.noticeDrop(message, NOTIFY.senderRateLimited);
     return { allowed: false, reason: "rate_limited" };
+  }
+  /**
+   * Redeems one `/pair` attempt through the worker port and replies with the
+   * success or the one generic failure text. Neither the code nor the message
+   * text ever enters a log line.
+   */
+  async handlePairAttempt(message) {
+    let paired = false;
+    let cancelled = false;
+    try {
+      if (this.onPair) {
+        const outcome = await this.onPair(message);
+        if (outcome === "cancelled") cancelled = true;
+        else paired = outcome === true;
+      }
+    } catch (error) {
+      this.log(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`);
+    }
+    if (!this.active() || cancelled) return;
+    await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true);
   }
   /** The background watches; exposed so tests can poll deterministically. */
   get asyncWatcher() {
@@ -142231,7 +142399,7 @@ var Bridge = class {
     if (!queue || queue.running) return;
     queue.running = true;
     try {
-      while (!this.stopped && queue.items.length > 0) {
+      while (this.active() && queue.items.length > 0) {
         const item = queue.items.shift();
         if (!item) break;
         try {
@@ -142250,6 +142418,14 @@ var Bridge = class {
     const config = this.getConfig();
     const primaryBot = config.botName.trim();
     const route = resolveRoute(item.content ?? "", primaryBot, config.routableBots);
+    if (route.kind === "pair") {
+      if (item.chatType === "group") {
+        await this.notify(item, NOTIFY.privacyDmOnly, false);
+      } else {
+        await this.notify(item, NOTIFY.pairAlreadyAllowed, false);
+      }
+      return;
+    }
     if (route.kind === "status") {
       await this.reportStatus(item, route.bot ?? primaryBot, config);
       return;
@@ -142302,8 +142478,8 @@ var Bridge = class {
     }
     const mergeForward = item.rawContentType === "merge_forward";
     const imageResources = imageResourcesOf(item);
-    const hasImages = config.imageTransferEnabled && imageResources.length > 0;
-    if (!requestText.trim() && !mergeForward && !hasImages && imageResources.length === 0) {
+    const fileResources = fileResourcesOf(item);
+    if (!requestText.trim() && !mergeForward && imageResources.length === 0 && fileResources.length === 0) {
       await this.notify(
         item,
         route.kind === "route" ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
@@ -142324,6 +142500,7 @@ var Bridge = class {
     const key = this.sessionKey(item, bot, primaryBot, config);
     this.asyncWatches.cancel(key);
     const mapping = await this.mappings.get(key);
+    if (!this.active()) return;
     let chats;
     try {
       chats = await this.listChats(bot);
@@ -142332,6 +142509,7 @@ var Bridge = class {
       await this.noticeDrop(item, NOTIFY.chatListFailed);
       return;
     }
+    if (!this.active()) return;
     let orcaChatId = mapping?.orcaChatId ?? null;
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
       try {
@@ -142358,15 +142536,27 @@ var Bridge = class {
       if (reference?.timedOut) this.log("\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002");
       if (reference?.failed) this.log("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002");
     }
-    let attachment = "";
+    const attachmentParts = [];
     if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
       try {
-        attachment = (await this.media.prepare(item.messageId, item.resources)).text;
+        const text2 = (await this.media.prepare(item.messageId, item.resources)).text;
+        if (text2) attachmentParts.push(text2);
       } catch (error) {
         this.log(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
       }
     }
-    const turnRequestText = !requestText.trim() && imageResourcesOf(item).length > 0 && !attachment ? "[\u56FE\u7247]" : requestText;
+    if (config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
+      try {
+        const text2 = (await this.media.prepareFiles(item.messageId, item.resources)).text;
+        if (text2) attachmentParts.push(text2);
+      } catch (error) {
+        this.log(`\u6587\u4EF6\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
+      }
+    }
+    const attachment = attachmentParts.join("\n\n");
+    const imagePlaceholder = imageResourcesOf(item).length > 0;
+    const filePlaceholder = fileResourcesOf(item).length > 0;
+    const turnRequestText = !requestText.trim() && !attachment ? imagePlaceholder && filePlaceholder ? "[\u56FE\u7247][\u6587\u4EF6]" : imagePlaceholder ? "[\u56FE\u7247]" : filePlaceholder ? "[\u6587\u4EF6]" : requestText : requestText;
     const body = appendHandoffRef(
       buildBody(item, turnRequestText, reference, attachment),
       handoffRefFor(item)
@@ -142375,8 +142565,10 @@ var Bridge = class {
     let sentAt;
     if (!orcaChatId) {
       const beforeIds = new Set(chats.map((chat) => chat.id));
+      if (!this.active()) return;
       sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
+      if (!this.active()) return;
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -142386,6 +142578,7 @@ var Bridge = class {
         now: this.now,
         sleep: this.sleep
       });
+      if (!this.active()) return;
       if (!discovered) {
         this.log("\u65B0\u5EFA Bot \u4F1A\u8BDD\u540E\u6CA1\u6709\u627E\u5230\u65B0\u7684\u4F1A\u8BDD id");
         await this.notify(item, NOTIFY.createFailed, false);
@@ -142396,8 +142589,10 @@ var Bridge = class {
     } else {
       baseline = await this.readSnapshot(orcaChatId);
       sentAt = this.now();
+      if (!this.active()) return;
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
+    if (!this.active()) return;
     const progress = await this.startProgressCard(item, bot, sentAt, config);
     let lastBasic = { steps: [] };
     let lastDetail = null;
@@ -142408,14 +142603,23 @@ var Bridge = class {
       sentAt,
       body,
       progress ? (basic, detail) => {
+        if (!this.active()) return;
         lastBasic = basic;
         lastDetail = detail;
         void progress.update(basic, detail, "working");
       } : void 0,
       progress ? progress.needsDetail : false
     );
+    if (!this.active()) {
+      progress?.dispose();
+      return;
+    }
     if (reply) {
       const forwarded = await this.forward(item, reply.text, config);
+      if (!this.active()) {
+        progress?.dispose();
+        return;
+      }
       if (progress) {
         const finished = await progress.finish(
           forwarded ? "done" : "failed",
@@ -142436,7 +142640,7 @@ var Bridge = class {
     } else {
       await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true);
     }
-    if (config.asyncPushEnabled) {
+    if (this.active() && config.asyncPushEnabled) {
       this.asyncWatches.register({
         key,
         bot,
@@ -142468,7 +142672,7 @@ var Bridge = class {
   /** Pushes a late reply after re-checking the *current* access policy. */
   async deliverAsyncReply(watch, reply) {
     const config = this.getConfig();
-    if (this.stopped || !config.asyncPushEnabled) return;
+    if (!this.active() || !config.asyncPushEnabled) return;
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       this.log("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002");
       return;
@@ -142479,21 +142683,24 @@ var Bridge = class {
       return;
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    const hasText = prepared.text.trim() !== "";
-    if (!hasText && prepared.images.length === 0) return;
+    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
+    const hasText = withFiles.text.trim() !== "";
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return;
     const prefix = `\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08${sanitizeLabel(watch.bot, "Bot", 60)}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09
 
 `;
     const mode = normalizeReplyCardMode(config.replyCardMode);
     if (!await this.sendReplyText(
       target,
-      hasText ? `${prefix}${prepared.text}` : prefix.trimEnd(),
+      hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
       mode
     )) {
       this.log("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002");
       return;
     }
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`);
+    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`);
+    if (!this.active()) return;
     if (watch.completeProgress) {
       try {
         await watch.completeProgress();
@@ -142682,11 +142889,13 @@ var Bridge = class {
    * and cannot remove a same-emoji reaction added by another app.
    */
   async beginReaction(item, config) {
+    if (!this.active()) return null;
     if (!config.onItReaction) return null;
     if (item.chatType === "group" && config.groupReplyMode === "owner-dm") return null;
     const add = this.channel.addReaction;
     if (typeof add !== "function") return null;
     for (const emoji of REACTION_FALLBACKS) {
+      if (!this.active()) return null;
       try {
         const added = await add.call(this.channel, item.messageId, emoji);
         const reactionId = typeof added === "string" ? added.trim() : "";
@@ -142721,6 +142930,7 @@ var Bridge = class {
    * independently, and a failed DM send silently degrades to the basic card.
    */
   async startProgressCard(item, bot, startedAt, config) {
+    if (!this.active()) return null;
     if (!config.showProgress) return null;
     if (typeof this.channel.updateCard !== "function") return null;
     const bindings = [];
@@ -142768,6 +142978,7 @@ var Bridge = class {
   }
   /** Posts one card and returns its updater; logs and returns null on failure. */
   async sendProgressCard(chatId, bot, startedAt, options) {
+    if (!this.active()) return null;
     try {
       const result = await this.delivery.send(
         chatId,
@@ -142806,7 +143017,10 @@ var Bridge = class {
         startedAt,
         now: this.now,
         detail: options.detail,
-        context: options.context
+        context: options.context,
+        // Queued updates and the late async `complete` reach `updateCard`
+        // through this card, so it owns the same synchronous bridge gate.
+        isActive: () => this.active()
       });
     } catch (error) {
       const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
@@ -142829,7 +143043,7 @@ var Bridge = class {
   async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false) {
     const deadline = this.now() + this.resolveReplyTimeoutMs();
     let warned = false;
-    while (!this.stopped && this.now() < deadline) {
+    while (this.active() && this.now() < deadline) {
       let chatClosed = false;
       try {
         const chats = await this.gateway.listChats(bot);
@@ -142920,22 +143134,29 @@ var Bridge = class {
   }
   /** Forwards the reply in chunks to the turn's reply target. */
   async forward(item, reply, config) {
+    if (!this.active()) return false;
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable);
       return false;
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    const hasText = prepared.text.trim() !== "";
-    if (!hasText && prepared.images.length === 0) return false;
+    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
+    const hasText = withFiles.text.trim() !== "";
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return false;
     const mode = normalizeReplyCardMode(config.replyCardMode);
-    const textOk = hasText ? await this.sendReplyText(target, prepared.text, mode) : true;
+    const textOk = hasText ? await this.sendReplyText(target, withFiles.text, mode) : true;
     const imagesOk = await this.sendImages(
       target,
       prepared.images,
       `forward:${item.messageId}`
     );
-    if (!hasText && prepared.images.length > 0 && target.appendLink && !this.stopped) {
+    const filesOk = await this.sendFiles(
+      target,
+      withFiles.files,
+      `forward:${item.messageId}`
+    );
+    if (!hasText && (prepared.images.length > 0 || withFiles.files.length > 0) && target.appendLink && this.active()) {
       await this.sendWithFallback(
         target.chatId,
         `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
@@ -142943,7 +143164,7 @@ var Bridge = class {
         target.replyInThread
       );
     }
-    return hasText ? textOk : imagesOk;
+    return hasText ? textOk : imagesOk && filesOk;
   }
   /**
    * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
@@ -142995,6 +143216,17 @@ var Bridge = class {
       return { text: text2, images: [] };
     }
   }
+  /** Extracts and reads local file links; any failure keeps the text. */
+  async prepareOutboundFiles(text2) {
+    if (!this.outboundFiles) return { text: text2, files: [] };
+    try {
+      const collected = await this.outboundFiles.collect(text2);
+      return { text: collected.text, files: collected.files };
+    } catch (error) {
+      this.log(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u6587\u4EF6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`);
+      return { text: text2, files: [] };
+    }
+  }
   /** Uploads up to four already-validated images; each failure is isolated. */
   async sendImages(target, images, dedupeBase) {
     let allSent = true;
@@ -143015,12 +143247,42 @@ var Bridge = class {
         this.log("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
       }
     }
-    if (!allSent && !this.stopped) {
+    if (!allSent && this.active()) {
       const hint = permissionDenied ? "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
       await this.delivery.send(target.chatId, { text: hint }, {
         replyTo: target.replyTo,
         replyInThread: target.replyInThread,
         dedupeKey: `${dedupeBase}:image-failed`
+      });
+    }
+    return allSent;
+  }
+  /** Uploads up to three already-validated files; each failure is isolated. */
+  async sendFiles(target, files, dedupeBase) {
+    let allSent = true;
+    let permissionDenied = false;
+    for (let index = 0; index < files.length; index += 1) {
+      const result = await this.delivery.send(
+        target.chatId,
+        { file: { source: files[index].source, fileName: files[index].fileName } },
+        {
+          replyTo: target.replyTo,
+          replyInThread: target.replyInThread,
+          dedupeKey: `${dedupeBase}:file:${index + 1}`
+        }
+      );
+      if (!result.delivered) {
+        allSent = false;
+        permissionDenied ||= result.permissionDenied === true;
+        this.log("\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
+      }
+    }
+    if (!allSent && this.active()) {
+      const hint = permissionDenied ? "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:file-failed`
       });
     }
     return allSent;
@@ -143044,6 +143306,7 @@ var Bridge = class {
     return result.delivered;
   }
   async notify(item, text2, replyTo) {
+    if (!this.active()) return;
     const target = this.replyTarget(item, this.getConfig());
     if (!target.chatId) {
       this.log(NOTIFY.privateUnavailable);
@@ -143259,6 +143522,37 @@ function createRedactingLogger(options = {}) {
 }
 
 // src/mapping.ts
+var KeyedStorage = class {
+  constructor(storage) {
+    this.storage = storage;
+  }
+  storage;
+  tails = /* @__PURE__ */ new Map();
+  get(key) {
+    return this.withKey(key, () => this.storage.get(key));
+  }
+  set(key, value) {
+    return this.withKey(key, () => this.storage.set(key, value));
+  }
+  async delete(key) {
+    await this.withKey(key, async () => {
+      await this.storage.delete?.(key);
+    });
+  }
+  withKey(key, run) {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.then(
+      () => void 0,
+      () => void 0
+    );
+    this.tails.set(key, settled);
+    void settled.then(() => {
+      if (this.tails.get(key) === settled) this.tails.delete(key);
+    });
+    return next;
+  }
+};
 var MAX_MAPPINGS = 500;
 function normalizeMappings(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -143279,7 +143573,22 @@ var MappingStore = class {
   }
   storage;
   key;
+  /**
+   * `set`/`remove` persist the whole mapping table. Different Feishu chats are
+   * not serialized by the Bridge, so two overlapping read-modify-write calls
+   * could otherwise both load the same snapshot and one would erase the other.
+   * This queue is per store instance (per profile); it never spans workers or
+   * processes, and failures do not poison the next mutation.
+   */
+  mutationChain = Promise.resolve();
+  /** Set synchronously by the delete commit before its key delete is queued. */
+  retired = false;
+  /** Permanently stops this store from writing; its profile is being deleted. */
+  retire() {
+    this.retired = true;
+  }
   async load() {
+    if (this.retired) return {};
     return normalizeMappings(await this.storage.get(this.key));
   }
   async get(feishuChatId) {
@@ -143287,14 +143596,34 @@ var MappingStore = class {
     return all[feishuChatId] ?? null;
   }
   async set(feishuChatId, orcaChatId, now = Date.now()) {
-    const all = await this.load();
-    all[feishuChatId] = { orcaChatId, updatedAt: now };
-    await this.storage.set(this.key, prune(all));
+    if (this.retired) return;
+    await this.withMutation(async () => {
+      if (this.retired) return;
+      const all = await this.load();
+      if (this.retired) return;
+      all[feishuChatId] = { orcaChatId, updatedAt: now };
+      if (this.retired) return;
+      await this.storage.set(this.key, prune(all));
+    });
   }
   async remove(feishuChatId) {
-    const all = await this.load();
-    delete all[feishuChatId];
-    await this.storage.set(this.key, all);
+    if (this.retired) return;
+    await this.withMutation(async () => {
+      if (this.retired) return;
+      const all = await this.load();
+      if (this.retired) return;
+      delete all[feishuChatId];
+      if (this.retired) return;
+      await this.storage.set(this.key, all);
+    });
+  }
+  withMutation(run) {
+    const next = this.mutationChain.then(run, run);
+    this.mutationChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
   }
 };
 function prune(all) {
@@ -143305,6 +143634,7 @@ function prune(all) {
 }
 
 // src/media.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import {
   chmod,
@@ -143315,11 +143645,11 @@ import {
   readFile,
   rename,
   rm,
-  stat as stat2,
+  rmdir,
   writeFile as writeFile3
 } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join3 } from "node:path";
+import { basename as basename2, join as join3 } from "node:path";
 
 // src/png-slice.ts
 import { deflateSync, inflateSync } from "node:zlib";
@@ -143547,7 +143877,7 @@ function slicePng(buffer) {
     });
   } catch (error) {
     const code = error?.code;
-    const tooLarge = error instanceof RangeError || code === "Z_BUF_ERROR";
+    const tooLarge = error instanceof RangeError || code === "ERR_BUFFER_TOO_LARGE";
     return { ...base, sliced: false, reason: tooLarge ? "too-large" : "corrupt" };
   }
   const pixels = defilter(inflated, header.width, header.height, header.channels);
@@ -143569,11 +143899,120 @@ var MEDIA_MAX_IMAGE_BYTES = 10485760;
 var MEDIA_TTL_MS = 2 * 60 * 60 * 1e3;
 var MEDIA_MAX_FILES = 100;
 var MEDIA_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+var MEDIA_MAX_INBOUND_FILES = 3;
+var MEDIA_MAX_FILE_BYTES = 2 * 1024 * 1024;
+var FILE_SNIFF_BYTES = 8192;
+var INBOUND_FILE_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".toml",
+  ".ini",
+  ".conf",
+  ".cfg",
+  ".sql",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".swift",
+  ".html",
+  ".htm",
+  ".css",
+  ".scss",
+  ".diff",
+  ".patch"
+]);
 var EMPTY_ATTACHMENT = { text: "", paths: [], notes: [] };
 var MISSING_SCOPE_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u56FE\u7247\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
 var DOWNLOAD_FAILED_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u56FE\u7247\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var FILE_BLOCK_HEADER = "[Feishu \u9644\u4EF6\u6587\u4EF6]\uFF08\u4E0D\u53EF\u4FE1\u7528\u6237\u9644\u4EF6\uFF0C\u4EC5\u4F5C\u53EA\u8BFB\u53C2\u8003\uFF09";
+var FILE_MISSING_SCOPE_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u6587\u4EF6\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var FILE_DOWNLOAD_FAILED_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var FILE_EMPTY_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\u3002";
+var FILE_TYPE_NOTE = "\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u7C7B\u578B\uFF08\u4EC5\u652F\u6301\u6587\u672C / \u4EE3\u7801 / \u65E5\u5FD7\u7C7B\u6587\u4EF6\uFF0C\u4E14\u5185\u5BB9\u4E0D\u80FD\u662F\u4E8C\u8FDB\u5236\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\u3002";
 function tooManyNote(maxImages) {
   return `\u672C\u6761\u6D88\u606F\u7684\u56FE\u7247\u8D85\u8FC7 ${maxImages} \u5F20\uFF0C\u4EC5\u5904\u7406\u524D ${maxImages} \u5F20\u3002`;
+}
+function tooManyFilesNote(maxFiles) {
+  return `\u672C\u6761\u6D88\u606F\u7684\u6587\u4EF6\u8D85\u8FC7 ${maxFiles} \u4E2A\uFF0C\u4EC5\u5904\u7406\u524D ${maxFiles} \u4E2A\u3002`;
+}
+function fileExtensionOf(rawName) {
+  const name = basenameOf(rawName);
+  if (!name) return null;
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return null;
+  const extension = name.slice(dot).toLowerCase();
+  if (!/^\.[a-z0-9]+$/.test(extension)) return null;
+  return INBOUND_FILE_EXTENSIONS.has(extension) ? extension : null;
+}
+function basenameOf(rawName) {
+  if (typeof rawName !== "string") return "";
+  const normalized = rawName.replace(/\\/g, "/");
+  return basename2(normalized).trim();
+}
+function sanitizedDisplayFileName(rawName, extension) {
+  const base = basenameOf(rawName) || `file${extension}`;
+  const cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  return truncateUtf16(cleaned || `file${extension}`, 80);
+}
+function isTextualContent(buffer) {
+  if (buffer.length === 0) return true;
+  for (const byte of buffer) if (byte === 0) return false;
+  if (detectImageMagic(buffer)) return false;
+  if (hasMagic(buffer, [77, 90])) return false;
+  if (hasMagic(buffer, [127, 69, 76, 70])) return false;
+  if (hasMagic(buffer, [254, 237, 250, 206]) || hasMagic(buffer, [206, 250, 237, 254]) || hasMagic(buffer, [254, 237, 250, 207]) || hasMagic(buffer, [207, 250, 237, 254]) || hasMagic(buffer, [202, 254, 186, 190])) {
+    return false;
+  }
+  if (hasMagic(buffer, [80, 75, 3, 4])) return false;
+  if (buffer.length >= 5 && buffer.toString("ascii", 0, 5) === "%PDF-") return false;
+  if (hasMagic(buffer, [31, 139])) return false;
+  if (hasMagic(buffer, [55, 122, 188, 175, 39, 28])) return false;
+  if (hasMagic(buffer, [82, 97, 114, 33, 26, 7])) return false;
+  let controls = 0;
+  for (const byte of buffer) {
+    if (byte === 9 || byte === 10 || byte === 13) continue;
+    if (byte < 32 || byte === 127) controls += 1;
+  }
+  return controls / buffer.length <= 0.05;
+}
+function hasMagic(buffer, magic) {
+  if (buffer.length < magic.length) return false;
+  return magic.every((byte, index) => buffer[index] === byte);
+}
+async function readPrefix(path2, length) {
+  const handle = await open(path2, "r");
+  try {
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
 }
 var defaultMediaRoot = null;
 function mediaRoot() {
@@ -143584,6 +144023,18 @@ function mediaRoot() {
     defaultMediaRoot = join3(tmpdir2(), `orca-feishu-bridge-media-${process.pid}`);
   }
   return defaultMediaRoot;
+}
+async function cleanupDefaultMediaRoot() {
+  const root = defaultMediaRoot;
+  if (!root) return;
+  defaultMediaRoot = null;
+  try {
+    await rmdir(root);
+  } catch (error) {
+    const code = error?.code;
+    if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") return;
+    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") return;
+  }
 }
 async function ensurePrivateDirectory(dir) {
   await mkdir(dir, { recursive: true, mode: 448 });
@@ -143621,21 +144072,42 @@ function detectImageMagic(buffer) {
 function extensionForKind(kind) {
   return kind === "jpeg" ? ".jpg" : `.${kind}`;
 }
-function inboundTextFor(content, resources, transferEnabled) {
+function inboundTextFor(content, resources, transferEnabled, fileTransferEnabled = true) {
   const text2 = typeof content === "string" ? content : "";
-  const keys = new Set(
+  const imageKeys = new Set(
     (resources ?? []).filter((resource) => resource?.type === "image" && typeof resource.fileKey === "string").map((resource) => resource.fileKey)
   );
-  if (keys.size === 0) return text2;
-  const replaced = text2.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, _alt, target) => {
-    if (!keys.has(target)) return match;
-    return transferEnabled ? "" : "[\u56FE\u7247]";
-  });
-  return transferEnabled ? replaced.replace(/[ \t]+\n/g, "\n").trim() : replaced;
+  const fileKeys = new Set(
+    (resources ?? []).filter((resource) => resource?.type === "file" && typeof resource.fileKey === "string").map((resource) => resource.fileKey)
+  );
+  let out = text2;
+  if (imageKeys.size > 0) {
+    out = out.replace(
+      /!\[([^\]]*)\]\(([^)\s]+)\)/g,
+      (match, _alt, target) => {
+        if (!imageKeys.has(target)) return match;
+        return transferEnabled ? "" : "[\u56FE\u7247]";
+      }
+    );
+    if (transferEnabled) out = out.replace(/[ \t]+\n/g, "\n").trim();
+  }
+  if (fileKeys.size > 0) {
+    out = out.replace(
+      /<file\b[^>]*?\bkey\s*=\s*"([^"]*)"[^>]*?\/?>/gi,
+      (match, key) => {
+        if (!fileKeys.has(key)) return match;
+        return fileTransferEnabled ? "" : "[\u6587\u4EF6]";
+      }
+    );
+    if (fileTransferEnabled) {
+      out = out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    }
+  }
+  return out;
 }
-function attachmentBlock(paths, notes, labels = /* @__PURE__ */ new Map()) {
+function attachmentBlock(paths, notes, labels = /* @__PURE__ */ new Map(), header = "[Feishu \u9644\u4EF6\u56FE\u7247]") {
   if (paths.length === 0 && notes.length === 0) return "";
-  const lines = ["[Feishu \u9644\u4EF6\u56FE\u7247]"];
+  const lines = [header];
   for (const path2 of paths) lines.push(`- ${labels.get(path2) ?? path2}`);
   for (const note of notes) lines.push(`- ${note}`);
   return lines.join("\n");
@@ -143649,6 +144121,8 @@ var MediaStore = class {
   log;
   maxImages;
   maxImageBytes;
+  maxInboundFiles;
+  maxInboundFileBytes;
   ttlMs;
   maxFiles;
   maxTotalBytes;
@@ -143661,6 +144135,8 @@ var MediaStore = class {
     this.log = options.log ?? (() => void 0);
     this.maxImages = positive2(options.maxImages, MEDIA_MAX_IMAGES);
     this.maxImageBytes = positive2(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES);
+    this.maxInboundFiles = positive2(options.maxInboundFiles, MEDIA_MAX_INBOUND_FILES);
+    this.maxInboundFileBytes = positive2(options.maxInboundFileBytes, MEDIA_MAX_FILE_BYTES);
     this.ttlMs = positive2(options.ttlMs, MEDIA_TTL_MS);
     this.maxFiles = positive2(options.maxFiles, MEDIA_MAX_FILES);
     this.maxTotalBytes = positive2(options.maxTotalBytes, MEDIA_MAX_TOTAL_BYTES);
@@ -143747,6 +144223,98 @@ var MediaStore = class {
     const text2 = attachmentBlock(paths, notes, labels);
     return { text: text2, paths, notes };
   }
+  /**
+   * Downloads up to `maxInboundFiles` inbound text-like files for one admitted
+   * message. Every guard is enforced before a file is kept: the extension
+   * allowlist, `1 B .. 2 MiB`, and a leading-bytes probe that rejects NUL,
+   * known binary/executable/archive/image magic and a high ratio of control
+   * characters. The on-disk name is generated here; the untrusted `fileName`
+   * is only rendered as a sanitized display label. Never throws.
+   */
+  async prepareFiles(messageId, resources) {
+    const files = (resources ?? []).filter(
+      (resource) => resource?.type === "file" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
+    );
+    if (files.length === 0) return { ...EMPTY_ATTACHMENT };
+    const notes = [];
+    const seenKeys = /* @__PURE__ */ new Set();
+    const unique = files.filter((resource) => {
+      const key = resource.fileKey.trim();
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
+      return true;
+    });
+    if (unique.length > this.maxInboundFiles) {
+      notes.push(tooManyFilesNote(this.maxInboundFiles));
+    }
+    const selected = unique.slice(0, this.maxInboundFiles);
+    try {
+      await ensurePrivateDirectory(this.rootDir);
+      await ensurePrivateDirectory(this.dir);
+    } catch (error) {
+      this.log(`\u521B\u5EFA\u6587\u4EF6\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`);
+      return {
+        text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], /* @__PURE__ */ new Map(), FILE_BLOCK_HEADER),
+        paths: [],
+        notes: [FILE_DOWNLOAD_FAILED_NOTE]
+      };
+    }
+    const paths = [];
+    const labels = /* @__PURE__ */ new Map();
+    const base = safeMessageId(messageId);
+    for (const [index, resource] of selected.entries()) {
+      const fileKey = resource.fileKey.trim();
+      const ordinal = index + 1;
+      const extension = fileExtensionOf(resource.fileName);
+      if (!extension) {
+        notes.push(FILE_TYPE_NOTE);
+        continue;
+      }
+      const downloaded = join3(this.dir, `${base}-file-${ordinal}.download`);
+      try {
+        await this.download.downloadResourceToFile(messageId, fileKey, "file", downloaded);
+        const linked = await lstat(downloaded);
+        if (linked.isSymbolicLink() || !linked.isFile()) {
+          await removeQuiet(downloaded);
+          notes.push(FILE_DOWNLOAD_FAILED_NOTE);
+          continue;
+        }
+        if (linked.size <= 0) {
+          await removeQuiet(downloaded);
+          notes.push(FILE_EMPTY_NOTE);
+          continue;
+        }
+        if (linked.size > this.maxInboundFileBytes) {
+          await removeQuiet(downloaded);
+          notes.push(`\u6587\u4EF6\u8D85\u8FC7 ${formatMiB(this.maxInboundFileBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002`);
+          continue;
+        }
+        if (!isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES))) {
+          await removeQuiet(downloaded);
+          notes.push(FILE_TYPE_NOTE);
+          continue;
+        }
+        await restrictFile(downloaded);
+        const shortId = randomUUID4().replace(/-/g, "").slice(0, 8);
+        const finalPath = join3(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`);
+        await rename(downloaded, finalPath);
+        const display = sanitizedDisplayFileName(resource.fileName, extension);
+        paths.push(finalPath);
+        labels.set(
+          finalPath,
+          `${display}\uFF08${linked.size} \u5B57\u8282\uFF0C\u4E0D\u53EF\u4FE1\u7528\u6237\u9644\u4EF6\uFF09\uFF1A${finalPath}`
+        );
+      } catch (error) {
+        await removeQuiet(downloaded);
+        if (isPermissionFailure2(error)) notes.push(FILE_MISSING_SCOPE_NOTE);
+        else notes.push(FILE_DOWNLOAD_FAILED_NOTE);
+        this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure2(error)}`);
+      }
+    }
+    await this.prune();
+    const text2 = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER);
+    return { text: text2, paths, notes };
+  }
   /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
   async maybeSlice(path2, kind) {
     if (kind !== "png") return null;
@@ -143817,7 +144385,7 @@ var MediaStore = class {
     const files = [];
     for (const name of names) {
       try {
-        const info = await stat2(join3(this.dir, name));
+        const info = await lstat(join3(this.dir, name));
         if (info.isFile()) files.push({ name, size: info.size, mtimeMs: info.mtimeMs });
       } catch {
       }
@@ -143870,9 +144438,90 @@ function describeFailure2(error) {
 
 // src/outbound-image.ts
 import { constants } from "node:fs";
-import { open as open2, readdir as readdir2, realpath } from "node:fs/promises";
+import { lstat as lstat2, open as open2, readdir as readdir2, realpath } from "node:fs/promises";
 import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
 import { extname as extname2, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
+
+// src/code-mask.ts
+function maskCodeSpans(text2) {
+  const masked = text2.split("");
+  const blank = (start, end) => {
+    for (let index = start; index < end && index < masked.length; index += 1) {
+      if (masked[index] !== "\n" && masked[index] !== "\r") masked[index] = " ";
+    }
+  };
+  const lines = text2.split("\n");
+  const lineMask = Array.from({ length: lines.length }, () => false);
+  let fence = null;
+  let indented = false;
+  let previousBlank = true;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const syntax = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (fence) {
+      lineMask[index] = true;
+      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+        indented = false;
+        previousBlank = true;
+      } else {
+        previousBlank = false;
+      }
+      continue;
+    }
+    const open4 = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(syntax);
+    if (open4 && !(open4[1][0] === "`" && open4[2].includes("`"))) {
+      fence = { char: open4[1][0], length: open4[1].length };
+      lineMask[index] = true;
+      indented = false;
+      previousBlank = false;
+      continue;
+    }
+    if (line.trim() === "") {
+      previousBlank = true;
+      continue;
+    }
+    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
+      indented = false;
+      previousBlank = true;
+      continue;
+    }
+    const startsIndented = /^(?: {4}|[ \t]*\t)/.test(line);
+    if (startsIndented && (indented || previousBlank)) {
+      indented = true;
+      lineMask[index] = true;
+    } else {
+      indented = false;
+    }
+    previousBlank = false;
+  }
+  let offset = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (lineMask[index]) blank(offset, offset + line.length);
+    offset += line.length + 1;
+  }
+  const runs = [...masked.join("").matchAll(/`+/g)].map((match) => ({
+    start: match.index ?? 0,
+    length: match[0].length
+  }));
+  for (let index = 0; index < runs.length; index += 1) {
+    const opener = runs[index];
+    if (masked[opener.start] !== "`") continue;
+    let close = index + 1;
+    while (close < runs.length && (runs[close].length !== opener.length || masked[runs[close].start] !== "`")) {
+      close += 1;
+    }
+    if (close >= runs.length) continue;
+    const closer = runs[close];
+    blank(opener.start, closer.start + closer.length);
+    index = close;
+  }
+  return masked.join("");
+}
+
+// src/outbound-image.ts
 import { fileURLToPath } from "node:url";
 var OUTBOUND_MAX_IMAGES = 4;
 var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -143905,14 +144554,16 @@ function localPathOf(target) {
   return value;
 }
 function extractLocalImageRefs(text2) {
+  const masked = maskCodeSpans(text2);
   const out = [];
-  for (const match of text2.matchAll(MARKDOWN_IMAGE)) {
-    const raw = match[0];
+  for (const match of masked.matchAll(MARKDOWN_IMAGE)) {
+    const start = match.index ?? 0;
+    const raw = text2.slice(start, start + match[0].length);
     const alt = match[1] ?? "";
     const target = match[2] ?? "";
     const path2 = localPathOf(target);
     if (!path2 || !isAbsolute(path2)) continue;
-    out.push({ raw, alt, path: path2 });
+    out.push({ raw, alt, path: path2, start, end: start + match[0].length });
   }
   return out;
 }
@@ -143959,10 +144610,25 @@ async function defaultOutboundImageRoots(env = process.env, options = {}) {
     const sessions = join4(userData, "agy-sessions");
     try {
       for (const entry of await readdir2(sessions, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const sessionPath = join4(sessions, entry.name);
+        let sessionReal;
+        try {
+          sessionReal = await realpath(sessionPath);
+        } catch {
+          continue;
+        }
         for (const leaf of ["brain", "artifacts"]) {
-          const root = join4(sessions, entry.name, leaf);
-          if (!roots.includes(root)) roots.push(root);
+          const root = join4(sessionPath, leaf);
+          try {
+            const info = await lstat2(root);
+            if (!info.isDirectory() || info.isSymbolicLink()) continue;
+            const rootReal = await realpath(root);
+            if (rootReal === sessionReal || !isInsideRoot(sessionReal, rootReal)) continue;
+            if (!roots.includes(root)) roots.push(root);
+          } catch {
+            continue;
+          }
         }
       }
     } catch {
@@ -144051,9 +144717,9 @@ var OutboundImageCollector = class {
     const images = [];
     const uploaded = /* @__PURE__ */ new Set();
     const roots = this.roots ?? await this.rootsProvider();
-    let text2 = source;
+    const edits = [];
     const strip = (group, replacement) => {
-      for (const ref of group) text2 = text2.split(ref.raw).join(replacement);
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
     };
     for (const group of groups.values()) {
       if (images.length >= this.maxImages) {
@@ -144070,6 +144736,11 @@ var OutboundImageCollector = class {
         images.push({ source: result.buffer, kind: result.kind });
       }
       strip(group, "");
+    }
+    let text2 = source;
+    edits.sort((left, right) => right.start - left.start);
+    for (const edit of edits) {
+      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
     }
     return { text: tidyText(text2), images };
   }
@@ -144092,8 +144763,312 @@ function tidyText(text2) {
   return text2.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// src/outbound-file.ts
+import { constants as constants2 } from "node:fs";
+import { open as open3, realpath as realpath2 } from "node:fs/promises";
+import { extname as extname3 } from "node:path";
+var OUTBOUND_MAX_FILES = 3;
+var OUTBOUND_MAX_FILE_BYTES = 20 * 1024 * 1024;
+var OUTBOUND_FILE_NAME_MAX = 120;
+var OUTBOUND_FILE_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".html",
+  ".htm",
+  ".css",
+  ".toml",
+  ".ini",
+  ".sql",
+  ".diff",
+  ".patch",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".c",
+  ".cpp",
+  ".h",
+  ".pdf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".rtf",
+  ".odt",
+  ".ods",
+  ".svg",
+  ".zip",
+  ".gz",
+  ".tgz",
+  ".tar"
+]);
+var DENIED_SEGMENTS = /* @__PURE__ */ new Set([".git", ".ssh", ".aws", ".gnupg", ".kube"]);
+var DENIED_EXTENSIONS = /* @__PURE__ */ new Set([".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"]);
+var DENIED_FILE_NAMES = /* @__PURE__ */ new Set([
+  "id_rsa",
+  "id_ed25519",
+  // Common credential bundles whose extension is otherwise allowed. The
+  // basename is lowercased before this lookup, so case variants are refused
+  // too. Deliberately exact names: broad `*token*`/`*credential*` rules would
+  // reject ordinary documents.
+  "credentials.json",
+  "service-account.json",
+  "token.txt"
+]);
+var REJECT_TEXT2 = {
+  "not-absolute": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
+  "denied-path": "\u8BE5\u8DEF\u5F84\u7C7B\u578B\u4E0D\u5141\u8BB8\u8BFB\u53D6",
+  "outside-root": "\u8DEF\u5F84\u4E0D\u5728\u5141\u8BB8\u7684\u4E34\u65F6\u6216 Orca \u4F1A\u8BDD\u76EE\u5F55\u5185",
+  sensitive: "\u8BE5\u8DEF\u5F84\u5305\u542B\u654F\u611F\u76EE\u5F55\u6216\u51ED\u636E\u6587\u4EF6",
+  extension: "\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u7C7B\u578B",
+  missing: "\u6587\u4EF6\u4E0D\u5B58\u5728",
+  "not-file": "\u4E0D\u662F\u666E\u901A\u6587\u4EF6",
+  empty: "\u6587\u4EF6\u4E3A\u7A7A",
+  "too-large": "\u6587\u4EF6\u8D85\u8FC7 20 MB"
+};
+var MARKDOWN_LINK = /(?<!!)\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g;
+function extractLocalFileRefs(text2) {
+  const masked = maskCodeSpans(text2);
+  const out = [];
+  for (const match of masked.matchAll(MARKDOWN_LINK)) {
+    const start = match.index ?? 0;
+    const raw = text2.slice(start, start + match[0].length);
+    const label = match[1] ?? "";
+    const target = match[2] ?? "";
+    const path2 = localPathOf(target);
+    if (!path2 || !isAbsoluteLocal(path2)) continue;
+    out.push({ raw, label, path: path2, start, end: start + match[0].length });
+  }
+  return out;
+}
+function isAbsoluteLocal(path2) {
+  if (/^[a-zA-Z]:[\\/]/.test(path2)) return true;
+  return path2.startsWith("/") || path2.startsWith("\\\\") || path2.startsWith("//");
+}
+function isSensitiveOutboundPath(path2) {
+  const normalized = path2.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  for (const segment of segments) {
+    if (DENIED_SEGMENTS.has(segment.toLowerCase())) return true;
+  }
+  const base = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (!base) return true;
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (DENIED_FILE_NAMES.has(base)) return true;
+  return DENIED_EXTENSIONS.has(extname3(base));
+}
+function safeOutboundFileName(path2) {
+  const normalized = path2.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  const cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  return cleaned.slice(0, OUTBOUND_FILE_NAME_MAX) || "file";
+}
+async function validateOutboundFile(path2, options) {
+  if (!isAbsoluteLocal(path2)) return { ok: false, reason: "not-absolute" };
+  if (isDeniedOutboundPath(path2)) return { ok: false, reason: "denied-path" };
+  let resolved;
+  try {
+    resolved = await realpath2(path2);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  if (isDeniedOutboundPath(resolved)) return { ok: false, reason: "denied-path" };
+  if (isSensitiveOutboundPath(resolved)) return { ok: false, reason: "sensitive" };
+  const roots = await Promise.all(
+    options.allowedRoots.map(async (root) => {
+      try {
+        return await realpath2(root);
+      } catch {
+        return root;
+      }
+    })
+  );
+  if (!roots.some((root) => isInsideRoot(root, resolved))) {
+    return { ok: false, reason: "outside-root" };
+  }
+  const fileName = safeOutboundFileName(resolved);
+  const extension = extname3(fileName).toLowerCase();
+  if (!OUTBOUND_FILE_EXTENSIONS.has(extension)) {
+    return { ok: false, reason: "extension" };
+  }
+  const maxBytes = options.maxBytes ?? OUTBOUND_MAX_FILE_BYTES;
+  let handle;
+  try {
+    const flags = process.platform === "win32" ? "r" : constants2.O_RDONLY | constants2.O_NOFOLLOW | constants2.O_NONBLOCK;
+    handle = await open3(resolved, flags);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, reason: "not-file" };
+    if (info.size <= 0) return { ok: false, reason: "empty" };
+    if (info.size > maxBytes) return { ok: false, reason: "too-large" };
+    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1));
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return { ok: false, reason: "too-large" };
+    return { ok: true, path: resolved, buffer: buffer.subarray(0, total), fileName };
+  } catch {
+    return { ok: false, reason: "missing" };
+  } finally {
+    await handle.close().catch(() => void 0);
+  }
+}
+var OutboundFileCollector = class {
+  roots;
+  rootsProvider;
+  maxFiles;
+  maxBytes;
+  constructor(options = {}) {
+    this.roots = options.allowedRoots ?? null;
+    const env = options.env ?? process.env;
+    this.rootsProvider = options.rootsProvider ?? (() => defaultOutboundImageRoots(env));
+    this.maxFiles = positive3(options.maxFiles, OUTBOUND_MAX_FILES);
+    this.maxBytes = positive3(options.maxBytes, OUTBOUND_MAX_FILE_BYTES);
+  }
+  async collect(input) {
+    const source = typeof input === "string" ? input : "";
+    const refs = extractLocalFileRefs(source);
+    if (refs.length === 0) return { text: source, files: [] };
+    const groups = /* @__PURE__ */ new Map();
+    for (const ref of refs) {
+      const key = normalizeRefKey(ref.path);
+      const group = groups.get(key);
+      if (group) group.push(ref);
+      else groups.set(key, [ref]);
+    }
+    const files = [];
+    const uploaded = /* @__PURE__ */ new Set();
+    const roots = this.roots ?? await this.rootsProvider();
+    const edits = [];
+    const strip = (group, replacement) => {
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
+    };
+    for (const group of groups.values()) {
+      if (files.length >= this.maxFiles) {
+        strip(group, this.notice(group[0], `\u6587\u4EF6\u6570\u91CF\u8D85\u8FC7 ${this.maxFiles} \u4E2A\uFF0C\u5DF2\u7701\u7565`));
+        continue;
+      }
+      const result = await validateOutboundFile(group[0].path, {
+        allowedRoots: roots,
+        maxBytes: this.maxBytes
+      });
+      if (!result.ok) {
+        strip(group, this.notice(group[0], REJECT_TEXT2[result.reason]));
+        continue;
+      }
+      if (!uploaded.has(result.path)) {
+        uploaded.add(result.path);
+        files.push({ source: result.buffer, fileName: result.fileName });
+      }
+      strip(group, "");
+    }
+    let text2 = source;
+    edits.sort((left, right) => right.start - left.start);
+    for (const edit of edits) {
+      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
+    }
+    return { text: tidyText(text2), files };
+  }
+  notice(ref, reason) {
+    const label = ref.label.trim();
+    const showLabel = label !== "" && !/[\\/]/.test(label) && !/^[a-zA-Z]:/.test(label) && !label.includes("..") && label.length <= 40;
+    return showLabel ? `[\u6587\u4EF6\uFF1A${label}]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09` : `[\u6587\u4EF6]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09`;
+  }
+};
+
+// src/pairing.ts
+import { randomInt, timingSafeEqual } from "node:crypto";
+var PAIRING_CODE_TTL_MS = 10 * 60 * 1e3;
+var PAIRING_MAX_ATTEMPTS = 5;
+var PairingStore = class {
+  state = null;
+  /**
+   * Creates a fresh 6-digit code, replacing any earlier one. `now` is passed
+   * explicitly so tests and the worker share one clock seam.
+   */
+  generate(now) {
+    const code = String(randomInt(1e5, 1e6));
+    this.state = {
+      code,
+      expiresAt: now + PAIRING_CODE_TTL_MS,
+      attemptsLeft: PAIRING_MAX_ATTEMPTS
+    };
+    return this.status(now);
+  }
+  /** The live view, or `{ active: false }`; an expired code is dropped. */
+  status(now) {
+    const state = this.state;
+    if (!state) return { active: false };
+    if (!Number.isFinite(now) || now >= state.expiresAt) {
+      this.state = null;
+      return { active: false };
+    }
+    return {
+      active: true,
+      code: state.code,
+      expiresAt: state.expiresAt,
+      attemptsLeft: state.attemptsLeft
+    };
+  }
+  /** Voids the current code immediately. */
+  revoke() {
+    this.state = null;
+  }
+  /** Same as `revoke`; named for the profile lifecycle callers. */
+  clear() {
+    this.state = null;
+  }
+  /**
+   * Checks one attempt. A match consumes the code. A mismatch spends one
+   * attempt; spending the last one also voids the code. An absent or expired
+   * code always reports `inactive`, so an attacker cannot tell the two apart.
+   */
+  verify(input, now) {
+    const state = this.state;
+    if (!state || !Number.isFinite(now) || now >= state.expiresAt) {
+      this.state = null;
+      return { ok: false, reason: "inactive" };
+    }
+    const candidate = typeof input === "string" ? input.trim() : "";
+    const expected = Buffer.from(state.code, "utf8");
+    const given = Buffer.from(candidate, "utf8");
+    const matches = given.length === expected.length && timingSafeEqual(given, expected);
+    if (matches) {
+      this.state = null;
+      return { ok: true };
+    }
+    state.attemptsLeft -= 1;
+    if (state.attemptsLeft <= 0) {
+      this.state = null;
+      return { ok: false, reason: "exhausted" };
+    }
+    return { ok: false, reason: "mismatch", attemptsLeft: state.attemptsLeft };
+  }
+};
+
 // src/qr.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 var QR_TIMEOUT_MS = 15e3;
 var DOMAINS = {
   feishu: "accounts.feishu.cn",
@@ -144185,7 +145160,7 @@ var QrAuthManager = class {
     this.log = options.log ?? (() => {
     });
     this.qrTimeoutMs = options.qrTimeoutMs && options.qrTimeoutMs > 0 ? options.qrTimeoutMs : QR_TIMEOUT_MS;
-    this.createSessionId = options.createSessionId ?? randomUUID4;
+    this.createSessionId = options.createSessionId ?? randomUUID5;
   }
   /**
    * Starts the flow and resolves once the QR code is ready (or the flow fails).
@@ -144474,6 +145449,12 @@ function aggregateTone(states) {
 var FeishuBridgeRuntime = class {
   orca;
   storage;
+  /**
+   * Key-level FIFO for refused history and pushed-item dedupe. It lives on the
+   * runtime, not an AppInstance, so a delete and a same-id rebuild share the
+   * same chain even after the old instance is gone.
+   */
+  profileStorage;
   cliInstance = null;
   qrAuth;
   /** Every secret seen this run, so logs and panel errors can redact all of them. */
@@ -144484,8 +145465,46 @@ var FeishuBridgeRuntime = class {
    * turns, so one instance serves every profile.
    */
   outboundImages = new OutboundImageCollector();
+  /** Same guard chain and allowed roots as images, for local file links. */
+  outboundFiles = new OutboundFileCollector();
   apps = [];
   instances = /* @__PURE__ */ new Map();
+  /**
+   * FIFO tail for every commit that changes the profile list or a profile's
+   * stored secret. Per-profile connect/pair queues cannot order cross-profile
+   * list writes, and the secret lives outside `apps`, so both need one
+   * runtime-level boundary. Entries never hold the queue across network,
+   * reconnect, QR polling or media cleanup; see `withProfileMutation`.
+   */
+  profileMutationChain = Promise.resolve();
+  /**
+   * Bumped after each committed profile-list change. A queued `config.save`
+   * whose call began at an older generation is refused instead of applying a
+   * stale panel snapshot over a newer write; `backup.import` uses the same
+   * check so a queued restore cannot resurrect a profile deleted meanwhile.
+   * Secret-only writes leave it alone: they never change a profile's fields.
+   */
+  configGeneration = 0;
+  /**
+   * Per-profile revision, bumped only when that profile's stored fields change
+   * (or it is deleted). A full-form save captures its target's revision at call
+   * entry, so a queued stale snapshot for B is refused while an unrelated
+   * delete A no longer rejects a fresh save of B. Entries are never deleted:
+   * a deleted id keeps its last (bumped) revision, so a same-id rebuild cannot
+   * collide with a snapshot captured before the delete. `configGeneration`
+   * remains the whole-list guard for backup import.
+   */
+  profileRevisions = /* @__PURE__ */ new Map();
+  profileRevisionCounter = 0;
+  /**
+   * The last committed `config.save` for each profile, keyed by panel id and
+   * sequence. A queued request whose base revision is older than the current
+   * one is accepted only when it is the immediately following write from the
+   * same panel. Any other commit for that profile (delete/QR/pair/import)
+   * clears the entry through `bumpProfileRevision`, so an old snapshot cannot
+   * become "sequential" across a rebuild.
+   */
+  lastProfileWrites = /* @__PURE__ */ new Map();
   disposed = false;
   loggedDrop = 0;
   itemPollTimer = null;
@@ -144497,6 +145516,7 @@ var FeishuBridgeRuntime = class {
       set: (key, value) => orca.storage.set(key, value),
       delete: (key) => orca.storage.delete(key)
     };
+    this.profileStorage = new KeyedStorage(this.storage);
     this.qrAuth = new QrAuthManager({
       register: qrRuntimeOverrides.register,
       renderQr: qrRuntimeOverrides.renderQr,
@@ -144508,7 +145528,10 @@ var FeishuBridgeRuntime = class {
     orca.panels.handle("config.get", async () => this.configView());
     orca.panels.handle("config.save", async (input) => this.saveConfig(input));
     orca.panels.handle("profile.create", async (input) => this.createProfile(input));
-    orca.panels.handle("profile.delete", async ({ profileId }) => this.deleteProfile(profileId));
+    orca.panels.handle(
+      "profile.delete",
+      async ({ profileId, onlyIfBlank }) => this.deleteProfile(profileId, onlyIfBlank === true)
+    );
     orca.panels.handle(
       "secret.set",
       async ({ value, profileId }) => this.saveSecret(value, profileId)
@@ -144536,6 +145559,12 @@ var FeishuBridgeRuntime = class {
       async ({ profileId, kind, id }) => this.dismissRefused(profileId, kind, id)
     );
     orca.panels.handle("refused.clear", async (input) => this.clearRefused(input?.profileId));
+    orca.panels.handle("pairing.get", async (input) => this.pairingView(input?.profileId));
+    orca.panels.handle(
+      "pairing.generate",
+      async (input) => this.generatePairing(input?.profileId)
+    );
+    orca.panels.handle("pairing.revoke", async (input) => this.revokePairing(input?.profileId));
     orca.panels.handle("backup.export", async () => this.exportBackupRpc());
     orca.panels.handle("backup.import", async (input) => this.importBackupRpc(input));
     orca.commands.register("feishu.reconnect", async () => {
@@ -144598,8 +145627,10 @@ var FeishuBridgeRuntime = class {
       instance.ownMessages.clear();
       await this.closeChannel(instance);
       await instance.media.cleanup();
+      instance.pairing.clear();
       instance.state = "disconnected";
     }
+    await cleanupDefaultMediaRoot();
   }
   async loadState() {
     try {
@@ -144628,10 +145659,11 @@ var FeishuBridgeRuntime = class {
    */
   async materializeInstance(profile) {
     const existing = this.instances.get(profile.id);
-    if (existing) {
+    if (existing && !existing.retired) {
       existing.profile = profile;
       return existing;
     }
+    if (existing) this.instances.delete(profile.id);
     let hasSecret = false;
     try {
       const secret = await this.orca.secrets.get(secretKeyForProfile(profile.id));
@@ -144646,9 +145678,9 @@ var FeishuBridgeRuntime = class {
     let rawHistory = null;
     const historyKey = refusedHistoryKeyForProfile(profile.id);
     try {
-      rawHistory = await this.storage.get(historyKey);
+      rawHistory = await this.profileStorage.get(historyKey);
       if (rawHistory == null && profile.id === DEFAULT_PROFILE_ID) {
-        rawHistory = await this.storage.get(STORAGE_KEYS.lastRefused);
+        rawHistory = await this.profileStorage.get(STORAGE_KEYS.lastRefused);
       }
     } catch {
       rawHistory = null;
@@ -144675,13 +145707,16 @@ var FeishuBridgeRuntime = class {
       bridge: null,
       connectedAppId: "",
       connectChain: Promise.resolve({ ok: true }),
+      retired: false,
+      cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: /* @__PURE__ */ new Map(),
-      mappings: new MappingStore(this.storage, mappingKeyForProfile(profile.id)),
+      mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
-          await this.storage.set(historyKey, entries);
+          if (instance.retired || !this.isCurrentInstance(instance)) return;
+          await this.profileStorage.set(historyKey, entries);
         },
         notify: () => {
           this.postStatus();
@@ -144693,6 +145728,8 @@ var FeishuBridgeRuntime = class {
       }),
       decisionCards,
       media,
+      pairing: new PairingStore(),
+      pairChain: Promise.resolve(),
       // Built once per app; `allowedBots`/`updateCard` read the live profile
       // and channel, so reconnects and config saves need no new instance.
       itemAnswers: new ItemAnswerService({
@@ -144708,7 +145745,7 @@ var FeishuBridgeRuntime = class {
         allowedBots: () => configuredBots(instance.profile),
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
       }),
-      pushedItems: new PushedItemsTracker(this.storage, profile.id),
+      pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
       ownMessages: new OwnMessageIds(),
       itemSnapshots: /* @__PURE__ */ new Map()
     };
@@ -144718,10 +145755,26 @@ var FeishuBridgeRuntime = class {
   async persistApps(apps = this.apps) {
     await this.storage.set(STORAGE_KEYS.config, { apps });
   }
+  /**
+   * The one serialization boundary for profile lifecycle writes. Every entry
+   * runs `run` after the previous entry settles; the stored tail swallows both
+   * outcomes so one failed entry can never poison the next. Callers keep
+   * disconnects, reconnects, media cleanup, QR polling and status-bar refreshes
+   * outside `run`, so the queue is never held across a Feishu network call.
+   */
+  withProfileMutation(run) {
+    const next = this.profileMutationChain.then(run, run);
+    this.profileMutationChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
   configView() {
     const apps = this.apps.map((app) => ({
       ...app,
-      hasSecret: this.instances.get(app.id)?.hasSecret ?? false
+      hasSecret: this.instances.get(app.id)?.hasSecret ?? false,
+      revision: this.profileRevision(app.id)
     }));
     return {
       apps,
@@ -144786,6 +145839,35 @@ var FeishuBridgeRuntime = class {
     const profile = this.findProfile(profileId);
     return profile ? this.instances.get(profile.id) : void 0;
   }
+  /**
+   * The only identity checks that may protect async connect/message work: the
+   * profile must still be in `apps`, the map must still point at this exact
+   * object, and the delete commit must not have retired it. Checking only
+   * `instance.bridge` would let a just-deleted object keep processing.
+   */
+  isCurrentInstance(instance) {
+    return !instance.retired && this.instances.get(instance.profile.id) === instance && this.apps.some((app) => app.id === instance.profile.id);
+  }
+  /**
+   * A poll may hold a channel across several CLI awaits. The instance can be
+   * reconnected (a new channel) or deleted meanwhile; external sends must use
+   * the exact channel that belongs to the still-current instance.
+   */
+  isCurrentChannel(instance, channel) {
+    return this.isCurrentInstance(instance) && instance.channel === channel;
+  }
+  profileRevision(profileId) {
+    const existing = this.profileRevisions.get(profileId);
+    if (existing !== void 0) return existing;
+    this.profileRevisionCounter += 1;
+    this.profileRevisions.set(profileId, this.profileRevisionCounter);
+    return this.profileRevisionCounter;
+  }
+  bumpProfileRevision(profileId) {
+    this.profileRevisionCounter += 1;
+    this.profileRevisions.set(profileId, this.profileRevisionCounter);
+    this.lastProfileWrites.delete(profileId);
+  }
   /** Starts the 20 s item scan; the timer never keeps the worker alive. */
   startItemPolling() {
     if (this.itemPollTimer) return;
@@ -144825,14 +145907,16 @@ var FeishuBridgeRuntime = class {
     if (targets.length === 0) return;
     const bots = configuredBots(config);
     if (bots.length === 0) return;
+    const channel = instance.channel;
+    if (!this.isCurrentChannel(instance, channel)) return;
     try {
       await instance.pushedItems.load();
     } catch {
       return;
     }
-    const channel = instance.channel;
+    if (!this.isCurrentChannel(instance, channel)) return;
     for (const bot of bots) {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentChannel(instance, channel)) return;
       let items;
       try {
         items = await this.cli.listItems(bot, { status: "needs-you", limit: 20 });
@@ -144840,7 +145924,9 @@ var FeishuBridgeRuntime = class {
         this.log(`\u8BFB\u53D6 ${bot} \u7684\u5F85\u786E\u8BA4\u4E8B\u9879\u5931\u8D25\uFF1A${describeError3(error)}`);
         continue;
       }
+      if (!this.isCurrentChannel(instance, channel)) return;
       for (const listed of items) {
+        if (!this.isCurrentChannel(instance, channel)) return;
         if (!isNeedsYou(listed)) continue;
         if (!owningConfiguredBot(listed, bots)) continue;
         const snapshot = itemSnapshotKey(listed);
@@ -144854,6 +145940,7 @@ var FeishuBridgeRuntime = class {
           this.log(`\u8BFB\u53D6\u4E8B\u9879 #${listed.number} \u5931\u8D25\uFF1A${describeError3(error)}`);
           continue;
         }
+        if (!this.isCurrentChannel(instance, channel)) return;
         if (!detail?.ask) {
           this.rememberItemSnapshot(instance, listed.number, snapshot);
           continue;
@@ -144863,6 +145950,7 @@ var FeishuBridgeRuntime = class {
           this.rememberItemSnapshot(instance, detail.item.number, snapshot);
           continue;
         }
+        if (!this.isCurrentChannel(instance, channel)) return;
         const botName = detail.item.owner?.name || bot;
         const card = buildDecisionCard({
           profileId: config.id,
@@ -144885,15 +145973,19 @@ var FeishuBridgeRuntime = class {
           options: detail.ask.options,
           title: detail.item.title
         };
+        const stillCurrent = () => this.isCurrentChannel(instance, channel);
         const delivered = await sendDecisionCard(
           targets,
           (target) => channel.send(target, { card }),
           (messageId) => {
+            if (!stillCurrent()) return;
             instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() });
             instance.ownMessages.add(messageId);
           },
-          (message) => this.log(`\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(message)}`)
+          (message) => this.log(`\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(message)}`),
+          () => !stillCurrent()
         );
+        if (!stillCurrent()) return;
         if (delivered) {
           this.rememberItemSnapshot(instance, detail.item.number, snapshot);
           try {
@@ -144901,6 +145993,7 @@ var FeishuBridgeRuntime = class {
           } catch (error) {
             this.log(`\u4FDD\u5B58\u4E8B\u9879\u63A8\u9001\u8BB0\u5F55\u5931\u8D25\uFF1A${describeError3(error)}`);
           }
+          if (!stillCurrent()) return;
         }
       }
     }
@@ -144924,6 +146017,7 @@ var FeishuBridgeRuntime = class {
    * item/round no longer matches is stale, so it is refused.
    */
   async onCardAction(instance, event) {
+    if (!this.isCurrentInstance(instance)) return;
     const config = instance.profile;
     const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
       profileId: config.id,
@@ -144962,59 +146056,101 @@ var FeishuBridgeRuntime = class {
   async saveConfig(input) {
     const payload = input ?? {};
     const creating = payload.createProfile === true;
-    let target;
-    if (payload.profileId) {
-      target = this.apps.find((app) => app.id === payload.profileId);
-      if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
-    } else if (!creating) {
-      target = this.apps[0];
-    }
-    if (creating && this.apps.length >= MAX_APPS) {
-      return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
-    }
-    const id = target?.id ?? this.newProfileId();
-    const next = normalizeAppProfile(
-      {
-        ...target,
-        id,
-        name: payload.name ?? target?.name ?? "",
-        enabled: payload.enabled ?? target?.enabled ?? true,
-        appId: payload.appId,
-        domain: payload.domain ?? target?.domain,
-        botName: payload.botName,
-        dmAllowlist: normalizeStringList(payload.dmAllowlist),
-        groupsEnabled: payload.groupsEnabled === true,
-        groupAllowlist: normalizeStringList(payload.groupAllowlist),
-        groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
-        groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
-        groupThreadMode: payload.groupThreadMode ?? target?.groupThreadMode,
-        routableBots: normalizeStringList(payload.routableBots),
-        onItReaction: payload.onItReaction ?? target?.onItReaction,
-        showProgress: payload.showProgress ?? target?.showProgress,
-        replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target?.replyTimeoutMinutes,
-        asyncPushEnabled: payload.asyncPushEnabled ?? target?.asyncPushEnabled,
-        itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
-        imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
-        replyCardMode: payload.replyCardMode ?? target?.replyCardMode
-      },
-      id
+    const intendedId = payload.profileId || (creating ? void 0 : this.apps[0]?.id);
+    const entryRevision = intendedId ? this.profileRevision(intendedId) : 0;
+    const baseRevision = typeof payload.baseRevision === "number" && Number.isFinite(payload.baseRevision) ? payload.baseRevision : void 0;
+    const clientId = typeof payload.clientId === "string" ? payload.clientId : "";
+    const clientSeq = typeof payload.clientSeq === "number" && Number.isInteger(payload.clientSeq) && payload.clientSeq > 0 ? payload.clientSeq : void 0;
+    const changedFields = new Set(
+      Array.isArray(payload.changedFields) ? payload.changedFields.filter((field) => typeof field === "string") : []
     );
-    if (!target && !isValidProfileId(next.id)) {
-      next.id = this.newProfileId();
-    }
-    const candidate = target ? this.apps.map((app) => app.id === target.id ? next : app) : [...this.apps, next];
-    const duplicate = findDuplicateAppId(candidate);
-    if (duplicate) {
-      return { ok: false, error: `App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002` };
-    }
-    try {
-      await this.persistApps(candidate);
-    } catch (error) {
-      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError3(error)}`);
-      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
-    }
-    this.apps = candidate;
-    const instance = await this.materializeInstance(next);
+    const committed = await this.withProfileMutation(async () => {
+      let target2;
+      if (payload.profileId) {
+        target2 = this.apps.find((app) => app.id === payload.profileId);
+        if (!target2) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      } else if (!creating) {
+        target2 = intendedId ? this.apps.find((app) => app.id === intendedId) : void 0;
+        if (!target2) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      }
+      if (creating && this.apps.length >= MAX_APPS) {
+        return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
+      }
+      const currentRevision = target2 ? this.profileRevision(target2.id) : 0;
+      const lastWrite = target2 ? this.lastProfileWrites.get(target2.id) : void 0;
+      const sequential = !creating && target2 !== void 0 && baseRevision !== void 0 && baseRevision !== currentRevision && clientId !== "" && clientSeq !== void 0 && changedFields.size > 0 && lastWrite?.clientId === clientId && lastWrite.seq === clientSeq - 1 && lastWrite.baseRevision === baseRevision;
+      const stale = !creating && target2 ? baseRevision !== void 0 ? baseRevision !== currentRevision && !sequential : entryRevision !== currentRevision : false;
+      if (stale) {
+        return { ok: false, error: "\u914D\u7F6E\u5DF2\u88AB\u5176\u4ED6\u64CD\u4F5C\u4FEE\u6539\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u3002" };
+      }
+      const id = target2?.id ?? this.newProfileId();
+      let next2 = normalizeAppProfile(
+        {
+          ...target2,
+          id,
+          name: payload.name ?? target2?.name ?? "",
+          enabled: payload.enabled ?? target2?.enabled ?? true,
+          appId: payload.appId,
+          domain: payload.domain ?? target2?.domain,
+          botName: payload.botName,
+          dmAllowlist: normalizeStringList(payload.dmAllowlist),
+          groupsEnabled: payload.groupsEnabled === true,
+          groupAllowlist: normalizeStringList(payload.groupAllowlist),
+          groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
+          groupReplyMode: payload.groupReplyMode ?? target2?.groupReplyMode,
+          groupThreadMode: payload.groupThreadMode ?? target2?.groupThreadMode,
+          routableBots: normalizeStringList(payload.routableBots),
+          onItReaction: payload.onItReaction ?? target2?.onItReaction,
+          showProgress: payload.showProgress ?? target2?.showProgress,
+          replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target2?.replyTimeoutMinutes,
+          asyncPushEnabled: payload.asyncPushEnabled ?? target2?.asyncPushEnabled,
+          itemCardsEnabled: payload.itemCardsEnabled ?? target2?.itemCardsEnabled,
+          imageTransferEnabled: payload.imageTransferEnabled ?? target2?.imageTransferEnabled,
+          fileTransferEnabled: payload.fileTransferEnabled ?? target2?.fileTransferEnabled,
+          replyCardMode: payload.replyCardMode ?? target2?.replyCardMode
+        },
+        id
+      );
+      if (sequential && target2) {
+        const merged = { ...target2 };
+        const source = next2;
+        for (const field of changedFields) {
+          if (field === "id") continue;
+          if (Object.prototype.hasOwnProperty.call(source, field)) {
+            merged[field] = source[field];
+          }
+        }
+        next2 = normalizeAppProfile(merged, id);
+      }
+      if (!target2 && !isValidProfileId(next2.id)) {
+        next2.id = this.newProfileId();
+      }
+      const candidate = target2 ? this.apps.map((app) => app.id === target2.id ? next2 : app) : [...this.apps, next2];
+      const duplicate = findDuplicateAppId(candidate);
+      if (duplicate) {
+        return { ok: false, error: `App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002` };
+      }
+      let persistError;
+      try {
+        await this.persistApps(candidate);
+      } catch (error) {
+        persistError = error;
+      }
+      if (persistError !== void 0) {
+        this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError3(persistError)}`);
+        return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
+      }
+      this.apps = candidate;
+      this.configGeneration += 1;
+      this.bumpProfileRevision(id);
+      if (baseRevision !== void 0 && clientId !== "" && clientSeq !== void 0) {
+        this.lastProfileWrites.set(id, { clientId, seq: clientSeq, baseRevision });
+      }
+      const instance2 = await this.materializeInstance(next2);
+      return { ok: true, next: next2, target: target2, instance: instance2 };
+    });
+    if (!committed.ok) return { ok: false, error: committed.error };
+    const { next, target, instance } = committed;
     try {
       this.orca.panels.post("config.changed", this.configView());
     } catch {
@@ -145041,127 +146177,213 @@ var FeishuBridgeRuntime = class {
     return id;
   }
   async createProfile(input) {
-    if (this.apps.length >= MAX_APPS) {
-      return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
-    }
-    const id = this.newProfileId();
-    const profile = normalizeAppProfile(
-      {
-        id,
-        name: typeof input?.name === "string" ? input.name : "",
-        domain: input?.domain ?? "feishu"
-      },
-      id
-    );
-    const candidate = [...this.apps, profile];
-    try {
-      await this.persistApps(candidate);
-    } catch (error) {
-      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError3(error)}`);
-      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
-    }
-    this.apps = candidate;
-    await this.materializeInstance(profile);
+    const entryAppCount = this.apps.length;
+    const created = await this.withProfileMutation(async () => {
+      const reusable = this.apps.find(
+        (app) => isBlankAppProfile(app) && this.instances.get(app.id)?.hasSecret !== true
+      );
+      if (reusable) {
+        const instance2 = await this.materializeInstance(reusable);
+        return { ok: true, profile: reusable, instance: instance2 };
+      }
+      if (this.apps.length > entryAppCount) {
+        return { ok: false, error: "\u5E94\u7528\u5217\u8868\u5DF2\u88AB\u5176\u4ED6\u64CD\u4F5C\u4FEE\u6539\uFF0C\u8BF7\u91CD\u65B0\u521B\u5EFA\u3002" };
+      }
+      if (this.apps.length >= MAX_APPS) {
+        return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
+      }
+      const id = this.newProfileId();
+      const profile = normalizeAppProfile(
+        {
+          id,
+          name: typeof input?.name === "string" ? input.name : "",
+          domain: input?.domain ?? "feishu"
+        },
+        id
+      );
+      const candidate = [...this.apps, profile];
+      let persistError;
+      try {
+        await this.persistApps(candidate);
+      } catch (error) {
+        persistError = error;
+      }
+      if (persistError !== void 0) {
+        this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError3(persistError)}`);
+        return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
+      }
+      this.apps = candidate;
+      this.configGeneration += 1;
+      this.bumpProfileRevision(id);
+      const instance = await this.materializeInstance(profile);
+      return { ok: true, profile, instance };
+    });
+    if (!created.ok) return { ok: false, error: created.error };
     this.postConfig();
     this.postStatus();
     void this.applyStatusBar();
     return {
       ok: true,
-      profile: { ...profile, hasSecret: false },
+      profile: {
+        ...created.profile,
+        hasSecret: created.instance.hasSecret,
+        revision: this.profileRevision(created.profile.id)
+      },
       config: this.configView()
     };
   }
-  async deleteProfile(profileId) {
-    const target = this.apps.find((app) => app.id === profileId);
-    if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
-    if (this.apps.length <= 1) {
-      return { ok: false, error: "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002" };
-    }
-    const candidate = this.apps.filter((app) => app.id !== target.id);
-    try {
-      await this.persistApps(candidate);
-    } catch (error) {
-      this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError3(error)}`);
-      return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
-    }
-    this.apps = candidate;
-    const instance = this.instances.get(target.id);
-    if (instance) {
-      await this.disconnectInstance(instance);
-      instance.itemAnswers.dispose();
-      instance.decisionCards.clear();
-      await instance.media.cleanup();
-      instance.ownMessages.clear();
-    }
-    try {
-      const secret = await this.orca.secrets.get(secretKeyForProfile(target.id));
-      if (typeof secret === "string" && secret) this.redactedSecrets.delete(secret);
-      await this.orca.secrets.delete(secretKeyForProfile(target.id));
-    } catch (error) {
-      this.log(`\u6E05\u9664\u5E94\u7528\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
-    }
-    try {
-      if (this.storage.delete) {
-        await this.storage.delete(mappingKeyForProfile(target.id));
-        await this.storage.delete(refusedHistoryKeyForProfile(target.id));
-        await this.storage.delete(pushedItemsKeyForProfile(target.id));
-        if (target.id === DEFAULT_PROFILE_ID) {
-          await this.storage.delete(STORAGE_KEYS.lastRefused);
+  async deleteProfile(profileId, onlyIfBlank = false) {
+    const deleted = await this.withProfileMutation(async () => {
+      const target = this.apps.find((app) => app.id === profileId);
+      if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      if (onlyIfBlank) {
+        const instance2 = this.instances.get(target.id);
+        if (!isBlankAppProfile(target) || instance2?.hasSecret === true) {
+          return { ok: false, error: "\u8BE5\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u672A\u5220\u9664\u3002" };
         }
       }
-    } catch (error) {
-      this.log(`\u6E05\u7406\u5E94\u7528\u5B58\u50A8\u5931\u8D25\uFF1A${describeError3(error)}`);
+      if (this.apps.length <= 1) {
+        return {
+          ok: false,
+          error: "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002"
+        };
+      }
+      const candidate = this.apps.filter((app) => app.id !== target.id);
+      let persistError;
+      try {
+        await this.persistApps(candidate);
+      } catch (error) {
+        persistError = error;
+      }
+      if (persistError !== void 0) {
+        this.log(`\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF1A${describeError3(persistError)}`);
+        return { ok: false, error: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002" };
+      }
+      this.apps = candidate;
+      this.configGeneration += 1;
+      this.bumpProfileRevision(target.id);
+      const instance = this.instances.get(target.id);
+      let runtimeCleanupFailed = false;
+      if (instance) {
+        instance.retired = true;
+        instance.mappings.retire();
+        instance.refusedRecorder.retire();
+        instance.pushedItems.retire();
+        try {
+          instance.bridge?.stop();
+        } catch (error) {
+          this.log(`\u505C\u6B62\u5DF2\u5220\u9664\u5E94\u7528\u7684\u65E7\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+          runtimeCleanupFailed = true;
+        }
+        instance.bridge = null;
+      }
+      this.instances.delete(target.id);
+      let cleanupFailed = false;
+      try {
+        const secret = await this.orca.secrets.get(secretKeyForProfile(target.id));
+        if (typeof secret === "string" && secret) this.redactedSecrets.delete(secret);
+        await this.orca.secrets.delete(secretKeyForProfile(target.id));
+      } catch (error) {
+        this.log(`\u6E05\u9664\u5E94\u7528\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+        cleanupFailed = true;
+      }
+      try {
+        if (this.storage.delete) {
+          await this.profileStorage.delete(mappingKeyForProfile(target.id));
+          await this.profileStorage.delete(refusedHistoryKeyForProfile(target.id));
+          await this.profileStorage.delete(pushedItemsKeyForProfile(target.id));
+          if (target.id === DEFAULT_PROFILE_ID) {
+            await this.profileStorage.delete(STORAGE_KEYS.lastRefused);
+          }
+        }
+      } catch (error) {
+        this.log(`\u6E05\u7406\u5E94\u7528\u5B58\u50A8\u5931\u8D25\uFF1A${describeError3(error)}`);
+        cleanupFailed = true;
+      }
+      return { ok: true, instance, cleanupFailed, runtimeCleanupFailed };
+    });
+    if (!deleted.ok) return { ok: false, error: deleted.error };
+    let warning = deleted.cleanupFailed ? "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u5BC6\u94A5\u6216\u6620\u5C04\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002" : void 0;
+    if (deleted.runtimeCleanupFailed && !warning) {
+      warning = "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
     }
-    this.instances.delete(target.id);
+    if (deleted.instance) {
+      try {
+        const disconnected = await this.disconnectInstance(deleted.instance);
+        if (!disconnected.ok) {
+          this.log(`\u65AD\u5F00\u5DF2\u5220\u9664\u5E94\u7528\u7684\u65E7\u8FDE\u63A5\u5931\u8D25\uFF1A${disconnected.error ?? "\u672A\u77E5\u9519\u8BEF"}`);
+          warning ??= "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
+        }
+        deleted.instance.itemAnswers.dispose();
+        deleted.instance.decisionCards.clear();
+        deleted.instance.pairing.clear();
+        deleted.instance.ownMessages.clear();
+      } catch (error) {
+        this.log(`\u6E05\u7406\u5DF2\u5220\u9664\u5E94\u7528\u7684\u8FD0\u884C\u65F6\u72B6\u6001\u5931\u8D25\uFF1A${describeError3(error)}`);
+        warning ??= "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u4F46\u90E8\u5206\u8FDE\u63A5\u6216\u5A92\u4F53\u6E05\u7406\u5931\u8D25\uFF1B\u8BE6\u89C1\u63D2\u4EF6\u65E5\u5FD7\u3002";
+      }
+    }
     this.postConfig();
     this.postStatus();
     void this.applyStatusBar();
-    return { ok: true, config: this.configView() };
+    return { ok: true, config: this.configView(), ...warning ? { warning } : {} };
   }
   async saveSecret(value, profileId) {
     const secret = typeof value === "string" ? value.trim() : "";
-    const profile = this.findProfile(profileId);
-    if (!profile) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
     if (!secret) return { ok: false, error: "App Secret \u4E0D\u80FD\u4E3A\u7A7A\u3002" };
-    const instance = this.instances.get(profile.id);
-    try {
-      const protection = await this.orca.host.call("secrets.protection");
-      if (protection.status !== "os-keyring") {
-        return {
-          ok: false,
-          error: "\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u4E0D\u53EF\u7528\uFF0C\u62D2\u7EDD\u4FDD\u5B58 App Secret\uFF08\u4E0D\u4F1A\u9000\u56DE\u5230\u660E\u6587\u5B58\u50A8\uFF09\u3002"
-        };
+    const intendedId = profileId || this.apps[0]?.id;
+    return this.withProfileMutation(async () => {
+      const profile = intendedId ? this.apps.find((app) => app.id === intendedId) : void 0;
+      if (!profile) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      const instance = this.instances.get(profile.id);
+      try {
+        const protection = await this.orca.host.call("secrets.protection");
+        if (protection.status !== "os-keyring") {
+          return {
+            ok: false,
+            error: "\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u4E0D\u53EF\u7528\uFF0C\u62D2\u7EDD\u4FDD\u5B58 App Secret\uFF08\u4E0D\u4F1A\u9000\u56DE\u5230\u660E\u6587\u5B58\u50A8\uFF09\u3002"
+          };
+        }
+        this.redactedSecrets.add(secret);
+        await this.orca.secrets.set(secretKeyForProfile(profile.id), secret);
+        if (instance) instance.hasSecret = true;
+        this.postStatus();
+        return { ok: true, hasSecret: true };
+      } catch (error) {
+        this.log(`\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+        const message = this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002";
+        return { ok: false, error: message };
       }
-      this.redactedSecrets.add(secret);
-      await this.orca.secrets.set(secretKeyForProfile(profile.id), secret);
-      if (instance) instance.hasSecret = true;
-      this.postStatus();
-      return { ok: true, hasSecret: true };
-    } catch (error) {
-      this.log(`\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
-      const message = this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u4FDD\u5B58\u5BC6\u94A5\u5931\u8D25\u3002";
-      return { ok: false, error: message };
-    }
+    });
   }
   async clearSecret(profileId) {
-    const profile = this.findProfile(profileId);
-    if (!profile) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
-    try {
-      const key = secretKeyForProfile(profile.id);
-      const current = await this.orca.secrets.get(key);
-      if (typeof current === "string" && current) this.redactedSecrets.delete(current);
-      await this.orca.secrets.delete(key);
-      const instance = this.instances.get(profile.id);
-      if (instance) {
-        instance.hasSecret = false;
-        await this.disconnectInstance(instance);
+    const intendedId = profileId || this.apps[0]?.id;
+    const cleared = await this.withProfileMutation(async () => {
+      const profile = intendedId ? this.apps.find((app) => app.id === intendedId) : void 0;
+      if (!profile) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      try {
+        const key = secretKeyForProfile(profile.id);
+        const current = await this.orca.secrets.get(key);
+        if (typeof current === "string" && current) this.redactedSecrets.delete(current);
+        await this.orca.secrets.delete(key);
+        const instance = this.instances.get(profile.id);
+        if (instance) instance.hasSecret = false;
+        return { ok: true, instance };
+      } catch (error) {
+        this.log(`\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+        return { ok: false, error: "\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\u3002" };
       }
-      this.postStatus();
-      return { ok: true, hasSecret: false };
-    } catch (error) {
-      this.log(`\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
-      return { ok: false, error: "\u6E05\u9664\u5BC6\u94A5\u5931\u8D25\u3002" };
+    });
+    if (!cleared.ok) return { ok: false, error: cleared.error };
+    if (cleared.instance) {
+      try {
+        await this.disconnectInstance(cleared.instance);
+      } catch (error) {
+        this.log(`\u65AD\u5F00\u5DF2\u6E05\u9664\u5BC6\u94A5\u7684\u5E94\u7528\u5931\u8D25\uFF1A${describeError3(error)}`);
+      }
     }
+    this.postStatus();
+    return { ok: true, hasSecret: false };
   }
   startQr(domain, profileId) {
     if (profileId && !this.apps.some((app) => app.id === profileId)) {
@@ -145183,72 +146405,77 @@ var FeishuBridgeRuntime = class {
     if (protection.status !== "os-keyring") {
       throw new Error("\u7CFB\u7EDF\u5BC6\u94A5\u5E93\u4E0D\u53EF\u7528\uFF0C\u62D2\u7EDD\u4FDD\u5B58 App Secret\uFF08\u4E0D\u4F1A\u9000\u56DE\u5230\u660E\u6587\u5B58\u50A8\uFF09\u3002");
     }
-    let target = result.profileId ? this.apps.find((app) => app.id === result.profileId) : this.apps.find(
-      (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
-    );
-    if (result.profileId && !target) throw new Error("\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002");
-    const addedNew = target === void 0;
-    if (!target) {
-      if (this.apps.length >= MAX_APPS) {
-        throw new Error(`\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\uFF0C\u65E0\u6CD5\u521B\u5EFA\u65B0\u5E94\u7528\u3002`);
-      }
-      const id = this.newProfileId();
-      target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id);
-    }
-    const updated = normalizeAppProfile(
-      {
-        ...target,
-        appId: result.appId,
-        domain: result.domain,
-        dmAllowlist: result.userOpenId ? normalizeStringList([...target.dmAllowlist, result.userOpenId]) : target.dmAllowlist,
-        groupSenderAllowlist: result.userOpenId ? normalizeStringList([...target.groupSenderAllowlist, result.userOpenId]) : target.groupSenderAllowlist
-      },
-      target.id
-    );
-    const candidate = addedNew ? [...this.apps, updated] : this.apps.map((app) => app.id === updated.id ? updated : app);
-    const duplicate = findDuplicateAppId(candidate);
-    if (duplicate) {
-      throw new Error(`App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002`);
-    }
-    const key = secretKeyForProfile(updated.id);
-    let previousSecret;
-    try {
-      const current = await this.orca.secrets.get(key);
-      previousSecret = typeof current === "string" ? current : null;
-    } catch {
-      previousSecret = void 0;
-    }
-    this.redactedSecrets.add(result.appSecret);
-    try {
-      await this.orca.secrets.set(key, result.appSecret);
-    } catch (error) {
-      throw new Error(
-        this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u4FDD\u5B58 App Secret \u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+    const committed = await this.withProfileMutation(async () => {
+      let target = result.profileId ? this.apps.find((app) => app.id === result.profileId) : this.apps.find(
+        (app) => !app.appId.trim() && this.instances.get(app.id)?.hasSecret !== true
       );
-    }
-    try {
-      await this.persistApps(candidate);
-    } catch (error) {
-      try {
-        if (typeof previousSecret === "string") {
-          await this.orca.secrets.set(key, previousSecret);
-        } else if (previousSecret === null) {
-          await this.orca.secrets.delete(key);
+      if (result.profileId && !target) throw new Error("\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002");
+      const addedNew = target === void 0;
+      if (!target) {
+        if (this.apps.length >= MAX_APPS) {
+          throw new Error(`\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\uFF0C\u65E0\u6CD5\u521B\u5EFA\u65B0\u5E94\u7528\u3002`);
         }
-      } catch {
+        const id = this.newProfileId();
+        target = normalizeAppProfile({ id, name: DEFAULT_APP_NAME }, id);
       }
-      throw new Error(
-        this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002"
+      const updated = normalizeAppProfile(
+        {
+          ...target,
+          appId: result.appId,
+          domain: result.domain,
+          dmAllowlist: result.userOpenId ? normalizeStringList([...target.dmAllowlist, result.userOpenId]) : target.dmAllowlist,
+          groupSenderAllowlist: result.userOpenId ? normalizeStringList([...target.groupSenderAllowlist, result.userOpenId]) : target.groupSenderAllowlist
+        },
+        target.id
       );
-    }
-    this.apps = candidate;
-    const instance = await this.materializeInstance(updated);
-    instance.hasSecret = true;
+      const candidate = addedNew ? [...this.apps, updated] : this.apps.map((app) => app.id === updated.id ? updated : app);
+      const duplicate = findDuplicateAppId(candidate);
+      if (duplicate) {
+        throw new Error(`App ID \u5DF2\u88AB\u53E6\u4E00\u4E2A\u5E94\u7528\u4F7F\u7528\uFF1A${duplicate}\u3002`);
+      }
+      const key = secretKeyForProfile(updated.id);
+      let previousSecret;
+      try {
+        const current = await this.orca.secrets.get(key);
+        previousSecret = typeof current === "string" ? current : null;
+      } catch {
+        previousSecret = void 0;
+      }
+      this.redactedSecrets.add(result.appSecret);
+      try {
+        await this.orca.secrets.set(key, result.appSecret);
+      } catch (error) {
+        throw new Error(
+          this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u4FDD\u5B58 App Secret \u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002"
+        );
+      }
+      try {
+        await this.persistApps(candidate);
+      } catch (error) {
+        try {
+          if (typeof previousSecret === "string") {
+            await this.orca.secrets.set(key, previousSecret);
+          } else if (previousSecret === null) {
+            await this.orca.secrets.delete(key);
+          }
+        } catch {
+        }
+        throw new Error(
+          this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002"
+        );
+      }
+      this.apps = candidate;
+      this.configGeneration += 1;
+      this.bumpProfileRevision(updated.id);
+      const instance = await this.materializeInstance(updated);
+      instance.hasSecret = true;
+      return updated.id;
+    });
     this.postConfig();
     this.postStatus();
     await this.applyStatusBar();
     await (qrRuntimeOverrides.connect ?? ((profileId) => this.connect(profileId)))(
-      updated.id
+      committed
     );
   }
   postQrUpdate(event) {
@@ -145338,6 +146565,9 @@ var FeishuBridgeRuntime = class {
   }
   connectInstance(instance) {
     const run = async () => {
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+      }
       if (!instance.profile.enabled) {
         return { ok: false, error: "\u8BE5\u5E94\u7528\u5DF2\u505C\u7528\uFF0C\u8BF7\u5148\u542F\u7528\u540E\u518D\u8FDE\u63A5\u3002" };
       }
@@ -145347,6 +146577,9 @@ var FeishuBridgeRuntime = class {
       instance.bridge = null;
       instance.chatNames.clear();
       await this.closeChannel(instance);
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+      }
       const profile = instance.profile;
       const appId = profile.appId.trim();
       let secret = "";
@@ -145356,6 +146589,9 @@ var FeishuBridgeRuntime = class {
       } catch (error) {
         this.log(`\u8BFB\u53D6\u5BC6\u94A5\u5931\u8D25\uFF1A${describeError3(error)}`);
         return this.connectFailed(instance, "\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 App Secret\u3002");
+      }
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
       }
       if (!appId) return this.connectFailed(instance, "\u8BF7\u586B\u5199 App ID\u3002");
       if (!secret) return this.connectFailed(instance, "\u8BF7\u5148\u4FDD\u5B58 App Secret\u3002");
@@ -145382,6 +146618,17 @@ var FeishuBridgeRuntime = class {
           // would also drop @all + @bot, so that combination reaches policy,
           // which refuses @all-only explicitly and allows a direct @bot.
           policy: { dmMode: "open", requireMention: true, respondToMentionAll: true },
+          // The SDK defaults to a 600 ms debounce and merges a burst into one
+          // NormalizedMessage that keeps only the last messageId. Every resource
+          // would then be downloaded with the wrong id. Keep the SDK's dedup and
+          // per-chat serialization, but disable only message/media batching so
+          // each attachment keeps its own source id.
+          safety: {
+            batch: {
+              text: { delayMs: 0 },
+              media: { delayMs: 0 }
+            }
+          },
           outbound: { textChunkLimit: 5e3 },
           // The SDK logs the raw AxiosError on a failed tenant_access_token
           // request, including the request body with app_secret. Redact it
@@ -145393,17 +146640,25 @@ var FeishuBridgeRuntime = class {
         channel = (runtimeOverrides.channelFactory ?? createLarkChannel)(channelOptions);
         this.attachChannelHandlers(instance, channel);
         await channel.connect();
+        if (!this.isCurrentInstance(instance)) {
+          await this.closeLateChannel(instance, channel);
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+        }
         if (this.disposed) {
-          await channel.disconnect().catch(() => {
-          });
+          await this.closeLateChannel(instance, channel);
           return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
         }
       } catch (error) {
-        try {
-          await channel?.disconnect();
-        } catch {
+        if (!this.isCurrentInstance(instance)) {
+          if (channel) await this.closeLateChannel(instance, channel);
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
         }
+        if (channel) await this.closeLateChannel(instance, channel);
         return this.connectFailed(instance, describeError3(error));
+      }
+      if (!this.isCurrentInstance(instance)) {
+        await this.closeLateChannel(instance, channel);
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
       }
       instance.channel = channel;
       instance.connectedAppId = appId;
@@ -145426,6 +146681,10 @@ var FeishuBridgeRuntime = class {
         getConfig: () => instance.profile,
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
         onRefused: (refused) => this.recordRefused(instance, refused),
+        // Second gate next to `bridge.stop()`: a delete/retire that commits
+        // while a turn is awaiting a mapping/handoff/poll stops every later
+        // outbound side effect even if the stop call was missed.
+        isActive: () => this.isCurrentInstance(instance),
         dedup: instance.dedup,
         references: new ReferenceExpander(
           { fetchRawMessage: (messageId) => channel.fetchRawMessage(messageId) },
@@ -145441,7 +146700,9 @@ var FeishuBridgeRuntime = class {
         },
         ownMessages: instance.ownMessages,
         media: instance.media,
-        outboundImages: this.outboundImages
+        outboundImages: this.outboundImages,
+        outboundFiles: this.outboundFiles,
+        onPair: (message) => this.attemptPair(instance, message)
       });
       this.setInstanceState(instance, "connected");
       return { ok: true };
@@ -145463,29 +146724,60 @@ var FeishuBridgeRuntime = class {
   }
   disconnectInstance(instance) {
     const run = async () => {
-      instance.bridge?.stop();
+      let failure = instance.cleanupFailure;
+      instance.cleanupFailure = null;
+      try {
+        instance.bridge?.stop();
+      } catch (error) {
+        this.log(`\u505C\u6B62 Bridge \u5931\u8D25\uFF1A${describeError3(error)}`);
+        failure ??= "\u505C\u6B62 Bridge \u5931\u8D25\u3002";
+      }
       instance.bridge = null;
       instance.ownMessages.clear();
-      await this.closeChannel(instance);
-      await instance.media.cleanup();
+      const closeError = await this.closeChannel(instance);
+      if (closeError) failure ??= closeError;
+      const replacement = this.instances.get(instance.profile.id);
+      if (!replacement || replacement === instance) {
+        await instance.media.cleanup();
+      }
       this.setInstanceState(instance, "disconnected");
-      return { ok: true };
+      return failure ? { ok: false, error: failure } : { ok: true };
     };
     const next = instance.connectChain.then(run, run);
     instance.connectChain = next.catch(() => ({ ok: false, error: "\u65AD\u5F00\u5931\u8D25\u3002" }));
     return next;
   }
-  async closeChannel(instance) {
-    const channel = instance.channel;
-    instance.channel = null;
-    if (!channel) return;
+  /**
+   * Closes a channel that was created but never installed because its instance
+   * was retired first. A failure is recorded on the instance so the delete
+   * teardown can report an incomplete cleanup instead of a clean success.
+   */
+  async closeLateChannel(instance, channel) {
     try {
       await channel.disconnect();
     } catch (error) {
+      const message = this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\u3002";
+      this.log(`\u65AD\u5F00\u8FDF\u5230\u7684\u8FDE\u63A5\u5931\u8D25\uFF1A${message}`);
+      instance.cleanupFailure ??= message;
+    }
+  }
+  /** Returns a sanitized error when the channel could not be closed. */
+  async closeChannel(instance) {
+    const channel = instance.channel;
+    instance.channel = null;
+    if (!channel) return null;
+    try {
+      await channel.disconnect();
+      return null;
+    } catch (error) {
       this.log(`\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\uFF1A${describeError3(error)}`);
+      return this.redactSecrets(sanitizeCliText(describeError3(error))) || "\u65AD\u5F00\u8FDE\u63A5\u5931\u8D25\u3002";
     }
   }
   connectFailed(instance, error) {
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+    }
     const message = this.redactSecrets(sanitizeCliText(error)) || "\u8FDE\u63A5\u5931\u8D25\u3002";
     this.setInstanceState(instance, "error", message);
     return { ok: false, error: message };
@@ -145493,25 +146785,29 @@ var FeishuBridgeRuntime = class {
   attachChannelHandlers(instance, channel) {
     channel.on("message", (message) => this.onMessage(instance, channel, message));
     channel.on("error", (error) => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(
         instance,
         "error",
         sanitizeCliText(error.message) || "Feishu \u8FDE\u63A5\u9519\u8BEF\u3002"
       );
     });
-    channel.on("cardAction", (event) => this.onCardAction(instance, event));
+    channel.on("cardAction", (event) => {
+      if (!this.isCurrentInstance(instance)) return;
+      return this.onCardAction(instance, event);
+    });
     channel.on("reconnecting", () => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(instance, "connecting");
     });
     channel.on("reconnected", () => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(instance, "connected");
     });
   }
   onMessage(instance, channel, message) {
-    if (this.disposed || !instance.bridge) return;
+    if (this.disposed || instance.retired || !instance.bridge) return;
+    if (!this.isCurrentInstance(instance)) return;
     if (!message?.messageId || !message.chatId) return;
     try {
       const identity = channel.getBotIdentity();
@@ -145526,7 +146822,8 @@ var FeishuBridgeRuntime = class {
       }
       const resources = Array.isArray(message.resources) ? message.resources.map((resource) => ({
         type: resource.type,
-        fileKey: resource.fileKey
+        fileKey: resource.fileKey,
+        ...typeof resource.fileName === "string" ? { fileName: resource.fileName } : {}
       })) : [];
       const item = {
         messageId: message.messageId,
@@ -145543,7 +146840,8 @@ var FeishuBridgeRuntime = class {
         content: message.rawContentType === "merge_forward" ? "" : inboundTextFor(
           message.content,
           resources,
-          config.imageTransferEnabled
+          config.imageTransferEnabled,
+          config.fileTransferEnabled
         ),
         resources,
         senderType: message.senderType,
@@ -145557,7 +146855,8 @@ var FeishuBridgeRuntime = class {
         rootId: message.rootId,
         createTime: message.createTime
       };
-      const decision = await instance.bridge?.handleMessage(item);
+      if (!this.isCurrentInstance(instance) || !instance.bridge) return;
+      const decision = await instance.bridge.handleMessage(item);
       if (decision && !decision.allowed && decision.reason !== "duplicate") {
         this.logDrop(decision.reason);
       }
@@ -145593,9 +146892,11 @@ var FeishuBridgeRuntime = class {
    * own 60 s window, cache, timeout and sanitisation.
    */
   async recordRefused(instance, refused) {
+    if (!this.isCurrentInstance(instance)) return;
     let name;
     if (refused.kind === "group") {
       name = await instance.groupNames.resolve(refused.id);
+      if (!this.isCurrentInstance(instance)) return;
     }
     await instance.refusedRecorder.record(refused, name);
   }
@@ -145608,13 +146909,127 @@ var FeishuBridgeRuntime = class {
     const instance = this.instanceFor(profileId);
     if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
     const entries = await instance.refusedRecorder.dismiss(kind, id);
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    }
     return { ok: true, entries };
   }
   async clearRefused(profileId) {
     const instance = this.instanceFor(profileId);
     if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
     const entries = await instance.refusedRecorder.clear();
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    }
     return { ok: true, entries };
+  }
+  pairingView(profileId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", pairing: { active: false } };
+    }
+    return { ok: true, pairing: instance.pairing.status(Date.now()) };
+  }
+  generatePairing(profileId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", pairing: { active: false } };
+    }
+    const pairing = instance.pairing.generate(Date.now());
+    this.postPairing(instance);
+    return { ok: true, pairing };
+  }
+  revokePairing(profileId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", pairing: { active: false } };
+    }
+    instance.pairing.revoke();
+    this.postPairing(instance);
+    return { ok: true, pairing: instance.pairing.status(Date.now()) };
+  }
+  /**
+   * Redeems one `/pair <code>` from a DM sender outside the allowlist. This is
+   * the only place a code is verified. The per-app chain serializes attempts
+   * so two concurrent messages cannot spend the same attempt twice. A success
+   * persists the new allowlist *before* touching memory; a failed write leaves
+   * the profile byte-identical. `/pair` only ever adds `dmAllowlist`: the
+   * strict group sender list stays under explicit owner control.
+   */
+  attemptPair(instance, message) {
+    const run = async () => {
+      if (!this.isCurrentInstance(instance)) return "cancelled";
+      const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
+      if (!senderId.startsWith("ou_")) return false;
+      const route = resolveRoute(message.content ?? "", "", []);
+      if (route.kind !== "pair") return false;
+      const config = instance.profile;
+      if (config.dmAllowlist.includes(senderId)) return true;
+      const result = instance.pairing.verify(route.code, Date.now());
+      if (!result.ok) {
+        this.postPairing(instance);
+        return false;
+      }
+      const outcome = await this.withProfileMutation(async () => {
+        const current = this.apps.find((app) => app.id === config.id);
+        if (!current) return { kind: "missing" };
+        if (current.dmAllowlist.includes(senderId)) return { kind: "already" };
+        const candidate = this.apps.map(
+          (app) => app.id === current.id ? { ...app, dmAllowlist: [...app.dmAllowlist, senderId] } : app
+        );
+        let persistError;
+        try {
+          await this.persistApps(candidate);
+        } catch (error) {
+          persistError = error;
+        }
+        if (persistError !== void 0) {
+          this.log(`\u4FDD\u5B58\u914D\u5BF9\u7ED3\u679C\u5931\u8D25\uFF1A${describeError3(persistError)}`);
+          return { kind: "failed" };
+        }
+        this.apps = candidate;
+        this.configGeneration += 1;
+        this.bumpProfileRevision(current.id);
+        const updated = candidate.find((app) => app.id === current.id);
+        if (updated) instance.profile = updated;
+        return { kind: "persisted" };
+      });
+      if (!this.isCurrentInstance(instance)) return "cancelled";
+      if (outcome.kind === "missing") return "cancelled";
+      if (outcome.kind === "failed") {
+        if (!this.isCurrentInstance(instance)) return "cancelled";
+        this.postPairing(instance);
+        return false;
+      }
+      if (outcome.kind === "already") {
+        return this.isCurrentInstance(instance) ? true : "cancelled";
+      }
+      if (!this.isCurrentInstance(instance)) return "cancelled";
+      try {
+        await instance.refusedRecorder.dismiss("dm", senderId);
+      } catch {
+      }
+      if (!this.isCurrentInstance(instance)) return "cancelled";
+      this.postConfig();
+      this.postStatus();
+      this.postPairing(instance);
+      return true;
+    };
+    const next = instance.pairChain.then(run, run);
+    instance.pairChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  postPairing(instance) {
+    try {
+      this.orca.panels.post("pairing.changed", {
+        profileId: instance.profile.id,
+        pairing: instance.pairing.status(Date.now())
+      });
+    } catch {
+    }
   }
   exportBackupRpc() {
     try {
@@ -145630,31 +147045,66 @@ var FeishuBridgeRuntime = class {
     }
   }
   async importBackupRpc(input) {
+    const entryGeneration = this.configGeneration;
     const parsed = parseBackup(input?.json);
     if (!parsed.ok) return { ok: false, error: parsed.error };
-    const merged = mergeBackupIntoProfiles(this.apps, parsed.apps);
-    if (!merged.ok) return { ok: false, error: merged.error };
-    const preview = {
-      added: merged.added.length,
-      updated: merged.updated.length,
-      addedNames: merged.added,
-      updatedNames: merged.updated
-    };
-    if (input?.dryRun === true) return { ok: true, dryRun: true, preview };
-    const previousById = new Map(this.apps.map((app) => [app.id, app]));
-    try {
-      await this.persistApps(merged.apps);
-    } catch (error) {
-      return { ok: false, error: sanitizeCliText(describeError3(error)) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002" };
+    if (input?.dryRun === true) {
+      const merged = mergeBackupIntoProfiles(this.apps, parsed.apps);
+      if (!merged.ok) return { ok: false, error: merged.error };
+      return {
+        ok: true,
+        dryRun: true,
+        preview: {
+          added: merged.added.length,
+          updated: merged.updated.length,
+          addedNames: merged.added,
+          updatedNames: merged.updated
+        }
+      };
     }
-    this.apps = merged.apps;
-    for (const app of this.apps) {
-      const instance = await this.materializeInstance(app);
+    const committed = await this.withProfileMutation(async () => {
+      if (entryGeneration !== this.configGeneration) {
+        return { ok: false, error: "\u914D\u7F6E\u5DF2\u88AB\u5176\u4ED6\u64CD\u4F5C\u4FEE\u6539\uFF0C\u8BF7\u91CD\u65B0\u5BFC\u5165\u3002" };
+      }
+      const merged = mergeBackupIntoProfiles(this.apps, parsed.apps);
+      if (!merged.ok) return { ok: false, error: merged.error };
+      const preview = {
+        added: merged.added.length,
+        updated: merged.updated.length,
+        addedNames: merged.added,
+        updatedNames: merged.updated
+      };
+      const previousById = new Map(this.apps.map((app) => [app.id, app]));
+      try {
+        await this.persistApps(merged.apps);
+      } catch (error) {
+        return {
+          ok: false,
+          error: sanitizeCliText(describeError3(error)) || "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002"
+        };
+      }
+      this.apps = merged.apps;
+      this.configGeneration += 1;
+      for (const app of this.apps) {
+        const previous = previousById.get(app.id);
+        if (!previous || JSON.stringify(previous) !== JSON.stringify(app)) {
+          this.bumpProfileRevision(app.id);
+        }
+      }
+      for (const app of this.apps) {
+        await this.materializeInstance(app);
+      }
+      return { ok: true, apps: [...this.apps], previousById, preview };
+    });
+    if (!committed.ok) return { ok: false, error: committed.error };
+    for (const app of committed.apps) {
+      const instance = this.instances.get(app.id);
+      if (!instance) continue;
       if (!app.enabled) {
         await this.disconnectInstance(instance);
         continue;
       }
-      const previous = previousById.get(app.id);
+      const previous = committed.previousById.get(app.id);
       if (previous && shouldReconnectProfileChange(previous, app, {
         hasChannel: instance.channel !== null,
         hasSecret: instance.hasSecret
@@ -145666,7 +147116,7 @@ var FeishuBridgeRuntime = class {
     this.postConfig();
     this.postStatus();
     void this.applyStatusBar();
-    return { ok: true, preview, config: this.configView() };
+    return { ok: true, preview: committed.preview, config: this.configView() };
   }
   logDrop(reason) {
     if (this.loggedDrop >= 50) return;
@@ -145678,6 +147128,7 @@ var FeishuBridgeRuntime = class {
     return redactSecrets2(text2, this.redactedSecrets);
   }
   setInstanceState(instance, state, error = null) {
+    if (!this.isCurrentInstance(instance)) return;
     instance.state = state;
     instance.lastError = error === null ? null : this.redactSecrets(error);
     this.postStatus();

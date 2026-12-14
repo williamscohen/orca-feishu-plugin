@@ -141,6 +141,8 @@ export class RefusedRecorder {
   private readonly windowMs: number
   private readonly lastWriteAt = new Map<string, number>()
   private history: RefusedEntry[]
+  /** Set synchronously when the owning profile is deleted. */
+  private retired = false
 
   constructor(options: RefusedRecorderOptions) {
     this.writeValue = options.write
@@ -171,6 +173,7 @@ export class RefusedRecorder {
    * merged when provided.
    */
   async record(input: LastRefused, name?: string): Promise<boolean> {
+    if (this.retired) return false
     const now = this.now()
     const value = normalizeRefusedValue(input, now)
     if (!value) return false
@@ -208,11 +211,16 @@ export class RefusedRecorder {
         }
     this.history = touchNewest(this.history, entry)
     const snapshot = this.entries
+    // A delete commit may have landed while the group-name lookup or an
+    // earlier await was pending. Do not start a write for a revoked instance,
+    // and do not notify after one.
+    if (this.retired) return false
     try {
       await this.writeValue(snapshot)
     } catch {
       // The panel helper must never block message handling.
     }
+    if (this.retired) return false
     try {
       this.notify?.(snapshot)
     } catch {
@@ -221,8 +229,20 @@ export class RefusedRecorder {
     return true
   }
 
+  /**
+   * Permanently disables this recorder. Called synchronously from the delete
+   * commit before the instance leaves the registry. An in-flight record can no
+   * longer notify after this point.
+   */
+  retire(): void {
+    this.retired = true
+  }
+
   /** Removes one row (the panel's "忽略") and persists the result. */
   async dismiss(kind: RefusedKind, id: string): Promise<RefusedEntry[]> {
+    // A delete may have committed while the panel request waited. Do not even
+    // mutate the discarded in-memory history, let alone write or notify.
+    if (this.retired) return this.entries
     const cleanId = sanitizeRefusedId(id)
     this.history = this.history.filter(
       (entry) => !(entry.kind === kind && entry.id === cleanId)
@@ -232,17 +252,23 @@ export class RefusedRecorder {
 
   /** Empties the history (the panel's "清空记录"). */
   async clear(): Promise<RefusedEntry[]> {
+    if (this.retired) return this.entries
     this.history = []
     return this.persist()
   }
 
   private async persist(): Promise<RefusedEntry[]> {
     const snapshot = this.entries
+    // Check immediately before starting the storage write, then again before
+    // exposing the result. An already-issued write cannot be recalled, but a
+    // retired recorder must not issue a new one or notify the panel.
+    if (this.retired) return snapshot
     try {
       await this.writeValue(snapshot)
     } catch {
       // Best effort, as above.
     }
+    if (this.retired) return snapshot
     try {
       this.notify?.(snapshot)
     } catch {

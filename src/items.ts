@@ -204,6 +204,14 @@ export class PushedItemsTracker {
   private items: string[] = []
   private loaded = false
   private loading: Promise<void> | null = null
+  /**
+   * Serializes `remember` read-modify-write cycles. Two scans can overlap (a
+   * manual poll next to the timer); without this, one failed save could roll
+   * `items` back over a newer successful save's keys.
+   */
+  private writeChain: Promise<void> = Promise.resolve()
+  /** Set synchronously when the owning profile is deleted. */
+  private retired = false
 
   constructor(
     private readonly storage: JsonStorage,
@@ -218,6 +226,11 @@ export class PushedItemsTracker {
     return this.items
   }
 
+  /** Permanently disables this tracker; its instance is being deleted. */
+  retire(): void {
+    this.retired = true
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return
     if (!this.loading) {
@@ -227,6 +240,10 @@ export class PushedItemsTracker {
         } catch {
           this.items = []
         }
+        // A delete can commit while the storage read is in flight. Remembering
+        // it is pointless for a discarded instance and could race a same-id
+        // rebuild's fresh tracker, so return an empty view and never persist.
+        if (this.retired) this.items = []
         this.loaded = true
         this.loading = null
       })()
@@ -239,8 +256,28 @@ export class PushedItemsTracker {
   }
 
   /** Appends new keys and persists the bounded list. No-op when nothing is new. */
-  async remember(keys: readonly string[]): Promise<void> {
+  remember(keys: readonly string[]): Promise<void> {
+    if (this.retired) return Promise.resolve()
+    const next = this.writeChain.then(
+      () => this.rememberNow(keys),
+      () => this.rememberNow(keys)
+    )
+    // The stored tail always resolves, so one failed save cannot block later
+    // cards; the caller still receives its own rejection through `next`.
+    this.writeChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  private async rememberNow(keys: readonly string[]): Promise<void> {
+    if (this.retired) return
     await this.load()
+    // The load may have waited on storage while a delete committed. Do not
+    // mutate or start a new write for the retired instance.
+    if (this.retired) return
+    const previous = [...this.items]
     let changed = false
     for (const raw of keys) {
       const key = raw.trim()
@@ -252,7 +289,18 @@ export class PushedItemsTracker {
     if (this.items.length > PUSHED_ITEMS_MAX) {
       this.items = this.items.slice(-PUSHED_ITEMS_MAX)
     }
-    await this.storage.set(this.key, [...this.items])
+    if (this.retired) {
+      this.items = previous
+      return
+    }
+    try {
+      await this.storage.set(this.key, [...this.items])
+    } catch (error) {
+      // A failed save must not leave the in-memory dedupe marked: the next
+      // poll has to retry the card instead of silently losing the item.
+      this.items = previous
+      throw error
+    }
   }
 }
 
@@ -512,12 +560,17 @@ export async function sendDecisionCard(
   targets: readonly string[],
   send: (target: string) => Promise<unknown>,
   remember: (messageId: string) => void,
-  log: (message: string) => void
+  log: (message: string) => void,
+  shouldStop?: () => boolean
 ): Promise<boolean> {
   let delivered = false
   for (const target of targets) {
+    // Checked immediately before every platform call, not only once when the
+    // card was built: a delete can land between multi-target sends.
+    if (shouldStop?.()) break
     try {
       const result = await send(target)
+      if (shouldStop?.()) break
       delivered = true
       const messageId =
         result && typeof result === 'object' && 'messageId' in result

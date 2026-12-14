@@ -343,6 +343,14 @@ test('Card 2.0 markdown mentions never leak an open_id', () => {
   // A literal `<at>` remains, so the closing tag is part of that text.
   assert.equal(scrubCardMentions('字面 <at> 与 </at>'), '字面 <at> 与 </at>')
 
+  // A tag truncated at the end of the text must not leak its id.
+  assert.equal(scrubCardMentions('请 <at id=ou_trunc'), '请 ')
+  assert.equal(scrubCardMentions('请 <at user_id="ou_trunc'), '请 ')
+  // A tag broken by another `<` loses only the tag fragment.
+  assert.equal(scrubCardMentions('看 <at id=ou_1 <b>重点</b>'), '看 <b>重点</b>')
+  // A literal `<at>` without an id-like attribute is still not a mention.
+  assert.equal(scrubCardMentions('字面 <at'), '字面 <at')
+
   const card = {
     body: {
       elements: [

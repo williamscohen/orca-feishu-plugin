@@ -186,6 +186,54 @@ test('/items optionally names a configured bot and /answer keeps its text', () =
   })
 })
 
+test('/pair is consumed as a built-in and never routed to a bot', () => {
+  assert.deepEqual(resolveRoute('/pair 123456', 'Primary', ROUTABLE), {
+    kind: 'pair',
+    code: '123456'
+  })
+  assert.deepEqual(resolveRoute('/PAIR', 'Primary', ROUTABLE), { kind: 'pair', code: '' })
+  // A bot literally named `pair` cannot shadow the built-in.
+  assert.deepEqual(resolveRoute('/pair hello', 'Primary', ['pair']), {
+    kind: 'pair',
+    code: 'hello'
+  })
+  // `/pair` inside a larger request is ordinary text.
+  assert.deepEqual(resolveRoute('please /pair 1', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: 'please /pair 1'
+  })
+})
+
+test('nested /pair after a bot prefix or /new is still consumed', () => {
+  const cases = [
+    '/Claude /pair 123456',
+    '/claude   /PAIR   123456',
+    '/new /pair 123456',
+    '/NEW   /PAIR   123456',
+    '/Claude /new /pair 123456',
+    '/codex-review /new /PAIR 123456',
+    '/new Claude /pair 123456'
+  ]
+  for (const text of cases) {
+    assert.deepEqual(
+      resolveRoute(text, 'Primary', ROUTABLE),
+      { kind: 'pair', code: '123456' },
+      text
+    )
+  }
+  // Only an exact command token is consumed; a longer word stays routed text.
+  assert.deepEqual(resolveRoute('/Claude /pairing 123', 'Primary', ROUTABLE), {
+    kind: 'route',
+    bot: 'Claude',
+    text: '/pairing 123'
+  })
+  assert.deepEqual(resolveRoute('/new /pairing 123', 'Primary', ROUTABLE), {
+    kind: 'new',
+    bot: null,
+    text: '/pairing 123'
+  })
+})
+
 test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/new'), true)
   assert.equal(isBuiltInCommand('/STATUS'), true)
@@ -193,6 +241,9 @@ test('isBuiltInCommand only accepts the bare built-ins', () => {
   assert.equal(isBuiltInCommand('/bots'), true)
   assert.equal(isBuiltInCommand('/items'), true)
   assert.equal(isBuiltInCommand('/answer'), true)
+  assert.equal(isBuiltInCommand('/pair'), true)
+  assert.equal(isBuiltInCommand('/PAIR'), true)
+  assert.equal(isBuiltInCommand('/pair 123456'), false)
   assert.equal(isBuiltInCommand('/new task'), false)
   assert.equal(isBuiltInCommand('/status Claude'), false)
   assert.equal(isBuiltInCommand('/help me'), false)

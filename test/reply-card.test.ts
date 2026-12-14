@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  hardSplit,
   isReplyCardMode,
   normalizeReplyCardMode,
   planReplyCards,
@@ -318,6 +319,20 @@ test('the byte splitter never cuts a surrogate pair under a tiny budget', () => 
     }
   }
   assert.match(plan.cards.map((card) => cardText(card)).join(''), /😀/)
+})
+
+test('hardSplit never loops or halves an emoji at a tiny limit', () => {
+  assert.deepEqual(hardSplit('abcdef', 2), ['ab', 'cd', 'ef'])
+  assert.deepEqual(hardSplit('abc', 5), ['abc'])
+  assert.deepEqual(hardSplit('', 1), [])
+  // A limit of one with a leading emoji must keep the pair whole instead of
+  // producing an empty cut and spinning forever.
+  assert.deepEqual(hardSplit('😀😀', 1), ['😀', '😀'])
+  assert.deepEqual(hardSplit('a😀b', 1), ['a', '😀', 'b'])
+  // A lone high surrogate still makes progress.
+  const lone = hardSplit('\ud83dabc', 1)
+  assert.equal(lone.join(''), '\ud83dabc')
+  assert.ok(lone.every((piece) => piece.length > 0))
 })
 
 test('damaged input never throws and defaults are defensive', () => {
