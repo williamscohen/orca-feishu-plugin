@@ -141,6 +141,8 @@ export class RefusedRecorder {
   private readonly windowMs: number
   private readonly lastWriteAt = new Map<string, number>()
   private history: RefusedEntry[]
+  /** Set synchronously when the owning profile is deleted. */
+  private retired = false
 
   constructor(options: RefusedRecorderOptions) {
     this.writeValue = options.write
@@ -171,6 +173,7 @@ export class RefusedRecorder {
    * merged when provided.
    */
   async record(input: LastRefused, name?: string): Promise<boolean> {
+    if (this.retired) return false
     const now = this.now()
     const value = normalizeRefusedValue(input, now)
     if (!value) return false
@@ -208,17 +211,31 @@ export class RefusedRecorder {
         }
     this.history = touchNewest(this.history, entry)
     const snapshot = this.entries
+    // A delete commit may have landed while the group-name lookup or an
+    // earlier await was pending. Do not start a write for a revoked instance,
+    // and do not notify after one.
+    if (this.retired) return false
     try {
       await this.writeValue(snapshot)
     } catch {
       // The panel helper must never block message handling.
     }
+    if (this.retired) return false
     try {
       this.notify?.(snapshot)
     } catch {
       // A closed panel is not an error.
     }
     return true
+  }
+
+  /**
+   * Permanently disables this recorder. Called synchronously from the delete
+   * commit before the instance leaves the registry. An in-flight record can no
+   * longer notify after this point.
+   */
+  retire(): void {
+    this.retired = true
   }
 
   /** Removes one row (the panel's "忽略") and persists the result. */

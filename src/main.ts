@@ -288,11 +288,25 @@ class FeishuBridgeRuntime {
    * Per-profile revision, bumped only when that profile's stored fields change
    * (or it is deleted). A full-form save captures its target's revision at call
    * entry, so a queued stale snapshot for B is refused while an unrelated
-   * delete A no longer rejects a fresh save of B. `configGeneration` remains
-   * the whole-list guard for backup import.
+   * delete A no longer rejects a fresh save of B. Entries are never deleted:
+   * a deleted id keeps its last (bumped) revision, so a same-id rebuild cannot
+   * collide with a snapshot captured before the delete. `configGeneration`
+   * remains the whole-list guard for backup import.
    */
   private profileRevisions = new Map<string, number>()
   private profileRevisionCounter = 0
+  /**
+   * The last committed `config.save` for each profile, keyed by panel id and
+   * sequence. A queued request whose base revision is older than the current
+   * one is accepted only when it is the immediately following write from the
+   * same panel. Any other commit for that profile (delete/QR/pair/import)
+   * clears the entry through `bumpProfileRevision`, so an old snapshot cannot
+   * become "sequential" across a rebuild.
+   */
+  private lastProfileWrites = new Map<
+    string,
+    { clientId: string; seq: number; baseRevision: number }
+  >()
   private disposed = false
   private loggedDrop = 0
   private itemPollTimer: ReturnType<typeof setInterval> | null = null
@@ -592,7 +606,8 @@ class FeishuBridgeRuntime {
   private configView(): ConfigView {
     const apps: AppProfileView[] = this.apps.map((app) => ({
       ...app,
-      hasSecret: this.instances.get(app.id)?.hasSecret ?? false
+      hasSecret: this.instances.get(app.id)?.hasSecret ?? false,
+      revision: this.profileRevision(app.id)
     }))
     return {
       apps,
@@ -681,13 +696,31 @@ class FeishuBridgeRuntime {
     )
   }
 
+  /**
+   * A poll may hold a channel across several CLI awaits. The instance can be
+   * reconnected (a new channel) or deleted meanwhile; external sends must use
+   * the exact channel that belongs to the still-current instance.
+   */
+  private isCurrentChannel(instance: AppInstance, channel: LarkChannel): boolean {
+    return this.isCurrentInstance(instance) && instance.channel === channel
+  }
+
   private profileRevision(profileId: string): number {
-    return this.profileRevisions.get(profileId) ?? 0
+    const existing = this.profileRevisions.get(profileId)
+    if (existing !== undefined) return existing
+    // Assign a real first revision instead of returning a reused 0. A
+    // tombstone for a deleted/rebuild id therefore never matches a request
+    // that captured this id before it was first seen.
+    this.profileRevisionCounter += 1
+    this.profileRevisions.set(profileId, this.profileRevisionCounter)
+    return this.profileRevisionCounter
   }
 
   private bumpProfileRevision(profileId: string): void {
     this.profileRevisionCounter += 1
     this.profileRevisions.set(profileId, this.profileRevisionCounter)
+    // Only a directly related `config.save` may chain onto this profile again.
+    this.lastProfileWrites.delete(profileId)
   }
 
   /** Starts the 20 s item scan; the timer never keeps the worker alive. */
@@ -732,14 +765,16 @@ class FeishuBridgeRuntime {
     if (targets.length === 0) return
     const bots = configuredBots(config)
     if (bots.length === 0) return
+    const channel = instance.channel
+    if (!this.isCurrentChannel(instance, channel)) return
     try {
       await instance.pushedItems.load()
     } catch {
       return
     }
-    const channel = instance.channel
+    if (!this.isCurrentChannel(instance, channel)) return
     for (const bot of bots) {
-      if (this.disposed) return
+      if (this.disposed || !this.isCurrentChannel(instance, channel)) return
       let items: OrcaItem[]
       try {
         items = await this.cli.listItems(bot, { status: 'needs-you', limit: 20 })
@@ -747,7 +782,9 @@ class FeishuBridgeRuntime {
         this.log(`读取 ${bot} 的待确认事项失败：${describeError(error)}`)
         continue
       }
+      if (!this.isCurrentChannel(instance, channel)) return
       for (const listed of items) {
+        if (!this.isCurrentChannel(instance, channel)) return
         if (!isNeedsYou(listed)) continue
         // Secondary owner gate, mirroring `/items`: a row echoed under another
         // bot's name is never treated as this app's item.
@@ -766,6 +803,9 @@ class FeishuBridgeRuntime {
           this.log(`读取事项 #${listed.number} 失败：${describeError(error)}`)
           continue
         }
+        // The delete may have committed while showItem was in flight. Nothing
+        // on the revoked instance may be sent, remembered or recorded.
+        if (!this.isCurrentChannel(instance, channel)) return
         if (!detail?.ask) {
           this.rememberItemSnapshot(instance, listed.number, snapshot)
           continue
@@ -775,6 +815,7 @@ class FeishuBridgeRuntime {
           this.rememberItemSnapshot(instance, detail.item.number, snapshot)
           continue
         }
+        if (!this.isCurrentChannel(instance, channel)) return
         const botName = detail.item.owner?.name || bot
         const card = buildDecisionCard({
           profileId: config.id,
@@ -797,15 +838,22 @@ class FeishuBridgeRuntime {
           options: detail.ask.options,
           title: detail.item.title
         }
+        const stillCurrent = (): boolean => this.isCurrentChannel(instance, channel)
         const delivered = await sendDecisionCard(
           targets,
           (target) => channel.send(target, { card }),
           (messageId) => {
+            if (!stillCurrent()) return
             instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
             instance.ownMessages.add(messageId)
           },
-          (message) => this.log(`发送决策卡失败：${describeError(message)}`)
+          (message) => this.log(`发送决策卡失败：${describeError(message)}`),
+          () => !stillCurrent()
         )
+        // A delete during one target's send cancels every later target. Even
+        // if an earlier call already resolved, the deleted instance must not
+        // write a pushed-history row that a same-id rebuild would inherit.
+        if (!stillCurrent()) return
         // Remember only after a card actually went out: a transient send
         // failure should retry on the next tick, not silently lose the item.
         if (delivered) {
@@ -817,6 +865,7 @@ class FeishuBridgeRuntime {
           } catch (error) {
             this.log(`保存事项推送记录失败：${describeError(error)}`)
           }
+          if (!stillCurrent()) return
         }
       }
     }
@@ -900,6 +949,24 @@ class FeishuBridgeRuntime {
     // newer write of this same profile bumps this value and refuses the stale
     // full-form snapshot instead.
     const entryRevision = intendedId ? this.profileRevision(intendedId) : 0
+    // Clients that have a config view send the revision they actually saw. A
+    // request without it keeps the legacy entry-revision behavior.
+    const baseRevision =
+      typeof payload.baseRevision === 'number' && Number.isFinite(payload.baseRevision)
+        ? payload.baseRevision
+        : undefined
+    const clientId = typeof payload.clientId === 'string' ? payload.clientId : ''
+    const clientSeq =
+      typeof payload.clientSeq === 'number' &&
+      Number.isInteger(payload.clientSeq) &&
+      payload.clientSeq > 0
+        ? payload.clientSeq
+        : undefined
+    const changedFields = new Set(
+      Array.isArray(payload.changedFields)
+        ? payload.changedFields.filter((field) => typeof field === 'string')
+        : []
+    )
 
     const committed = await this.withProfileMutation(async () => {
       let target: AppProfileConfig | undefined
@@ -913,14 +980,37 @@ class FeishuBridgeRuntime {
       if (creating && this.apps.length >= MAX_APPS) {
         return { ok: false as const, error: `应用数量已达上限（最多 ${MAX_APPS} 个）。` }
       }
+      const currentRevision = target ? this.profileRevision(target.id) : 0
       // A non-creating save carries a full form snapshot taken before it
-      // entered the queue. Another commit in between means applying it would
-      // overwrite that newer write; refuse visibly instead of losing an edit.
-      if (!creating && target && entryRevision !== this.profileRevision(target.id)) {
+      // entered the queue. Another panel's newer write must still be refused.
+      // The one exception is the next queued write from the same panel: the
+      // panel's SaveQueue guarantees it was built before the previous request
+      // settled, so its older base is expected and only its own fields may be
+      // applied. Delete/QR/import/pair clear lastProfileWrites, so this chain
+      // never crosses a same-id rebuild.
+      const lastWrite = target ? this.lastProfileWrites.get(target.id) : undefined
+      const sequential =
+        !creating &&
+        target !== undefined &&
+        baseRevision !== undefined &&
+        baseRevision !== currentRevision &&
+        clientId !== '' &&
+        clientSeq !== undefined &&
+        changedFields.size > 0 &&
+        lastWrite?.clientId === clientId &&
+        lastWrite.seq === clientSeq - 1 &&
+        lastWrite.baseRevision === baseRevision
+      const stale =
+        !creating && target
+          ? baseRevision !== undefined
+            ? baseRevision !== currentRevision && !sequential
+            : entryRevision !== currentRevision
+          : false
+      if (stale) {
         return { ok: false as const, error: '配置已被其他操作修改，请重新保存。' }
       }
       const id = target?.id ?? this.newProfileId()
-      const next = normalizeAppProfile(
+      let next = normalizeAppProfile(
         {
           ...target,
           id,
@@ -947,6 +1037,21 @@ class FeishuBridgeRuntime {
         },
         id
       )
+      if (sequential && target) {
+        // Full-form payload, field-level merge: start from the just-committed
+        // target and take only the fields this queued edit owns. An empty or
+        // stale allowlist in the sibling fields can therefore never erase the
+        // previous save.
+        const merged = { ...target } as unknown as Record<string, unknown>
+        const source = next as unknown as Record<string, unknown>
+        for (const field of changedFields) {
+          if (field === 'id') continue
+          if (Object.prototype.hasOwnProperty.call(source, field)) {
+            merged[field] = source[field]
+          }
+        }
+        next = normalizeAppProfile(merged, id)
+      }
       if (!target && !isValidProfileId(next.id)) {
         next.id = this.newProfileId()
       }
@@ -973,6 +1078,9 @@ class FeishuBridgeRuntime {
       this.apps = candidate
       this.configGeneration += 1
       this.bumpProfileRevision(id)
+      if (baseRevision !== undefined && clientId !== '' && clientSeq !== undefined) {
+        this.lastProfileWrites.set(id, { clientId, seq: clientSeq, baseRevision })
+      }
       const instance = await this.materializeInstance(next)
       return { ok: true as const, next, target, instance }
     })
@@ -1074,7 +1182,11 @@ class FeishuBridgeRuntime {
     void this.applyStatusBar()
     return {
       ok: true,
-      profile: { ...created.profile, hasSecret: created.instance.hasSecret },
+      profile: {
+        ...created.profile,
+        hasSecret: created.instance.hasSecret,
+        revision: this.profileRevision(created.profile.id)
+      },
       config: this.configView()
     }
   }
@@ -1127,6 +1239,7 @@ class FeishuBridgeRuntime {
         // removed. A connect waiting on the network or an SDK handler already
         // queued by the old Bridge must not process anything after this point.
         instance.retired = true
+        instance.refusedRecorder.retire()
         try {
           instance.bridge?.stop()
         } catch (error) {
@@ -1901,6 +2014,10 @@ class FeishuBridgeRuntime {
     let name: string | undefined
     if (refused.kind === 'group') {
       name = await instance.groupNames.resolve(refused.id)
+      // The lookup is a network await. A delete that committed meanwhile has
+      // retired this instance and its recorder; neither a history row nor a
+      // panel/status notification may follow.
+      if (!this.isCurrentInstance(instance)) return
     }
     await instance.refusedRecorder.record(refused, name)
   }
@@ -1965,9 +2082,12 @@ class FeishuBridgeRuntime {
    * the profile byte-identical. `/pair` only ever adds `dmAllowlist`: the
    * strict group sender list stays under explicit owner control.
    */
-  private attemptPair(instance: AppInstance, message: IncomingMessage): Promise<boolean> {
-    const run = async (): Promise<boolean> => {
-      if (!this.isCurrentInstance(instance)) return false
+  private attemptPair(
+    instance: AppInstance,
+    message: IncomingMessage
+  ): Promise<boolean | 'cancelled'> {
+    const run = async (): Promise<boolean | 'cancelled'> => {
+      if (!this.isCurrentInstance(instance)) return 'cancelled'
       const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : ''
       if (!senderId.startsWith('ou_')) return false
       const route = resolveRoute(message.content ?? '', '', [])
@@ -2014,7 +2134,13 @@ class FeishuBridgeRuntime {
         return { kind: 'persisted' as const }
       })
 
-      if (outcome.kind === 'missing' || outcome.kind === 'failed') {
+      // The mutation may have committed just before a delete took the queue.
+      // The deleted instance must not post pairing/config/status notifications
+      // or dismiss refusal rows; the old Bridge is stopped and drops its
+      // receipt as well.
+      if (!this.isCurrentInstance(instance)) return 'cancelled'
+      if (outcome.kind === 'missing') return 'cancelled'
+      if (outcome.kind === 'failed') {
         this.postPairing(instance)
         return false
       }
@@ -2026,6 +2152,8 @@ class FeishuBridgeRuntime {
       } catch {
         // Best effort; the allowlist change already succeeded.
       }
+      // Dismissing is another storage await outside the lifecycle queue.
+      if (!this.isCurrentInstance(instance)) return 'cancelled'
       this.postConfig()
       this.postStatus()
       this.postPairing(instance)

@@ -64,7 +64,8 @@ const CONFIG: AppProfileView = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
-  hasSecret: true
+  hasSecret: true,
+  revision: 1
 }
 
 test('decideView needs both an app id and a stored secret', () => {

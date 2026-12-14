@@ -71,7 +71,8 @@ const EMPTY_PROFILE = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
-  hasSecret: false
+  hasSecret: false,
+  revision: 1
 }
 
 const EMPTY_CONFIG = { apps: [EMPTY_PROFILE], activeProfileId: 'default' }
@@ -3445,6 +3446,233 @@ test('B2 a failed disconnect in delete teardown is a visible warning', async () 
   }
 })
 
+test('B2 a /pair queued behind a committed default delete sends no receipt', async () => {
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-pair-delete',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    await createBlank(worker)
+    const pairing = (await worker.request('pairing.generate')) as {
+      pairing: { active: boolean; code?: string }
+    }
+    assert.equal(pairing.pairing.active, true)
+    const code = pairing.pairing.code!
+
+    let gateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.set', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await deleteCommitted.promise
+    channel.emit('message', {
+      messageId: 'm-pair-delete',
+      chatId: 'oc_pair_delete',
+      chatType: 'p2p',
+      senderId: 'ou_stranger',
+      senderName: 'Stranger',
+      content: `/pair ${code}`,
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    // The code is consumed before the lifecycle queue; wait for that exact
+    // point, then let the delete commit first.
+    let consumed = false
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const view = (await rawRequest(host, 'pairing.get')) as {
+        pairing: { active: boolean }
+      }
+      if (!view.pairing.active) {
+        consumed = true
+        break
+      }
+      await flushAsyncWork()
+    }
+    assert.equal(consumed, true, 'the pair attempt never reached the queue')
+    const sentBefore = channel.sent.length
+    const pairingPostsBefore = worker.posts.filter((post) => post.event === 'pairing.changed').length
+
+    releaseDelete.resolve()
+    const deleted = (await deleting) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    assert.equal(
+      channel.sent.length,
+      sentBefore,
+      'a pair attempt that finds the deleted profile must not send success or failure'
+    )
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'pairing.changed').length,
+      pairingPostsBefore,
+      'a deleted instance must not post pairing state after the delete'
+    )
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; dmAllowlist: string[] }>
+    }
+    assert.equal(config.apps.some((app) => app.id === 'default'), false)
+    assert.equal(
+      config.apps.some((app) => app.dmAllowlist.includes('ou_stranger')),
+      false,
+      'the deleted default profile must not be resurrected through pairing'
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 showItem resolving after a committed delete sends no card or pushed history', async () => {
+  const row = {
+    uid: 'u1',
+    number: 77,
+    owner: { name: 'TestBot' },
+    title: 'Late item',
+    status: 'needs_you',
+    chat: { id: 'chat-77', title: 'Home' },
+    question: null,
+    version: 1,
+    lastEventId: 'evt-late-item',
+    updatedAt: 1
+  }
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli(row)
+  const { worker, host } = await connectedWorker({ channel, cli })
+  try {
+    await createBlank(worker)
+    const originalShowItem = cli.cli.showItem
+    const showEntered = deferred()
+    const releaseShow = deferred()
+    cli.cli.showItem = async (...args: Parameters<typeof originalShowItem>) => {
+      showEntered.resolve()
+      await releaseShow.promise
+      return originalShowItem(...args)
+    }
+
+    const polling = main.pollItemsOnceForTest()
+    await showEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+
+    const sentBefore = channel.sent.length
+    const pushedWritesBefore = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'pushedItems'
+    ).length
+    releaseShow.resolve()
+    await polling
+    await flushAsyncWork()
+
+    assert.equal(channel.sent.length, sentBefore, 'the deleted instance sent a late card')
+    const pushedWritesAfter = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'pushedItems'
+    ).length
+    assert.equal(
+      pushedWritesAfter,
+      pushedWritesBefore,
+      'the deleted instance must not write pushed history'
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a group-name lookup finishing after delete records no refusal or notification', async () => {
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-refused-delete',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    await createBlank(worker)
+    const originalGetChatInfo = channel.channel.getChatInfo as (
+      chatId: string
+    ) => Promise<unknown>
+    const nameEntered = deferred()
+    const releaseName = deferred()
+    channel.channel.getChatInfo = async (chatId: string) => {
+      nameEntered.resolve()
+      await releaseName.promise
+      return originalGetChatInfo(chatId)
+    }
+
+    channel.emit('message', {
+      messageId: 'm-refused-delete',
+      chatId: 'oc_not_allowed',
+      chatType: 'group',
+      senderId: 'ou_group_sender',
+      senderName: 'Group Sender',
+      content: 'hello group',
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: true,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    await nameEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+
+    const refusedBefore = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    const statusBefore = host.callsOf('statusBar.update').length
+    releaseName.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    const refusedAfter = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    assert.equal(refusedAfter, refusedBefore, 'a deleted instance wrote refused history')
+    assert.equal(
+      host.callsOf('statusBar.update').length,
+      statusBefore,
+      'a deleted instance notified the panel/status bar after its group lookup'
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 test('H1 connect disables the SDK text/media batch debounce', async () => {
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
@@ -3610,6 +3838,320 @@ test('M3 a secret.set that queues first makes a later blank-only delete refuse',
     }
     assert.equal(config.apps.some((app) => app.id === id), true)
     assert.equal(host.data().secrets[`appSecret.${id}`], 'first-secret-value')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('M3 two queued saves of one profile both land and keep each other\'s fields', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, {
+      appId: 'cli_base',
+      botName: 'Base',
+      itemCardsEnabled: false
+    })
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const revision = before.apps.find((app) => app.id === 'default')!.revision
+    assert.ok(revision > 0, 'the config view must expose a real revision')
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    const first = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_base',
+      botName: 'Base',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: true,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: revision,
+      clientId: 'panel-one',
+      clientSeq: 1,
+      changedFields: ['showProgress']
+    })
+    await firstEntered.promise
+    const second = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_base',
+      botName: 'Base',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: revision,
+      clientId: 'panel-one',
+      clientSeq: 2,
+      changedFields: ['itemCardsEnabled']
+    })
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(a.ok, true, a.error)
+    assert.equal(b.ok, true, b.error)
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; showProgress: boolean; itemCardsEnabled: boolean }>
+    }
+    const app = config.apps.find((candidate) => candidate.id === 'default')!
+    assert.equal(app.showProgress, true, 'the first queued field was reverted')
+    assert.equal(app.itemCardsEnabled, true, 'the second queued field was lost')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('M3 a stale second-panel snapshot is still refused after a same-profile save', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, {
+      appId: 'cli_base',
+      botName: 'Base',
+      itemCardsEnabled: false
+    })
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const revision = before.apps.find((app) => app.id === 'default')!.revision
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    const first = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_base',
+      botName: 'Base',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: true,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: revision,
+      clientId: 'panel-one',
+      clientSeq: 1,
+      changedFields: ['showProgress']
+    })
+    await firstEntered.promise
+    const second = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_base',
+      botName: 'Base',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: revision,
+      clientId: 'panel-two',
+      clientSeq: 1,
+      changedFields: ['itemCardsEnabled']
+    })
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(a.ok, true, a.error)
+    assert.equal(b.ok, false)
+    assert.equal(b.error, '配置已被其他操作修改，请重新保存。')
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; showProgress: boolean; itemCardsEnabled: boolean }>
+    }
+    const app = config.apps.find((candidate) => candidate.id === 'default')!
+    assert.equal(app.showProgress, true)
+    assert.equal(app.itemCardsEnabled, false, 'the stale panel wrote its field')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('M3 a stale save cannot pass after default is deleted and rebuilt by backup import', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, { appId: 'cli_default', botName: 'Old Default' })
+    await createBlank(worker)
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const oldRevision = before.apps.find((app) => app.id === 'default')!.revision
+
+    const deleted = (await worker.request('profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+
+    const restored = (await worker.request('backup.import', {
+      json: JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: '2026-12-14T00:00:00.000Z',
+        apps: [
+          {
+            id: 'default',
+            name: 'Old Default',
+            appId: 'cli_default',
+            dmAllowlist: [],
+            groupsEnabled: false,
+            showProgress: false,
+            replyTimeoutMinutes: 2
+          }
+        ]
+      })
+    })) as { ok: boolean; error?: string }
+    assert.equal(restored.ok, true, restored.error)
+    const after = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string; revision: number }>
+    }
+    const rebuilt = after.apps.find((app) => app.id === 'default')!
+    assert.equal(rebuilt.appId, 'cli_default')
+    assert.notEqual(rebuilt.revision, oldRevision, 'same-id rebuild reused the old revision')
+
+    const stale = (await rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_stale',
+      botName: 'Stale',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: oldRevision,
+      clientId: 'panel-one',
+      clientSeq: 2,
+      changedFields: ['appId', 'botName']
+    })) as { ok: boolean; error?: string }
+    assert.equal(stale.ok, false)
+    assert.equal(stale.error, '配置已被其他操作修改，请重新保存。')
+    const final = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string }>
+    }
+    assert.equal(final.apps.find((app) => app.id === 'default')!.appId, 'cli_default')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('M3 a stale save cannot pass after an app_ profile is deleted and restored', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+    const configured = (await worker.request('config.save', {
+      profileId: id,
+      appId: 'cli_app_one',
+      botName: 'App One',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(configured.ok, true, configured.error)
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const oldRevision = before.apps.find((app) => app.id === id)!.revision
+
+    const deleted = (await worker.request('profile.delete', { profileId: id })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    const restored = (await worker.request('backup.import', {
+      json: JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: '2026-12-14T00:00:00.000Z',
+        apps: [
+          {
+            id,
+            name: 'App One',
+            appId: 'cli_app_one',
+            botName: 'App One',
+            dmAllowlist: [],
+            groupsEnabled: false,
+            showProgress: false,
+            replyTimeoutMinutes: 2
+          }
+        ]
+      })
+    })) as { ok: boolean; error?: string }
+    assert.equal(restored.ok, true, restored.error)
+
+    const after = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string; revision: number }>
+    }
+    const rebuilt = after.apps.find((app) => app.id === id)!
+    assert.equal(rebuilt.appId, 'cli_app_one')
+    assert.notEqual(rebuilt.revision, oldRevision)
+
+    const stale = (await rawRequest(host, 'config.save', {
+      profileId: id,
+      appId: 'cli_stale_app',
+      botName: 'Stale App',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: oldRevision,
+      clientId: 'panel-one',
+      clientSeq: 2,
+      changedFields: ['appId', 'botName']
+    })) as { ok: boolean; error?: string }
+    assert.equal(stale.ok, false)
+    assert.equal(stale.error, '配置已被其他操作修改，请重新保存。')
+    const final = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string }>
+    }
+    assert.equal(final.apps.find((app) => app.id === id)!.appId, 'cli_app_one')
   } finally {
     await worker.deactivate()
   }

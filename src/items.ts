@@ -512,12 +512,17 @@ export async function sendDecisionCard(
   targets: readonly string[],
   send: (target: string) => Promise<unknown>,
   remember: (messageId: string) => void,
-  log: (message: string) => void
+  log: (message: string) => void,
+  shouldStop?: () => boolean
 ): Promise<boolean> {
   let delivered = false
   for (const target of targets) {
+    // Checked immediately before every platform call, not only once when the
+    // card was built: a delete can land between multi-target sends.
+    if (shouldStop?.()) break
     try {
       const result = await send(target)
+      if (shouldStop?.()) break
       delivered = true
       const messageId =
         result && typeof result === 'object' && 'messageId' in result

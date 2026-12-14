@@ -137804,6 +137804,8 @@ var RefusedRecorder = class {
   windowMs;
   lastWriteAt = /* @__PURE__ */ new Map();
   history;
+  /** Set synchronously when the owning profile is deleted. */
+  retired = false;
   constructor(options) {
     this.writeValue = options.write;
     this.notify = options.notify;
@@ -137827,6 +137829,7 @@ var RefusedRecorder = class {
    * merged when provided.
    */
   async record(input, name) {
+    if (this.retired) return false;
     const now = this.now();
     const value = normalizeRefusedValue(input, now);
     if (!value) return false;
@@ -137856,15 +137859,25 @@ var RefusedRecorder = class {
     };
     this.history = touchNewest(this.history, entry);
     const snapshot = this.entries;
+    if (this.retired) return false;
     try {
       await this.writeValue(snapshot);
     } catch {
     }
+    if (this.retired) return false;
     try {
       this.notify?.(snapshot);
     } catch {
     }
     return true;
+  }
+  /**
+   * Permanently disables this recorder. Called synchronously from the delete
+   * commit before the instance leaves the registry. An in-flight record can no
+   * longer notify after this point.
+   */
+  retire() {
+    this.retired = true;
   }
   /** Removes one row (the panel's "忽略") and persists the result. */
   async dismiss(kind, id) {
@@ -141177,11 +141190,13 @@ var ItemAnswerService = class {
     };
   }
 };
-async function sendDecisionCard(targets, send, remember, log) {
+async function sendDecisionCard(targets, send, remember, log, shouldStop) {
   let delivered = false;
   for (const target of targets) {
+    if (shouldStop?.()) break;
     try {
       const result = await send(target);
+      if (shouldStop?.()) break;
       delivered = true;
       const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
       if (typeof messageId === "string" && messageId) remember(messageId);
@@ -142210,11 +142225,17 @@ var Bridge = class {
    */
   async handlePairAttempt(message) {
     let paired = false;
+    let cancelled = false;
     try {
-      if (this.onPair) paired = await this.onPair(message) === true;
+      if (this.onPair) {
+        const outcome = await this.onPair(message);
+        if (outcome === "cancelled") cancelled = true;
+        else paired = outcome === true;
+      }
     } catch (error) {
       this.log(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`);
     }
+    if (this.stopped || cancelled) return;
     await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true);
   }
   /** The background watches; exposed so tests can poll deterministically. */
@@ -145312,11 +145333,22 @@ var FeishuBridgeRuntime = class {
    * Per-profile revision, bumped only when that profile's stored fields change
    * (or it is deleted). A full-form save captures its target's revision at call
    * entry, so a queued stale snapshot for B is refused while an unrelated
-   * delete A no longer rejects a fresh save of B. `configGeneration` remains
-   * the whole-list guard for backup import.
+   * delete A no longer rejects a fresh save of B. Entries are never deleted:
+   * a deleted id keeps its last (bumped) revision, so a same-id rebuild cannot
+   * collide with a snapshot captured before the delete. `configGeneration`
+   * remains the whole-list guard for backup import.
    */
   profileRevisions = /* @__PURE__ */ new Map();
   profileRevisionCounter = 0;
+  /**
+   * The last committed `config.save` for each profile, keyed by panel id and
+   * sequence. A queued request whose base revision is older than the current
+   * one is accepted only when it is the immediately following write from the
+   * same panel. Any other commit for that profile (delete/QR/pair/import)
+   * clears the entry through `bumpProfileRevision`, so an old snapshot cannot
+   * become "sequential" across a rebuild.
+   */
+  lastProfileWrites = /* @__PURE__ */ new Map();
   disposed = false;
   loggedDrop = 0;
   itemPollTimer = null;
@@ -145583,7 +145615,8 @@ var FeishuBridgeRuntime = class {
   configView() {
     const apps = this.apps.map((app) => ({
       ...app,
-      hasSecret: this.instances.get(app.id)?.hasSecret ?? false
+      hasSecret: this.instances.get(app.id)?.hasSecret ?? false,
+      revision: this.profileRevision(app.id)
     }));
     return {
       apps,
@@ -145657,12 +145690,25 @@ var FeishuBridgeRuntime = class {
   isCurrentInstance(instance) {
     return !instance.retired && this.instances.get(instance.profile.id) === instance && this.apps.some((app) => app.id === instance.profile.id);
   }
+  /**
+   * A poll may hold a channel across several CLI awaits. The instance can be
+   * reconnected (a new channel) or deleted meanwhile; external sends must use
+   * the exact channel that belongs to the still-current instance.
+   */
+  isCurrentChannel(instance, channel) {
+    return this.isCurrentInstance(instance) && instance.channel === channel;
+  }
   profileRevision(profileId) {
-    return this.profileRevisions.get(profileId) ?? 0;
+    const existing = this.profileRevisions.get(profileId);
+    if (existing !== void 0) return existing;
+    this.profileRevisionCounter += 1;
+    this.profileRevisions.set(profileId, this.profileRevisionCounter);
+    return this.profileRevisionCounter;
   }
   bumpProfileRevision(profileId) {
     this.profileRevisionCounter += 1;
     this.profileRevisions.set(profileId, this.profileRevisionCounter);
+    this.lastProfileWrites.delete(profileId);
   }
   /** Starts the 20 s item scan; the timer never keeps the worker alive. */
   startItemPolling() {
@@ -145703,14 +145749,16 @@ var FeishuBridgeRuntime = class {
     if (targets.length === 0) return;
     const bots = configuredBots(config);
     if (bots.length === 0) return;
+    const channel = instance.channel;
+    if (!this.isCurrentChannel(instance, channel)) return;
     try {
       await instance.pushedItems.load();
     } catch {
       return;
     }
-    const channel = instance.channel;
+    if (!this.isCurrentChannel(instance, channel)) return;
     for (const bot of bots) {
-      if (this.disposed) return;
+      if (this.disposed || !this.isCurrentChannel(instance, channel)) return;
       let items;
       try {
         items = await this.cli.listItems(bot, { status: "needs-you", limit: 20 });
@@ -145718,7 +145766,9 @@ var FeishuBridgeRuntime = class {
         this.log(`\u8BFB\u53D6 ${bot} \u7684\u5F85\u786E\u8BA4\u4E8B\u9879\u5931\u8D25\uFF1A${describeError3(error)}`);
         continue;
       }
+      if (!this.isCurrentChannel(instance, channel)) return;
       for (const listed of items) {
+        if (!this.isCurrentChannel(instance, channel)) return;
         if (!isNeedsYou(listed)) continue;
         if (!owningConfiguredBot(listed, bots)) continue;
         const snapshot = itemSnapshotKey(listed);
@@ -145732,6 +145782,7 @@ var FeishuBridgeRuntime = class {
           this.log(`\u8BFB\u53D6\u4E8B\u9879 #${listed.number} \u5931\u8D25\uFF1A${describeError3(error)}`);
           continue;
         }
+        if (!this.isCurrentChannel(instance, channel)) return;
         if (!detail?.ask) {
           this.rememberItemSnapshot(instance, listed.number, snapshot);
           continue;
@@ -145741,6 +145792,7 @@ var FeishuBridgeRuntime = class {
           this.rememberItemSnapshot(instance, detail.item.number, snapshot);
           continue;
         }
+        if (!this.isCurrentChannel(instance, channel)) return;
         const botName = detail.item.owner?.name || bot;
         const card = buildDecisionCard({
           profileId: config.id,
@@ -145763,15 +145815,19 @@ var FeishuBridgeRuntime = class {
           options: detail.ask.options,
           title: detail.item.title
         };
+        const stillCurrent = () => this.isCurrentChannel(instance, channel);
         const delivered = await sendDecisionCard(
           targets,
           (target) => channel.send(target, { card }),
           (messageId) => {
+            if (!stillCurrent()) return;
             instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() });
             instance.ownMessages.add(messageId);
           },
-          (message) => this.log(`\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(message)}`)
+          (message) => this.log(`\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(message)}`),
+          () => !stillCurrent()
         );
+        if (!stillCurrent()) return;
         if (delivered) {
           this.rememberItemSnapshot(instance, detail.item.number, snapshot);
           try {
@@ -145779,6 +145835,7 @@ var FeishuBridgeRuntime = class {
           } catch (error) {
             this.log(`\u4FDD\u5B58\u4E8B\u9879\u63A8\u9001\u8BB0\u5F55\u5931\u8D25\uFF1A${describeError3(error)}`);
           }
+          if (!stillCurrent()) return;
         }
       }
     }
@@ -145843,6 +145900,12 @@ var FeishuBridgeRuntime = class {
     const creating = payload.createProfile === true;
     const intendedId = payload.profileId || (creating ? void 0 : this.apps[0]?.id);
     const entryRevision = intendedId ? this.profileRevision(intendedId) : 0;
+    const baseRevision = typeof payload.baseRevision === "number" && Number.isFinite(payload.baseRevision) ? payload.baseRevision : void 0;
+    const clientId = typeof payload.clientId === "string" ? payload.clientId : "";
+    const clientSeq = typeof payload.clientSeq === "number" && Number.isInteger(payload.clientSeq) && payload.clientSeq > 0 ? payload.clientSeq : void 0;
+    const changedFields = new Set(
+      Array.isArray(payload.changedFields) ? payload.changedFields.filter((field) => typeof field === "string") : []
+    );
     const committed = await this.withProfileMutation(async () => {
       let target2;
       if (payload.profileId) {
@@ -145855,11 +145918,15 @@ var FeishuBridgeRuntime = class {
       if (creating && this.apps.length >= MAX_APPS) {
         return { ok: false, error: `\u5E94\u7528\u6570\u91CF\u5DF2\u8FBE\u4E0A\u9650\uFF08\u6700\u591A ${MAX_APPS} \u4E2A\uFF09\u3002` };
       }
-      if (!creating && target2 && entryRevision !== this.profileRevision(target2.id)) {
+      const currentRevision = target2 ? this.profileRevision(target2.id) : 0;
+      const lastWrite = target2 ? this.lastProfileWrites.get(target2.id) : void 0;
+      const sequential = !creating && target2 !== void 0 && baseRevision !== void 0 && baseRevision !== currentRevision && clientId !== "" && clientSeq !== void 0 && changedFields.size > 0 && lastWrite?.clientId === clientId && lastWrite.seq === clientSeq - 1 && lastWrite.baseRevision === baseRevision;
+      const stale = !creating && target2 ? baseRevision !== void 0 ? baseRevision !== currentRevision && !sequential : entryRevision !== currentRevision : false;
+      if (stale) {
         return { ok: false, error: "\u914D\u7F6E\u5DF2\u88AB\u5176\u4ED6\u64CD\u4F5C\u4FEE\u6539\uFF0C\u8BF7\u91CD\u65B0\u4FDD\u5B58\u3002" };
       }
       const id = target2?.id ?? this.newProfileId();
-      const next2 = normalizeAppProfile(
+      let next2 = normalizeAppProfile(
         {
           ...target2,
           id,
@@ -145886,6 +145953,17 @@ var FeishuBridgeRuntime = class {
         },
         id
       );
+      if (sequential && target2) {
+        const merged = { ...target2 };
+        const source = next2;
+        for (const field of changedFields) {
+          if (field === "id") continue;
+          if (Object.prototype.hasOwnProperty.call(source, field)) {
+            merged[field] = source[field];
+          }
+        }
+        next2 = normalizeAppProfile(merged, id);
+      }
       if (!target2 && !isValidProfileId(next2.id)) {
         next2.id = this.newProfileId();
       }
@@ -145907,6 +145985,9 @@ var FeishuBridgeRuntime = class {
       this.apps = candidate;
       this.configGeneration += 1;
       this.bumpProfileRevision(id);
+      if (baseRevision !== void 0 && clientId !== "" && clientSeq !== void 0) {
+        this.lastProfileWrites.set(id, { clientId, seq: clientSeq, baseRevision });
+      }
       const instance2 = await this.materializeInstance(next2);
       return { ok: true, next: next2, target: target2, instance: instance2 };
     });
@@ -145985,7 +146066,11 @@ var FeishuBridgeRuntime = class {
     void this.applyStatusBar();
     return {
       ok: true,
-      profile: { ...created.profile, hasSecret: created.instance.hasSecret },
+      profile: {
+        ...created.profile,
+        hasSecret: created.instance.hasSecret,
+        revision: this.profileRevision(created.profile.id)
+      },
       config: this.configView()
     };
   }
@@ -146023,6 +146108,7 @@ var FeishuBridgeRuntime = class {
       let runtimeCleanupFailed = false;
       if (instance) {
         instance.retired = true;
+        instance.refusedRecorder.retire();
         try {
           instance.bridge?.stop();
         } catch (error) {
@@ -146646,6 +146732,7 @@ var FeishuBridgeRuntime = class {
     let name;
     if (refused.kind === "group") {
       name = await instance.groupNames.resolve(refused.id);
+      if (!this.isCurrentInstance(instance)) return;
     }
     await instance.refusedRecorder.record(refused, name);
   }
@@ -146701,7 +146788,7 @@ var FeishuBridgeRuntime = class {
    */
   attemptPair(instance, message) {
     const run = async () => {
-      if (!this.isCurrentInstance(instance)) return false;
+      if (!this.isCurrentInstance(instance)) return "cancelled";
       const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
       if (!senderId.startsWith("ou_")) return false;
       const route = resolveRoute(message.content ?? "", "", []);
@@ -146737,7 +146824,9 @@ var FeishuBridgeRuntime = class {
         if (updated) instance.profile = updated;
         return { kind: "persisted" };
       });
-      if (outcome.kind === "missing" || outcome.kind === "failed") {
+      if (!this.isCurrentInstance(instance)) return "cancelled";
+      if (outcome.kind === "missing") return "cancelled";
+      if (outcome.kind === "failed") {
         this.postPairing(instance);
         return false;
       }
@@ -146746,6 +146835,7 @@ var FeishuBridgeRuntime = class {
         await instance.refusedRecorder.dismiss("dm", senderId);
       } catch {
       }
+      if (!this.isCurrentInstance(instance)) return "cancelled";
       this.postConfig();
       this.postStatus();
       this.postPairing(instance);

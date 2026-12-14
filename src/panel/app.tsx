@@ -78,7 +78,8 @@ const EMPTY_PROFILE: AppProfileView = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
-  hasSecret: false
+  hasSecret: false,
+  revision: 0
 }
 
 type ToastTone = 'success' | 'danger' | 'info'
@@ -182,6 +183,18 @@ export function App(): JSX.Element {
   statusRef.current = status
   /** Saves run one at a time so rapid toggles cannot overwrite each other. */
   const saveQueue = useRef(new SaveQueue())
+  /**
+   * Stable identity and per-profile sequence for this panel's save queue. The
+   * server uses both to recognize a queued sibling write as sequential, not as
+   * a stale snapshot from another panel.
+   */
+  const saveClientIdRef = useRef('')
+  if (!saveClientIdRef.current) {
+    saveClientIdRef.current = `panel-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2)}`
+  }
+  const saveSeqRef = useRef(new Map<string, number>())
   /** Synchronous re-entry guard: state alone can lag behind a double click. */
   const savingTextRef = useRef(false)
   /** Synchronous guard for the connection buttons (D3). */
@@ -436,9 +449,17 @@ export function App(): JSX.Element {
         onFailure?: (message: string) => void
         /** Discrete keys this save carries; released before the refresh. */
         pendingKeys?: readonly DiscreteDraftKey[]
+        /** Config fields whose values this queued write actually owns. */
+        changedFields?: readonly string[]
       } = {}
     ): Promise<boolean> => {
       const profileId = activeIdRef.current
+      // Assigned when the write is queued, not when it finally runs: two saves
+      // started before the first commit share a base revision but have strict
+      // consecutive sequence numbers.
+      const clientId = saveClientIdRef.current
+      const clientSeq = (saveSeqRef.current.get(profileId) ?? 0) + 1
+      saveSeqRef.current.set(profileId, clientSeq)
       return runExclusive(async (): Promise<boolean> => {
         let released = false
         const release = (): void => {
@@ -460,7 +481,11 @@ export function App(): JSX.Element {
           }
           const saved = await request('config.save', {
             ...built,
-            ...(profileId ? { profileId } : {})
+            ...(profileId ? { profileId } : {}),
+            baseRevision: savedProfile.revision ?? 0,
+            clientId,
+            clientSeq,
+            ...(options.changedFields ? { changedFields: [...options.changedFields] } : {})
           })
           // The request is settled: later server reads must see the server's
           // value, so the optimistic hold is dropped before the refresh.
@@ -499,6 +524,7 @@ export function App(): JSX.Element {
       void enqueueSave((saved) => buildDiscreteSaveInput(saved, patch), {
         successToast: '已自动保存',
         pendingKeys: keys,
+        changedFields: keys,
         onFailure: (message) => {
           // Roll back only while that app is still on screen; a failure for app
           // A must not rewrite the draft of app B the user has switched to.
@@ -533,6 +559,7 @@ export function App(): JSX.Element {
       (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
       {
         successToast: '已保存',
+        changedFields: ['dmAllowlist', 'groupAllowlist', 'groupSenderAllowlist'],
         onFailure: (message) => setSettingsError(message)
       }
     ).finally(() => {
@@ -561,6 +588,7 @@ export function App(): JSX.Element {
       setSettingsError(null)
       return enqueueSave((saved) => buildRefusedSaveInput(saved, refused.kind, refused.id), {
         successToast: '已加入白名单并立即生效',
+        changedFields: [field],
         onFailure: (message) => {
           if (activeIdRef.current === profileId && draftRef.current[field] === appended) {
             commitDraft(withTextDraft(draftRef.current, field, before))

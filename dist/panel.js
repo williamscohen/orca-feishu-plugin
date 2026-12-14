@@ -2494,7 +2494,8 @@ ${value}` : value;
     imageTransferEnabled: true,
     fileTransferEnabled: true,
     replyCardMode: "smart",
-    hasSecret: false
+    hasSecret: false,
+    revision: 0
   };
   function downloadText(text, filename) {
     try {
@@ -2564,6 +2565,11 @@ ${value}` : value;
     const statusRef = A2(status);
     statusRef.current = status;
     const saveQueue = A2(new SaveQueue());
+    const saveClientIdRef = A2("");
+    if (!saveClientIdRef.current) {
+      saveClientIdRef.current = `panel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    }
+    const saveSeqRef = A2(/* @__PURE__ */ new Map());
     const savingTextRef = A2(false);
     const connectBusyRef = A2(false);
     const pendingDiscreteRef = A2(new PendingDiscreteTracker());
@@ -2763,6 +2769,9 @@ ${value}` : value;
     const enqueueSave = q2(
       (build, options = {}) => {
         const profileId = activeIdRef.current;
+        const clientId = saveClientIdRef.current;
+        const clientSeq = (saveSeqRef.current.get(profileId) ?? 0) + 1;
+        saveSeqRef.current.set(profileId, clientSeq);
         return runExclusive(async () => {
           let released = false;
           const release = () => {
@@ -2784,7 +2793,11 @@ ${value}` : value;
             }
             const saved = await request("config.save", {
               ...built,
-              ...profileId ? { profileId } : {}
+              ...profileId ? { profileId } : {},
+              baseRevision: savedProfile.revision ?? 0,
+              clientId,
+              clientSeq,
+              ...options.changedFields ? { changedFields: [...options.changedFields] } : {}
             });
             release();
             if (!saved.ok) {
@@ -2816,6 +2829,7 @@ ${value}` : value;
         void enqueueSave((saved) => buildDiscreteSaveInput(saved, patch), {
           successToast: "\u5DF2\u81EA\u52A8\u4FDD\u5B58",
           pendingKeys: keys,
+          changedFields: keys,
           onFailure: (message) => {
             if (activeIdRef.current === profileId) {
               const target = saveTargetProfile(configRef.current, profileId);
@@ -2844,6 +2858,7 @@ ${value}` : value;
         (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
         {
           successToast: "\u5DF2\u4FDD\u5B58",
+          changedFields: ["dmAllowlist", "groupAllowlist", "groupSenderAllowlist"],
           onFailure: (message) => setSettingsError(message)
         }
       ).finally(() => {
@@ -2865,6 +2880,7 @@ ${value}` : value;
         setSettingsError(null);
         return enqueueSave((saved) => buildRefusedSaveInput(saved, refused.kind, refused.id), {
           successToast: "\u5DF2\u52A0\u5165\u767D\u540D\u5355\u5E76\u7ACB\u5373\u751F\u6548",
+          changedFields: [field],
           onFailure: (message) => {
             if (activeIdRef.current === profileId && draftRef.current[field] === appended) {
               commitDraft(withTextDraft(draftRef.current, field, before));

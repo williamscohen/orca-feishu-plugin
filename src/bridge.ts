@@ -371,7 +371,7 @@ export interface BridgeDeps {
    * persisted allowlist update; the bridge only reports success/failure. The
    * raw code is never logged by either side.
    */
-  onPair?: (message: IncomingMessage) => Promise<boolean>
+  onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -413,7 +413,7 @@ export class Bridge {
   private readonly media: MediaPort | null
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
-  private readonly onPair?: (message: IncomingMessage) => Promise<boolean>
+  private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
@@ -550,11 +550,20 @@ export class Bridge {
    */
   private async handlePairAttempt(message: IncomingMessage): Promise<void> {
     let paired = false
+    let cancelled = false
     try {
-      if (this.onPair) paired = (await this.onPair(message)) === true
+      if (this.onPair) {
+        const outcome = await this.onPair(message)
+        if (outcome === 'cancelled') cancelled = true
+        else paired = outcome === true
+      }
     } catch (error) {
       this.log(`配对处理失败：${describeError(error)}`)
     }
+    // A delete commit retires the instance and stops this exact Bridge
+    // synchronously. `cancelled` also covers an old Bridge object that is no
+    // longer the one registered for the profile. Neither receipt may leave.
+    if (this.stopped || cancelled) return
     await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true)
   }
 

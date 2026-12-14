@@ -73,6 +73,11 @@ export interface AppProfileView {
   fileTransferEnabled: boolean
   replyCardMode: ReplyCardMode
   hasSecret: boolean
+  /**
+   * Monotonic per-profile revision. It is assigned once per id and survives a
+   * delete, so a same-id rebuild can never look like the old profile.
+   */
+  revision: number
 }
 
 /** Every profile, in display order. The panel keeps its own selection. */
@@ -113,6 +118,26 @@ export interface ConfigInput {
    * save must not also reconnect on an App ID change. Never persisted.
    */
   skipReconnect?: boolean
+  /**
+   * The profile revision the panel had seen when this form snapshot was built.
+   * A request without it keeps the legacy strict entry-revision check.
+   */
+  baseRevision?: number
+  /**
+   * Stable panel instance id, together with `clientSeq`. Only consecutive
+   * writes from the same panel queue may treat an older base as sequential
+   * rather than a stale snapshot from another panel.
+   */
+  clientId?: string
+  /** Monotonic per-panel, per-profile save sequence. Not persisted. */
+  clientSeq?: number
+  /**
+   * The config fields this queued write intends to change. A sequential write
+   * seen after an earlier commit applies only these fields to the current
+   * committed profile, so a full-form snapshot cannot revert its sibling's
+   * field. Ignored for a fresh snapshot.
+   */
+  changedFields?: string[]
 }
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
