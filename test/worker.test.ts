@@ -4156,3 +4156,239 @@ test('M3 a stale save cannot pass after an app_ profile is deleted and restored'
     await worker.deactivate()
   }
 })
+
+test('M3 a save queued before same-id default restore cannot use its pre-delete revision', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, { appId: 'cli_default', botName: 'Old Default' })
+    await createBlank(worker)
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const oldRevision = before.apps.find((app) => app.id === 'default')!.revision
+
+    // The delete commit finishes before its first storage.delete cleanup, so
+    // this deferred keeps the delete RPC pending *after* the commit. Import and
+    // save are then queued behind it in that order while it is still pending.
+    let deleteGateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.delete', async () => {
+      if (deleteGateArmed) {
+        deleteGateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    await deleteCommitted.promise
+
+    // The same-id restore is now in flight: its persist is gated, so the old
+    // full-form save is already queued behind it when the restore commits.
+    let importGateArmed = true
+    const importEntered = deferred()
+    const releaseImport = deferred()
+    host.respond('storage.set', async () => {
+      if (importGateArmed) {
+        importGateArmed = false
+        importEntered.resolve()
+        await releaseImport.promise
+      }
+      return { ok: true }
+    })
+    const importing = rawRequest(host, 'backup.import', {
+      json: JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: '2026-12-14T00:00:00.000Z',
+        apps: [
+          {
+            id: 'default',
+            name: 'Old Default',
+            appId: 'cli_default',
+            botName: 'Old Default',
+            dmAllowlist: [],
+            groupsEnabled: false,
+            showProgress: false,
+            replyTimeoutMinutes: 2
+          }
+        ]
+      })
+    })
+    const saving = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_stale',
+      botName: 'Stale',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: oldRevision,
+      clientId: 'panel-old',
+      clientSeq: 1,
+      changedFields: ['appId']
+    })
+
+    releaseDelete.resolve()
+    await importEntered.promise
+    releaseImport.resolve()
+    const [deleted, imported, saved] = (await Promise.all([
+      deleting,
+      importing,
+      saving
+    ])) as [
+      { ok: boolean; error?: string },
+      {
+        ok: boolean
+        error?: string
+        config?: { apps: Array<{ id: string; revision: number }> }
+      },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(imported.ok, true, imported.error)
+    assert.equal(saved.ok, false)
+    assert.equal(saved.error, '配置已被其他操作修改，请重新保存。')
+    const restoredRevision = imported.config?.apps.find(
+      (app) => app.id === 'default'
+    )?.revision
+    assert.ok(
+      typeof restoredRevision === 'number' && restoredRevision > oldRevision,
+      `restore must bump revision (old ${oldRevision}, restored ${restoredRevision})`
+    )
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string; botName: string }>
+    }
+    const restored = config.apps.find((app) => app.id === 'default')!
+    assert.equal(restored.appId, 'cli_default')
+    assert.equal(restored.botName, 'Old Default')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('M3 a save queued before same-id app_ restore cannot use its pre-delete revision', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker)
+    const id = await createBlank(worker)
+    const configured = (await worker.request('config.save', {
+      profileId: id,
+      appId: 'cli_app_one',
+      botName: 'App One',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(configured.ok, true, configured.error)
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const oldRevision = before.apps.find((app) => app.id === id)!.revision
+
+    let deleteGateArmed = true
+    const deleteCommitted = deferred()
+    const releaseDelete = deferred()
+    host.respond('storage.delete', async () => {
+      if (deleteGateArmed) {
+        deleteGateArmed = false
+        deleteCommitted.resolve()
+        await releaseDelete.promise
+      }
+      return { ok: true }
+    })
+    const deleting = rawRequest(host, 'profile.delete', { profileId: id })
+    await deleteCommitted.promise
+
+    let importGateArmed = true
+    const importEntered = deferred()
+    const releaseImport = deferred()
+    host.respond('storage.set', async () => {
+      if (importGateArmed) {
+        importGateArmed = false
+        importEntered.resolve()
+        await releaseImport.promise
+      }
+      return { ok: true }
+    })
+    const importing = rawRequest(host, 'backup.import', {
+      json: JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: '2026-12-14T00:00:00.000Z',
+        apps: [
+          {
+            id,
+            name: 'App One',
+            appId: 'cli_app_one',
+            botName: 'App One',
+            dmAllowlist: [],
+            groupsEnabled: false,
+            showProgress: false,
+            replyTimeoutMinutes: 2
+          }
+        ]
+      })
+    })
+    const saving = rawRequest(host, 'config.save', {
+      profileId: id,
+      appId: 'cli_stale_app',
+      botName: 'Stale App',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      baseRevision: oldRevision,
+      clientId: 'panel-old',
+      clientSeq: 1,
+      changedFields: ['appId']
+    })
+
+    releaseDelete.resolve()
+    await importEntered.promise
+    releaseImport.resolve()
+    const [deleted, imported, saved] = (await Promise.all([
+      deleting,
+      importing,
+      saving
+    ])) as [
+      { ok: boolean; error?: string },
+      {
+        ok: boolean
+        error?: string
+        config?: { apps: Array<{ id: string; revision: number }> }
+      },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(imported.ok, true, imported.error)
+    assert.equal(saved.ok, false)
+    assert.equal(saved.error, '配置已被其他操作修改，请重新保存。')
+    const restoredRevision = imported.config?.apps.find((app) => app.id === id)?.revision
+    assert.ok(
+      typeof restoredRevision === 'number' && restoredRevision > oldRevision,
+      `restore must bump revision (old ${oldRevision}, restored ${restoredRevision})`
+    )
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; appId: string; botName: string }>
+    }
+    const restored = config.apps.find((app) => app.id === id)!
+    assert.equal(restored.appId, 'cli_app_one')
+    assert.equal(restored.botName, 'App One')
+  } finally {
+    await worker.deactivate()
+  }
+})
