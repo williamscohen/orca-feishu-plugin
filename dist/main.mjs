@@ -137881,6 +137881,7 @@ var RefusedRecorder = class {
   }
   /** Removes one row (the panel's "忽略") and persists the result. */
   async dismiss(kind, id) {
+    if (this.retired) return this.entries;
     const cleanId = sanitizeRefusedId(id);
     this.history = this.history.filter(
       (entry) => !(entry.kind === kind && entry.id === cleanId)
@@ -137889,15 +137890,18 @@ var RefusedRecorder = class {
   }
   /** Empties the history (the panel's "清空记录"). */
   async clear() {
+    if (this.retired) return this.entries;
     this.history = [];
     return this.persist();
   }
   async persist() {
     const snapshot = this.entries;
+    if (this.retired) return snapshot;
     try {
       await this.writeValue(snapshot);
     } catch {
     }
+    if (this.retired) return snapshot;
     try {
       this.notify?.(snapshot);
     } catch {
@@ -140973,11 +140977,17 @@ var PushedItemsTracker = class {
   items = [];
   loaded = false;
   loading = null;
+  /** Set synchronously when the owning profile is deleted. */
+  retired = false;
   get key() {
     return pushedItemsKeyForProfile(this.profileId);
   }
   get entries() {
     return this.items;
+  }
+  /** Permanently disables this tracker; its instance is being deleted. */
+  retire() {
+    this.retired = true;
   }
   async load() {
     if (this.loaded) return;
@@ -140988,6 +140998,7 @@ var PushedItemsTracker = class {
         } catch {
           this.items = [];
         }
+        if (this.retired) this.items = [];
         this.loaded = true;
         this.loading = null;
       })();
@@ -140999,7 +141010,10 @@ var PushedItemsTracker = class {
   }
   /** Appends new keys and persists the bounded list. No-op when nothing is new. */
   async remember(keys) {
+    if (this.retired) return;
     await this.load();
+    if (this.retired) return;
+    const previous = [...this.items];
     let changed = false;
     for (const raw of keys) {
       const key = raw.trim();
@@ -141011,7 +141025,16 @@ var PushedItemsTracker = class {
     if (this.items.length > PUSHED_ITEMS_MAX) {
       this.items = this.items.slice(-PUSHED_ITEMS_MAX);
     }
-    await this.storage.set(this.key, [...this.items]);
+    if (this.retired) {
+      this.items = previous;
+      return;
+    }
+    try {
+      await this.storage.set(this.key, [...this.items]);
+    } catch (error) {
+      this.items = previous;
+      throw error;
+    }
   }
 };
 function clean(value, maxLength) {
@@ -145578,6 +145601,7 @@ var FeishuBridgeRuntime = class {
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
+          if (instance.retired || !this.isCurrentInstance(instance)) return;
           await this.storage.set(historyKey, entries);
         },
         notify: () => {
@@ -146129,6 +146153,7 @@ var FeishuBridgeRuntime = class {
       if (instance) {
         instance.retired = true;
         instance.refusedRecorder.retire();
+        instance.pushedItems.retire();
         try {
           instance.bridge?.stop();
         } catch (error) {
@@ -146765,12 +146790,18 @@ var FeishuBridgeRuntime = class {
     const instance = this.instanceFor(profileId);
     if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
     const entries = await instance.refusedRecorder.dismiss(kind, id);
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    }
     return { ok: true, entries };
   }
   async clearRefused(profileId) {
     const instance = this.instanceFor(profileId);
     if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
     const entries = await instance.refusedRecorder.clear();
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", entries: [] };
+    }
     return { ok: true, entries };
   }
   pairingView(profileId) {
@@ -146847,10 +146878,14 @@ var FeishuBridgeRuntime = class {
       if (!this.isCurrentInstance(instance)) return "cancelled";
       if (outcome.kind === "missing") return "cancelled";
       if (outcome.kind === "failed") {
+        if (!this.isCurrentInstance(instance)) return "cancelled";
         this.postPairing(instance);
         return false;
       }
-      if (outcome.kind === "already") return true;
+      if (outcome.kind === "already") {
+        return this.isCurrentInstance(instance) ? true : "cancelled";
+      }
+      if (!this.isCurrentInstance(instance)) return "cancelled";
       try {
         await instance.refusedRecorder.dismiss("dm", senderId);
       } catch {

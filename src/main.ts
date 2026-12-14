@@ -546,6 +546,11 @@ class FeishuBridgeRuntime {
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
+          // The recorder may have started this write before a delete commit.
+          // Re-check the owning instance immediately before touching storage;
+          // a retired instance must not write history a same-id rebuild could
+          // later inherit.
+          if (instance.retired || !this.isCurrentInstance(instance)) return
           await this.storage.set(historyKey, entries as unknown as JsonValue)
         },
         notify: () => {
@@ -1240,6 +1245,7 @@ class FeishuBridgeRuntime {
         // queued by the old Bridge must not process anything after this point.
         instance.retired = true
         instance.refusedRecorder.retire()
+        instance.pushedItems.retire()
         try {
           instance.bridge?.stop()
         } catch (error) {
@@ -2036,6 +2042,9 @@ class FeishuBridgeRuntime {
     const instance = this.instanceFor(profileId)
     if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
     const entries = await instance.refusedRecorder.dismiss(kind, id)
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。', entries: [] }
+    }
     return { ok: true, entries }
   }
 
@@ -2043,6 +2052,9 @@ class FeishuBridgeRuntime {
     const instance = this.instanceFor(profileId)
     if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
     const entries = await instance.refusedRecorder.clear()
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。', entries: [] }
+    }
     return { ok: true, entries }
   }
 
@@ -2141,12 +2153,20 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentInstance(instance)) return 'cancelled'
       if (outcome.kind === 'missing') return 'cancelled'
       if (outcome.kind === 'failed') {
+        if (!this.isCurrentInstance(instance)) return 'cancelled'
         this.postPairing(instance)
         return false
       }
-      if (outcome.kind === 'already') return true
+      // Both the already-paired and the just-persisted receipts are sent by
+      // the Bridge after this returns. Re-check before either receipt: a
+      // delete that committed while the lifecycle queue was held must cancel
+      // both the boolean result and every panel/status notification.
+      if (outcome.kind === 'already') {
+        return this.isCurrentInstance(instance) ? true : 'cancelled'
+      }
 
       // The stranger is now authorized; a prior `dm` refusal row is noise.
+      if (!this.isCurrentInstance(instance)) return 'cancelled'
       try {
         await instance.refusedRecorder.dismiss('dm', senderId)
       } catch {

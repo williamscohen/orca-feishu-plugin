@@ -204,6 +204,8 @@ export class PushedItemsTracker {
   private items: string[] = []
   private loaded = false
   private loading: Promise<void> | null = null
+  /** Set synchronously when the owning profile is deleted. */
+  private retired = false
 
   constructor(
     private readonly storage: JsonStorage,
@@ -218,6 +220,11 @@ export class PushedItemsTracker {
     return this.items
   }
 
+  /** Permanently disables this tracker; its instance is being deleted. */
+  retire(): void {
+    this.retired = true
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return
     if (!this.loading) {
@@ -227,6 +234,10 @@ export class PushedItemsTracker {
         } catch {
           this.items = []
         }
+        // A delete can commit while the storage read is in flight. Remembering
+        // it is pointless for a discarded instance and could race a same-id
+        // rebuild's fresh tracker, so return an empty view and never persist.
+        if (this.retired) this.items = []
         this.loaded = true
         this.loading = null
       })()
@@ -240,7 +251,12 @@ export class PushedItemsTracker {
 
   /** Appends new keys and persists the bounded list. No-op when nothing is new. */
   async remember(keys: readonly string[]): Promise<void> {
+    if (this.retired) return
     await this.load()
+    // The load may have waited on storage while a delete committed. Do not
+    // mutate or start a new write for the retired instance.
+    if (this.retired) return
+    const previous = [...this.items]
     let changed = false
     for (const raw of keys) {
       const key = raw.trim()
@@ -252,7 +268,18 @@ export class PushedItemsTracker {
     if (this.items.length > PUSHED_ITEMS_MAX) {
       this.items = this.items.slice(-PUSHED_ITEMS_MAX)
     }
-    await this.storage.set(this.key, [...this.items])
+    if (this.retired) {
+      this.items = previous
+      return
+    }
+    try {
+      await this.storage.set(this.key, [...this.items])
+    } catch (error) {
+      // A failed save must not leave the in-memory dedupe marked: the next
+      // poll has to retry the card instead of silently losing the item.
+      this.items = previous
+      throw error
+    }
   }
 }
 

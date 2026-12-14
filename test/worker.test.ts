@@ -3545,6 +3545,96 @@ test('B2 a /pair queued behind a committed default delete sends no receipt', asy
   }
 })
 
+test('B2 a /pair whose refusal dismiss is in flight posts nothing after delete', async () => {
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-pair-dismiss-delete',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  let releaseWrite = (): void => {}
+  try {
+    await createBlank(worker)
+    const pairing = (await worker.request('pairing.generate')) as {
+      pairing: { active: boolean; code?: string }
+    }
+    assert.equal(pairing.pairing.active, true)
+    const code = pairing.pairing.code!
+
+    let gateArmed = true
+    const dismissEntered = deferred()
+    const release = deferred()
+    releaseWrite = release.resolve
+    host.respond('storage.set', async (call: { key?: string }) => {
+      const key = call.key
+      if (gateArmed && key === 'refusedHistory') {
+        gateArmed = false
+        dismissEntered.resolve()
+        await release.promise
+      }
+      return { ok: true }
+    })
+
+    channel.emit('message', {
+      messageId: 'm-pair-dismiss-delete',
+      chatId: 'oc_pair_dismiss_delete',
+      chatType: 'p2p',
+      senderId: 'ou_stranger',
+      senderName: 'Stranger',
+      content: `/pair ${code}`,
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    // The allowlist write has committed and attemptPair is now parked in the
+    // best-effort refusal dismiss, outside the lifecycle queue.
+    await dismissEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+    await flushAsyncWork()
+
+    const sentBefore = channel.sent.length
+    const pairingPostsBefore = worker.posts.filter((post) => post.event === 'pairing.changed').length
+    const statusBefore = host.callsOf('statusBar.update').length
+    release.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    assert.equal(
+      channel.sent.length,
+      sentBefore,
+      'a pair attempt that lost its instance during dismiss must not send a receipt'
+    )
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'pairing.changed').length,
+      pairingPostsBefore,
+      'a deleted instance must not post pairing state after its dismiss finishes'
+    )
+    assert.equal(
+      host.callsOf('statusBar.update').length,
+      statusBefore,
+      'a deleted instance must not notify the panel or status bar after its dismiss finishes'
+    )
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 test('B2 showItem resolving after a committed delete sends no card or pushed history', async () => {
   const row = {
     uid: 'u1',
@@ -3668,6 +3758,134 @@ test('B2 a group-name lookup finishing after delete records no refusal or notifi
       'a deleted instance notified the panel/status bar after its group lookup'
     )
   } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a refused.dismiss waiting on storage writes and notifies nothing after delete', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  let releaseWrite = (): void => {}
+  try {
+    await saveKeepConfig(worker)
+    await createBlank(worker)
+    let gateArmed = true
+    const writeEntered = deferred()
+    const release = deferred()
+    releaseWrite = release.resolve
+    host.respond('storage.set', async () => {
+      if (gateArmed) {
+        gateArmed = false
+        writeEntered.resolve()
+        await release.promise
+      }
+      return { ok: true }
+    })
+
+    const dismissing = rawRequest(host, 'refused.dismiss', { kind: 'dm', id: 'ou_1' })
+    await writeEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+
+    const writesBefore = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    const statusBefore = host.callsOf('statusBar.update').length
+    release.resolve()
+    const dismissed = (await dismissing) as { ok: boolean; entries: unknown[] }
+    await flushAsyncWork()
+
+    assert.equal(dismissed.ok, false, 'a deleted instance answered a dismiss request')
+    const writesAfter = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    assert.equal(writesAfter, writesBefore, 'a deleted instance wrote refused history')
+    assert.equal(
+      host.callsOf('statusBar.update').length,
+      statusBefore,
+      'a deleted instance notified the panel/status bar after dismiss'
+    )
+  } finally {
+    releaseWrite()
+    await worker.deactivate()
+  }
+})
+
+test('B2 a refusal record waiting on storage writes nothing after delete', async () => {
+  const channel = controlledChannel({ gateConnect: false })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Idle',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-record-delete',
+    updatedAt: 0
+  })
+  const { worker, host } = await connectedWorker({ channel, cli, itemCards: false })
+  let releaseWrite = (): void => {}
+  try {
+    await createBlank(worker)
+    let gateArmed = true
+    const writeEntered = deferred()
+    const release = deferred()
+    releaseWrite = release.resolve
+    host.respond('storage.set', async (call: { key?: string }) => {
+      const key = call.key
+      if (gateArmed && key === 'refusedHistory') {
+        gateArmed = false
+        writeEntered.resolve()
+        await release.promise
+      }
+      return { ok: true }
+    })
+
+    channel.emit('message', {
+      messageId: 'm-record-delete',
+      chatId: 'oc_record_delete',
+      chatType: 'p2p',
+      senderId: 'ou_intruder',
+      senderName: 'Intruder',
+      content: 'hello',
+      rawContentType: 'text',
+      senderType: 'user',
+      senderIsBot: false,
+      mentionedBot: false,
+      mentionAll: false,
+      createTime: Date.now()
+    })
+    await writeEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(deleted.ok, true, deleted.error)
+    await flushAsyncWork()
+
+    const writesBefore = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    const statusBefore = host.callsOf('statusBar.update').length
+    release.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    const writesAfter = host.callsOf('storage.set').filter(
+      (call) => (call as { key?: string }).key === 'refusedHistory'
+    ).length
+    assert.equal(writesAfter, writesBefore, 'a deleted instance wrote refused history')
+    assert.equal(
+      host.callsOf('statusBar.update').length,
+      statusBefore,
+      'a deleted instance notified the panel/status bar after its record write'
+    )
+  } finally {
+    releaseWrite()
     main.resetRuntimeOverrides()
     await worker.deactivate()
   }
