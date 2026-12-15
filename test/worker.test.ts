@@ -6273,6 +6273,216 @@ test('D1 delete during reference expansion makes no group history request or han
   }
 })
 
+test('D1 disconnect during a parked merge-forward read never issues the parent read', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const refEntered = deferred()
+  let releaseRef!: (items: Array<Record<string, unknown>>) => void
+  const refGate = new Promise<Array<Record<string, unknown>>>((resolve) => {
+    releaseRef = resolve
+  })
+  const fetchCalls: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.fetchRawMessage = async (messageId: string) => {
+    fetchCalls.push(messageId)
+    refEntered.resolve()
+    return refGate
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 0,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'd1-disconnect-merge',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'merge_forward',
+      content: 'hello group',
+      mentionedBot: true,
+      replyToMessageId: 'om_parent',
+      createTime: Date.now()
+    })
+    await refEntered.promise
+    const disconnected = (await rawRequest(host, 'bridge.disconnect', {})) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(disconnected.ok, true, disconnected.error)
+    const logsAfterDisconnect = worker.logs.length
+    releaseRef([
+      {
+        message_id: 'om_root',
+        msg_type: 'merge_forward',
+        sender: { id: 'ou_user', sender_type: 'user' }
+      },
+      {
+        message_id: 'om_child',
+        upper_message_id: 'om_root',
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'quoted child' }) },
+        sender: { id: 'ou_user', sender_type: 'user' }
+      }
+    ])
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    assert.deepEqual(fetchCalls, ['d1-disconnect-merge'])
+    assert.equal(fetchCalls.includes('om_parent'), false, 'no parent read after disconnect')
+    assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDisconnect, 'no late failure log')
+  } finally {
+    releaseRef([])
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 delete during a parked merge-forward read never issues the parent read', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const refEntered = deferred()
+  let releaseRef!: (items: Array<Record<string, unknown>>) => void
+  const refGate = new Promise<Array<Record<string, unknown>>>((resolve) => {
+    releaseRef = resolve
+  })
+  const fetchCalls: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.fetchRawMessage = async (messageId: string) => {
+    fetchCalls.push(messageId)
+    refEntered.resolve()
+    return refGate
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 0,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'd1-delete-merge',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'merge_forward',
+      content: 'hello group',
+      mentionedBot: true,
+      replyToMessageId: 'om_parent',
+      createTime: Date.now()
+    })
+    await refEntered.promise
+    // The runtime never deletes its last profile; add a spare one first.
+    const created = (await rawRequest(host, 'profile.create', {})) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(created.ok, true, created.error)
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    const logsAfterDelete = worker.logs.length
+    releaseRef([
+      {
+        message_id: 'om_root',
+        msg_type: 'merge_forward',
+        sender: { id: 'ou_user', sender_type: 'user' }
+      },
+      {
+        message_id: 'om_child',
+        upper_message_id: 'om_root',
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'quoted child' }) },
+        sender: { id: 'ou_user', sender_type: 'user' }
+      }
+    ])
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    assert.deepEqual(fetchCalls, ['d1-delete-merge'])
+    assert.equal(fetchCalls.includes('om_parent'), false, 'no parent read after delete')
+    assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDelete, 'no late failure log')
+  } finally {
+    releaseRef([])
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 test('D1 delete during media download makes no group history request or handoff', async () => {
   const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
   const mediaEntered = deferred()

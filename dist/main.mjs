@@ -139864,13 +139864,16 @@ var ReferenceExpander = class {
     this.source = source;
     this.limits = limits;
     this.isOwnMessage = options.isOwnMessage ?? (() => false);
+    this.isActive = options.isActive ?? (() => true);
   }
   source;
   limits;
   isOwnMessage;
+  isActive;
   async expand(request) {
     const hasParent = typeof request.parentId === "string" && request.parentId.trim() !== "";
     if (!hasParent && request.mergeForward !== true) return { ...EMPTY };
+    if (!this.isActive()) return { ...EMPTY };
     let timedOut = false;
     const work = this.build(request);
     let timer;
@@ -139882,9 +139885,11 @@ var ReferenceExpander = class {
     });
     try {
       const result = await Promise.race([work, timeout]);
+      if (!this.isActive()) return { ...EMPTY };
       if (timedOut && !result.text) return { ...EMPTY, timedOut: true };
       return result;
     } catch {
+      if (!this.isActive()) return { ...EMPTY };
       return {
         text: wrap([], false, true),
         itemCount: 0,
@@ -139908,17 +139913,23 @@ var ReferenceExpander = class {
       isOwnMessage: this.isOwnMessage
     };
     let failed = false;
+    if (!this.isActive()) return { ...EMPTY };
     if (request.mergeForward === true) {
       try {
+        if (!this.isActive()) return { ...EMPTY };
         const items = await this.source.fetchRawMessage(request.messageId);
+        if (!this.isActive()) return { ...EMPTY };
         renderChildren(state, items, request.messageId, 1);
       } catch {
+        if (!this.isActive()) return { ...EMPTY };
         failed = true;
       }
     }
     if (request.parentId) {
       try {
+        if (!this.isActive()) return { ...EMPTY };
         const items = await this.source.fetchRawMessage(request.parentId);
+        if (!this.isActive()) return { ...EMPTY };
         const parent = items.find((item) => item.message_id === request.parentId) ?? items.find((item) => item.message_id !== void 0);
         if (parent) {
           const type = typeof parent.msg_type === "string" ? parent.msg_type : "";
@@ -139929,9 +139940,11 @@ var ReferenceExpander = class {
           }
         }
       } catch {
+        if (!this.isActive()) return { ...EMPTY };
         failed = true;
       }
     }
+    if (!this.isActive()) return { ...EMPTY };
     if (!failed && state.lines.length === 0) return { ...EMPTY };
     return {
       text: wrap(state.lines, state.truncated, failed),
@@ -142647,6 +142660,10 @@ var Bridge = class {
   }
   stop() {
     this.stopped = true;
+    try {
+      this.media?.invalidateActivity?.();
+    } catch {
+    }
     this.asyncWatches.stop();
     for (const queue of this.queues.values()) queue.items.length = 0;
     this.queues.clear();
@@ -143547,8 +143564,10 @@ var Bridge = class {
       let chatClosed = false;
       try {
         const chats = await this.gateway.listChats(bot);
+        if (!this.active()) return null;
         chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed);
       } catch {
+        if (!this.active()) return null;
       }
       let reply = null;
       try {
@@ -143559,6 +143578,7 @@ var Bridge = class {
           warned = true;
         }
       }
+      if (!this.active()) return null;
       if (reply) {
         let basic = { steps: [] };
         let detail = null;
@@ -144776,6 +144796,14 @@ var MediaStore = class {
   ttlMs;
   maxFiles;
   maxTotalBytes;
+  /**
+   * Connection activity generation. Each `prepare()`/`prepareFiles()` captures
+   * this value when it starts; `invalidateActivity()` (called synchronously by
+   * Bridge.stop on stop/disconnect/reconnect/delete) bumps it, so a download
+   * that settles afterwards can no longer start another download, rename or
+   * slice a file, prune the cache or write a log.
+   */
+  activityEpoch = 0;
   constructor(options) {
     this.profileId = safeProfileSegment(options.profileId);
     this.download = options.download;
@@ -144796,6 +144824,19 @@ var MediaStore = class {
     return this.dir;
   }
   /**
+   * Invalidates every in-flight `prepare()`/`prepareFiles()` call. Synchronous
+   * by design: the owner calls it at the exact stop/disconnect/reconnect/delete
+   * boundary, before any await can resume a parked download.
+   */
+  invalidateActivity() {
+    this.activityEpoch += 1;
+  }
+  /** A token that turns false after the next `invalidateActivity()`. */
+  beginActivity() {
+    const epoch = this.activityEpoch;
+    return () => this.activityEpoch === epoch;
+  }
+  /**
    * Downloads up to `maxImages` images for one admitted message and returns
    * the attachment block. Never throws: every failure degrades to a note.
    */
@@ -144804,6 +144845,8 @@ var MediaStore = class {
       (resource) => resource?.type === "image" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
     );
     if (images.length === 0) return { ...EMPTY_ATTACHMENT };
+    const active = this.beginActivity();
+    if (!active()) return { ...EMPTY_ATTACHMENT };
     const notes = [];
     if (images.length > this.maxImages) notes.push(tooManyNote(this.maxImages));
     const selected = images.slice(0, this.maxImages);
@@ -144818,6 +144861,7 @@ var MediaStore = class {
       await ensurePrivateDirectory(this.rootDir);
       await ensurePrivateDirectory(this.dir);
     } catch (error) {
+      if (!active()) return { ...EMPTY_ATTACHMENT };
       this.log(`\u521B\u5EFA\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`);
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] };
     }
@@ -144825,13 +144869,22 @@ var MediaStore = class {
     const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
     for (const [index, resource] of unique.entries()) {
+      if (!active()) return { ...EMPTY_ATTACHMENT };
       const fileKey = resource.fileKey.trim();
       const ordinal = index + 1;
       const downloaded = join3(this.dir, `${base}-${ordinal}.download`);
       let magic = null;
       try {
         await this.download.downloadResourceToFile(messageId, fileKey, "image", downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         const linked = await lstat(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         if (linked.isSymbolicLink() || !linked.isFile()) {
           await removeQuiet(downloaded);
           notes.push(DOWNLOAD_FAILED_NOTE);
@@ -144845,16 +144898,25 @@ var MediaStore = class {
           continue;
         }
         magic = detectImageMagic(await readImageHeader(downloaded));
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         if (!magic) {
           await removeQuiet(downloaded);
           notes.push("\u56FE\u7247\u683C\u5F0F\u4E0D\u53D7\u652F\u6301\uFF08\u4EC5\u652F\u6301 PNG / JPEG / GIF / WebP\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u3002");
           continue;
         }
         await restrictFile(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         const finalPath = join3(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`);
         await rename(downloaded, finalPath);
         if (magic === "png" && linked.size <= this.maxImageBytes) {
-          const sliced = await this.maybeSlice(finalPath, magic);
+          const sliced = await this.maybeSlice(finalPath, magic, active);
+          if (!active()) return { ...EMPTY_ATTACHMENT };
           if (sliced) {
             paths.push(...sliced.paths);
             for (const [path2, label] of sliced.labels) labels.set(path2, label);
@@ -144864,12 +144926,15 @@ var MediaStore = class {
         paths.push(finalPath);
       } catch (error) {
         await removeQuiet(downloaded);
+        if (!active()) return { ...EMPTY_ATTACHMENT };
         if (isPermissionFailure2(error)) notes.push(MISSING_SCOPE_NOTE);
         else notes.push(DOWNLOAD_FAILED_NOTE);
         this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`);
       }
     }
+    if (!active()) return { ...EMPTY_ATTACHMENT };
     await this.prune();
+    if (!active()) return { ...EMPTY_ATTACHMENT };
     const text2 = attachmentBlock(paths, notes, labels);
     return { text: text2, paths, notes };
   }
@@ -144886,6 +144951,8 @@ var MediaStore = class {
       (resource) => resource?.type === "file" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
     );
     if (files.length === 0) return { ...EMPTY_ATTACHMENT };
+    const active = this.beginActivity();
+    if (!active()) return { ...EMPTY_ATTACHMENT };
     const notes = [];
     const seenKeys = /* @__PURE__ */ new Set();
     const unique = files.filter((resource) => {
@@ -144902,6 +144969,7 @@ var MediaStore = class {
       await ensurePrivateDirectory(this.rootDir);
       await ensurePrivateDirectory(this.dir);
     } catch (error) {
+      if (!active()) return { ...EMPTY_ATTACHMENT };
       this.log(`\u521B\u5EFA\u6587\u4EF6\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`);
       return {
         text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], /* @__PURE__ */ new Map(), FILE_BLOCK_HEADER),
@@ -144913,6 +144981,7 @@ var MediaStore = class {
     const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
     for (const [index, resource] of selected.entries()) {
+      if (!active()) return { ...EMPTY_ATTACHMENT };
       const fileKey = resource.fileKey.trim();
       const ordinal = index + 1;
       const extension = fileExtensionOf(resource.fileName);
@@ -144923,7 +144992,15 @@ var MediaStore = class {
       const downloaded = join3(this.dir, `${base}-file-${ordinal}.download`);
       try {
         await this.download.downloadResourceToFile(messageId, fileKey, "file", downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         const linked = await lstat(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         if (linked.isSymbolicLink() || !linked.isFile()) {
           await removeQuiet(downloaded);
           notes.push(FILE_DOWNLOAD_FAILED_NOTE);
@@ -144939,12 +145016,21 @@ var MediaStore = class {
           notes.push(`\u6587\u4EF6\u8D85\u8FC7 ${formatMiB(this.maxInboundFileBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002`);
           continue;
         }
-        if (!isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES))) {
+        const textual = isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES));
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (!textual) {
           await removeQuiet(downloaded);
           notes.push(FILE_TYPE_NOTE);
           continue;
         }
         await restrictFile(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          return { ...EMPTY_ATTACHMENT };
+        }
         const shortId = randomUUID4().replace(/-/g, "").slice(0, 8);
         const finalPath = join3(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`);
         await rename(downloaded, finalPath);
@@ -144956,24 +145042,28 @@ var MediaStore = class {
         );
       } catch (error) {
         await removeQuiet(downloaded);
+        if (!active()) return { ...EMPTY_ATTACHMENT };
         if (isPermissionFailure2(error)) notes.push(FILE_MISSING_SCOPE_NOTE);
         else notes.push(FILE_DOWNLOAD_FAILED_NOTE);
         this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure2(error)}`);
       }
     }
+    if (!active()) return { ...EMPTY_ATTACHMENT };
     await this.prune();
+    if (!active()) return { ...EMPTY_ATTACHMENT };
     const text2 = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER);
     return { text: text2, paths, notes };
   }
   /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
-  async maybeSlice(path2, kind) {
-    if (kind !== "png") return null;
+  async maybeSlice(path2, kind, active) {
+    if (kind !== "png" || !active()) return null;
     let buffer;
     try {
       buffer = await readFile(path2);
     } catch {
       return null;
     }
+    if (!active()) return null;
     const result = slicePng(buffer);
     if (!result.sliced || result.slices.length === 0) return null;
     const prefix = path2.replace(/\.png$/i, "");
@@ -144981,6 +145071,10 @@ var MediaStore = class {
     const labels = /* @__PURE__ */ new Map();
     try {
       for (let index = 0; index < result.slices.length; index += 1) {
+        if (!active()) {
+          for (const slicePath2 of paths) await removeQuiet(slicePath2);
+          return null;
+        }
         const slicePath = `${prefix}-slice-${index + 1}-of-${result.slices.length}.png`;
         await writeFile3(slicePath, result.slices[index], { mode: 384 });
         paths.push(slicePath);
@@ -144990,7 +145084,11 @@ var MediaStore = class {
         );
       }
     } catch (error) {
-      this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`);
+      if (active()) this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`);
+      for (const slicePath of paths) await removeQuiet(slicePath);
+      return null;
+    }
+    if (!active()) {
       for (const slicePath of paths) await removeQuiet(slicePath);
       return null;
     }
@@ -146422,7 +146520,7 @@ var FeishuBridgeRuntime = class {
         }
       },
       log: (message) => {
-        if (!this.isCurrentInstance(instance)) return;
+        if (!this.isCurrentInstance(instance) || instance.channel === null) return;
         this.log(`[${profileDisplayName(profile)}] ${message}`);
       }
     });
@@ -146432,6 +146530,7 @@ var FeishuBridgeRuntime = class {
       state: "disconnected",
       lastError: null,
       channel: null,
+      connectionEpoch: 0,
       bridge: null,
       connectedAppId: "",
       connectChain: Promise.resolve({ ok: true }),
@@ -147654,6 +147753,7 @@ var FeishuBridgeRuntime = class {
         return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
       }
       instance.channel = channel;
+      instance.connectionEpoch += 1;
       instance.connectedAppId = appId;
       const port = {
         send: (chatId, input, options) => channel.send(chatId, input, options),
@@ -147667,6 +147767,7 @@ var FeishuBridgeRuntime = class {
           await channel.removeReaction(messageId, reactionId);
         }
       };
+      const connectionEpoch = instance.connectionEpoch;
       instance.bridge = new Bridge({
         gateway: cli,
         channel: port,
@@ -147684,7 +147785,14 @@ var FeishuBridgeRuntime = class {
         references: new ReferenceExpander(
           { fetchRawMessage: (messageId) => channel.fetchRawMessage(messageId) },
           void 0,
-          { isOwnMessage: (messageId) => instance.ownMessages.has(messageId) }
+          {
+            isOwnMessage: (messageId) => instance.ownMessages.has(messageId),
+            // The expander issues independent platform reads; a disconnect,
+            // reconnect or delete must stop it before the next one. This must
+            // prove the exact instance AND connection generation, not merely
+            // that some channel still exists.
+            isActive: () => this.isCurrentInstance(instance) && instance.channel === channel && instance.connectionEpoch === connectionEpoch
+          }
         ),
         // Opt-in recent group history. `im.message.list` needs the manually
         // granted `im:message.group_msg` scope; a missing scope or any API
@@ -147795,6 +147903,7 @@ var FeishuBridgeRuntime = class {
   async closeChannel(instance) {
     const channel = instance.channel;
     instance.channel = null;
+    instance.connectionEpoch += 1;
     if (!channel) return null;
     try {
       await channel.disconnect();

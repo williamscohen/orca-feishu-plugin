@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { readdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,10 +27,17 @@ import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
+import { MediaStore } from '../src/media'
+import {
+  ReferenceExpander,
+  REFERENCE_LIMITS,
+  type RawReferenceItem
+} from '../src/reference'
 import type { GroupHistorySource } from '../src/group-context'
 import type { LastRefused } from '../src/protocol'
 import type { BotChatView, TranscriptEntry } from '../src/replies'
 import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
+import { makePng } from './png-fixture'
 
 let DatabaseSync: any = null
 try {
@@ -4630,6 +4638,387 @@ test('a stop or retire during image download halts file download, outbound sends
         ctx.stateFile.cleanup()
       }
     }
+  }
+})
+
+test('a stop parked in the first forwarded-record read never issues the parent read', async () => {
+  const entered = deferred()
+  const release = deferred<RawReferenceItem[]>()
+  const calls: string[] = []
+  let active = true
+  const expander = new ReferenceExpander(
+    {
+      async fetchRawMessage(messageId: string) {
+        calls.push(messageId)
+        entered.resolve()
+        return release.promise
+      }
+    },
+    { ...REFERENCE_LIMITS, timeoutMs: 1000 },
+    { isActive: () => active }
+  )
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      references: expander,
+      // The same flag gates the bridge, so this is exactly the stop/retire
+      // boundary the owner applies to an in-flight turn.
+      isActive: () => active
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('m-stop-expander', 'hello'),
+      parentId: 'om_parent',
+      rawContentType: 'merge_forward'
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await entered.promise
+    const logsAtStop = ctx.logs.length
+    active = false
+    release.resolve([
+      {
+        message_id: 'om_root',
+        msg_type: 'merge_forward',
+        sender: { id: 'ou_user', sender_type: 'user' }
+      },
+      {
+        message_id: 'om_child',
+        upper_message_id: 'om_root',
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'quoted child' }) },
+        sender: { id: 'ou_user', sender_type: 'user' }
+      }
+    ])
+    await flushEventLoop()
+    await flushEventLoop()
+
+    assert.deepEqual(calls, ['m-stop-expander'], 'the parent read must not start after the stop')
+    assert.equal(handoffs, 0)
+    assert.equal(ctx.sent.length, 0)
+    assert.equal(ctx.logs.length, logsAtStop, 'no late failure log')
+  } finally {
+    release.resolve([])
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop during the reply poll listChats read never starts a transcript read', async () => {
+  const listed = deferred()
+  const releaseList = deferred()
+  let listCalls = 0
+  let replyCalls = 0
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      // The first read is the pre-handoff baseline; the second is the reply
+      // poll whose late resolution is the probe.
+      if (listCalls === 2) {
+        listed.resolve()
+        await releaseList.promise
+      }
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      replyCalls += 1
+      return emptyRead('working')
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    { gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-listchats', 'hello')), {
+      allowed: true
+    })
+    await listed.promise
+    const repliesBefore = replyCalls
+    const logsAtStop = ctx.logs.length
+    ctx.bridge.stop()
+    releaseList.resolve()
+    await flushEventLoop()
+    await flushEventLoop()
+
+    assert.equal(listCalls, 2)
+    assert.equal(replyCalls, repliesBefore, 'a stopped poll must not read the transcript again')
+    assert.equal(handoffs, 1, 'the handoff had already been sent')
+    assert.equal(ctx.sent.length, 0)
+    assert.equal(ctx.logs.length, logsAtStop)
+  } finally {
+    releaseList.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a disconnect during a parked image download suppresses the late log and later downloads', async () => {
+  for (const outcome of ['resolve', 'reject'] as const) {
+    const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+    const entered = deferred()
+    const release = deferred()
+    const downloadCalls: string[] = []
+    const mediaLogs: string[] = []
+    let handoffs = 0
+    const store = new MediaStore({
+      profileId: `late-image-${outcome}`,
+      rootDir: root,
+      log: (message) => mediaLogs.push(message),
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, type, destPath) {
+          downloadCalls.push(type)
+          if (downloadCalls.length === 1) {
+            entered.resolve()
+            await release.promise
+            if (outcome === 'reject') throw new Error('late image failure')
+          }
+          const png = makePng({ width: 10, height: 10, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    // Resolve when the bridge's media call really returns. The baseline keeps
+    // working through several fs awaits after the download; awaiting this
+    // event is deterministic, unlike a fixed number of event-loop turns.
+    const settled = deferred()
+    const invalidate = (
+      store as unknown as { invalidateActivity?: () => void }
+    ).invalidateActivity?.bind(store)
+    const media: MediaPort = {
+      async prepare(messageId, resources) {
+        try {
+          return await store.prepare(messageId, resources)
+        } finally {
+          settled.resolve()
+        }
+      },
+      async prepareFiles(messageId, resources) {
+        try {
+          return await store.prepareFiles!(messageId, resources)
+        } finally {
+          settled.resolve()
+        }
+      },
+      ...(invalidate ? { invalidateActivity: invalidate } : {})
+    }
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async readReply() {
+        return emptyRead()
+      },
+      async sendHandoff() {
+        handoffs += 1
+      }
+    }
+    const ctx = setup(
+      { bots: [] },
+      {
+        gateway,
+        mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+        media,
+        config: { imageTransferEnabled: true, fileTransferEnabled: true }
+      }
+    )
+    try {
+      const message: IncomingMessage = {
+        ...dm(`m-late-image-${outcome}`, 'hello'),
+        rawContentType: 'post',
+        resources: [
+          { type: 'image', fileKey: 'img_first' },
+          { type: 'image', fileKey: 'img_second' },
+          { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
+        ]
+      }
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      await entered.promise
+      const logsAtStop = mediaLogs.length
+      const bridgeLogsAtStop = ctx.logs.length
+      ctx.bridge.stop()
+      release.resolve()
+      await settled.promise
+      await flushEventLoop()
+
+      assert.deepEqual(downloadCalls, ['image'], `${outcome}: only the parked download ran`)
+      assert.equal(mediaLogs.length, logsAtStop, `${outcome}: no late failure log`)
+      assert.equal(ctx.logs.length, bridgeLogsAtStop)
+      assert.equal(handoffs, 0)
+      assert.equal(ctx.sent.length, 0)
+    } finally {
+      release.resolve()
+      rmSync(root, { recursive: true, force: true })
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a disconnect during a parked file download stops before rename or log', async () => {
+  for (const outcome of ['resolve', 'reject'] as const) {
+    const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+    const entered = deferred()
+    const release = deferred()
+    const downloadCalls: string[] = []
+    const mediaLogs: string[] = []
+    let handoffs = 0
+    const store = new MediaStore({
+      profileId: `late-file-${outcome}`,
+      rootDir: root,
+      log: (message) => mediaLogs.push(message),
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, type, destPath) {
+          downloadCalls.push(type)
+          entered.resolve()
+          await release.promise
+          if (outcome === 'reject') throw new Error('late file failure')
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    const settled = deferred()
+    const invalidate = (
+      store as unknown as { invalidateActivity?: () => void }
+    ).invalidateActivity?.bind(store)
+    const media: MediaPort = {
+      async prepare(messageId, resources) {
+        try {
+          return await store.prepare(messageId, resources)
+        } finally {
+          settled.resolve()
+        }
+      },
+      async prepareFiles(messageId, resources) {
+        try {
+          return await store.prepareFiles!(messageId, resources)
+        } finally {
+          settled.resolve()
+        }
+      },
+      ...(invalidate ? { invalidateActivity: invalidate } : {})
+    }
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async readReply() {
+        return emptyRead()
+      },
+      async sendHandoff() {
+        handoffs += 1
+      }
+    }
+    const ctx = setup(
+      { bots: [] },
+      {
+        gateway,
+        mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+        media,
+        config: { imageTransferEnabled: false, fileTransferEnabled: true }
+      }
+    )
+    try {
+      const message: IncomingMessage = {
+        ...dm(`m-late-file-${outcome}`, 'hello'),
+        rawContentType: 'text',
+        resources: [{ type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }]
+      }
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      await entered.promise
+      const logsAtStop = mediaLogs.length
+      const bridgeLogsAtStop = ctx.logs.length
+      ctx.bridge.stop()
+      release.resolve()
+      await settled.promise
+      await flushEventLoop()
+
+      assert.deepEqual(downloadCalls, ['file'])
+      assert.equal(mediaLogs.length, logsAtStop, `${outcome}: no late failure log`)
+      assert.equal(ctx.logs.length, bridgeLogsAtStop)
+      assert.equal(handoffs, 0)
+      assert.equal(ctx.sent.length, 0)
+      const names = await readdir(join(root, `late-file-${outcome}`))
+      assert.equal(
+        names.some((name) => name.endsWith('.txt')),
+        false,
+        `${outcome}: a stopped prepare must not rename the file into the cache`
+      )
+    } finally {
+      release.resolve()
+      rmSync(root, { recursive: true, force: true })
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a normal turn keeps image and file attachments with the media activity token', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+  const mediaLogs: string[] = []
+  const media = new MediaStore({
+    profileId: 'normal-media',
+    rootDir: root,
+    log: (message) => mediaLogs.push(message),
+    download: {
+      async downloadResourceToFile(_messageId, fileKey, _type, destPath) {
+        if (fileKey === 'img_ok') {
+          const png = makePng({ width: 10, height: 10, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+        await writeFile(destPath, 'plain text attachment')
+        return { bytesWritten: 21 }
+      }
+    }
+  })
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      media,
+      config: { imageTransferEnabled: true, fileTransferEnabled: true }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('m-normal-real-media', 'hello'),
+      rawContentType: 'post',
+      resources: [
+        { type: 'image', fileKey: 'img_ok' },
+        { type: 'file', fileKey: 'file_ok', fileName: 'note.txt' }
+      ]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await settle(ctx.bridge)
+
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    const body = after.sent[0]!.body
+    assert.match(body, /\[Feishu 附件图片\]/)
+    assert.match(body, /\.png/)
+    assert.match(body, /\[Feishu 附件文件\]/)
+    assert.match(body, /note\.txt/)
+    assert.ok(body.indexOf('[Feishu 附件图片]') < body.indexOf('[Feishu 附件文件]'))
+    assert.deepEqual(mediaLogs, [])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    ctx.stateFile.cleanup()
   }
 })
 

@@ -215,6 +215,13 @@ interface AppInstance {
   state: ConnectionState
   lastError: string | null
   channel: LarkChannel | null
+  /**
+   * Connection generation. Bumped synchronously whenever a channel is installed
+   * or closed (including on reconnect, where the same instance gets a new
+   * channel). Async work captures it together with the exact channel it uses,
+   * so a reconnect cannot make an old expansion look current again.
+   */
+  connectionEpoch: number
   bridge: Bridge | null
   connectedAppId: string
   /** One connect/disconnect queue per profile: apps never block each other. */
@@ -598,7 +605,12 @@ class FeishuBridgeRuntime {
         }
       },
       log: (message) => {
-        if (!this.isCurrentInstance(instance)) return
+        // MediaStore already suppresses every prepare-scoped log once its
+        // activity token is invalidated (stop/disconnect/reconnect/delete).
+        // This is the second gate: the instance must still exist AND still be
+        // the connected owner of a channel, so a late log cannot surface after
+        // the profile was disconnected.
+        if (!this.isCurrentInstance(instance) || instance.channel === null) return
         this.log(`[${profileDisplayName(profile)}] ${message}`)
       }
     })
@@ -608,6 +620,7 @@ class FeishuBridgeRuntime {
       state: 'disconnected',
       lastError: null,
       channel: null,
+      connectionEpoch: 0,
       bridge: null,
       connectedAppId: '',
       connectChain: Promise.resolve({ ok: true }),
@@ -2169,6 +2182,9 @@ class FeishuBridgeRuntime {
         return { ok: false, error: '应用已删除，连接已取消。' }
       }
       instance.channel = channel
+      // New connection generation: work started for the previous channel (or
+      // for an earlier attempt on this attempt's channel) is now stale.
+      instance.connectionEpoch += 1
       instance.connectedAppId = appId
       const port: ChannelPort = {
         send: (chatId, input, options) => channel!.send(chatId, input, options),
@@ -2182,6 +2198,11 @@ class FeishuBridgeRuntime {
           await channel!.removeReaction(messageId, reactionId)
         }
       }
+      // Capture this connection generation for the tools created below. The
+      // same instance is reused across reconnects, so checking only
+      // `instance.channel !== null` would let an older channel's expansion run
+      // against the new one.
+      const connectionEpoch = instance.connectionEpoch
       instance.bridge = new Bridge({
         gateway: cli,
         channel: port,
@@ -2199,7 +2220,17 @@ class FeishuBridgeRuntime {
         references: new ReferenceExpander(
           { fetchRawMessage: (messageId) => channel!.fetchRawMessage(messageId) },
           undefined,
-          { isOwnMessage: (messageId) => instance.ownMessages.has(messageId) }
+          {
+            isOwnMessage: (messageId) => instance.ownMessages.has(messageId),
+            // The expander issues independent platform reads; a disconnect,
+            // reconnect or delete must stop it before the next one. This must
+            // prove the exact instance AND connection generation, not merely
+            // that some channel still exists.
+            isActive: () =>
+              this.isCurrentInstance(instance) &&
+              instance.channel === channel &&
+              instance.connectionEpoch === connectionEpoch
+          }
         ),
         // Opt-in recent group history. `im.message.list` needs the manually
         // granted `im:message.group_msg` scope; a missing scope or any API
@@ -2331,6 +2362,10 @@ class FeishuBridgeRuntime {
   private async closeChannel(instance: AppInstance): Promise<string | null> {
     const channel = instance.channel
     instance.channel = null
+    // Synchronously close this generation before the first await: an expansion
+    // or download parked on the old channel can never be considered current
+    // while the close handshake is still running.
+    instance.connectionEpoch += 1
     if (!channel) return null
     try {
       await channel.disconnect()

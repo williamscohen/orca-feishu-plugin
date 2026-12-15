@@ -43,6 +43,17 @@ function downloader(files: Record<string, Buffer | Error>): MediaDownloader & { 
   return impl
 }
 
+function deferred<T = void>(): {
+  promise: Promise<T>
+  resolve: (value: T | PromiseLike<T>) => void
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 async function withRoot<T>(run: (root: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), 'orca-media-test-'))
   try {
@@ -447,6 +458,81 @@ test('pruning never follows a symlink planted in the profile directory', async (
   } finally {
     await rm(targetRoot, { recursive: true, force: true })
   }
+})
+
+test('invalidateActivity ends a parked image prepare without a late log or second download', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    let calls = 0
+    const store = new MediaStore({
+      profileId: 'activity-image',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          calls += 1
+          if (calls === 1) {
+            entered.resolve()
+            await release.promise
+            throw new Error('late image failure')
+          }
+          const png = makePng({ width: 10, height: 10, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    const pending = store.prepare('om_activity', [
+      imageResource('img_first'),
+      imageResource('img_second')
+    ])
+    await entered.promise
+    // The owner's stop/disconnect boundary: synchronous invalidation.
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.equal(calls, 1, 'no second image may start after invalidation')
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [], 'no late failure log')
+  })
+})
+
+test('invalidateActivity stops a parked file download before rename or log', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'activity-file',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          entered.resolve()
+          await release.promise
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    const pending = store.prepareFiles('om_activity_file', [fileResource('f_1', 'note.txt')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [], 'no late failure log')
+    const names = await readdir(store.directory)
+    assert.equal(
+      names.some((name) => name.endsWith('.txt')),
+      false,
+      'a stopped prepare must not rename the file into the cache'
+    )
+  })
 })
 
 test('cleanupDefaultMediaRoot leaves caller roots alone and removes its own empty root', async () => {

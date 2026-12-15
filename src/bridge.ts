@@ -141,6 +141,13 @@ export interface MediaPort {
     messageId: string,
     resources: readonly MessageResource[] | undefined
   ): Promise<{ text: string }>
+  /**
+   * Invalidates every in-flight `prepare()`/`prepareFiles()` call. `stop()`
+   * calls it synchronously so a parked download that settles after a
+   * stop/disconnect/reconnect/delete cannot log, rename, slice or continue.
+   * Absent in older fakes/tests, which never hold a download open.
+   */
+  invalidateActivity?(): void
 }
 
 /** The outbound image seam; `OutboundImageCollector` implements it. */
@@ -662,6 +669,15 @@ export class Bridge {
 
   stop(): void {
     this.stopped = true
+    // Invalidate in-flight media work at the same synchronous boundary as the
+    // bridge stop. A download/prepare parked on the network when a disconnect,
+    // reconnect or delete commits must not resume with a late failure log, a
+    // rename/slice, a cache prune or another download.
+    try {
+      this.media?.invalidateActivity?.()
+    } catch {
+      // A fake/older media port without the hook is fine; stop must not throw.
+    }
     this.asyncWatches.stop()
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
@@ -1900,9 +1916,14 @@ export class Bridge {
       let chatClosed = false
       try {
         const chats = await this.gateway.listChats(bot)
+        // A stop/delete may have committed while the chat list was in flight.
+        // The read below is a local transcript read with no outbound effect,
+        // but it still belongs to a turn that no longer exists.
+        if (!this.active()) return null
         chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed)
       } catch {
         // Unknown is not closed: the agent transcript is the stronger signal.
+        if (!this.active()) return null
       }
 
       let reply: ReadReplyResult | null = null
@@ -1915,6 +1936,9 @@ export class Bridge {
           warned = true
         }
       }
+      // Re-check after the transcript read before any progress card, log or
+      // return path can use the late answer.
+      if (!this.active()) return null
 
       if (reply) {
         // The basic view never reads the journal: it is safe for a group card.
