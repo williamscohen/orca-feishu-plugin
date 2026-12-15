@@ -108,10 +108,18 @@ export interface DraftConfig {
   fileTransferEnabled: boolean
   /** Card 2.0 reply reading mode; saved as soon as it changes. */
   replyCardMode: ReplyCardMode
+  /** Global cap for optional recent group context; 0 keeps it off. */
+  groupRecentContextMessages: number
+  /** Per-group overrides, one canonical `oc_xxx=n` line each. */
+  groupRecentContextOverrides: string
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
-export type TextDraftKey = 'dmAllowlist' | 'groupAllowlist' | 'groupSenderAllowlist'
+export type TextDraftKey =
+  | 'dmAllowlist'
+  | 'groupAllowlist'
+  | 'groupSenderAllowlist'
+  | 'groupRecentContextOverrides'
 
 /**
  * Fields whose controls save on change. They never carry the raw allowlist
@@ -133,11 +141,13 @@ export type DiscreteDraftKey =
   | 'imageTransferEnabled'
   | 'fileTransferEnabled'
   | 'replyCardMode'
+  | 'groupRecentContextMessages'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
   'groupAllowlist',
-  'groupSenderAllowlist'
+  'groupSenderAllowlist',
+  'groupRecentContextOverrides'
 ]
 
 export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
@@ -155,7 +165,8 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'itemCardsEnabled',
   'imageTransferEnabled',
   'fileTransferEnabled',
-  'replyCardMode'
+  'replyCardMode',
+  'groupRecentContextMessages'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -183,7 +194,9 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     itemCardsEnabled: config.itemCardsEnabled,
     imageTransferEnabled: config.imageTransferEnabled,
     fileTransferEnabled: config.fileTransferEnabled,
-    replyCardMode: config.replyCardMode
+    replyCardMode: config.replyCardMode,
+    groupRecentContextMessages: config.groupRecentContextMessages,
+    groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
   }
 }
 
@@ -283,7 +296,9 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     itemCardsEnabled: draft.itemCardsEnabled,
     imageTransferEnabled: draft.imageTransferEnabled,
     fileTransferEnabled: draft.fileTransferEnabled,
-    replyCardMode: draft.replyCardMode
+    replyCardMode: draft.replyCardMode,
+    groupRecentContextMessages: draft.groupRecentContextMessages,
+    groupRecentContextOverrides: parseIdLines(draft.groupRecentContextOverrides)
   }
 }
 
@@ -309,7 +324,12 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.itemCardsEnabled !== saved.itemCardsEnabled ||
     draft.imageTransferEnabled !== saved.imageTransferEnabled ||
     draft.fileTransferEnabled !== saved.fileTransferEnabled ||
-    draft.replyCardMode !== saved.replyCardMode
+    draft.replyCardMode !== saved.replyCardMode ||
+    draft.groupRecentContextMessages !== saved.groupRecentContextMessages ||
+    !sameList(
+      parseIdLines(draft.groupRecentContextOverrides),
+      saved.groupRecentContextOverrides
+    )
   )
 }
 
@@ -348,6 +368,8 @@ export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: strin
       return { ...draft, groupAllowlist: text }
     case 'groupSenderAllowlist':
       return { ...draft, groupSenderAllowlist: text }
+    case 'groupRecentContextOverrides':
+      return { ...draft, groupRecentContextOverrides: text }
   }
 }
 
@@ -383,6 +405,9 @@ export function buildDiscreteSaveInput(
     merged.fileTransferEnabled = patch.fileTransferEnabled
   }
   if (patch.replyCardMode !== undefined) merged.replyCardMode = patch.replyCardMode
+  if (patch.groupRecentContextMessages !== undefined) {
+    merged.groupRecentContextMessages = patch.groupRecentContextMessages
+  }
   return draftToInput(merged)
 }
 
@@ -433,7 +458,8 @@ export function revertTextDraft(draft: DraftConfig, saved: AppProfileView): Draf
     ...draft,
     dmAllowlist: idsToText(saved.dmAllowlist),
     groupAllowlist: idsToText(saved.groupAllowlist),
-    groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
+    groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
+    groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides)
   }
 }
 
@@ -485,6 +511,9 @@ export function mergeConfigIntoDraft(
     merged.fileTransferEnabled = draft.fileTransferEnabled
   }
   if (pendingDiscreteKeys.has('replyCardMode')) merged.replyCardMode = draft.replyCardMode
+  if (pendingDiscreteKeys.has('groupRecentContextMessages')) {
+    merged.groupRecentContextMessages = draft.groupRecentContextMessages
+  }
   return merged
 }
 
@@ -524,6 +553,8 @@ function discreteValueMatches(
       return draft.fileTransferEnabled === values.fileTransferEnabled
     case 'replyCardMode':
       return draft.replyCardMode === values.replyCardMode
+    case 'groupRecentContextMessages':
+      return draft.groupRecentContextMessages === values.groupRecentContextMessages
   }
 }
 
@@ -585,6 +616,9 @@ export function rollbackDiscreteDraft(
         break
       case 'replyCardMode':
         next = { ...next, replyCardMode: saved.replyCardMode }
+        break
+      case 'groupRecentContextMessages':
+        next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages }
         break
     }
   }

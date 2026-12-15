@@ -9,7 +9,12 @@ import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk
 import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
-import { MappingStore } from './mapping'
+import { MappingStore, type MappingScope } from './mapping'
+import {
+  loadGroupContext,
+  type GroupContextResult,
+  type GroupHistorySource
+} from './group-context'
 import {
   evaluatePolicy,
   fileResourcesOf,
@@ -32,7 +37,11 @@ import {
   type TranscriptEntry,
   type TranscriptSnapshot
 } from './replies'
-import { normalizeReplyTimeoutMinutes, type BridgeConfig } from './config'
+import {
+  groupRecentContextLimit,
+  normalizeReplyTimeoutMinutes,
+  type BridgeConfig
+} from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
 import { mappingKey, resolveRoute, threadSessionKey } from './route'
@@ -292,7 +301,8 @@ export function buildBody(
   message: IncomingMessage,
   requestText: string | undefined = message.content,
   reference: ReferenceContext | null = null,
-  attachment: string = ''
+  attachment: string = '',
+  groupContext: string = ''
 ): string {
   const sender = sanitizeLabel(message.senderName, '用户')
   // Keep Markdown structure (`\n`, `\t`) but drop C1/bidi/format controls and
@@ -311,8 +321,14 @@ export function buildBody(
   const attachments = attachment.trim()
     ? `\n\n${sanitizeHandoffText(attachment).trim()}`
     : ''
+  // Optional recent group history is a separate untrusted block. It is placed
+  // after attachments and before quoted/forwarded references so each block
+  // keeps its own boundary and the static handoff prefix stays at byte 0.
+  const context = groupContext.trim()
+    ? `\n\n${sanitizeHandoffText(groupContext).trim()}`
+    : ''
   const references = reference && reference.text ? `\n\n${reference.text}` : ''
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${references}`
+  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${references}`
 }
 
 /**
@@ -336,8 +352,18 @@ export function detailContext(message: IncomingMessage): string {
   return `群：${group}\n原消息：${summary}`
 }
 
+/**
+ * One admitted message plus the session key it will write. The key is resolved
+ * at admission so the panel can see a queued turn as busy before it starts.
+ * `null` means the message cannot touch a mapping (a built-in command).
+ */
+interface QueuedTurn {
+  message: IncomingMessage
+  key: string | null
+}
+
 interface QueueState {
-  items: IncomingMessage[]
+  items: QueuedTurn[]
   running: boolean
 }
 
@@ -373,6 +399,12 @@ export interface BridgeDeps {
   outboundImages?: OutboundImagePort
   /** Outbound local-file extraction; absent disables uploads. */
   outboundFiles?: OutboundFilePort
+  /**
+   * Optional recent group history. Absent, or a config with a zero limit,
+   * means no history read at all. Note that the tenant must grant
+   * `im:message.group_msg`; any failure degrades to no context.
+   */
+  groupHistory?: GroupHistorySource
   /**
    * Redeems a `/pair <code>` attempt. The worker owns verification and the
    * persisted allowlist update; the bridge only reports success/failure. The
@@ -420,6 +452,8 @@ export class Bridge {
   private readonly media: MediaPort | null
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
+  private readonly groupHistory: GroupHistorySource | null
+  private readonly ownMessages: OwnMessageIds | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
   /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
   private readonly ownerActive: () => boolean
@@ -430,6 +464,13 @@ export class Bridge {
   private journalResolved: boolean
 
   private readonly queues = new Map<string, QueueState>()
+  /**
+   * Session keys with an admitted-but-not-finished message, and keys whose
+   * foreground turn is running. The panel's binding switch consults both plus
+   * the async watch table before it may change a mapping.
+   */
+  private readonly pendingKeys = new Map<string, number>()
+  private readonly activeKeys = new Set<string>()
   /** Per-sender token buckets; keyed by sender id. */
   private readonly senderBuckets = new Map<string, { tokens: number; updatedAt: number }>()
   /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
@@ -464,6 +505,8 @@ export class Bridge {
     this.media = deps.media ?? null
     this.outboundImages = deps.outboundImages ?? null
     this.outboundFiles = deps.outboundFiles ?? null
+    this.groupHistory = deps.groupHistory ?? null
+    this.ownMessages = deps.ownMessages ?? null
     this.onPair = deps.onPair
     this.ownerActive = deps.isActive ?? (() => true)
     this.delivery = new Delivery(deps.channel, {
@@ -599,6 +642,8 @@ export class Bridge {
     this.asyncWatches.stop()
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
+    this.pendingKeys.clear()
+    this.activeKeys.clear()
     this.senderBuckets.clear()
     this.lastDropNoticeAt.clear()
     // A stopped bridge is about to be replaced (reconnect or shutdown); its
@@ -612,6 +657,21 @@ export class Bridge {
       }
     }
     this.settleIdle()
+  }
+
+  /**
+   * True while one mapping may not be switched. A queued message, a running
+   * foreground turn and a background reply watch all count: rebinding under
+   * any of them would let the old turn write its discovered chat id back over
+   * the new binding, or deliver a late answer to the wrong conversation.
+   */
+  isSessionBusy(key: string): boolean {
+    if (!key) return true
+    return (
+      (this.pendingKeys.get(key) ?? 0) > 0 ||
+      this.activeKeys.has(key) ||
+      this.asyncWatches.has(key)
+    )
   }
 
   /** Resolves when every queue has drained. */
@@ -636,14 +696,43 @@ export class Bridge {
     if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
       return 'rate_limited'
     }
+    const key = this.admissionKey(message)
     let target = queue
     if (!target) {
       target = { items: [], running: false }
       this.queues.set(message.chatId, target)
     }
-    target.items.push(message)
+    if (key) this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1)
+    target.items.push({ message, key })
     if (!target.running) void this.drain(message.chatId)
     return 'queued'
+  }
+
+  /**
+   * The mapping key a queued message will eventually write, resolved with the
+   * same route/bot rules `runTurn` uses. Commands that never touch a mapping
+   * return null. This is only a busy marker; the actual turn recomputes the
+   * key from the config it reads when it starts.
+   */
+  private admissionKey(message: IncomingMessage): string | null {
+    const config = this.getConfig()
+    const primary = config.botName.trim()
+    const route = resolveRoute(message.content ?? '', primary, config.routableBots)
+    let bot = ''
+    if (route.kind === 'route') bot = route.bot
+    else if (route.kind === 'new') bot = route.bot ?? primary
+    else if (route.kind === 'message') bot = primary
+    else return null
+    if (!bot) return null
+    return this.sessionKey(message, bot, primary, config)
+  }
+
+  /** Drops one queued-message busy marker, cleaning up empty counters. */
+  private releasePending(key: string | null): void {
+    if (!key) return
+    const count = this.pendingKeys.get(key) ?? 0
+    if (count <= 1) this.pendingKeys.delete(key)
+    else this.pendingKeys.set(key, count - 1)
   }
 
   /**
@@ -708,12 +797,14 @@ export class Bridge {
     queue.running = true
     try {
       while (this.active() && queue.items.length > 0) {
-        const item = queue.items.shift()
-        if (!item) break
+        const queued = queue.items.shift()
+        if (!queued) break
         try {
-          await this.process(item)
+          await this.process(queued.message)
         } catch (error) {
           this.log(`处理消息失败：${describeError(error)}`)
+        } finally {
+          this.releasePending(queued.key)
         }
       }
     } finally {
@@ -854,6 +945,24 @@ export class Bridge {
     config: BridgeConfig
   ): Promise<void> {
     const key = this.sessionKey(item, bot, primaryBot, config)
+    // Mark the exact session busy for the whole foreground turn, including
+    // the handoff wait. The panel's rebind/reset refuses while this is set.
+    this.activeKeys.add(key)
+    try {
+      await this.runTurnForSession(item, bot, primaryBot, requestText, config, key)
+    } finally {
+      this.activeKeys.delete(key)
+    }
+  }
+
+  private async runTurnForSession(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    requestText: string,
+    config: BridgeConfig,
+    key: string
+  ): Promise<void> {
     // A new foreground turn supersedes a background watch for this exact
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
@@ -948,6 +1057,27 @@ export class Bridge {
       }
     }
     const attachment = attachmentParts.join('\n\n')
+    // Optional, opt-in recent group history. Never attempted for a DM, never
+    // when the global/group limit is zero, and never allowed to block the
+    // turn: `loadGroupContext` converts every failure into empty text.
+    let groupContext = ''
+    if (item.chatType === 'group' && this.groupHistory) {
+      const limit = groupRecentContextLimit(config, item.chatId)
+      if (limit > 0) {
+        const result: GroupContextResult = await loadGroupContext(this.groupHistory, {
+          chatId: item.chatId,
+          messageId: item.messageId,
+          senderId: item.senderId,
+          limit,
+          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
+        })
+        if (result.failed) {
+          this.log('群聊近期上下文读取失败，已降级为无上下文。')
+        } else {
+          groupContext = result.text
+        }
+      }
+    }
     // An attachment-only message whose download failed has neither text nor an
     // attachment block; keep a readable placeholder instead of an empty turn.
     const imagePlaceholder = imageResourcesOf(item).length > 0
@@ -965,7 +1095,7 @@ export class Bridge {
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
     const body = appendHandoffRef(
-      buildBody(item, turnRequestText, reference, attachment),
+      buildBody(item, turnRequestText, reference, attachment, groupContext),
       handoffRefFor(item)
     )
     // Snapshot the transcript before sending: a reply is only forwarded when
@@ -1001,7 +1131,18 @@ export class Bridge {
         return
       }
       orcaChatId = discovered.id
-      await this.mappings.set(key, orcaChatId, this.now())
+      // Record the non-secret scope so the panel can tell DM, group and topic
+      // bindings apart later. The write stays inside the MappingStore FIFO, so
+      // it cannot erase another Feishu chat's concurrent mapping.
+      const scope: MappingScope = { chatType: item.chatType, botName: bot }
+      const chatName = sanitizeLabel(item.chatName, '', 60)
+      if (chatName) scope.chatName = chatName
+      const thread =
+        item.chatType === 'group' && config.groupThreadMode
+          ? threadSessionKey(item.rootId, item.messageId, item.threadId)
+          : ''
+      if (thread) scope.threadKey = thread
+      await this.mappings.set(key, orcaChatId, this.now(), scope)
     } else {
       baseline = await this.readSnapshot(orcaChatId)
       sentAt = this.now()

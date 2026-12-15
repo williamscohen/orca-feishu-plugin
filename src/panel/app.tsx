@@ -78,6 +78,8 @@ const EMPTY_PROFILE: AppProfileView = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
+  groupRecentContextMessages: 0,
+  groupRecentContextOverrides: [],
   hasSecret: false,
   revision: 0
 }
@@ -553,13 +555,19 @@ export function App(): JSX.Element {
     const text = {
       dmAllowlist: draftRef.current.dmAllowlist,
       groupAllowlist: draftRef.current.groupAllowlist,
-      groupSenderAllowlist: draftRef.current.groupSenderAllowlist
+      groupSenderAllowlist: draftRef.current.groupSenderAllowlist,
+      groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides
     }
     return enqueueSave(
       (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
       {
         successToast: '已保存',
-        changedFields: ['dmAllowlist', 'groupAllowlist', 'groupSenderAllowlist'],
+        changedFields: [
+          'dmAllowlist',
+          'groupAllowlist',
+          'groupSenderAllowlist',
+          'groupRecentContextOverrides'
+        ],
         onFailure: (message) => setSettingsError(message)
       }
     ).finally(() => {

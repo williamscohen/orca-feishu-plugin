@@ -97,6 +97,21 @@ export interface BridgeConfig {
    * text (the pre-0.5.0 behavior). Changing it never reconnects.
    */
   replyCardMode: ReplyCardMode
+  /**
+   * How many recent group messages one `@Bot` turn may read as untrusted
+   * reference context. `0` (the default) disables the feature entirely; the
+   * bridge never calls `im.message.list` unless this is greater than zero and
+   * the tenant granted `im:message.group_msg` manually. Bounded by
+   * `GROUP_RECENT_CONTEXT_MAX`.
+   */
+  groupRecentContextMessages: number
+  /**
+   * Per-group overrides of the global cap, as canonical `"<chat_id>=<count>"`
+   * entries. An absent chat inherits the global value; `0` turns context off
+   * for that group. The effective value is never above the global cap, so the
+   * global setting stays a hard upper bound.
+   */
+  groupRecentContextOverrides: string[]
 }
 
 export const STORAGE_KEYS = {
@@ -184,6 +199,76 @@ export function shouldReconnectProfileChange(
 
 export const REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 } as const
 
+/**
+ * The hard ceiling for recent group context. Feishu's `im.message.list` caps
+ * `page_size` at 50; keeping the same bound here means one turn can never ask
+ * for an unbounded history read.
+ */
+export const GROUP_RECENT_CONTEXT_MAX = 50
+
+/** One group chat's override entry: `oc_xxx=12`. */
+const GROUP_OVERRIDE_PATTERN = /^(oc_[^\s=]{1,200})=(\d{1,3})$/
+
+/** A count is an integer from 0 to the hard ceiling; anything else is 0. */
+export function normalizeGroupRecentContextMessages(value: unknown): number {
+  let parsed: number
+  if (typeof value === 'number') parsed = value
+  else if (typeof value === 'string' && value.trim() !== '') parsed = Number(value)
+  else return 0
+  if (!Number.isFinite(parsed)) return 0
+  return Math.min(GROUP_RECENT_CONTEXT_MAX, Math.max(0, Math.trunc(parsed)))
+}
+
+/**
+ * Normalizes the per-group override list. Entries are canonicalized to
+ * `"<chat_id>=<count>"`, invalid lines are dropped, and a duplicated chat id
+ * keeps its last value. The list is bounded so a pasted file cannot grow it
+ * without limit.
+ */
+export function normalizeGroupRecentContextOverrides(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Map<string, number>()
+  for (const item of raw.slice(0, 200)) {
+    if (typeof item !== 'string') continue
+    for (const line of item.split(/\r?\n/)) {
+      const match = GROUP_OVERRIDE_PATTERN.exec(line.trim())
+      if (!match) continue
+      const count = normalizeGroupRecentContextMessages(match[2])
+      seen.set(match[1], count)
+    }
+  }
+  return [...seen.entries()]
+    .slice(0, GROUP_RECENT_CONTEXT_MAX)
+    .map(([chatId, count]) => `${chatId}=${count}`)
+}
+
+/** The override a group configured, or `undefined` when it inherits. */
+export function groupRecentContextOverride(
+  overrides: readonly string[],
+  chatId: string
+): number | undefined {
+  for (const entry of overrides) {
+    const match = GROUP_OVERRIDE_PATTERN.exec(entry)
+    if (match && match[1] === chatId) return normalizeGroupRecentContextMessages(match[2])
+  }
+  return undefined
+}
+
+/**
+ * The effective context limit for one group: the global switch must be on,
+ * and a per-group override may only lower (or turn off) that global cap.
+ */
+export function groupRecentContextLimit(
+  config: Pick<BridgeConfig, 'groupRecentContextMessages' | 'groupRecentContextOverrides'>,
+  chatId: string
+): number {
+  const global = normalizeGroupRecentContextMessages(config.groupRecentContextMessages)
+  if (global <= 0) return 0
+  const override = groupRecentContextOverride(config.groupRecentContextOverrides ?? [], chatId)
+  if (override === undefined) return global
+  return Math.min(global, override)
+}
+
 /** Bounds the routing allowlist; the panel only offers local bots anyway. */
 export const MAX_ROUTABLE_BOTS = 20
 
@@ -223,7 +308,9 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
-  replyCardMode: 'smart'
+  replyCardMode: 'smart',
+  groupRecentContextMessages: 0,
+  groupRecentContextOverrides: []
 }
 
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
@@ -291,7 +378,15 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     fileTransferEnabled: value.fileTransferEnabled !== false,
     // An older config (field absent) or a damaged value reads as the
     // recommended `smart` mode; a plain setting change never reconnects.
-    replyCardMode: normalizeReplyCardMode(value.replyCardMode)
+    replyCardMode: normalizeReplyCardMode(value.replyCardMode),
+    // Off by default: an older config, or one without the field, never reads
+    // group history. Only an explicit positive value enables it.
+    groupRecentContextMessages: normalizeGroupRecentContextMessages(
+      value.groupRecentContextMessages
+    ),
+    groupRecentContextOverrides: normalizeGroupRecentContextOverrides(
+      value.groupRecentContextOverrides
+    )
   }
 }
 
@@ -350,7 +445,9 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
     app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled &&
     app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled &&
     app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled &&
-    app.replyCardMode === DEFAULT_CONFIG.replyCardMode
+    app.replyCardMode === DEFAULT_CONFIG.replyCardMode &&
+    app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages &&
+    app.groupRecentContextOverrides.length === 0
   )
 }
 

@@ -21,6 +21,46 @@ export interface ChatListResult extends ActionResult {
   chats: ChatSummaryView[]
 }
 
+/** One Feishu conversation's Orca binding, as shown in the panel. */
+export interface SessionBindingView {
+  /** Opaque mapping key; only the worker writes storage with it. */
+  key: string
+  scope: 'dm' | 'group' | 'topic' | 'unknown'
+  chatId: string
+  botName: string
+  threadKey?: string
+  chatName?: string
+  orcaChatId: string
+  orcaChatTitle?: string
+  /** Whether the mapped Orca chat is still open, as of the refresh. */
+  status: 'open' | 'closed' | 'missing' | 'unknown'
+  updatedAt: number
+  /** A turn, queued message or background reply watch currently owns it. */
+  busy: boolean
+}
+
+export interface SessionListResult extends ActionResult {
+  sessions: SessionBindingView[]
+  /** Bots whose Orca chat list could not be read during this refresh. */
+  errors?: string[]
+}
+
+/** One existing Orca chat a mapping may be rebound to. */
+export interface SessionCandidateView {
+  id: string
+  title: string
+  lastActivityAt: number | null
+}
+
+export interface SessionCandidateResult extends ActionResult {
+  chats: SessionCandidateView[]
+}
+
+export interface SessionMutationResult extends ActionResult {
+  /** The updated entry, present only after a successful write. */
+  session?: SessionBindingView
+}
+
 export type RefusedKind = 'dm' | 'group' | 'group-sender'
 
 export interface LastRefused {
@@ -72,6 +112,9 @@ export interface AppProfileView {
   imageTransferEnabled: boolean
   fileTransferEnabled: boolean
   replyCardMode: ReplyCardMode
+  groupRecentContextMessages: number
+  /** Canonical `"<chat_id>=<count>"` entries; see `groupRecentContextLimit`. */
+  groupRecentContextOverrides: string[]
   hasSecret: boolean
   /**
    * Monotonic per-profile revision. It is assigned once per id and survives a
@@ -113,6 +156,9 @@ export interface ConfigInput {
   imageTransferEnabled?: boolean
   fileTransferEnabled?: boolean
   replyCardMode?: ReplyCardMode
+  /** Absent keeps the stored value, matching the other optional switches. */
+  groupRecentContextMessages?: number
+  groupRecentContextOverrides?: string[]
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.
@@ -290,6 +336,22 @@ declare module 'orca' {
     'secret.clear': { input: { profileId?: string } | undefined; output: ActionResult }
     'bots.list': { output: { bots: BotView[]; error?: string } }
     'chats.list': { input: { profileId?: string } | undefined; output: ChatListResult }
+    'mappings.list': {
+      input: { profileId?: string } | undefined
+      output: SessionListResult
+    }
+    'mapping.sessions': {
+      input: { profileId?: string; key: string }
+      output: SessionCandidateResult
+    }
+    'mapping.rebind': {
+      input: { profileId?: string; key: string; targetChatId: string }
+      output: SessionMutationResult
+    }
+    'mapping.reset': {
+      input: { profileId?: string; key: string }
+      output: SessionMutationResult
+    }
     'status.get': { output: StatusView }
     'bridge.connect': { input: { profileId?: string } | undefined; output: ActionResult }
     'bridge.disconnect': { input: { profileId?: string } | undefined; output: ActionResult }

@@ -390,6 +390,58 @@ test('the reply reading mode survives an export/import round-trip', () => {
   assert.equal(damaged.apps[0].replyCardMode, 'smart')
 })
 
+test('recent group context settings survive an export/import round-trip', () => {
+  const exported = exportBackup(
+    [
+      profile('default', 'cli_1', {
+        groupRecentContextMessages: 8,
+        groupRecentContextOverrides: ['oc_group=3', 'oc_off=0']
+      })
+    ],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].groupRecentContextMessages, 8)
+  assert.deepEqual(exported.apps[0].groupRecentContextOverrides, ['oc_group=3', 'oc_off=0'])
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].groupRecentContextMessages, 8)
+  assert.deepEqual(parsed.apps[0].groupRecentContextOverrides, ['oc_group=3', 'oc_off=0'])
+
+  const merged = mergeBackupIntoProfiles(
+    [profile('default', 'cli_1')],
+    parsed.apps,
+    () => 'app_generated'
+  )
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].groupRecentContextMessages, 8)
+  assert.deepEqual(merged.apps[0].groupRecentContextOverrides, ['oc_group=3', 'oc_off=0'])
+
+  // An older backup imports with the feature off and no overrides.
+  const legacy = parseBackup(payload([{ appId: 'cli_2' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].groupRecentContextMessages, 0)
+  assert.deepEqual(legacy.apps[0].groupRecentContextOverrides, [])
+
+  // Damaged values are normalized rather than failing the whole import.
+  const damaged = parseBackup(
+    payload([
+      {
+        appId: 'cli_3',
+        groupRecentContextMessages: 999,
+        groupRecentContextOverrides: ['oc_group=abc', 'oc_group=4']
+      }
+    ])
+  )
+  assert.equal(damaged.ok, true)
+  if (!damaged.ok) return
+  assert.equal(damaged.apps[0].groupRecentContextMessages, 50)
+  assert.deepEqual(damaged.apps[0].groupRecentContextOverrides, ['oc_group=4'])
+})
+
 test('local pushed-item history is never exported or accepted from a backup', () => {
   const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
   app.pushedItems = ['42:e9']

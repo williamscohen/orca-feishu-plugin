@@ -64,6 +64,8 @@ const CONFIG: AppProfileView = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
+  groupRecentContextMessages: 0,
+  groupRecentContextOverrides: [],
   hasSecret: true,
   revision: 1
 }
@@ -151,7 +153,9 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,
-    replyCardMode: 'smart'
+    replyCardMode: 'smart',
+    groupRecentContextMessages: 0,
+    groupRecentContextOverrides: []
   })
 })
 
@@ -783,6 +787,70 @@ test('the reply reading mode is dirty, saves discretely and rolls back', () => {
   assert.equal(rolledBack.replyCardMode, 'smart')
 })
 
+test('group recent context: the cap is discrete, the overrides textarea is text', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(isConfigDirty({ ...draft, groupRecentContextMessages: 5 }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, groupRecentContextMessages: 0 }, CONFIG), false)
+  assert.equal(
+    isConfigDirty({ ...draft, groupRecentContextOverrides: 'oc_group=5' }, CONFIG),
+    true
+  )
+
+  // The slider saves like every other discrete switch and never carries the
+  // half-typed override textarea.
+  const discrete = buildDiscreteSaveInput(CONFIG, {
+    groupRecentContextMessages: 5,
+    groupRecentContextOverrides: 'oc_group=5'
+  })
+  assert.equal(discrete.groupRecentContextMessages, 5)
+  assert.deepEqual(discrete.groupRecentContextOverrides, [])
+
+  // The textarea saves only through the explicit text save.
+  const overrides = withTextDraft(draft, 'groupRecentContextOverrides', 'oc_group=5\noc_off=0')
+  assert.deepEqual(dirtyTextKeys(overrides, CONFIG), ['groupRecentContextOverrides'])
+  assert.deepEqual(buildTextSaveInput(CONFIG, overrides).groupRecentContextOverrides, [
+    'oc_group=5',
+    'oc_off=0'
+  ])
+  assert.equal(
+    buildTextSaveInput(CONFIG, overrides).groupRecentContextMessages,
+    CONFIG.groupRecentContextMessages
+  )
+
+  // A failed slider save restores the server value; a server push wins only
+  // once the optimistic save is settled.
+  const rolledBack = rollbackDiscreteDraft(
+    { ...draft, groupRecentContextMessages: 9 },
+    { groupRecentContextMessages: 9 },
+    CONFIG,
+    ['groupRecentContextMessages']
+  )
+  assert.equal(rolledBack.groupRecentContextMessages, 0)
+  const pending = mergeConfigIntoDraft(
+    { ...CONFIG, groupRecentContextMessages: 8 },
+    { ...draft, groupRecentContextMessages: 9 },
+    CONFIG,
+    new Set(['groupRecentContextMessages'])
+  )
+  assert.equal(pending.groupRecentContextMessages, 9)
+
+  // Unsaved override text survives a server refresh.
+  const merged = mergeConfigIntoDraft(
+    { ...CONFIG, groupRecentContextOverrides: ['oc_server=2'] },
+    overrides,
+    CONFIG,
+    new Set()
+  )
+  assert.equal(merged.groupRecentContextOverrides, 'oc_group=5\noc_off=0')
+
+  // Reverting the textarea restores the saved overrides.
+  assert.equal(
+    revertTextDraft(overrides, { ...CONFIG, groupRecentContextOverrides: ['oc_saved=1'] })
+      .groupRecentContextOverrides,
+    'oc_saved=1'
+  )
+})
+
 test('a failed switch rollback restores only the failed keys', () => {
   const failed = {
     ...draftFromConfig(CONFIG),
@@ -869,7 +937,9 @@ test('a profile is blank only when untouched and secret-free', () => {
     ['itemCardsEnabled', { itemCardsEnabled: false }],
     ['imageTransferEnabled', { imageTransferEnabled: false }],
     ['fileTransferEnabled', { fileTransferEnabled: false }],
-    ['replyCardMode', { replyCardMode: 'classic' }]
+    ['replyCardMode', { replyCardMode: 'classic' }],
+    ['groupRecentContextMessages', { groupRecentContextMessages: 5 }],
+    ['groupRecentContextOverrides', { groupRecentContextOverrides: ['oc_x=5'] }]
   ]
   for (const [field, patch] of edits) {
     assert.equal(isBlankProfile({ ...BLANK, ...patch }), false, `${field} must be non-blank`)

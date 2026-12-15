@@ -67,7 +67,9 @@ test('a valid config is normalised, including string textareas', () => {
       itemCardsEnabled: true,
       imageTransferEnabled: true,
       fileTransferEnabled: true,
-      replyCardMode: 'smart'
+      replyCardMode: 'smart',
+      groupRecentContextMessages: 0,
+      groupRecentContextOverrides: []
     }
   )
 })

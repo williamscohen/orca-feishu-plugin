@@ -26,6 +26,7 @@ import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
+import type { GroupHistorySource } from '../src/group-context'
 import type { LastRefused } from '../src/protocol'
 import type { BotChatView, TranscriptEntry } from '../src/replies'
 import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
@@ -106,6 +107,8 @@ interface SetupOverrides {
   outboundImages?: OutboundImagePort
   /** Provides outbound local-file extraction. */
   outboundFiles?: OutboundFilePort
+  /** Optional group history seam for the opt-in recent-context feature. */
+  groupHistory?: GroupHistorySource
   /** Redeems `/pair` attempts; the worker owns code verification. */
   onPair?: (message: IncomingMessage) => Promise<boolean>
   /** Owner-validity gate; returning false simulates a committed delete. */
@@ -241,6 +244,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     media: overrides.media,
     outboundImages: overrides.outboundImages,
     outboundFiles: overrides.outboundFiles,
+    groupHistory: overrides.groupHistory,
     onPair: overrides.onPair,
     isActive: overrides.isActive,
     now,
@@ -3976,6 +3980,229 @@ test('a queued progress update applies nothing after a stop', async () => {
     // No timeout notice either: the only send is the initial progress card.
     assert.equal(ctx.sent.length, 1)
     assert.ok('card' in ctx.sent[0]!.input)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+/** A raw Feishu history item shaped like `im.v1.message.list` returns one. */
+function historyItem(
+  id: string,
+  senderId: string,
+  text: string,
+  at: number,
+  extra: Record<string, unknown> = {}
+) {
+  return {
+    message_id: id,
+    msg_type: 'text',
+    body: { content: JSON.stringify({ text }) },
+    sender: { id: senderId, sender_type: 'user' },
+    create_time: String(at),
+    ...extra
+  }
+}
+
+function historySpy(items: ReturnType<typeof historyItem>[]) {
+  const calls: Array<{ chatId: string; limit: number }> = []
+  const source: GroupHistorySource = {
+    async fetchRecent(chatId, limit) {
+      calls.push({ chatId, limit })
+      return items
+    }
+  }
+  return { calls, source }
+}
+
+test('recent group context is off by default and never calls the history API', async () => {
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'old note', 1)])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway: scripted.gateway, groupHistory: source }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 0)
+    assert.equal(scripted.handoffs[0]!.includes('GROUP_CONTEXT'), false)
+    assert.ok(ctx.sent.some((record) => 'markdown' in record.input))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('an explicit cap adds an anonymized GROUP_CONTEXT block to the handoff only', async () => {
+  const { calls, source } = historySpy([
+    historyItem('g0', 'ou_alice', 'alice note', 1),
+    historyItem('g1', 'ou_stranger', 'hello group', 2),
+    historyItem('g2', 'ou_bob', 'bob note', 3)
+  ])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupRecentContextMessages: 2 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    // The request asks for one extra so the triggering message cannot consume
+    // the owner's budget, and it is bounded by the hard cap.
+    assert.deepEqual(calls, [{ chatId: 'oc_group', limit: 3 }])
+    const body = scripted.handoffs[0]!
+    assert.match(body, /<<<GROUP_CONTEXT\n/)
+    assert.match(body, /GROUP_CONTEXT>>>/)
+    assert.match(body, /bob note/)
+    assert.match(body, /alice note/)
+    // The newest two messages besides the trigger are kept; the trigger text
+    // appears once, in the request line, never again inside the context block.
+    assert.equal(body.split('hello group').length - 1, 1)
+    assert.match(body, /\[ref: g1\]$/)
+    for (const hidden of ['ou_alice', 'ou_bob', 'ou_stranger']) {
+      assert.equal(body.includes(hidden), false, `${hidden} must not leak into the handoff`)
+    }
+    // The context is only prompt data; the Feishu reply is unchanged.
+    assert.ok(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'reply 1')
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a per-group override of 0 turns context off for that group despite a global cap', async () => {
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'note', 1)])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: {
+        groupRecentContextMessages: 5,
+        groupRecentContextOverrides: ['oc_group=0']
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 0)
+    assert.equal(scripted.handoffs[0]!.includes('GROUP_CONTEXT'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a per-group override lowers the fetch limit while the global cap stays the ceiling', async () => {
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'note', 1)])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: {
+        groupRecentContextMessages: 10,
+        groupRecentContextOverrides: ['oc_group=3']
+      }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, [{ chatId: 'oc_group', limit: 4 }])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a history API failure degrades to a normal reply without context', async () => {
+  const calls: string[] = []
+  const source: GroupHistorySource = {
+    async fetchRecent(chatId) {
+      calls.push(chatId)
+      throw new Error('missing im:message.group_msg')
+    }
+  }
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, ['oc_group'])
+    assert.equal(scripted.handoffs.length, 1, 'the turn still reaches the bot')
+    assert.equal(scripted.handoffs[0]!.includes('GROUP_CONTEXT'), false)
+    assert.ok(
+      ctx.sent.some((record) => 'markdown' in record.input && record.input.markdown === 'reply 1'),
+      'the user still gets an answer'
+    )
+    assert.ok(ctx.logs.some((line) => line.includes('群聊近期上下文读取失败')))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a DM never reads group history even when the feature is enabled', async () => {
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'note', 1)])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 0)
+    assert.equal(scripted.handoffs[0]!.includes('GROUP_CONTEXT'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('group context is fetched per turn and never cached or persisted', async () => {
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'old note', 1)])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    await ctx.bridge.handleMessage(group('g2'))
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, [
+      { chatId: 'oc_group', limit: 6 },
+      { chatId: 'oc_group', limit: 6 }
+    ])
+    assert.equal(scripted.handoffs.length, 2)
+    for (const body of scripted.handoffs) {
+      assert.match(body, /<<<GROUP_CONTEXT\n/)
+      assert.match(body, /old note/)
+    }
+    // Only the mapping table is stored; no history text is ever written.
+    assert.deepEqual([...ctx.storage.data.keys()], ['mappings'])
+    assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('old note'), false)
   } finally {
     ctx.stateFile.cleanup()
   }

@@ -1,9 +1,48 @@
 // The Feishu chat -> Orca Bot chat mapping survives worker restarts in storage.
 import { STORAGE_KEYS } from './config'
 
+/**
+ * Non-secret metadata recorded when a turn binds a Feishu conversation. It
+ * lets the panel tell DM, group and topic scopes apart and name the bot a
+ * mapping belongs to, without ever storing message text or credentials.
+ */
+export interface MappingScope {
+  chatType: 'p2p' | 'group'
+  /** A sanitized group display name, when one was available. */
+  chatName?: string
+  /** The configured bot name this mapping was created for. */
+  botName?: string
+  /** The topic/thread dimension when `groupThreadMode` produced the key. */
+  threadKey?: string
+}
+
 export interface ChatMapping {
   orcaChatId: string
   updatedAt: number
+  /** Absent for mappings written by versions before scope metadata existed. */
+  scope?: MappingScope
+}
+
+const SCOPE_TEXT_MAX = 120
+
+function scopeText(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, SCOPE_TEXT_MAX)
+}
+
+/** Reads optional scope metadata defensively; a damaged value is dropped. */
+export function normalizeMappingScope(raw: unknown): MappingScope | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const value = raw as Record<string, unknown>
+  if (value.chatType !== 'p2p' && value.chatType !== 'group') return undefined
+  const scope: MappingScope = { chatType: value.chatType }
+  const chatName = scopeText(value.chatName)
+  if (chatName) scope.chatName = chatName
+  const botName = scopeText(value.botName)
+  if (botName) scope.botName = botName
+  const threadKey = scopeText(value.threadKey)
+  if (threadKey) scope.threadKey = threadKey
+  return scope
 }
 
 export interface JsonStorage {
@@ -84,7 +123,10 @@ function normalizeMappings(raw: unknown): Record<string, ChatMapping> {
     if (typeof entry.orcaChatId !== 'string' || !entry.orcaChatId) continue
     const updatedAt =
       typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0
-    out[feishuChatId] = { orcaChatId: entry.orcaChatId, updatedAt }
+    const scope = normalizeMappingScope(entry.scope)
+    out[feishuChatId] = scope
+      ? { orcaChatId: entry.orcaChatId, updatedAt, scope }
+      : { orcaChatId: entry.orcaChatId, updatedAt }
   }
   return out
 }
@@ -121,7 +163,12 @@ export class MappingStore {
     return all[feishuChatId] ?? null
   }
 
-  async set(feishuChatId: string, orcaChatId: string, now = Date.now()): Promise<void> {
+  async set(
+    feishuChatId: string,
+    orcaChatId: string,
+    now = Date.now(),
+    scope?: MappingScope
+  ): Promise<void> {
     if (this.retired) return
     await this.withMutation(async () => {
       // The load can wait behind storage. A delete may commit in that window;
@@ -130,7 +177,10 @@ export class MappingStore {
       if (this.retired) return
       const all = await this.load()
       if (this.retired) return
-      all[feishuChatId] = { orcaChatId, updatedAt: now }
+      const normalized = normalizeMappingScope(scope)
+      all[feishuChatId] = normalized
+        ? { orcaChatId, updatedAt: now, scope: normalized }
+        : { orcaChatId, updatedAt: now }
       if (this.retired) return
       await this.storage.set(this.key, prune(all))
     })

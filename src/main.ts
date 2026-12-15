@@ -68,7 +68,12 @@ import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
-import { KeyedStorage, MappingStore, type JsonStorage } from './mapping'
+import {
+  KeyedStorage,
+  MappingStore,
+  type ChatMapping,
+  type JsonStorage
+} from './mapping'
 import { cleanupDefaultMediaRoot, inboundTextFor, MediaStore } from './media'
 import { OutboundImageCollector } from './outbound-image'
 import { OutboundFileCollector } from './outbound-file'
@@ -80,8 +85,17 @@ import {
   normalizeRefusedHistory,
   RefusedRecorder
 } from './refused'
-import { ReferenceExpander } from './reference'
-import { resolveRoute } from './route'
+import { ReferenceExpander, type RawReferenceItem } from './reference'
+import { parseMappingKey, resolveRoute } from './route'
+import {
+  buildSessionBinding,
+  sessionBotOf,
+  sortSessions,
+  type SessionBindingView,
+  type SessionChatStatus
+} from './session'
+import type { BotChatView } from './replies'
+import type { GroupHistorySource } from './group-context'
 import { OwnMessageIds } from './own-message'
 import { installSystemCaTrust } from './system-ca'
 import type {
@@ -103,6 +117,10 @@ import type {
   QrUpdateEvent,
   RefusedKind,
   RefusedListResult,
+  SessionCandidateResult,
+  SessionCandidateView,
+  SessionListResult,
+  SessionMutationResult,
   StatusView
 } from './protocol'
 
@@ -347,6 +365,16 @@ class FeishuBridgeRuntime {
     orca.panels.handle('secret.clear', async (input) => this.clearSecret(input?.profileId))
     orca.panels.handle('bots.list', async () => this.listBots())
     orca.panels.handle('chats.list', async (input) => this.listChats(input?.profileId))
+    orca.panels.handle('mappings.list', async (input) => this.listMappings(input?.profileId))
+    orca.panels.handle('mapping.sessions', async (input) =>
+      this.mappingCandidates(input?.profileId, input?.key)
+    )
+    orca.panels.handle('mapping.rebind', async (input) =>
+      this.rebindMapping(input?.profileId, input?.key, input?.targetChatId)
+    )
+    orca.panels.handle('mapping.reset', async (input) =>
+      this.resetMappingBinding(input?.profileId, input?.key)
+    )
     orca.panels.handle('status.get', async () => this.statusView())
     orca.panels.handle('bridge.connect', async (input) => this.connect(input?.profileId))
     orca.panels.handle('bridge.disconnect', async (input) =>
@@ -1048,7 +1076,11 @@ class FeishuBridgeRuntime {
           itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
           imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
           fileTransferEnabled: payload.fileTransferEnabled ?? target?.fileTransferEnabled,
-          replyCardMode: payload.replyCardMode ?? target?.replyCardMode
+          replyCardMode: payload.replyCardMode ?? target?.replyCardMode,
+          groupRecentContextMessages:
+            payload.groupRecentContextMessages ?? target?.groupRecentContextMessages,
+          groupRecentContextOverrides:
+            payload.groupRecentContextOverrides ?? target?.groupRecentContextOverrides
         },
         id
       )
@@ -1580,6 +1612,262 @@ class FeishuBridgeRuntime {
   }
 
   /**
+   * Resolves one mapping request. The key must decode and exist, the profile
+   * must be current, and the mapping's bot must still be configured for this
+   * app. A mapping is never moved across apps or to another app's bot.
+   */
+  private async resolveMapping(
+    profileId: string | undefined,
+    key: unknown
+  ): Promise<
+    | {
+        ok: true
+        instance: AppInstance
+        mapping: ChatMapping
+        parsed: NonNullable<ReturnType<typeof parseMappingKey>>
+        bot: string
+      }
+    | { ok: false; error: string }
+  > {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。' }
+    const parsed = typeof key === 'string' ? parseMappingKey(key) : null
+    if (!parsed) return { ok: false, error: '会话映射无效。' }
+    let all: Record<string, ChatMapping>
+    try {
+      all = await instance.mappings.load()
+    } catch {
+      return { ok: false, error: '读取会话映射失败，请稍后重试。' }
+    }
+    const mapping = all[key as string]
+    if (!mapping) return { ok: false, error: '该会话没有可修改的映射。' }
+    const bot = sessionBotOf(mapping, parsed, instance.profile.botName)
+    if (!bot) return { ok: false, error: '该映射没有目标 Bot，无法修改。' }
+    const configured = configuredBots(instance.profile)
+    if (!configured.some((name) => name.toLowerCase() === bot.toLowerCase())) {
+      return { ok: false, error: '该映射的目标 Bot 已不在当前应用配置中，无法修改。' }
+    }
+    return { ok: true, instance, mapping, parsed, bot }
+  }
+
+  /** True while a turn, queued message or background watch owns the mapping. */
+  private mappingBusy(instance: AppInstance, key: string): boolean {
+    return instance.bridge?.isSessionBusy(key) ?? false
+  }
+
+  private busySwitchError(): SessionMutationResult {
+    return {
+      ok: false,
+      error: '该会话正在处理消息或等待回复，暂不能切换绑定。请稍后重试。'
+    }
+  }
+
+  /** Reads one bot's Orca chats, or null with a sanitized error. */
+  private async readMappingChats(
+    instance: AppInstance,
+    bot: string
+  ): Promise<{ ok: true; chats: BotChatView[] } | { ok: false; error: string }> {
+    try {
+      const chats = await this.cli.listChats(bot)
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: '应用已删除，操作已取消。' }
+      }
+      return { ok: true, chats: Array.isArray(chats) ? chats : [] }
+    } catch (error) {
+      // A CLI failure can echo an argument or a stored credential; the panel
+      // error is sanitized and redacted exactly like the group-list reader.
+      const detail = this.redactSecrets(describeError(error))
+      return {
+        ok: false,
+        error: `无法读取 Bot「${sanitizeCliText(bot)}」的 Orca 会话列表：${detail || '请稍后重试。'}`
+      }
+    }
+  }
+
+  /**
+   * Every Feishu conversation binding of one app, with a live idleness flag
+   * and the mapped Orca chat's current state. Reading the CLI is bounded (one
+   * call per distinct bot) and never part of the profile lifecycle FIFO.
+   */
+  private async listMappings(profileId?: string): Promise<SessionListResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', sessions: [] }
+    let all: Record<string, ChatMapping>
+    try {
+      all = await instance.mappings.load()
+    } catch {
+      return { ok: false, error: '读取会话映射失败，请稍后重试。', sessions: [] }
+    }
+    const primaryBot = instance.profile.botName.trim()
+    const allowed = configuredBots(instance.profile).map((name) => name.toLowerCase())
+    const configured = (bot: string): boolean =>
+      allowed.includes(bot.toLowerCase())
+    const decoded = new Map<string, NonNullable<ReturnType<typeof parseMappingKey>>>()
+    const bots = new Set<string>()
+    for (const key of Object.keys(all)) {
+      const parsed = parseMappingKey(key)
+      if (!parsed) continue
+      decoded.set(key, parsed)
+      const bot = sessionBotOf(all[key], parsed, primaryBot)
+      // Never read another app's bot or a bot the owner has since removed;
+      // those rows stay listed with an `unknown` status and cannot be
+      // rebound (resolveMapping applies the same gate).
+      if (bot && configured(bot)) bots.add(bot)
+    }
+    const chatLists = new Map<string, BotChatView[] | null>()
+    const errors: string[] = []
+    for (const bot of bots) {
+      const result = await this.readMappingChats(instance, bot)
+      if (result.ok) chatLists.set(bot, result.chats)
+      else {
+        chatLists.set(bot, null)
+        errors.push(result.error)
+      }
+    }
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '应用已删除，操作已取消。', sessions: [] }
+    }
+    const sessions: SessionBindingView[] = []
+    for (const [key, mapping] of Object.entries(all)) {
+      const parsed = decoded.get(key)
+      if (!parsed) continue
+      const bot = sessionBotOf(mapping, parsed, primaryBot)
+      const chats = chatLists.get(bot) ?? null
+      let status: SessionChatStatus = 'unknown'
+      let title: string | null = null
+      if (chats) {
+        const found = chats.find((chat) => chat.id === mapping.orcaChatId)
+        if (!found) status = 'missing'
+        else {
+          status = found.closed === true ? 'closed' : 'open'
+          title = found.title
+        }
+      }
+      sessions.push(
+        buildSessionBinding({
+          key,
+          mapping,
+          parsed,
+          primaryBot,
+          busy: this.mappingBusy(instance, key),
+          status,
+          title
+        })
+      )
+    }
+    return errors.length > 0
+      ? { ok: true, sessions: sortSessions(sessions), errors }
+      : { ok: true, sessions: sortSessions(sessions) }
+  }
+
+  /** The open Orca sessions a binding of this app may be rebound to. */
+  private async mappingCandidates(
+    profileId: string | undefined,
+    key: unknown
+  ): Promise<SessionCandidateResult> {
+    const resolved = await this.resolveMapping(profileId, key)
+    if (!resolved.ok) return { ok: false, error: resolved.error, chats: [] }
+    const result = await this.readMappingChats(resolved.instance, resolved.bot)
+    if (!result.ok) return { ok: false, error: result.error, chats: [] }
+    const sessions: SessionCandidateView[] = result.chats
+      .filter((chat) => chat.closed !== true && chat.id)
+      .map((chat) => ({
+        id: chat.id,
+        title: sanitizeCliText(chat.title ?? '', 80) || chat.id,
+        lastActivityAt:
+          typeof chat.lastActivityAt === 'number' && Number.isFinite(chat.lastActivityAt)
+            ? chat.lastActivityAt
+            : null
+      }))
+    sessions.sort(
+      (left, right) =>
+        (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0) ||
+        left.title.localeCompare(right.title)
+    )
+    return { ok: true, chats: sessions }
+  }
+
+  /**
+   * Rebinds one idle mapping to an existing, open Orca chat of the same bot.
+   * Idleness is re-checked before the write and after every await; a failed
+   * storage write leaves the old binding in place because MappingStore only
+   * replaces it after a successful write. The store's FIFO keeps concurrent
+   * writes for other Feishu sessions intact.
+   */
+  private async rebindMapping(
+    profileId: string | undefined,
+    key: unknown,
+    targetChatId: unknown
+  ): Promise<SessionMutationResult> {
+    const resolved = await this.resolveMapping(profileId, key)
+    if (!resolved.ok) return { ok: false, error: resolved.error }
+    const { instance, mapping, parsed } = resolved
+    const mappingKey = key as string
+    if (this.mappingBusy(instance, mappingKey)) return this.busySwitchError()
+    const target = typeof targetChatId === 'string' ? targetChatId.trim() : ''
+    if (!target) return { ok: false, error: '请选择一个目标 Orca 会话。' }
+    const listed = await this.readMappingChats(instance, resolved.bot)
+    if (!listed.ok) return { ok: false, error: listed.error }
+    // The target may have started a turn while the local CLI read was in
+    // flight; never commit a switch under an active turn.
+    if (this.mappingBusy(instance, mappingKey)) return this.busySwitchError()
+    const found = listed.chats.find((chat) => chat.id === target)
+    if (!found || found.closed === true) {
+      return { ok: false, error: '目标会话不存在或已关闭，请选择其他会话。' }
+    }
+    try {
+      await instance.mappings.set(mappingKey, target, Date.now(), mapping.scope)
+    } catch (error) {
+      this.log(`改绑会话失败：${describeError(error)}`)
+      return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
+    }
+    // A delete may have retired the profile while the write was queued; the
+    // write itself succeeded, but the panel must not claim a live binding.
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '应用已删除，操作已取消。' }
+    }
+    const updated: ChatMapping = {
+      ...mapping,
+      orcaChatId: target,
+      updatedAt: Date.now()
+    }
+    return {
+      ok: true,
+      session: buildSessionBinding({
+        key: mappingKey,
+        mapping: updated,
+        parsed,
+        primaryBot: instance.profile.botName,
+        busy: this.mappingBusy(instance, mappingKey),
+        status: 'open',
+        title: found.title
+      })
+    }
+  }
+
+  /** Resets one idle mapping so the next message starts a new Orca chat. */
+  private async resetMappingBinding(
+    profileId: string | undefined,
+    key: unknown
+  ): Promise<SessionMutationResult> {
+    const resolved = await this.resolveMapping(profileId, key)
+    if (!resolved.ok) return { ok: false, error: resolved.error }
+    const { instance } = resolved
+    const mappingKey = key as string
+    if (this.mappingBusy(instance, mappingKey)) return this.busySwitchError()
+    try {
+      await instance.mappings.remove(mappingKey)
+    } catch (error) {
+      this.log(`重置会话绑定失败：${describeError(error)}`)
+      return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
+    }
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '应用已删除，操作已取消。' }
+    }
+    return { ok: true }
+  }
+
+  /**
    * The panel's "从已加入群中选择" source. Reads the connected bot's chat list
    * through the SDK's paginated `listChats` (bounded by `maxPages`) and returns
    * only `{id,name}`. Errors never echo a raw platform payload: they are
@@ -1791,6 +2079,27 @@ class FeishuBridgeRuntime {
           undefined,
           { isOwnMessage: (messageId) => instance.ownMessages.has(messageId) }
         ),
+        // Opt-in recent group history. `im.message.list` needs the manually
+        // granted `im:message.group_msg` scope; a missing scope or any API
+        // failure rejects and the bridge continues without context.
+        groupHistory: {
+          fetchRecent: async (chatId, limit) => {
+            const live = instance.channel
+            if (!live) throw new Error('应用未连接。')
+            // One bounded page, never paginated: at most 50 items.
+            const pageSize = Math.max(1, Math.min(50, Math.trunc(limit)))
+            const response = await live.rawClient.im.v1.message.list({
+              params: {
+                container_id_type: 'chat',
+                container_id: chatId,
+                sort_type: 'ByCreateTimeDesc',
+                page_size: pageSize
+              }
+            })
+            const items = response?.data?.items
+            return Array.isArray(items) ? (items as RawReferenceItem[]) : []
+          }
+        } satisfies GroupHistorySource,
         items: {
           listItems: (bot, options) => cli.listItems(bot, options),
           showItem: (itemNumber) => cli.showItem(itemNumber),

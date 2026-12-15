@@ -65,7 +65,9 @@ const APP_FIELDS = [
   'itemCardsEnabled',
   'imageTransferEnabled',
   'fileTransferEnabled',
-  'replyCardMode'
+  'replyCardMode',
+  'groupRecentContextMessages',
+  'groupRecentContextOverrides'
 ] as const
 
 const TOP_LEVEL_FIELDS = ['schemaVersion', 'exportedAt', 'apps'] as const
@@ -116,7 +118,9 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     itemCardsEnabled: app.itemCardsEnabled,
     imageTransferEnabled: app.imageTransferEnabled,
     fileTransferEnabled: app.fileTransferEnabled,
-    replyCardMode: app.replyCardMode
+    replyCardMode: app.replyCardMode,
+    groupRecentContextMessages: app.groupRecentContextMessages,
+    groupRecentContextOverrides: [...app.groupRecentContextOverrides]
   }
 }
 
@@ -250,7 +254,14 @@ export function mergeBackupIntoProfiles(
   imported: readonly ImportedAppConfig[],
   makeId: () => string = nextProfileId
 ): BackupMergeResult {
-  const apps = local.map((app) => ({ ...app, dmAllowlist: [...app.dmAllowlist], groupAllowlist: [...app.groupAllowlist], groupSenderAllowlist: [...app.groupSenderAllowlist], routableBots: [...app.routableBots] }))
+  const apps = local.map((app) => ({
+    ...app,
+    dmAllowlist: [...app.dmAllowlist],
+    groupAllowlist: [...app.groupAllowlist],
+    groupSenderAllowlist: [...app.groupSenderAllowlist],
+    routableBots: [...app.routableBots],
+    groupRecentContextOverrides: [...app.groupRecentContextOverrides]
+  }))
   const used = new Set(apps.map((app) => app.id))
   /** Local indexes already written by an earlier imported record. */
   const claimed = new Set<number>()

@@ -71,6 +71,8 @@ const EMPTY_PROFILE = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
+  groupRecentContextMessages: 0,
+  groupRecentContextOverrides: [],
   hasSecret: false,
   revision: 1
 }
@@ -4867,6 +4869,353 @@ test('M3 a save queued before same-id app_ restore cannot use its pre-delete rev
     assert.equal(restored.appId, 'cli_app_one')
     assert.equal(restored.botName, 'App One')
   } finally {
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Panel session bindings (v0.6.0 Phase 2, Module C)
+// ---------------------------------------------------------------------------
+
+/** A CLI stand-in exposing only what the mapping handlers read. */
+function mappingCli(chats: Array<Record<string, unknown>>) {
+  const calls: string[] = []
+  let failure: Error | null = null
+  return {
+    calls,
+    cli: {
+      async listBots() {
+        return []
+      },
+      async listChats(bot: string) {
+        calls.push(bot)
+        if (failure) throw failure
+        return chats.map((chat) => ({ ...chat }))
+      }
+    },
+    fail(error: Error) {
+      failure = error
+    }
+  }
+}
+
+const MAPPING_STORAGE = {
+  mappings: {
+    oc_dm: {
+      orcaChatId: 'chat-open',
+      updatedAt: 3,
+      scope: { chatType: 'p2p', botName: 'TestBot' }
+    },
+    oc_group: {
+      orcaChatId: 'chat-closed',
+      updatedAt: 2,
+      scope: { chatType: 'group', chatName: 'security-group', botName: 'TestBot' }
+    },
+    'oc_group\u0000thread:root': {
+      orcaChatId: 'chat-gone',
+      updatedAt: 1,
+      scope: { chatType: 'group', chatName: 'security-group', botName: 'TestBot', threadKey: 'root' }
+    }
+  }
+}
+
+const MAPPING_CHATS = [
+  { id: 'chat-open', title: 'Open chat', lastActivityAt: 30, closed: false },
+  { id: 'chat-closed', title: 'Closed chat', lastActivityAt: 20, closed: true },
+  { id: 'chat-target', title: 'Target chat', lastActivityAt: 40, closed: false },
+  { id: 'chat-old', title: 'Older chat', lastActivityAt: 10, closed: false }
+]
+
+async function mappingWorker(
+  storage: Record<string, any> = MAPPING_STORAGE,
+  cli = mappingCli(MAPPING_CHATS)
+) {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } }, storage })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({ cli: () => cli.cli })
+  await worker.request('config.save', {
+    appId: 'cli_mapping',
+    botName: 'TestBot',
+    dmAllowlist: [],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  })
+  await worker.request('secret.set', { value: 'worker-secret-value' })
+  return { worker, host, cli }
+}
+
+test('mappings.list shows every scope with its live chat state and never a secret', async () => {
+  const { worker, cli } = await mappingWorker()
+  try {
+    const listed = await worker.request('mappings.list')
+    assert.equal(listed.ok, true)
+    assert.equal(listed.errors, undefined)
+    // One read per distinct bot, not one per mapping.
+    assert.deepEqual(cli.calls, ['TestBot'])
+    assert.deepEqual(
+      listed.sessions.map((row) => [row.key, row.scope, row.status]),
+      [
+        ['oc_dm', 'dm', 'open'],
+        ['oc_group', 'group', 'closed'],
+        ['oc_group\u0000thread:root', 'topic', 'missing']
+      ]
+    )
+    assert.equal(listed.sessions[0]!.orcaChatTitle, 'Open chat')
+    assert.equal(listed.sessions[0]!.busy, false)
+    assert.equal(listed.sessions[1]!.chatName, 'security-group')
+    assert.equal(listed.sessions[2]!.threadKey, 'root')
+    const serialized = JSON.stringify(listed)
+    assert.equal(serialized.includes('cli_mapping'), false)
+    assert.equal(/secret/i.test(serialized), false)
+    assert.equal(worker.refusals.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a CLI read failure during mappings.list degrades to unknown status with a sanitized error', async () => {
+  const cli = mappingCli(MAPPING_CHATS)
+  cli.fail(new Error('permission denied for worker-secret-value'))
+  const { worker } = await mappingWorker(MAPPING_STORAGE, cli)
+  try {
+    const listed = (await worker.request('mappings.list')) as {
+      ok: boolean
+      sessions: Array<{ status: string }>
+      errors?: string[]
+    }
+    assert.equal(listed.ok, true)
+    assert.equal(listed.sessions.every((row) => row.status === 'unknown'), true)
+    assert.equal(listed.errors?.length, 1)
+    assert.equal((listed.errors ?? []).join('').includes('worker-secret-value'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.sessions lists only open sessions of the mapping bot, newest first', async () => {
+  const { worker, cli } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.sessions', { key: 'oc_dm' })) as {
+      ok: boolean
+      chats: Array<{ id: string; title: string; lastActivityAt: number | null }>
+    }
+    assert.equal(result.ok, true)
+    assert.deepEqual(
+      result.chats.map((chat) => chat.id),
+      ['chat-target', 'chat-open', 'chat-old']
+    )
+    assert.equal(result.chats.some((chat) => chat.id === 'chat-closed'), false)
+    assert.deepEqual(cli.calls, ['TestBot'])
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.rebind moves only the chosen binding and keeps its scope', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_group\u0000thread:root',
+      targetChatId: 'chat-target'
+    })) as {
+      ok: boolean
+      error?: string
+      session?: Record<string, unknown>
+    }
+    assert.equal(result.ok, true, result.error)
+    assert.equal(result.session?.orcaChatId, 'chat-target')
+    assert.equal(result.session?.scope, 'topic')
+    assert.equal(result.session?.status, 'open')
+
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored['oc_group\u0000thread:root']!.orcaChatId, 'chat-target')
+    // The topic dimension and metadata survive; the other scopes never move.
+    assert.deepEqual(stored['oc_group\u0000thread:root']!.scope, {
+      chatType: 'group',
+      chatName: 'security-group',
+      botName: 'TestBot',
+      threadKey: 'root'
+    })
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+    assert.equal(stored.oc_group!.orcaChatId, 'chat-closed')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.rebind refuses a closed target and leaves the binding unchanged', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-closed'
+    })) as { ok: boolean; error?: string }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /不存在或已关闭/)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.reset removes one scope and keeps DM, group and topic bindings apart', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.reset', { key: 'oc_group' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(result.ok, true, result.error)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_group, undefined)
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+    assert.equal(stored['oc_group\u0000thread:root']!.orcaChatId, 'chat-gone')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a save failure during rebind keeps the old binding and reports it', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    host.respond('storage.set', () => {
+      throw hostError('storage_failed', 'disk full')
+    })
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string; session?: unknown }
+    assert.equal(result.ok, false)
+    assert.equal(result.session, undefined)
+    assert.match(result.error ?? '', /旧绑定已保留/)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a mapping whose bot is no longer configured cannot be rebound', async () => {
+  const cli = mappingCli(MAPPING_CHATS)
+  const storage = {
+    mappings: {
+      oc_dm: { orcaChatId: 'chat-open', updatedAt: 3, scope: { chatType: 'p2p', botName: 'GoneBot' } }
+    }
+  }
+  const { worker } = await mappingWorker(storage, cli)
+  try {
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /已不在当前应用配置中/)
+    assert.equal(cli.calls.includes('GoneBot'), false, 'never read a removed bot')
+    const listed = (await worker.request('mappings.list')) as {
+      sessions: Array<{ status: string }>
+    }
+    assert.equal(listed.sessions[0]!.status, 'unknown')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a running turn marks its binding busy and refuses rebind and reset', async () => {
+  const entered = deferred()
+  const release = deferred()
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return MAPPING_CHATS.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff() {
+      entered.resolve()
+      await release.promise
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-open', updatedAt: 1, scope: { chatType: 'p2p' } } }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({ channelFactory: () => channel.channel, cli: () => cli })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_busy',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+
+    channel.emit('message', {
+      messageId: 'm-turn',
+      chatId: 'oc_dm_1',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: 'hello',
+      mentionedBot: false,
+      createTime: Date.now()
+    })
+    await entered.promise
+
+    const listed = (await worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(listed.sessions.find((row) => row.key === 'oc_dm_1')?.busy, true)
+
+    const rebind = (await worker.request('mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebind.ok, false, 'mapping.rebind must refuse a busy binding')
+    assert.match(rebind.error ?? '', /暂不能切换绑定/)
+    const reset = (await worker.request('mapping.reset', { key: 'oc_dm_1' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, false, 'mapping.reset must refuse a busy binding')
+    assert.match(reset.error ?? '', /暂不能切换绑定/)
+    // Neither refusal touched storage.
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm_1!.orcaChatId, 'chat-open')
+  } finally {
+    release.resolve()
+    await worker.request('bridge.disconnect')
+    main.resetRuntimeOverrides()
     await worker.deactivate()
   }
 })

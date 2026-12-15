@@ -191,6 +191,42 @@ export function mappingKey(
   return thread ? `${base}\u0000thread:${thread}` : base
 }
 
+export interface ParsedMappingKey {
+  /** The Feishu chat id (`oc_…`). */
+  chatId: string
+  /** The routed bot's name; empty for the primary bot's legacy key shape. */
+  botName: string
+  /** The topic/thread dimension; empty unless `groupThreadMode` was on. */
+  threadKey: string
+}
+
+/**
+ * Decodes the key produced by `mappingKey`. The panel uses this to show scope
+ * and the worker uses it to find the bot a mapping belongs to. A malformed
+ * key returns null so an untrusted panel value can never address another
+ * conversation.
+ */
+export function parseMappingKey(key: string): ParsedMappingKey | null {
+  if (typeof key !== 'string' || key === '') return null
+  const parts = key.split('\u0000')
+  if (parts.length > 3) return null
+  const chatId = parts[0] ?? ''
+  if (!chatId.trim()) return null
+  let botName = ''
+  let threadKey = ''
+  const second = parts[1]
+  if (second !== undefined) {
+    if (second.startsWith('thread:')) threadKey = second.slice('thread:'.length)
+    else botName = second
+  }
+  const third = parts[2]
+  if (third !== undefined) {
+    if (!third.startsWith('thread:')) return null
+    threadKey = third.slice('thread:'.length)
+  }
+  return { chatId, botName: botName.trim(), threadKey: threadKey.trim() }
+}
+
 /** `true` when the text is exactly one of the built-ins (no bot prefix). */
 export function isBuiltInCommand(content: string): boolean {
   const { token, rest } = splitToken(content)

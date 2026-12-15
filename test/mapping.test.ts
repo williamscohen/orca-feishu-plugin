@@ -321,3 +321,137 @@ test('a failed keyed operation does not block the next one', async () => {
   await keyed.set('refusedHistory', ['good'])
   assert.deepEqual(await keyed.get('refusedHistory'), ['good'])
 })
+
+test('scope metadata round-trips and is sanitized on write', async () => {
+  const storage = memoryStorage()
+  const store = new MappingStore(storage)
+  await store.set('oc_group', 'chat-1', 10, {
+    chatType: 'group',
+    chatName: '  security\u0000-group  ',
+    botName: 'TestBot',
+    threadKey: 'thread:root'
+  })
+  assert.deepEqual(await store.get('oc_group'), {
+    orcaChatId: 'chat-1',
+    updatedAt: 10,
+    scope: {
+      chatType: 'group',
+      chatName: 'security-group',
+      botName: 'TestBot',
+      threadKey: 'thread:root'
+    }
+  })
+
+  // A valid scope survives a fresh store reading the persisted table.
+  const second = new MappingStore(storage)
+  assert.deepEqual((await second.get('oc_group'))?.scope, {
+    chatType: 'group',
+    chatName: 'security-group',
+    botName: 'TestBot',
+    threadKey: 'thread:root'
+  })
+
+  // A damaged scope is dropped, but the mapping itself stays usable.
+  const damaged = memoryStorage({
+    mappings: {
+      oc_a: { orcaChatId: 'chat-a', updatedAt: 1, scope: { chatType: 'space' } },
+      oc_b: { orcaChatId: 'chat-b', updatedAt: 2, scope: ['group'] }
+    }
+  })
+  const third = new MappingStore(damaged)
+  assert.deepEqual(await third.get('oc_a'), { orcaChatId: 'chat-a', updatedAt: 1 })
+  assert.deepEqual(await third.get('oc_b'), { orcaChatId: 'chat-b', updatedAt: 2 })
+})
+
+test('a failed write leaves the old binding and its scope untouched', async () => {
+  const base = memoryStorage({
+    mappings: {
+      oc_a: {
+        orcaChatId: 'chat-old',
+        updatedAt: 1,
+        scope: { chatType: 'group', chatName: 'security-group' }
+      }
+    }
+  })
+  const store = new MappingStore({
+    get: (key) => base.get(key),
+    async set() {
+      throw new Error('disk full')
+    }
+  })
+  await assert.rejects(
+    store.set('oc_a', 'chat-target', 2, { chatType: 'group', chatName: 'security-group' }),
+    /disk full/
+  )
+  assert.deepEqual(await store.get('oc_a'), {
+    orcaChatId: 'chat-old',
+    updatedAt: 1,
+    scope: { chatType: 'group', chatName: 'security-group' }
+  })
+  assert.deepEqual((await base.get('mappings') as Record<string, unknown>).oc_a, {
+    orcaChatId: 'chat-old',
+    updatedAt: 1,
+    scope: { chatType: 'group', chatName: 'security-group' }
+  })
+})
+
+test('a concurrent rebind and another chat write keep both mappings', async () => {
+  const base = memoryStorage({
+    mappings: {
+      oc_a: { orcaChatId: 'chat-old', updatedAt: 1, scope: { chatType: 'p2p' } },
+      oc_b: { orcaChatId: 'chat-b', updatedAt: 2, scope: { chatType: 'group' } }
+    }
+  })
+  const firstWrite = deferred()
+  const releaseFirst = deferred()
+  let writes = 0
+  const store = new MappingStore({
+    get: (key) => base.get(key),
+    async set(key, value) {
+      writes += 1
+      if (writes === 1) {
+        firstWrite.resolve()
+        await releaseFirst.promise
+      }
+      await base.set(key, value)
+    }
+  })
+
+  const rebinding = store.set('oc_a', 'chat-target', 3, { chatType: 'p2p' })
+  await firstWrite.promise
+  // The other Feishu chat is bound by an independent turn while the rebind's
+  // write is parked; neither read-modify-write may erase the other.
+  const binding = store.set('oc_c', 'chat-c', 4, { chatType: 'group', chatName: 'new-group' })
+  releaseFirst.resolve()
+  await Promise.all([rebinding, binding])
+
+  assert.deepEqual(await store.get('oc_a'), {
+    orcaChatId: 'chat-target',
+    updatedAt: 3,
+    scope: { chatType: 'p2p' }
+  })
+  assert.deepEqual(await store.get('oc_b'), {
+    orcaChatId: 'chat-b',
+    updatedAt: 2,
+    scope: { chatType: 'group' }
+  })
+  assert.deepEqual(await store.get('oc_c'), {
+    orcaChatId: 'chat-c',
+    updatedAt: 4,
+    scope: { chatType: 'group', chatName: 'new-group' }
+  })
+})
+
+test('resetting one session binding keeps every other scope intact', async () => {
+  const store = new MappingStore(memoryStorage())
+  await store.set('oc_dm', 'chat-dm', 1, { chatType: 'p2p' })
+  await store.set('oc_group', 'chat-group', 2, { chatType: 'group' })
+  await store.set('oc_group\u0000thread:root', 'chat-topic', 3, {
+    chatType: 'group',
+    threadKey: 'root'
+  })
+  await store.remove('oc_group')
+  assert.equal(await store.get('oc_group'), null)
+  assert.equal((await store.get('oc_dm'))?.orcaChatId, 'chat-dm')
+  assert.equal((await store.get('oc_group\u0000thread:root'))?.orcaChatId, 'chat-topic')
+})
