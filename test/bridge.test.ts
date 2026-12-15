@@ -4393,3 +4393,298 @@ test('a stop while the group history read is pending prevents the handoff', asyn
     ctx.stateFile.cleanup()
   }
 })
+
+test('ordinary discovery parked before mapping write yields to a conditionalRebind without duplicating the target', async () => {
+  const discoveryEntered = deferred()
+  const releaseDiscovery = deferred()
+  const chats: BotChatView[] = [openChat('chat-old')]
+  let listCalls = 0
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 2) {
+        discoveryEntered.resolve(undefined)
+        await releaseDiscovery.promise
+      }
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff({ chat, subject }) {
+      handoffs += 1
+      if (chat === 'new') {
+        chats.push({
+          id: 'chat-new',
+          title: orcaTitle(subject),
+          lastActivityAt: 0,
+          lastSaid: null,
+          closed: false
+        })
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_b: { orcaChatId: 'chat-old', updatedAt: 1 } }
+    }
+  )
+  try {
+    const message: IncomingMessage = { ...dm('m-discovery-conflict', 'hello'), chatId: 'oc_a' }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await discoveryEntered.promise
+    assert.equal(listCalls, 2, 'the second listChats call is the parked discovery read')
+
+    // While oc_a is parked in discovery, oc_b atomically claims the freshly
+    // discovered chat through the same MappingStore FIFO.
+    const snapshot = (await ctx.mappings.get('oc_b'))!
+    const rebound = await ctx.mappings.conditionalRebind({
+      key: 'oc_b',
+      expected: snapshot,
+      expectedBot: 'TestBot',
+      targetChatId: 'chat-new',
+      now: 2,
+      botOf: () => 'TestBot',
+      isBotConfigured: () => true
+    })
+    assert.equal(rebound.ok, true)
+
+    releaseDiscovery.resolve(undefined)
+    await settle(ctx.bridge)
+
+    const all = await ctx.mappings.load()
+    assert.equal(all.oc_a, undefined, 'the conflicting ordinary discovery must not write a mapping')
+    assert.equal(all.oc_b?.orcaChatId, 'chat-new')
+    assert.equal(
+      Object.values(all).filter((mapping) => mapping.orcaChatId === 'chat-new').length,
+      1,
+      'the target must have exactly one owner'
+    )
+    assert.equal(handoffs, 1)
+    assert.equal(ctx.sent.length, 1)
+    const notice = ctx.sent[0]!.input
+    assert.ok('text' in notice)
+    assert.ok(notice.text.includes(NOTIFY.createFailed))
+    assert.ok(ctx.logs.some((line) => line.includes('已放弃写入映射')))
+  } finally {
+    releaseDiscovery.resolve(undefined)
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop or retire during reference expansion halts media, handoff and late failure logs', async () => {
+  for (const mode of ['stop', 'retire'] as const) {
+    for (const outcome of ['resolve', 'reject'] as const) {
+      const expandEntered = deferred()
+      const releaseExpand = deferred()
+      let active = true
+      let imageCalls = 0
+      let fileCalls = 0
+      let handoffs = 0
+      const references: ReferencePort = {
+        async expand() {
+          expandEntered.resolve(undefined)
+          await releaseExpand.promise
+          if (outcome === 'reject') throw new Error('late reference failure')
+          return {
+            text: '<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>',
+            itemCount: 1,
+            truncated: false,
+            timedOut: false,
+            failed: false
+          }
+        }
+      }
+      const gateway: BridgeGateway = {
+        async listChats() {
+          return [openChat('chat-1')]
+        },
+        async readReply() {
+          return emptyRead()
+        },
+        async sendHandoff() {
+          handoffs += 1
+        }
+      }
+      const ctx = setup(
+        { bots: [] },
+        {
+          gateway,
+          mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+          references,
+          isActive: () => active,
+          media: {
+            async prepare() {
+              imageCalls += 1
+              return { text: '[Feishu 附件图片]\n- /tmp/pic.png' }
+            },
+            async prepareFiles() {
+              fileCalls += 1
+              return { text: '[Feishu 附件文件]\n- /tmp/note.txt' }
+            }
+          },
+          config: { imageTransferEnabled: true, fileTransferEnabled: true }
+        }
+      )
+      try {
+        const message: IncomingMessage = {
+          ...dm(`m-stop-ref-${mode}-${outcome}`, 'hello'),
+          rawContentType: 'post',
+          resources: [
+            { type: 'image', fileKey: 'img_v2_1' },
+            { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
+          ]
+        }
+        assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+        await expandEntered.promise
+        const logsAtStop = ctx.logs.length
+        if (mode === 'stop') ctx.bridge.stop()
+        else active = false
+        releaseExpand.resolve(undefined)
+        await flushEventLoop()
+        await flushEventLoop()
+
+        assert.equal(imageCalls, 0, `${mode}/${outcome}: image download must not start`)
+        assert.equal(fileCalls, 0, `${mode}/${outcome}: file download must not start`)
+        assert.equal(handoffs, 0, `${mode}/${outcome}: handoff must not start`)
+        assert.equal(ctx.sent.length, 0)
+        assert.equal(ctx.logs.length, logsAtStop, `${mode}/${outcome}: no late failure log`)
+      } finally {
+        releaseExpand.resolve(undefined)
+        ctx.stateFile.cleanup()
+      }
+    }
+  }
+})
+
+test('a stop or retire during image download halts file download, outbound sends and late failure logs', async () => {
+  for (const mode of ['stop', 'retire'] as const) {
+    for (const outcome of ['resolve', 'reject'] as const) {
+      const mediaEntered = deferred()
+      const releaseMedia = deferred()
+      let active = true
+      let imageCalls = 0
+      let fileCalls = 0
+      let handoffs = 0
+      const gateway: BridgeGateway = {
+        async listChats() {
+          return [openChat('chat-1')]
+        },
+        async readReply() {
+          return emptyRead()
+        },
+        async sendHandoff() {
+          handoffs += 1
+        }
+      }
+      const ctx = setup(
+        { bots: [] },
+        {
+          gateway,
+          mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+          isActive: () => active,
+          media: {
+            async prepare() {
+              imageCalls += 1
+              mediaEntered.resolve(undefined)
+              await releaseMedia.promise
+              if (outcome === 'reject') throw new Error('late image failure')
+              return { text: '[Feishu 附件图片]\n- /tmp/pic.png' }
+            },
+            async prepareFiles() {
+              fileCalls += 1
+              return { text: '[Feishu 附件文件]\n- /tmp/note.txt' }
+            }
+          },
+          config: { imageTransferEnabled: true, fileTransferEnabled: true }
+        }
+      )
+      try {
+        const message: IncomingMessage = {
+          ...dm(`m-stop-media-${mode}-${outcome}`, 'hello'),
+          rawContentType: 'post',
+          resources: [
+            { type: 'image', fileKey: 'img_v2_1' },
+            { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
+          ]
+        }
+        assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+        await mediaEntered.promise
+        const logsAtStop = ctx.logs.length
+        if (mode === 'stop') ctx.bridge.stop()
+        else active = false
+        releaseMedia.resolve(undefined)
+        await flushEventLoop()
+        await flushEventLoop()
+
+        assert.equal(imageCalls, 1)
+        assert.equal(fileCalls, 0, `${mode}/${outcome}: file download must not start after stop`)
+        assert.equal(handoffs, 0)
+        assert.equal(ctx.sent.length, 0, `${mode}/${outcome}: no later outbound side effect`)
+        assert.equal(ctx.logs.length, logsAtStop, `${mode}/${outcome}: no late failure log`)
+      } finally {
+        releaseMedia.resolve(undefined)
+        ctx.stateFile.cleanup()
+      }
+    }
+  }
+})
+
+test('normal turns still expand references and download image and file attachments', async () => {
+  const calls: string[] = []
+  const references: ReferencePort = {
+    async expand() {
+      calls.push('reference')
+      return {
+        text: '<<<REFERENCE_CONTEXT\n- User 1: quoted words\nREFERENCE_CONTEXT>>>',
+        itemCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      references,
+      media: {
+        async prepare() {
+          calls.push('image')
+          return { text: '[Feishu 附件图片]\n- /tmp/pic.png' }
+        },
+        async prepareFiles() {
+          calls.push('file')
+          return { text: '[Feishu 附件文件]\n- /tmp/note.txt' }
+        }
+      },
+      config: { imageTransferEnabled: true, fileTransferEnabled: true }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('m-normal-media', 'hello'),
+      rawContentType: 'post',
+      resources: [
+        { type: 'image', fileKey: 'img_v2_1' },
+        { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
+      ]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, ['reference', 'image', 'file'])
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    const body = after.sent[0]!.body
+    assert.match(body, /quoted words/)
+    assert.match(body, /\/tmp\/pic\.png/)
+    assert.match(body, /\/tmp\/note\.txt/)
+    assert.ok(body.indexOf('/tmp/pic.png') < body.indexOf('/tmp/note.txt'))
+    assert.ok(body.indexOf('/tmp/note.txt') < body.indexOf('<<<REFERENCE_CONTEXT'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})

@@ -139498,8 +139498,10 @@ function referenceItemText(msgType, rawContent, maxLength) {
   } else {
     text2 = placeholderFor(type);
   }
-  const cleaned = neutralizeReferenceBoundary(
-    sanitizeHandoffText(text2).replace(/\r\n?/g, "\n")
+  const cleaned = scrubCardMentions(
+    neutralizeReferenceBoundary(
+      scrubCardMentions(sanitizeHandoffText(text2).replace(/\r\n?/g, "\n"))
+    )
   ).trim();
   if (!cleaned) return placeholderFor(type);
   return truncateUtf16(cleaned, maxLength);
@@ -142536,14 +142538,14 @@ var Bridge = class {
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
-      log: (message) => this.log(message)
+      log: (message) => this.logActive(message)
     });
     this.journal = deps.journal ?? null;
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
       getConfig: this.getConfig,
       now: this.now,
-      log: (message) => this.log(message),
+      log: (message) => this.logActive(message),
       onReply: (watch, text2) => this.deliverAsyncReply(watch, text2),
       pollIntervalMs: deps.options?.asyncPollIntervalMs,
       ttlMs: deps.options?.asyncTtlMs,
@@ -142562,6 +142564,10 @@ var Bridge = class {
    */
   active() {
     return !this.stopped && this.ownerActive();
+  }
+  /** Writes a diagnostic only while this Bridge instance is still active. */
+  logActive(message) {
+    if (this.active()) this.log(message);
   }
   /**
    * Applies policy and dedup, then admits the message to its Feishu chat's
@@ -142630,7 +142636,7 @@ var Bridge = class {
         else paired = outcome === true;
       }
     } catch (error) {
-      this.log(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`);
+      this.logActive(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`);
     }
     if (!this.active() || cancelled) return;
     await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true);
@@ -142789,7 +142795,7 @@ var Bridge = class {
         try {
           await this.process(queued);
         } catch (error) {
-          this.log(`\u5904\u7406\u6D88\u606F\u5931\u8D25\uFF1A${describeError3(error)}`);
+          this.logActive(`\u5904\u7406\u6D88\u606F\u5931\u8D25\uFF1A${describeError3(error)}`);
         } finally {
           this.releasePending(queued.key);
         }
@@ -142929,16 +142935,17 @@ var Bridge = class {
     }
     this.asyncWatches.cancel(key);
     const mapping = await this.mappings.get(key);
+    if (!this.active()) return;
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true);
       return;
     }
-    if (!this.active()) return;
     let chats;
     try {
       chats = await this.listChats(bot);
     } catch (error) {
-      this.log(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`);
+      if (!this.active()) return;
+      this.logActive(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`);
       await this.noticeDrop(item, NOTIFY.chatListFailed);
       return;
     }
@@ -142948,14 +142955,17 @@ var Bridge = class {
       try {
         await this.mappings.remove(key);
       } catch (error) {
-        this.log(`\u5220\u9664\u5931\u6548\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`);
+        if (!this.active()) return;
+        this.logActive(`\u5220\u9664\u5931\u6548\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`);
       }
+      if (!this.active()) return;
       orcaChatId = null;
     }
     const rawSubject = buildSubject(item);
     const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
     let reference = null;
     if (this.references) {
+      if (!this.active()) return;
       try {
         reference = await this.references.expand({
           messageId: item.messageId,
@@ -142964,26 +142974,35 @@ var Bridge = class {
           senderId: item.senderId
         });
       } catch (error) {
-        this.log(`\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
+        if (!this.active()) return;
+        this.logActive(`\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
       }
-      if (reference?.timedOut) this.log("\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002");
-      if (reference?.failed) this.log("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002");
+      if (!this.active()) return;
+      if (reference?.timedOut) this.logActive("\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002");
+      if (reference?.failed) this.logActive("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002");
     }
     const attachmentParts = [];
     if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
+      if (!this.active()) return;
       try {
         const text2 = (await this.media.prepare(item.messageId, item.resources)).text;
+        if (!this.active()) return;
         if (text2) attachmentParts.push(text2);
       } catch (error) {
-        this.log(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
+        if (!this.active()) return;
+        this.logActive(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
       }
     }
+    if (!this.active()) return;
     if (config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
+      if (!this.active()) return;
       try {
         const text2 = (await this.media.prepareFiles(item.messageId, item.resources)).text;
+        if (!this.active()) return;
         if (text2) attachmentParts.push(text2);
       } catch (error) {
-        this.log(`\u6587\u4EF6\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
+        if (!this.active()) return;
+        this.logActive(`\u6587\u4EF6\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
       }
     }
     const attachment = attachmentParts.join("\n\n");
@@ -142992,7 +143011,7 @@ var Bridge = class {
     if (item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
       if (!this.threadContextSkipLogged) {
         this.threadContextSkipLogged = true;
-        this.log("\u7FA4\u8BDD\u9898\u6A21\u5F0F\u5DF2\u8DF3\u8FC7\u6574\u7FA4\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF0C\u4EE5\u907F\u514D\u8DE8\u8BDD\u9898\u6CC4\u6F0F\uFF08\u5DF2\u77E5\u9650\u5236\uFF09\u3002");
+        this.logActive("\u7FA4\u8BDD\u9898\u6A21\u5F0F\u5DF2\u8DF3\u8FC7\u6574\u7FA4\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF0C\u4EE5\u907F\u514D\u8DE8\u8BDD\u9898\u6CC4\u6F0F\uFF08\u5DF2\u77E5\u9650\u5236\uFF09\u3002");
       }
     } else if (item.chatType === "group" && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId);
@@ -143006,7 +143025,7 @@ var Bridge = class {
         });
         if (!this.active()) return;
         if (result.failed) {
-          this.log("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u65E0\u4E0A\u4E0B\u6587\u3002");
+          this.logActive("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u65E0\u4E0A\u4E0B\u6587\u3002");
         } else {
           groupContext = result.text;
         }
@@ -143038,7 +143057,7 @@ var Bridge = class {
       });
       if (!this.active()) return;
       if (!discovered) {
-        this.log("\u65B0\u5EFA Bot \u4F1A\u8BDD\u540E\u6CA1\u6709\u627E\u5230\u65B0\u7684\u4F1A\u8BDD id");
+        this.logActive("\u65B0\u5EFA Bot \u4F1A\u8BDD\u540E\u6CA1\u6709\u627E\u5230\u65B0\u7684\u4F1A\u8BDD id");
         await this.notify(item, NOTIFY.createFailed, false);
         return;
       }
@@ -143048,15 +143067,27 @@ var Bridge = class {
       if (chatName) scope.chatName = chatName;
       const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
       if (thread) scope.threadKey = thread;
-      await this.mappings.set(key, orcaChatId, this.now(), scope);
+      const written = await this.mappings.set(key, orcaChatId, this.now(), scope);
+      if (!this.active()) return;
+      if (!written.ok) {
+        if (written.reason === "conflict") {
+          this.logActive("\u65B0\u5EFA Bot \u4F1A\u8BDD\u5DF2\u88AB\u5176\u4ED6\u98DE\u4E66\u4F1A\u8BDD\u7ED1\u5B9A\uFF0C\u5DF2\u653E\u5F03\u5199\u5165\u6620\u5C04\u3002");
+          await this.notify(item, NOTIFY.createFailed, false);
+        }
+        return;
+      }
     } else {
       baseline = await this.readSnapshot(orcaChatId);
-      sentAt = this.now();
       if (!this.active()) return;
+      sentAt = this.now();
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
     if (!this.active()) return;
     const progress = await this.startProgressCard(item, bot, sentAt, config);
+    if (!this.active()) {
+      progress?.dispose();
+      return;
+    }
     let lastBasic = { steps: [] };
     let lastDetail = null;
     const reply = await this.waitForReply(
@@ -143137,12 +143168,12 @@ var Bridge = class {
     const config = this.getConfig();
     if (!this.active() || !config.asyncPushEnabled) return;
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
-      this.log("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002");
+      this.logActive("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002");
       return;
     }
     const target = this.replyTarget(watch.item, config);
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable);
+      this.logActive(NOTIFY.privateUnavailable);
       return;
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
@@ -143158,7 +143189,7 @@ var Bridge = class {
       hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
       mode
     )) {
-      this.log("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002");
+      this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002");
       return;
     }
     await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`);
@@ -143168,7 +143199,7 @@ var Bridge = class {
       try {
         await watch.completeProgress();
       } catch (error) {
-        this.log(`\u66F4\u65B0\u8D85\u65F6\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError3(error)}`);
+        this.logActive(`\u66F4\u65B0\u8D85\u65F6\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError3(error)}`);
       }
     }
   }
@@ -143182,7 +143213,7 @@ var Bridge = class {
     try {
       await this.mappings.remove(key);
     } catch (error) {
-      this.log(`\u91CD\u7F6E\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`);
+      this.logActive(`\u91CD\u7F6E\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`);
     }
   }
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
@@ -143258,7 +143289,7 @@ var Bridge = class {
           collected.push({ bot: owner, item: entry });
         }
       } catch (error) {
-        this.log(`\u8BFB\u53D6\u4E8B\u9879\u5931\u8D25\uFF1A${describeError3(error)}`);
+        this.logActive(`\u8BFB\u53D6\u4E8B\u9879\u5931\u8D25\uFF1A${describeError3(error)}`);
       }
     }
     if (collected.length === 0) {
@@ -143333,7 +143364,7 @@ var Bridge = class {
     }
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable);
+      this.logActive(NOTIFY.privateUnavailable);
       return;
     }
     const routable = config.routableBots.length ? config.routableBots.map((name) => `/${name}`).join("\u3001") : "\u672A\u542F\u7528";
@@ -143369,12 +143400,12 @@ var Bridge = class {
         const added = await add.call(this.channel, item.messageId, emoji);
         const reactionId = typeof added === "string" ? added.trim() : "";
         if (reactionId) return { emoji, reactionId };
-        this.log("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u672A\u8FD4\u56DE reaction id\uFF0C\u8DF3\u8FC7\u79FB\u9664\u3002");
+        this.logActive("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u672A\u8FD4\u56DE reaction id\uFF0C\u8DF3\u8FC7\u79FB\u9664\u3002");
         return null;
       } catch {
       }
     }
-    this.log("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u7EE7\u7EED\u5904\u7406\u6D88\u606F\u3002");
+    this.logActive("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u7EE7\u7EED\u5904\u7406\u6D88\u606F\u3002");
     return null;
   }
   /** Best-effort removal after the turn, whether it succeeded or timed out. */
@@ -143385,7 +143416,7 @@ var Bridge = class {
     try {
       await remove.call(this.channel, item.messageId, reaction.reactionId);
     } catch {
-      this.log("\u79FB\u9664\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u5FFD\u7565\u3002");
+      this.logActive("\u79FB\u9664\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u5FFD\u7565\u3002");
     }
   }
   /**
@@ -143406,7 +143437,7 @@ var Bridge = class {
     const target = this.replyTarget(item, config);
     if (target.privateMode) {
       if (!target.chatId) {
-        this.log(NOTIFY.privateUnavailable);
+        this.logActive(NOTIFY.privateUnavailable);
         return null;
       }
       const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
@@ -143470,18 +143501,18 @@ var Bridge = class {
       );
       if (!result.delivered) {
         const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
-        this.log(`${label}\u53D1\u9001\u5931\u8D25\u3002`);
+        this.logActive(`${label}\u53D1\u9001\u5931\u8D25\u3002`);
         if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
-          this.log("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002");
+          this.logActive("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002");
         }
         return null;
       }
       const messageId = result.messageId;
       if (typeof messageId !== "string" || !messageId) {
-        this.log("\u8FDB\u5EA6\u5361\u7247\u5DF2\u53D1\u9001\u4F46\u6CA1\u6709\u8FD4\u56DE messageId\uFF0C\u8DF3\u8FC7\u8FDB\u5EA6\u540C\u6B65\u3002");
+        this.logActive("\u8FDB\u5EA6\u5361\u7247\u5DF2\u53D1\u9001\u4F46\u6CA1\u6709\u8FD4\u56DE messageId\uFF0C\u8DF3\u8FC7\u8FDB\u5EA6\u540C\u6B65\u3002");
         return null;
       }
-      return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
+      return new ProgressCard(this.channel, messageId, (message) => this.logActive(message), {
         botName: bot,
         startedAt,
         now: this.now,
@@ -143493,9 +143524,9 @@ var Bridge = class {
       });
     } catch (error) {
       const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
-      this.log(`${label}\u53D1\u9001\u5931\u8D25\uFF1A${describeError3(error)}`);
+      this.logActive(`${label}\u53D1\u9001\u5931\u8D25\uFF1A${describeError3(error)}`);
       if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
-        this.log("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002");
+        this.logActive("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002");
       }
       return null;
     }
@@ -143524,7 +143555,7 @@ var Bridge = class {
         reply = await this.gateway.readReply(orcaChatId);
       } catch (error) {
         if (!warned) {
-          this.log(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError3(error)}`);
+          this.logActive(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError3(error)}`);
           warned = true;
         }
       }
@@ -143560,7 +143591,7 @@ var Bridge = class {
       const reply = await this.gateway.readReply(orcaChatId);
       return transcriptSnapshot(reply.entries);
     } catch (error) {
-      this.log(`\u53D1\u9001\u524D\u8BFB\u53D6\u804A\u5929\u8BB0\u5F55\u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u57FA\u7EBF\uFF1A${describeError3(error)}`);
+      this.logActive(`\u53D1\u9001\u524D\u8BFB\u53D6\u804A\u5929\u8BB0\u5F55\u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u57FA\u7EBF\uFF1A${describeError3(error)}`);
       return emptyTranscriptSnapshot();
     }
   }
@@ -143592,7 +143623,7 @@ var Bridge = class {
       this.journalResolved = true;
       try {
         this.journal = new JournalProgressReader({
-          log: (message) => this.log(message),
+          log: (message) => this.logActive(message),
           userDataPath: process.env.ORCA_USER_DATA_PATH
         });
       } catch {
@@ -143606,7 +143637,7 @@ var Bridge = class {
     if (!this.active()) return false;
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable);
+      this.logActive(NOTIFY.privateUnavailable);
       return false;
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
@@ -143642,7 +143673,7 @@ var Bridge = class {
    */
   async sendReplyText(target, text2, mode) {
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable);
+      this.logActive(NOTIFY.privateUnavailable);
       return false;
     }
     const footer = target.appendLink ? `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : void 0;
@@ -143681,7 +143712,7 @@ var Bridge = class {
         images: collected.images.map((image) => image.source)
       };
     } catch (error) {
-      this.log(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`);
+      this.logActive(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`);
       return { text: text2, images: [] };
     }
   }
@@ -143692,7 +143723,7 @@ var Bridge = class {
       const collected = await this.outboundFiles.collect(text2);
       return { text: collected.text, files: collected.files };
     } catch (error) {
-      this.log(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u6587\u4EF6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`);
+      this.logActive(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u6587\u4EF6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`);
       return { text: text2, files: [] };
     }
   }
@@ -143713,7 +143744,7 @@ var Bridge = class {
       if (!result.delivered) {
         allSent = false;
         permissionDenied ||= result.permissionDenied === true;
-        this.log("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
+        this.logActive("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
       }
     }
     if (!allSent && this.active()) {
@@ -143743,7 +143774,7 @@ var Bridge = class {
       if (!result.delivered) {
         allSent = false;
         permissionDenied ||= result.permissionDenied === true;
-        this.log("\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
+        this.logActive("\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002");
       }
     }
     if (!allSent && this.active()) {
@@ -143762,7 +143793,7 @@ var Bridge = class {
   /** Sends one already-built message to an explicit target (status replies). */
   async sendToTarget(target, input) {
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable);
+      this.logActive(NOTIFY.privateUnavailable);
       return false;
     }
     const withLink = target.appendLink && "text" in input ? { text: `${input.text}
@@ -143778,7 +143809,7 @@ var Bridge = class {
     if (!this.active()) return;
     const target = this.replyTarget(item, this.getConfig());
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable);
+      this.logActive(NOTIFY.privateUnavailable);
       return;
     }
     const body = target.appendLink ? `${text2}
@@ -144072,6 +144103,14 @@ function sameMapping(left, right) {
 function rejectedKeyError() {
   return new Error("\u65E0\u6548\u7684\u4F1A\u8BDD\u6620\u5C04\u952E\u3002");
 }
+var TARGET_CONFLICT_ERROR = "\u76EE\u6807 Orca \u4F1A\u8BDD\u5DF2\u7ED1\u5B9A\u5230\u5176\u5B83\u98DE\u4E66\u4F1A\u8BDD\uFF0C\u8BF7\u9009\u62E9\u5176\u4ED6\u4F1A\u8BDD\u3002";
+function targetOwner(all, key, orcaChatId) {
+  for (const [otherKey, other] of Object.entries(all)) {
+    if (otherKey === key) continue;
+    if (other.orcaChatId === orcaChatId) return otherKey;
+  }
+  return null;
+}
 var MappingStore = class {
   constructor(storage, key = STORAGE_KEYS.mappings) {
     this.storage = storage;
@@ -144104,11 +144143,20 @@ var MappingStore = class {
   }
   async set(feishuChatId, orcaChatId, now = Date.now(), scope) {
     if (isReservedObjectKey(feishuChatId)) throw rejectedKeyError();
-    if (this.retired) return;
-    await this.withMutation(async () => {
-      if (this.retired) return;
+    if (this.retired) {
+      return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+    }
+    return this.withMutation(async () => {
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
       const all = await this.load();
-      if (this.retired) return;
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      if (targetOwner(all, feishuChatId, orcaChatId)) {
+        return { ok: false, reason: "conflict", error: TARGET_CONFLICT_ERROR };
+      }
       const normalized = normalizeMappingScope(scope);
       const next = normalized ? { orcaChatId, updatedAt: now, scope: normalized } : { orcaChatId, updatedAt: now };
       const table = Object.fromEntries(
@@ -144117,8 +144165,11 @@ var MappingStore = class {
           [feishuChatId, next]
         ]
       );
-      if (this.retired) return;
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
       await this.storage.set(this.key, prune(table));
+      return { ok: true, mapping: next };
     });
   }
   async remove(feishuChatId) {
@@ -144166,15 +144217,12 @@ var MappingStore = class {
           error: "\u8BE5\u6620\u5C04\u7684\u76EE\u6807 Bot \u5DF2\u4E0D\u5728\u5F53\u524D\u5E94\u7528\u914D\u7F6E\u4E2D\uFF0C\u65E0\u6CD5\u4FEE\u6539\u3002"
         };
       }
-      for (const [otherKey, other] of Object.entries(all)) {
-        if (otherKey === input.key) continue;
-        if (other.orcaChatId === input.targetChatId) {
-          return {
-            ok: false,
-            reason: "conflict",
-            error: "\u76EE\u6807 Orca \u4F1A\u8BDD\u5DF2\u7ED1\u5B9A\u5230\u5176\u5B83\u98DE\u4E66\u4F1A\u8BDD\uFF0C\u8BF7\u9009\u62E9\u5176\u4ED6\u4F1A\u8BDD\u3002"
-          };
-        }
+      if (targetOwner(all, input.key, input.targetChatId)) {
+        return {
+          ok: false,
+          reason: "conflict",
+          error: TARGET_CONFLICT_ERROR
+        };
       }
       const normalized = normalizeMappingScope(input.scope);
       const updated = normalized ? { orcaChatId: input.targetChatId, updatedAt: input.now, scope: normalized } : { orcaChatId: input.targetChatId, updatedAt: input.now };
@@ -146360,13 +146408,23 @@ var FeishuBridgeRuntime = class {
     const media = new MediaStore({
       profileId: profile.id,
       download: {
-        downloadResourceToFile: (messageId, fileKey, type, destPath) => {
+        downloadResourceToFile: async (messageId, fileKey, type, destPath) => {
+          if (!this.isCurrentInstance(instance)) throw new Error("\u5E94\u7528\u5DF2\u5931\u6548\u3002");
           const channel = instance.channel;
-          if (!channel) throw new Error("\u5E94\u7528\u672A\u8FDE\u63A5\u3002");
-          return channel.downloadResourceToFile(messageId, fileKey, type, destPath);
+          if (!channel || !this.isCurrentChannel(instance, channel)) {
+            throw new Error("\u5E94\u7528\u672A\u8FDE\u63A5\u3002");
+          }
+          const result = await channel.downloadResourceToFile(messageId, fileKey, type, destPath);
+          if (!this.isCurrentChannel(instance, channel)) {
+            throw new Error("\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002");
+          }
+          return result;
         }
       },
-      log: (message) => this.log(`[${profileDisplayName(profile)}] ${message}`)
+      log: (message) => {
+        if (!this.isCurrentInstance(instance)) return;
+        this.log(`[${profileDisplayName(profile)}] ${message}`);
+      }
     });
     instance = {
       profile,
@@ -147656,7 +147714,11 @@ var FeishuBridgeRuntime = class {
               throw new Error("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\u3002");
             }
             const items = raw?.data?.items;
-            return Array.isArray(items) ? items : [];
+            if (!Array.isArray(items)) {
+              this.log("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\uFF1A\u54CD\u5E94\u7F3A\u5C11\u6D88\u606F\u5217\u8868\u3002");
+              throw new Error("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\u3002");
+            }
+            return items;
           }
         },
         items: {

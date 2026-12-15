@@ -578,13 +578,29 @@ class FeishuBridgeRuntime {
     const media = new MediaStore({
       profileId: profile.id,
       download: {
-        downloadResourceToFile: (messageId, fileKey, type, destPath) => {
+        downloadResourceToFile: async (messageId, fileKey, type, destPath) => {
+          // The media loop may call this callback again after an earlier await
+          // resolved; a retired/deleted instance or a replaced channel must
+          // never start a new download.
+          if (!this.isCurrentInstance(instance)) throw new Error('应用已失效。')
           const channel = instance.channel
-          if (!channel) throw new Error('应用未连接。')
-          return channel.downloadResourceToFile(messageId, fileKey, type, destPath)
+          if (!channel || !this.isCurrentChannel(instance, channel)) {
+            throw new Error('应用未连接。')
+          }
+          const result = await channel.downloadResourceToFile(messageId, fileKey, type, destPath)
+          // A reconnect/delete that commits while the download is in flight
+          // makes this result belong to a channel the instance no longer uses;
+          // degrade it as a failure instead of passing the bytes on.
+          if (!this.isCurrentChannel(instance, channel)) {
+            throw new Error('应用已断开或已删除。')
+          }
+          return result
         }
       },
-      log: (message) => this.log(`[${profileDisplayName(profile)}] ${message}`)
+      log: (message) => {
+        if (!this.isCurrentInstance(instance)) return
+        this.log(`[${profileDisplayName(profile)}] ${message}`)
+      }
     })
     instance = {
       profile,
@@ -2221,7 +2237,14 @@ class FeishuBridgeRuntime {
               throw new Error('群聊近期上下文读取失败。')
             }
             const items = raw?.data?.items
-            return Array.isArray(items) ? (items as RawReferenceItem[]) : []
+            if (!Array.isArray(items)) {
+              // A 2xx response without a message list is a read failure, not an
+              // empty history: degrade through loadGroupContext's failed path
+              // and log only this generic reason (never the raw response).
+              this.log('群聊近期上下文读取失败：响应缺少消息列表。')
+              throw new Error('群聊近期上下文读取失败。')
+            }
+            return items as RawReferenceItem[]
           }
         } satisfies GroupHistorySource,
         items: {

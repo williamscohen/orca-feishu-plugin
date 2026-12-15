@@ -545,6 +545,114 @@ test('conditionalRebind rewrites only while snapshot, bot and target uniqueness 
   })
 })
 
+test('set refuses a target already owned by another key without overwriting either row', async () => {
+  const storage = memoryStorage({
+    mappings: {
+      oc_b: { orcaChatId: 'chat-old', updatedAt: 1, scope: { chatType: 'p2p', botName: 'TestBot' } }
+    }
+  })
+  const store = new MappingStore(storage)
+  const conflict = await store.set('oc_a', 'chat-old', 10, { chatType: 'p2p', botName: 'TestBot' })
+  assert.equal(conflict.ok, false)
+  if (!conflict.ok) {
+    assert.equal(conflict.reason, 'conflict')
+    assert.match(conflict.error, /已绑定到其它飞书会话/)
+  }
+  assert.equal(await store.get('oc_a'), null)
+  assert.equal((await store.get('oc_b'))?.orcaChatId, 'chat-old')
+
+  // Updating the same key to its own current target is still allowed.
+  const sameKey = await store.set('oc_b', 'chat-old', 11, { chatType: 'p2p', botName: 'TestBot' })
+  assert.equal(sameKey.ok, true)
+  assert.equal((await store.get('oc_b'))?.updatedAt, 11)
+
+  store.retire()
+  const retired = await store.set('oc_new', 'chat-new', 12)
+  assert.equal(retired.ok, false)
+  if (!retired.ok) assert.equal(retired.reason, 'retired')
+  assert.equal(await store.get('oc_new'), null)
+})
+
+test('a parked set and a contending conditionalRebind keep target uniqueness and a clear result', async () => {
+  const base = memoryStorage({
+    mappings: {
+      oc_b: { orcaChatId: 'chat-old', updatedAt: 1, scope: { chatType: 'p2p', botName: 'TestBot' } }
+    }
+  })
+  const writeEntered = deferred()
+  const releaseWrite = deferred()
+  let writes = 0
+  const storage: JsonStorage = {
+    get: (key) => base.get(key),
+    async set(key, value) {
+      writes += 1
+      if (writes === 1) {
+        writeEntered.resolve()
+        await releaseWrite.promise
+      }
+      await base.set(key, value)
+    }
+  }
+  const store = new MappingStore(storage)
+  const snapshot = (await store.get('oc_b'))!
+
+  // set() has already passed its uniqueness check and is parked at storage.
+  const setting = store.set('oc_a', 'chat-new', 10, { chatType: 'p2p', botName: 'TestBot' })
+  await writeEntered.promise
+  // The conditionalRebind queues inside the same mutation FIFO while set is
+  // still in flight; it must observe set's write and reject the same target.
+  const rebinding = store.conditionalRebind(rebindInput('oc_b', snapshot, 'chat-new'))
+  releaseWrite.resolve()
+  const [setResult, rebindResult] = await Promise.all([setting, rebinding])
+  assert.equal(setResult.ok, true)
+  assert.equal(rebindResult.ok, false)
+  if (!rebindResult.ok) assert.equal(rebindResult.reason, 'conflict')
+  const all = await store.load()
+  assert.equal(all.oc_a?.orcaChatId, 'chat-new')
+  assert.equal(all.oc_b?.orcaChatId, 'chat-old')
+  assert.equal(
+    Object.values(all).filter((mapping) => mapping.orcaChatId === 'chat-new').length,
+    1,
+    'only one mapping may own the contended target'
+  )
+})
+
+test('a parked conditionalRebind makes a queued set contend for the same target fail cleanly', async () => {
+  const base = memoryStorage({
+    mappings: {
+      oc_b: { orcaChatId: 'chat-old', updatedAt: 1, scope: { chatType: 'p2p', botName: 'TestBot' } }
+    }
+  })
+  const writeEntered = deferred()
+  const releaseWrite = deferred()
+  let writes = 0
+  const storage: JsonStorage = {
+    get: (key) => base.get(key),
+    async set(key, value) {
+      writes += 1
+      if (writes === 1) {
+        writeEntered.resolve()
+        await releaseWrite.promise
+      }
+      await base.set(key, value)
+    }
+  }
+  const store = new MappingStore(storage)
+  const snapshot = (await store.get('oc_b'))!
+  const rebinding = store.conditionalRebind(rebindInput('oc_b', snapshot, 'chat-new'))
+  await writeEntered.promise
+  const setting = store.set('oc_a', 'chat-new', 10, { chatType: 'p2p', botName: 'TestBot' })
+  releaseWrite.resolve()
+  const [rebindResult, setResult] = await Promise.all([rebinding, setting])
+  assert.equal(rebindResult.ok, true)
+  assert.equal(setResult.ok, false)
+  if (!setResult.ok) assert.equal(setResult.reason, 'conflict')
+  const all = await store.load()
+  assert.equal(all.oc_b?.orcaChatId, 'chat-new')
+  assert.equal(all.oc_a, undefined)
+  assert.equal(Object.values(all).filter((mapping) => mapping.orcaChatId === 'chat-new').length, 1)
+})
+
 test('removeIfUnchanged deletes only the exact snapshot and releases the target', async () => {
   const store = new MappingStore(memoryStorage())
   await store.set('oc_a', 'chat-1', 1, { chatType: 'p2p' })

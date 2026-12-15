@@ -5422,7 +5422,7 @@ test('a reset parked at storage rejects a new message and the next turn starts a
           scope: { chatType: 'p2p', botName: 'TestBot' }
         },
         oc_other: {
-          orcaChatId: 'chat-old',
+          orcaChatId: 'chat-other',
           updatedAt: 2,
           scope: { chatType: 'p2p', botName: 'TestBot' }
         }
@@ -5449,7 +5449,7 @@ test('a reset parked at storage rejects a new message and the next turn starts a
     await flushAsyncWork()
     const afterReset = storage.store.get('mappings') as Record<string, Record<string, unknown>>
     assert.equal(afterReset.oc_target, undefined)
-    assert.equal(afterReset.oc_other!.orcaChatId, 'chat-old')
+    assert.equal(afterReset.oc_other!.orcaChatId, 'chat-other')
 
     // The next message for the reset key starts a brand-new Orca chat.
     channel.emit('message', dmEvent('m-after-reset', 'oc_target'))
@@ -5824,7 +5824,11 @@ test('group history production wiring asks im.v1.message.list once and degrades 
       return subject
     },
     async listChats() {
-      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+      return [
+        { id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false },
+        { id: 'chat-topic-a', title: 'Topic A', lastActivityAt: 2, closed: false },
+        { id: 'chat-topic-b', title: 'Topic B', lastActivityAt: 3, closed: false }
+      ]
     },
     async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
       handoffs.push(input)
@@ -5858,7 +5862,7 @@ test('group history production wiring asks im.v1.message.list once and degrades 
     }
   ]
   const calls: Array<Record<string, unknown>> = []
-  let mode: 'items' | 'non-array' | 'throw' = 'items'
+  let mode: 'items' | 'non-array' | 'missing' | 'throw' = 'items'
   const channel = fakeChannel([])
   channel.channel.rawClient = {
     im: {
@@ -5867,7 +5871,8 @@ test('group history production wiring asks im.v1.message.list once and degrades 
           async list(request: Record<string, unknown>) {
             calls.push(request)
             if (mode === 'throw') throw new Error('missing scope im:message.group_msg')
-            if (mode === 'non-array') return { data: { items: 'not-an-array' } }
+            if (mode === 'non-array') return { data: { items: 'd1-raw-response-detail' } }
+            if (mode === 'missing') return { code: 0, data: { rawDetail: 'd1-raw-response-detail' } }
             return { data: { items } }
           }
         }
@@ -5883,7 +5888,7 @@ test('group history production wiring asks im.v1.message.list once and degrades 
           scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
         },
         'oc_group\u0000thread:om_root_a': {
-          orcaChatId: 'chat-1',
+          orcaChatId: 'chat-topic-a',
           updatedAt: 1,
           scope: {
             chatType: 'group',
@@ -5893,7 +5898,7 @@ test('group history production wiring asks im.v1.message.list once and degrades 
           }
         },
         'oc_group\u0000thread:om_root_b': {
-          orcaChatId: 'chat-1',
+          orcaChatId: 'chat-topic-b',
           updatedAt: 1,
           scope: {
             chatType: 'group',
@@ -5936,6 +5941,7 @@ test('group history production wiring asks im.v1.message.list once and degrades 
     for (const [messageId, nextMode] of [
       ['g-wire-ok', 'items'],
       ['g-wire-non-array', 'non-array'],
+      ['g-wire-missing', 'missing'],
       ['g-wire-throw', 'throw']
     ] as const) {
       mode = nextMode
@@ -5943,7 +5949,7 @@ test('group history production wiring asks im.v1.message.list once and degrades 
       channel.emit('message', groupEvent(messageId))
       await handoffSignal.promise
     }
-    assert.equal(handoffs.length, 3)
+    assert.equal(handoffs.length, 4)
     assert.deepEqual(calls[0], {
       params: {
         container_id_type: 'chat',
@@ -5952,15 +5958,25 @@ test('group history production wiring asks im.v1.message.list once and degrades 
         page_size: 3
       }
     })
-    assert.equal(calls.length, 3)
+    assert.equal(calls.length, 4)
     assert.match(handoffs[0]!.body, /<<<GROUP_CONTEXT\n/)
     assert.match(handoffs[0]!.body, /- User 1: group note/)
     assert.match(handoffs[0]!.body, /- User 2: bob note/)
     assert.equal(handoffs[0]!.body.includes('ou_alice'), false)
     assert.equal(handoffs[0]!.body.includes('ou_bob'), false)
     assert.equal(handoffs[0]!.body.includes('trigger text'), false)
-    assert.equal(handoffs[1]!.body.includes('GROUP_CONTEXT'), false)
-    assert.equal(handoffs[2]!.body.includes('GROUP_CONTEXT'), false)
+    for (const index of [1, 2, 3]) {
+      assert.equal(handoffs[index]!.body.includes('GROUP_CONTEXT'), false)
+    }
+    const fallbackLogs = worker.logs.filter((line) =>
+      line.includes('群聊近期上下文读取失败，已降级为无上下文。')
+    )
+    assert.equal(
+      fallbackLogs.length,
+      3,
+      'non-array, missing and thrown history reads must all degrade through failed:true'
+    )
+    assert.equal(worker.logs.join('\n').includes('d1-raw-response-detail'), false)
 
     // B2: turn on topic isolation while the bridge is live; topic turns must
     // skip the whole-group history API entirely and never carry its text.
@@ -5993,18 +6009,28 @@ test('group history production wiring asks im.v1.message.list once and degrades 
       await handoffSignal.promise
     }
     assert.equal(calls.length, callsBeforeTopics, 'topic mode must not call message.list')
-    assert.equal(handoffs.length, 5)
-    for (const index of [3, 4]) {
+    assert.equal(handoffs.length, 6)
+    assert.equal(handoffs[4]!.chat, 'chat-topic-a')
+    assert.equal(handoffs[5]!.chat, 'chat-topic-b')
+    for (const index of [4, 5]) {
       const body = handoffs[index]!.body
       assert.equal(body.includes('GROUP_CONTEXT'), false)
       assert.equal(body.includes('group note'), false)
       assert.equal(body.includes('bob note'), false)
     }
-    assert.match(handoffs[3]!.body, /topic om_root_a/)
-    assert.match(handoffs[4]!.body, /topic om_root_b/)
+    assert.match(handoffs[4]!.body, /topic om_root_a/)
+    assert.match(handoffs[5]!.body, /topic om_root_b/)
 
     const logs = worker.logs.join('\n')
-    for (const raw of ['group note', 'bob note', 'ou_alice', 'ou_bob', 'ou_user', 'g-history']) {
+    for (const raw of [
+      'group note',
+      'bob note',
+      'ou_alice',
+      'ou_bob',
+      'ou_user',
+      'g-history',
+      'd1-raw-response-detail'
+    ]) {
       assert.equal(logs.includes(raw), false, `logs must not contain raw context/sender ${raw}`)
     }
   } finally {
@@ -6160,10 +6186,15 @@ test('D1 delete during reference expansion makes no group history request or han
     }
   }
   const channel = fakeChannel([])
+  let downloadCalls = 0
+  channel.channel.downloadResourceToFile = async () => {
+    downloadCalls += 1
+    return { contentType: 'image/png', bytesWritten: 8 }
+  }
   channel.channel.fetchRawMessage = async () => {
     refEntered.resolve()
     await releaseRef.promise
-    return []
+    throw new Error('late reference source failure')
   }
   channel.channel.rawClient = {
     im: {
@@ -6194,6 +6225,8 @@ test('D1 delete during reference expansion makes no group history request or han
       groupAllowlist: ['oc_group'],
       groupSenderAllowlist: ['ou_user'],
       groupRecentContextMessages: 2,
+      imageTransferEnabled: true,
+      fileTransferEnabled: true,
       asyncPushEnabled: false,
       replyCardMode: 'classic'
     },
@@ -6209,10 +6242,14 @@ test('D1 delete during reference expansion makes no group history request or han
       senderId: 'ou_user',
       senderName: 'Owner',
       senderType: 'user',
-      rawContentType: 'text',
+      rawContentType: 'post',
       content: 'hello group',
       mentionedBot: true,
       replyToMessageId: 'om_parent',
+      resources: [
+        { type: 'image', fileKey: 'img_v2_1' },
+        { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
+      ],
       createTime: Date.now()
     })
     await refEntered.promise
@@ -6221,11 +6258,14 @@ test('D1 delete during reference expansion makes no group history request or han
       error?: string
     }
     assert.equal(deleted.ok, true, deleted.error)
+    const logsAfterDelete = worker.logs.length
     releaseRef.resolve()
     await flushAsyncWork()
     await flushAsyncWork()
     assert.equal(listCalls.length, 0, 'deleted turn must not call message.list')
+    assert.equal(downloadCalls, 0, 'deleted turn must not start an image or file download')
     assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDelete, 'deleted turn must not add failure logs')
   } finally {
     releaseRef.resolve()
     main.resetRuntimeOverrides()
@@ -6256,7 +6296,9 @@ test('D1 delete during media download makes no group history request or handoff'
     }
   }
   const channel = fakeChannel([])
+  let downloadCalls = 0
   channel.channel.downloadResourceToFile = async () => {
+    downloadCalls += 1
     mediaEntered.resolve()
     await releaseMedia.promise
     return { contentType: 'image/png', bytesWritten: 8 }
@@ -6309,7 +6351,10 @@ test('D1 delete during media download makes no group history request or handoff'
       rawContentType: 'image',
       content: '',
       mentionedBot: true,
-      resources: [{ type: 'image', fileKey: 'img_v2_1' }],
+      resources: [
+        { type: 'image', fileKey: 'img_v2_1' },
+        { type: 'image', fileKey: 'img_v2_2' }
+      ],
       createTime: Date.now()
     })
     await mediaEntered.promise
@@ -6318,11 +6363,14 @@ test('D1 delete during media download makes no group history request or handoff'
       error?: string
     }
     assert.equal(deleted.ok, true, deleted.error)
+    const logsAfterDelete = worker.logs.length
     releaseMedia.resolve()
     await flushAsyncWork()
     await flushAsyncWork()
     assert.equal(listCalls.length, 0, 'deleted turn must not call message.list after media')
+    assert.equal(downloadCalls, 1, 'the retired instance must not start a second download')
     assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDelete, 'deleted media turn must not add failure logs')
   } finally {
     releaseMedia.resolve()
     main.resetRuntimeOverrides()
@@ -7367,6 +7415,94 @@ test('B3 a queued group message re-keys to its topic after groupThreadMode is sw
   } finally {
     releaseFirst()
     releaseSecond()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('R4 ordinary discovery conflicting with production mapping.rebind fails cleanly without duplicate target', async () => {
+  const discoveryEntered = deferred()
+  const releaseDiscovery = deferred()
+  const chats: Array<{ id: string; title: string; lastActivityAt: number; closed: boolean }> = [
+    { id: 'chat-old', title: 'Old', lastActivityAt: 1, closed: false }
+  ]
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  let listCalls = 0
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 2) {
+        discoveryEntered.resolve()
+        await releaseDiscovery.promise
+      }
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (input.chat === 'new') {
+        chats.push({
+          id: 'chat-new',
+          title: `plugin:feishu-bridge: ${input.subject}`,
+          lastActivityAt: 2,
+          closed: false
+        })
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_b: {
+          orcaChatId: 'chat-old',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false },
+    bridgeOptions: { replyTimeoutMs: 0, newChatTimeoutMs: 100, newChatPollMs: 1 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-ordinary-conflict', 'oc_a'))
+    await discoveryEntered.promise
+    const rebound = (await rawRequest(host, 'mapping.rebind', {
+      key: 'oc_b',
+      targetChatId: 'chat-new'
+    })) as { ok: boolean; error?: string; session?: { orcaChatId?: string } }
+    assert.equal(rebound.ok, true, rebound.error)
+    assert.equal(rebound.session?.orcaChatId, 'chat-new')
+
+    releaseDiscovery.resolve()
+    await flushUntil(() =>
+      channel.sent.some((record) => {
+        const text = String(record.input.text ?? record.input.markdown ?? '')
+        return text.includes('未能在 Orca 中创建 Bot 会话')
+      })
+    )
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_a, undefined, 'the conflicting discovery must not create a mapping')
+    assert.equal(stored.oc_b!.orcaChatId, 'chat-new', 'the successful rebind must stay intact')
+    assert.equal(
+      Object.values(stored).filter((mapping) => mapping.orcaChatId === 'chat-new').length,
+      1,
+      'the target must have exactly one owner'
+    )
+    assert.equal(handoffs.length, 1)
+    assert.ok(worker.logs.some((line) => line.includes('已放弃写入映射')))
+  } finally {
+    releaseDiscovery.resolve()
     main.resetRuntimeOverrides()
     await worker.deactivate()
   }

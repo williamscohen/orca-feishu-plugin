@@ -162,6 +162,26 @@ export type ConditionalWriteResult =
   | { ok: true; mapping?: ChatMapping }
   | { ok: false; reason: 'reserved' | 'retired' | 'changed' | 'conflict' | 'bot'; error: string }
 
+/** Result of an unconditional mapping write; conflicts never overwrite a row. */
+export type MappingSetResult =
+  | { ok: true; mapping: ChatMapping }
+  | { ok: false; reason: 'retired' | 'conflict'; error: string }
+
+const TARGET_CONFLICT_ERROR = '目标 Orca 会话已绑定到其它飞书会话，请选择其他会话。'
+
+/** Returns another mapping key that already owns `orcaChatId`, if any. */
+function targetOwner(
+  all: Record<string, ChatMapping>,
+  key: string,
+  orcaChatId: string
+): string | null {
+  for (const [otherKey, other] of Object.entries(all)) {
+    if (otherKey === key) continue
+    if (other.orcaChatId === orcaChatId) return otherKey
+  }
+  return null
+}
+
 export interface ConditionalRebindInput {
   key: string
   /** The exact value observed when the rebind was initiated. */
@@ -215,18 +235,30 @@ export class MappingStore {
     orcaChatId: string,
     now = Date.now(),
     scope?: MappingScope
-  ): Promise<void> {
+  ): Promise<MappingSetResult> {
     if (isReservedObjectKey(feishuChatId)) throw rejectedKeyError()
-    if (this.retired) return
-    await this.withMutation(async () => {
+    if (this.retired) {
+      return { ok: false, reason: 'retired', error: '应用已删除，操作已取消。' }
+    }
+    return this.withMutation(async () => {
       // The load can wait behind storage. A delete may commit in that window;
       // its key delete is already queued, so a write appended after this load
       // would land behind the delete and resurrect the mapping. Abort instead.
-      if (this.retired) return
+      if (this.retired) {
+        return { ok: false as const, reason: 'retired' as const, error: '应用已删除，操作已取消。' }
+      }
       const all = await this.load()
-      if (this.retired) return
+      if (this.retired) {
+        return { ok: false as const, reason: 'retired' as const, error: '应用已删除，操作已取消。' }
+      }
+      // Target uniqueness is enforced inside the same mutation FIFO as every
+      // other mapping write, so ordinary discovery cannot overwrite/duplicate
+      // a target that a conditional rebind just claimed (and vice versa).
+      if (targetOwner(all, feishuChatId, orcaChatId)) {
+        return { ok: false as const, reason: 'conflict' as const, error: TARGET_CONFLICT_ERROR }
+      }
       const normalized = normalizeMappingScope(scope)
-      const next = normalized
+      const next: ChatMapping = normalized
         ? { orcaChatId, updatedAt: now, scope: normalized }
         : { orcaChatId, updatedAt: now }
       const table = Object.fromEntries(
@@ -235,8 +267,11 @@ export class MappingStore {
           [feishuChatId, next] as [string, ChatMapping]
         ]
       )
-      if (this.retired) return
+      if (this.retired) {
+        return { ok: false as const, reason: 'retired' as const, error: '应用已删除，操作已取消。' }
+      }
       await this.storage.set(this.key, prune(table))
+      return { ok: true as const, mapping: next }
     })
   }
 
@@ -290,14 +325,11 @@ export class MappingStore {
           error: '该映射的目标 Bot 已不在当前应用配置中，无法修改。'
         }
       }
-      for (const [otherKey, other] of Object.entries(all)) {
-        if (otherKey === input.key) continue
-        if (other.orcaChatId === input.targetChatId) {
-          return {
-            ok: false,
-            reason: 'conflict',
-            error: '目标 Orca 会话已绑定到其它飞书会话，请选择其他会话。'
-          }
+      if (targetOwner(all, input.key, input.targetChatId)) {
+        return {
+          ok: false,
+          reason: 'conflict',
+          error: TARGET_CONFLICT_ERROR
         }
       }
       const normalized = normalizeMappingScope(input.scope)

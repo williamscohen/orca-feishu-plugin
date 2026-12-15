@@ -229,7 +229,10 @@ function setupBridge(
   const logs: string[] = []
   const gateway: BridgeGateway = {
     async listChats() {
-      return [{ id: 'chat-1', title: null, lastActivityAt: null, lastSaid: null, closed: false }]
+      return [
+        { id: 'chat-1', title: null, lastActivityAt: null, lastSaid: null, closed: false },
+        { id: 'chat-group', title: null, lastActivityAt: null, lastSaid: null, closed: false }
+      ]
     },
     async readReply() {
       return { text: null, state, entries, limited: false }
@@ -250,7 +253,7 @@ function setupBridge(
       memoryStorage({
         mappings: {
           oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 },
-          oc_group: { orcaChatId: 'chat-1', updatedAt: 1 }
+          oc_group: { orcaChatId: 'chat-group', updatedAt: 1 }
         }
       })
     ),

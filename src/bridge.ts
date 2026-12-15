@@ -523,14 +523,14 @@ export class Bridge {
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
-      log: (message) => this.log(message)
+      log: (message) => this.logActive(message)
     })
     this.journal = deps.journal ?? null
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
       getConfig: this.getConfig,
       now: this.now,
-      log: (message) => this.log(message),
+      log: (message) => this.logActive(message),
       onReply: (watch, text) => this.deliverAsyncReply(watch, text),
       pollIntervalMs: deps.options?.asyncPollIntervalMs,
       ttlMs: deps.options?.asyncTtlMs,
@@ -550,6 +550,11 @@ export class Bridge {
    */
   private active(): boolean {
     return !this.stopped && this.ownerActive()
+  }
+
+  /** Writes a diagnostic only while this Bridge instance is still active. */
+  private logActive(message: string): void {
+    if (this.active()) this.log(message)
   }
 
   /**
@@ -641,7 +646,7 @@ export class Bridge {
         else paired = outcome === true
       }
     } catch (error) {
-      this.log(`配对处理失败：${describeError(error)}`)
+      this.logActive(`配对处理失败：${describeError(error)}`)
     }
     // A delete commit retires the instance and stops this exact Bridge
     // synchronously. `cancelled` also covers an old Bridge object that is no
@@ -834,7 +839,7 @@ export class Bridge {
         try {
           await this.process(queued)
         } catch (error) {
-          this.log(`处理消息失败：${describeError(error)}`)
+          this.logActive(`处理消息失败：${describeError(error)}`)
         } finally {
           this.releasePending(queued.key)
         }
@@ -1051,13 +1056,13 @@ export class Bridge {
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
     const mapping = await this.mappings.get(key)
+    // The mapping read may have waited behind a delete commit (or the owner was
+    // retired meanwhile). Re-check before any notice or network side effect.
+    if (!this.active()) return
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
       return
     }
-    // The mapping read may have waited behind a delete commit (or the owner was
-    // retired meanwhile). Re-check before this turn touches any network.
-    if (!this.active()) return
     // A handoff may only proceed after a successful read of the pre-send chat
     // list. Without it there is no trustworthy `beforeIds` baseline, so a
     // later title match could bind an older same-title chat. A read failure
@@ -1066,7 +1071,8 @@ export class Bridge {
     try {
       chats = await this.listChats(bot)
     } catch (error) {
-      this.log(`读取 Bot 会话失败：${describeError(error)}`)
+      if (!this.active()) return
+      this.logActive(`读取 Bot 会话失败：${describeError(error)}`)
       // A burst of queued messages all fail here; one notice per chat/window is
       // enough. The next message still retries the read.
       await this.noticeDrop(item, NOTIFY.chatListFailed)
@@ -1083,8 +1089,10 @@ export class Bridge {
       try {
         await this.mappings.remove(key)
       } catch (error) {
-        this.log(`删除失效会话映射失败：${describeError(error)}`)
+        if (!this.active()) return
+        this.logActive(`删除失效会话映射失败：${describeError(error)}`)
       }
+      if (!this.active()) return
       orcaChatId = null
     }
 
@@ -1098,6 +1106,7 @@ export class Bridge {
     // reference data, with anonymized senders and hard budgets.
     let reference: ReferenceContext | null = null
     if (this.references) {
+      if (!this.active()) return
       try {
         reference = await this.references.expand({
           messageId: item.messageId,
@@ -1106,10 +1115,15 @@ export class Bridge {
           senderId: item.senderId
         })
       } catch (error) {
-        this.log(`引用内容展开失败，已降级：${describeError(error)}`)
+        // A stop/delete while expansion was in flight must not produce a new
+        // failure log, let alone proceed to media or a handoff.
+        if (!this.active()) return
+        this.logActive(`引用内容展开失败，已降级：${describeError(error)}`)
       }
-      if (reference?.timedOut) this.log('引用内容展开超时，已降级。')
-      if (reference?.failed) this.log('引用内容读取失败，已降级。')
+      // Check synchronously as soon as the expansion await settles.
+      if (!this.active()) return
+      if (reference?.timedOut) this.logActive('引用内容展开超时，已降级。')
+      if (reference?.failed) this.logActive('引用内容读取失败，已降级。')
     }
     // Images are downloaded only after policy admitted the message. A missing
     // `im:resource` scope or any other failure becomes a note in the body and
@@ -1124,24 +1138,32 @@ export class Bridge {
       item.rawContentType !== 'merge_forward' &&
       imageResourcesOf(item).length > 0
     ) {
+      if (!this.active()) return
       try {
         const text = (await this.media.prepare(item.messageId, item.resources)).text
+        if (!this.active()) return
         if (text) attachmentParts.push(text)
       } catch (error) {
-        this.log(`图片附件处理失败，已降级：${describeError(error)}`)
+        if (!this.active()) return
+        this.logActive(`图片附件处理失败，已降级：${describeError(error)}`)
       }
     }
+    // Re-check before the file download starts, after the image await.
+    if (!this.active()) return
     if (
       config.fileTransferEnabled &&
       this.media?.prepareFiles &&
       item.rawContentType !== 'merge_forward' &&
       fileResourcesOf(item).length > 0
     ) {
+      if (!this.active()) return
       try {
         const text = (await this.media.prepareFiles(item.messageId, item.resources)).text
+        if (!this.active()) return
         if (text) attachmentParts.push(text)
       } catch (error) {
-        this.log(`文件附件处理失败，已降级：${describeError(error)}`)
+        if (!this.active()) return
+        this.logActive(`文件附件处理失败，已降级：${describeError(error)}`)
       }
     }
     const attachment = attachmentParts.join('\n\n')
@@ -1162,7 +1184,7 @@ export class Bridge {
     ) {
       if (!this.threadContextSkipLogged) {
         this.threadContextSkipLogged = true
-        this.log('群话题模式已跳过整群近期上下文，以避免跨话题泄漏（已知限制）。')
+        this.logActive('群话题模式已跳过整群近期上下文，以避免跨话题泄漏（已知限制）。')
       }
     } else if (item.chatType === 'group' && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId)
@@ -1177,7 +1199,7 @@ export class Bridge {
         // A stop/delete may have committed while the history read waited.
         if (!this.active()) return
         if (result.failed) {
-          this.log('群聊近期上下文读取失败，已降级为无上下文。')
+          this.logActive('群聊近期上下文读取失败，已降级为无上下文。')
         } else {
           groupContext = result.text
         }
@@ -1231,14 +1253,15 @@ export class Bridge {
       })
       if (!this.active()) return
       if (!discovered) {
-        this.log('新建 Bot 会话后没有找到新的会话 id')
+        this.logActive('新建 Bot 会话后没有找到新的会话 id')
         await this.notify(item, NOTIFY.createFailed, false)
         return
       }
       orcaChatId = discovered.id
       // Record the non-secret scope so the panel can tell DM, group and topic
       // bindings apart later. The write stays inside the MappingStore FIFO, so
-      // it cannot erase another Feishu chat's concurrent mapping.
+      // it cannot erase another Feishu chat's concurrent mapping; target
+      // uniqueness is checked in that same FIFO and a conflict writes nothing.
       const scope: MappingScope = { chatType: item.chatType, botName: bot }
       const chatName = sanitizeLabel(item.chatName, '', 60)
       if (chatName) scope.chatName = chatName
@@ -1247,11 +1270,19 @@ export class Bridge {
           ? threadSessionKey(item.rootId, item.messageId, item.threadId)
           : ''
       if (thread) scope.threadKey = thread
-      await this.mappings.set(key, orcaChatId, this.now(), scope)
+      const written = await this.mappings.set(key, orcaChatId, this.now(), scope)
+      if (!this.active()) return
+      if (!written.ok) {
+        if (written.reason === 'conflict') {
+          this.logActive('新建 Bot 会话已被其他飞书会话绑定，已放弃写入映射。')
+          await this.notify(item, NOTIFY.createFailed, false)
+        }
+        return
+      }
     } else {
       baseline = await this.readSnapshot(orcaChatId)
-      sentAt = this.now()
       if (!this.active()) return
+      sentAt = this.now()
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
@@ -1259,6 +1290,10 @@ export class Bridge {
     // and every later side effect stay behind the same synchronous gate.
     if (!this.active()) return
     const progress = await this.startProgressCard(item, bot, sentAt, config)
+    if (!this.active()) {
+      progress?.dispose()
+      return
+    }
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
     const reply = await this.waitForReply(
@@ -1378,12 +1413,12 @@ export class Bridge {
     if (!this.active() || !config.asyncPushEnabled) return
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
-      this.log('异步回推已取消：访问策略已变更。')
+      this.logActive('异步回推已取消：访问策略已变更。')
       return
     }
     const target = this.replyTarget(watch.item, config)
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return
     }
     const prepared = config.imageTransferEnabled
@@ -1405,7 +1440,7 @@ export class Bridge {
         mode
       ))
     ) {
-      this.log('异步回推发送失败。')
+      this.logActive('异步回推发送失败。')
       return
     }
     // Message-level key: `watch.key` is conversation-level, so reusing it
@@ -1425,7 +1460,7 @@ export class Bridge {
       try {
         await watch.completeProgress()
       } catch (error) {
-        this.log(`更新超时进度卡片失败：${describeError(error)}`)
+        this.logActive(`更新超时进度卡片失败：${describeError(error)}`)
       }
     }
   }
@@ -1443,7 +1478,7 @@ export class Bridge {
     try {
       await this.mappings.remove(key)
     } catch (error) {
-      this.log(`重置会话映射失败：${describeError(error)}`)
+      this.logActive(`重置会话映射失败：${describeError(error)}`)
     }
   }
 
@@ -1530,7 +1565,7 @@ export class Bridge {
           collected.push({ bot: owner, item: entry })
         }
       } catch (error) {
-        this.log(`读取事项失败：${describeError(error)}`)
+        this.logActive(`读取事项失败：${describeError(error)}`)
       }
     }
     if (collected.length === 0) {
@@ -1613,7 +1648,7 @@ export class Bridge {
     }
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return
     }
     const routable = config.routableBots.length
@@ -1660,13 +1695,13 @@ export class Bridge {
         const added = await add.call(this.channel, item.messageId, emoji)
         const reactionId = typeof added === 'string' ? added.trim() : ''
         if (reactionId) return { emoji, reactionId }
-        this.log('添加处理中表情未返回 reaction id，跳过移除。')
+        this.logActive('添加处理中表情未返回 reaction id，跳过移除。')
         return null
       } catch {
         // Try the next fallback; the message is still processed.
       }
     }
-    this.log('添加处理中表情失败，继续处理消息。')
+    this.logActive('添加处理中表情失败，继续处理消息。')
     return null
   }
 
@@ -1681,7 +1716,7 @@ export class Bridge {
     try {
       await remove.call(this.channel, item.messageId, reaction.reactionId)
     } catch {
-      this.log('移除处理中表情失败，忽略。')
+      this.logActive('移除处理中表情失败，忽略。')
     }
   }
 
@@ -1713,7 +1748,7 @@ export class Bridge {
       // owner-dm: the group sees neither a card nor a reply; the detail card
       // goes privately to the triggering sender. No card is addressed by id.
       if (!target.chatId) {
-        this.log(NOTIFY.privateUnavailable)
+        this.logActive(NOTIFY.privateUnavailable)
         return null
       }
       const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
@@ -1801,18 +1836,18 @@ export class Bridge {
         // `Delivery` already logged the platform error; keep the per-card
         // label so a DM-specific failure remains recognizable in the log.
         const label = options.label ?? '进度卡片'
-        this.log(`${label}发送失败。`)
+        this.logActive(`${label}发送失败。`)
         if (label === '私聊细节卡') {
-          this.log('私聊细节卡不可用，仅保留群基础卡。')
+          this.logActive('私聊细节卡不可用，仅保留群基础卡。')
         }
         return null
       }
       const messageId = result.messageId
       if (typeof messageId !== 'string' || !messageId) {
-        this.log('进度卡片已发送但没有返回 messageId，跳过进度同步。')
+        this.logActive('进度卡片已发送但没有返回 messageId，跳过进度同步。')
         return null
       }
-      return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
+      return new ProgressCard(this.channel, messageId, (message) => this.logActive(message), {
         botName: bot,
         startedAt,
         now: this.now,
@@ -1824,11 +1859,11 @@ export class Bridge {
       })
     } catch (error) {
       const label = options.label ?? '进度卡片'
-      this.log(`${label}发送失败：${describeError(error)}`)
+      this.logActive(`${label}发送失败：${describeError(error)}`)
       if (label === '私聊细节卡') {
         // The sender may never have opened a DM with the bot, or the app's DM
         // range excludes them. Keep the group card and the reply path working.
-        this.log('私聊细节卡不可用，仅保留群基础卡。')
+        this.logActive('私聊细节卡不可用，仅保留群基础卡。')
       }
       return null
     }
@@ -1876,7 +1911,7 @@ export class Bridge {
         reply = await this.gateway.readReply(orcaChatId)
       } catch (error) {
         if (!warned) {
-          this.log(`轮询 Bot 回复失败：${describeError(error)}`)
+          this.logActive(`轮询 Bot 回复失败：${describeError(error)}`)
           warned = true
         }
       }
@@ -1927,7 +1962,7 @@ export class Bridge {
       const reply = await this.gateway.readReply(orcaChatId)
       return transcriptSnapshot(reply.entries)
     } catch (error) {
-      this.log(`发送前读取聊天记录失败，使用空基线：${describeError(error)}`)
+      this.logActive(`发送前读取聊天记录失败，使用空基线：${describeError(error)}`)
       return emptyTranscriptSnapshot()
     }
   }
@@ -1961,7 +1996,7 @@ export class Bridge {
       this.journalResolved = true
       try {
         this.journal = new JournalProgressReader({
-          log: (message) => this.log(message),
+          log: (message) => this.logActive(message),
           userDataPath: process.env.ORCA_USER_DATA_PATH
         })
       } catch {
@@ -1981,7 +2016,7 @@ export class Bridge {
     if (!this.active()) return false
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return false
     }
     // Outbound images are parsed only from the current assistant answer (the
@@ -2040,7 +2075,7 @@ export class Bridge {
     mode: ReplyCardMode
   ): Promise<boolean> {
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return false
     }
     const footer = target.appendLink ? `回到原群：${target.appendLink}` : undefined
@@ -2085,7 +2120,7 @@ export class Bridge {
         images: collected.images.map((image) => image.source)
       }
     } catch (error) {
-      this.log(`解析回复中的本地图片失败，已降级为纯文字：${describeError(error)}`)
+      this.logActive(`解析回复中的本地图片失败，已降级为纯文字：${describeError(error)}`)
       return { text, images: [] }
     }
   }
@@ -2099,7 +2134,7 @@ export class Bridge {
       const collected = await this.outboundFiles.collect(text)
       return { text: collected.text, files: collected.files }
     } catch (error) {
-      this.log(`解析回复中的本地文件失败，已降级为纯文字：${describeError(error)}`)
+      this.logActive(`解析回复中的本地文件失败，已降级为纯文字：${describeError(error)}`)
       return { text, files: [] }
     }
   }
@@ -2125,7 +2160,7 @@ export class Bridge {
       if (!result.delivered) {
         allSent = false
         permissionDenied ||= result.permissionDenied === true
-        this.log('图片上传失败，已保留文字回复。')
+        this.logActive('图片上传失败，已保留文字回复。')
       }
     }
     if (!allSent && this.active()) {
@@ -2164,7 +2199,7 @@ export class Bridge {
       if (!result.delivered) {
         allSent = false
         permissionDenied ||= result.permissionDenied === true
-        this.log('文件上传失败，已保留文字回复。')
+        this.logActive('文件上传失败，已保留文字回复。')
       }
     }
     if (!allSent && this.active()) {
@@ -2197,7 +2232,7 @@ export class Bridge {
     input: { markdown: string } | { text: string }
   ): Promise<boolean> {
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return false
     }
     const withLink =
@@ -2217,7 +2252,7 @@ export class Bridge {
     if (!this.active()) return
     const target = this.replyTarget(item, this.getConfig())
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return
     }
     const body = target.appendLink ? `${text}\n\n回到原群：${target.appendLink}` : text

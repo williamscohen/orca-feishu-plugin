@@ -158,8 +158,13 @@ export function referenceItemText(msgType: string, rawContent: unknown, maxLengt
   } else {
     text = placeholderFor(type)
   }
-  const cleaned = neutralizeReferenceBoundary(
-    sanitizeHandoffText(text).replace(/\r\n?/g, '\n')
+  // Scrub mention tags/IDs before applying the length cap so a long
+  // `<at ...>Name</at>` marker cannot consume the caller's budget and hide the
+  // fact that visible text was truncated.
+  const cleaned = scrubCardMentions(
+    neutralizeReferenceBoundary(
+      scrubCardMentions(sanitizeHandoffText(text).replace(/\r\n?/g, '\n'))
+    )
   ).trim()
   if (!cleaned) return placeholderFor(type)
   return truncateUtf16(cleaned, maxLength)
