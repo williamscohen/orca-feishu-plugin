@@ -10,6 +10,7 @@ import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore, type MappingScope } from './mapping'
+import { SessionSwitchGate } from './session-gate'
 import {
   loadGroupContext,
   type GroupContextResult,
@@ -229,6 +230,7 @@ export const NOTIFY = {
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
   senderRateLimited: '发送过于频繁，请稍后再试。',
+  bindingSwitching: '该会话的绑定正在切换，请稍后重试。',
   newChatStarted: '已重置当前会话映射。下一条消息会新建一个 Orca 聊天。',
   emptyRoutedRequest: '请在 /Bot 名称后写明需求，例如 /BotName 帮我总结这段内容。',
   privateUnavailable: '无法私聊原消息发送者（缺少 ou_ open_id），本次群聊触发不回复。',
@@ -411,6 +413,11 @@ export interface BridgeDeps {
    * raw code is never logged by either side.
    */
   onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
+  /**
+   * Per-session switch gate shared with the panel's mapping mutations. When
+   * omitted, the Bridge owns a private instance for its own admission rules.
+   */
+  switchGate?: SessionSwitchGate
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -453,6 +460,7 @@ export class Bridge {
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
   private readonly groupHistory: GroupHistorySource | null
+  private readonly switchGate: SessionSwitchGate
   private readonly ownMessages: OwnMessageIds | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
   /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
@@ -506,6 +514,7 @@ export class Bridge {
     this.outboundImages = deps.outboundImages ?? null
     this.outboundFiles = deps.outboundFiles ?? null
     this.groupHistory = deps.groupHistory ?? null
+    this.switchGate = deps.switchGate ?? new SessionSwitchGate()
     this.ownMessages = deps.ownMessages ?? null
     this.onPair = deps.onPair
     this.ownerActive = deps.isActive ?? (() => true)
@@ -600,6 +609,13 @@ export class Bridge {
     }
     const admission = this.enqueue(message)
     if (admission === 'queued') return decision
+    if (admission === 'switching') {
+      // A panel switch owns this key. Reject before any turn/mapping read so
+      // this message can never run against the old binding while the write is
+      // still in flight.
+      await this.notify(message, NOTIFY.bindingSwitching, true)
+      return { allowed: false, reason: 'switching' }
+    }
     if (admission === 'queue_full') {
       await this.noticeDrop(message, NOTIFY.queueFull)
       return { allowed: false, reason: 'queue_full' }
@@ -668,9 +684,11 @@ export class Bridge {
   isSessionBusy(key: string): boolean {
     if (!key) return true
     return (
+      this.switchGate.isSwitching(key) ||
       (this.pendingKeys.get(key) ?? 0) > 0 ||
       this.activeKeys.has(key) ||
-      this.asyncWatches.has(key)
+      this.asyncWatches.has(key) ||
+      this.asyncWatches.isDelivering(key)
     )
   }
 
@@ -687,7 +705,14 @@ export class Bridge {
    * the cap protects memory and agent spend, the bucket stops one member from
    * filling the queue instantly. A rejected message never reaches the queue.
    */
-  private enqueue(message: IncomingMessage): 'queued' | 'queue_full' | 'rate_limited' {
+  private enqueue(
+    message: IncomingMessage
+  ): 'queued' | 'queue_full' | 'rate_limited' | 'switching' {
+    const key = this.admissionKey(message)
+    // Check the switch gate before any queue/bucket bookkeeping: a message
+    // arriving after a panel switch claimed this key must be refused, not
+    // queued to run against a stale mapping.
+    if (key && this.switchGate.isSwitching(key)) return 'switching'
     const queue = this.queues.get(message.chatId)
     if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
       return 'queue_full'
@@ -696,7 +721,6 @@ export class Bridge {
     if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
       return 'rate_limited'
     }
-    const key = this.admissionKey(message)
     let target = queue
     if (!target) {
       target = { items: [], running: false }

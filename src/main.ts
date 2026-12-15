@@ -21,6 +21,7 @@ import {
 import {
   Bridge,
   describeError,
+  type BridgeOptions,
   type ChannelPort,
   type IncomingMessage
 } from './bridge'
@@ -96,6 +97,7 @@ import {
 } from './session'
 import type { BotChatView } from './replies'
 import type { GroupHistorySource } from './group-context'
+import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
 import { OwnMessageIds } from './own-message'
 import { installSystemCaTrust } from './system-ca'
 import type {
@@ -173,6 +175,8 @@ export function resetQrRuntimeOverrides(): void {
 interface RuntimeOverrides {
   channelFactory?: (options: Parameters<typeof createLarkChannel>[0]) => LarkChannel
   cli?: () => OrcaCli
+  /** Test-only Bridge options (for deterministic reply timeouts/async polls). */
+  bridgeOptions?: BridgeOptions
 }
 
 let runtimeOverrides: RuntimeOverrides = {}
@@ -188,6 +192,11 @@ export function resetRuntimeOverrides(): void {
 /** Advances the 20-second item scan once, without waiting for the timer. */
 export async function pollItemsOnceForTest(): Promise<void> {
   await runtime?.pollItemsNow()
+}
+
+/** Runs one async-watch poll for every connected app, without waiting for a timer. */
+export async function pollAsyncOnceForTest(): Promise<void> {
+  await runtime?.pollAsyncNow()
 }
 
 /** Feeds one cardAction event into the same handler the SDK calls. */
@@ -224,6 +233,8 @@ interface AppInstance {
   dedup: Deduper
   chatNames: Map<string, string | undefined>
   mappings: MappingStore
+  /** Per-session switch gate shared by panel mutations and Bridge admission. */
+  sessionGate: SessionSwitchGate
   refusedRecorder: RefusedRecorder
   groupNames: GroupNameResolver
   /** Decision cards sent to owner DMs, keyed by Feishu message id. */
@@ -431,6 +442,13 @@ class FeishuBridgeRuntime {
     await this.pollItems()
   }
 
+  /** Test seam: runs each connected Bridge's async-watch poll once. */
+  async pollAsyncNow(): Promise<void> {
+    for (const instance of this.instances.values()) {
+      if (instance.bridge) await instance.bridge.asyncWatcher.pollOnce()
+    }
+  }
+
   /** Test seam: dispatches one card action through the production handler. */
   async dispatchCardAction(
     profileId: string,
@@ -581,6 +599,7 @@ class FeishuBridgeRuntime {
       dedup: new Deduper(),
       chatNames: new Map<string, string | undefined>(),
       mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
+      sessionGate: new SessionSwitchGate(),
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
@@ -1650,9 +1669,16 @@ class FeishuBridgeRuntime {
     return { ok: true, instance, mapping, parsed, bot }
   }
 
-  /** True while a turn, queued message or background watch owns the mapping. */
+  /**
+   * True while a turn, queued message, background watch, in-flight async
+   * delivery or another switch owns the mapping. The gate lives on the
+   * instance so a reconnect (new Bridge) cannot forget an in-flight switch.
+   */
   private mappingBusy(instance: AppInstance, key: string): boolean {
-    return instance.bridge?.isSessionBusy(key) ?? false
+    return (
+      instance.sessionGate.isSwitching(key) ||
+      (instance.bridge?.isSessionBusy(key) ?? false)
+    )
   }
 
   private busySwitchError(): SessionMutationResult {
@@ -1660,6 +1686,25 @@ class FeishuBridgeRuntime {
       ok: false,
       error: '该会话正在处理消息或等待回复，暂不能切换绑定。请稍后重试。'
     }
+  }
+
+  /**
+   * The final idleness check and registering "switching" must be one
+   * synchronous segment with no await between them. Everything after the gate
+   * is acquired is protected from new messages for this key and from a second
+   * switch for the same key; callers must release the lease in `finally`.
+   */
+  private beginMappingSwitch(
+    instance: AppInstance,
+    key: string
+  ): { lease: SessionSwitchLease } | { result: SessionMutationResult } {
+    if (!this.isCurrentInstance(instance)) {
+      return { result: { ok: false, error: '应用已删除，操作已取消。' } }
+    }
+    if (this.mappingBusy(instance, key)) return { result: this.busySwitchError() }
+    const lease = instance.sessionGate.tryBegin(key)
+    if (!lease) return { result: this.busySwitchError() }
+    return { lease }
   }
 
   /** Reads one bot's Orca chats, or null with a sanitized error. */
@@ -1808,40 +1853,51 @@ class FeishuBridgeRuntime {
     if (!target) return { ok: false, error: '请选择一个目标 Orca 会话。' }
     const listed = await this.readMappingChats(instance, resolved.bot)
     if (!listed.ok) return { ok: false, error: listed.error }
-    // The target may have started a turn while the local CLI read was in
-    // flight; never commit a switch under an active turn.
-    if (this.mappingBusy(instance, mappingKey)) return this.busySwitchError()
     const found = listed.chats.find((chat) => chat.id === target)
     if (!found || found.closed === true) {
       return { ok: false, error: '目标会话不存在或已关闭，请选择其他会话。' }
     }
+    // Atomically re-check idleness and claim the switch gate after the local
+    // CLI await. Messages arriving from here on are refused for this key, and
+    // a concurrent switch for the same key cannot pass the same gate.
+    const begun = this.beginMappingSwitch(instance, mappingKey)
+    if ('result' in begun) return begun.result
+    const { lease } = begun
     try {
-      await instance.mappings.set(mappingKey, target, Date.now(), mapping.scope)
+      // Scope metadata is preserved, but its bot attribution follows the
+      // current configured name (the primary bot may have been renamed).
+      const scope = mapping.scope
+        ? { ...mapping.scope, botName: resolved.bot }
+        : undefined
+      await instance.mappings.set(mappingKey, target, Date.now(), scope)
+      // A delete may have retired the profile while the write was queued; the
+      // write itself succeeded, but the panel must not claim a live binding.
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: '应用已删除，操作已取消。' }
+      }
+      const updated: ChatMapping = {
+        ...mapping,
+        orcaChatId: target,
+        updatedAt: Date.now(),
+        ...(scope ? { scope } : {})
+      }
+      return {
+        ok: true,
+        session: buildSessionBinding({
+          key: mappingKey,
+          mapping: updated,
+          parsed,
+          primaryBot: instance.profile.botName,
+          busy: this.mappingBusy(instance, mappingKey),
+          status: 'open',
+          title: found.title
+        })
+      }
     } catch (error) {
       this.log(`改绑会话失败：${describeError(error)}`)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
-    }
-    // A delete may have retired the profile while the write was queued; the
-    // write itself succeeded, but the panel must not claim a live binding.
-    if (!this.isCurrentInstance(instance)) {
-      return { ok: false, error: '应用已删除，操作已取消。' }
-    }
-    const updated: ChatMapping = {
-      ...mapping,
-      orcaChatId: target,
-      updatedAt: Date.now()
-    }
-    return {
-      ok: true,
-      session: buildSessionBinding({
-        key: mappingKey,
-        mapping: updated,
-        parsed,
-        primaryBot: instance.profile.botName,
-        busy: this.mappingBusy(instance, mappingKey),
-        status: 'open',
-        title: found.title
-      })
+    } finally {
+      lease.release()
     }
   }
 
@@ -1854,17 +1910,23 @@ class FeishuBridgeRuntime {
     if (!resolved.ok) return { ok: false, error: resolved.error }
     const { instance } = resolved
     const mappingKey = key as string
-    if (this.mappingBusy(instance, mappingKey)) return this.busySwitchError()
+    // One synchronous segment: idleness check + claiming the switch gate,
+    // immediately after resolveMapping returns.
+    const begun = this.beginMappingSwitch(instance, mappingKey)
+    if ('result' in begun) return begun.result
+    const { lease } = begun
     try {
       await instance.mappings.remove(mappingKey)
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: '应用已删除，操作已取消。' }
+      }
+      return { ok: true }
     } catch (error) {
       this.log(`重置会话绑定失败：${describeError(error)}`)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
+    } finally {
+      lease.release()
     }
-    if (!this.isCurrentInstance(instance)) {
-      return { ok: false, error: '应用已删除，操作已取消。' }
-    }
-    return { ok: true }
   }
 
   /**
@@ -2066,6 +2128,8 @@ class FeishuBridgeRuntime {
         gateway: cli,
         channel: port,
         mappings: instance.mappings,
+        switchGate: instance.sessionGate,
+        options: runtimeOverrides.bridgeOptions,
         getConfig: () => instance.profile,
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
         onRefused: (refused) => this.recordRefused(instance, refused),

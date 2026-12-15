@@ -10,6 +10,7 @@ import {
   type SessionBindingView
 } from '../src/session'
 import type { ChatMapping } from '../src/mapping'
+import { SessionSwitchGate } from '../src/session-gate'
 
 const PRIMARY = 'TestBot'
 
@@ -69,16 +70,26 @@ test('scope metadata distinguishes DM, group and topic; legacy rows stay unknown
   assert.equal(sessionScopeOf({ orcaChatId: 'c', updatedAt: 1 }, dm), 'unknown')
 })
 
-test('the bot is read from scope, then the key, then the profile primary', () => {
-  const key = parseMappingKey('oc_dm\u0000OtherBot')!
+test('an explicit bot key belongs to its routed bot; a bare key belongs to the current primary', () => {
+  const routed = parseMappingKey('oc_dm\u0000OtherBot')!
+  // Stale scope metadata never overrides an explicit routed bot segment.
   assert.equal(
-    sessionBotOf({ orcaChatId: 'c', updatedAt: 1, scope: { chatType: 'p2p', botName: 'Scoped' } }, key, PRIMARY),
-    'Scoped'
+    sessionBotOf({ orcaChatId: 'c', updatedAt: 1, scope: { chatType: 'p2p', botName: 'Scoped' } }, routed, PRIMARY),
+    'OtherBot'
   )
-  assert.equal(sessionBotOf({ orcaChatId: 'c', updatedAt: 1 }, key, PRIMARY), 'OtherBot')
+  assert.equal(sessionBotOf({ orcaChatId: 'c', updatedAt: 1 }, routed, PRIMARY), 'OtherBot')
+  // A bare key is the primary bot's legacy shape. After the primary is renamed,
+  // ownership follows the current primary, not the old scope.botName.
+  const bare = parseMappingKey('oc_dm')!
   assert.equal(
-    sessionBotOf({ orcaChatId: 'c', updatedAt: 1 }, parseMappingKey('oc_dm')!, PRIMARY),
-    PRIMARY
+    sessionBotOf({ orcaChatId: 'c', updatedAt: 1, scope: { chatType: 'p2p', botName: 'OldPrimary' } }, bare, 'NewPrimary'),
+    'NewPrimary'
+  )
+  assert.equal(sessionBotOf({ orcaChatId: 'c', updatedAt: 1 }, bare, PRIMARY), PRIMARY)
+  // With no current primary configured, a stale scope name is not trusted.
+  assert.equal(
+    sessionBotOf({ orcaChatId: 'c', updatedAt: 1, scope: { chatType: 'p2p', botName: 'OldPrimary' } }, bare, ''),
+    ''
   )
 })
 
@@ -182,4 +193,26 @@ test('a binding may switch only when it exists and is completely idle', () => {
   assert.equal(canSwitchSession({ busy: true, status: 'open' }), false)
   assert.equal(canSwitchSession({ busy: false, status: 'closed' }), false)
   assert.equal(canSwitchSession({ busy: false, status: 'missing' }), false)
+})
+
+test('the session switch gate is exclusive per key and releases idempotently', () => {
+  const gate = new SessionSwitchGate()
+  const first = gate.tryBegin('oc_a')!
+  assert.ok(first)
+  assert.equal(gate.isSwitching('oc_a'), true)
+  assert.equal(gate.tryBegin('oc_a'), null)
+  // A different key has its own local gate.
+  const other = gate.tryBegin('oc_b')!
+  assert.ok(other)
+  first.release()
+  first.release()
+  assert.equal(gate.isSwitching('oc_a'), false)
+  assert.equal(gate.isSwitching('oc_b'), true)
+  const again = gate.tryBegin('oc_a')
+  assert.ok(again)
+  other.release()
+  again.release()
+  assert.equal(gate.isSwitching('oc_b'), false)
+  assert.equal(gate.isSwitching(''), false)
+  assert.equal(gate.tryBegin(''), null)
 })

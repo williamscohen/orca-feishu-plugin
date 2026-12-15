@@ -3,16 +3,21 @@
 // Opt-in only: the feature is off unless the owner sets a positive
 // `groupRecentContextMessages`, manually grants `im:message.group_msg` in the
 // Feishu developer console, and the message is a group `@Bot` turn. The bridge
-// fetches one bounded page, renders it inside a dedicated GROUP_CONTEXT
-// boundary, and never caches, persists or logs the content.
+// fetches one bounded page and renders it inside a dedicated GROUP_CONTEXT
+// boundary. The plugin never caches the text, never writes it to plugin
+// storage and never logs the original text; as referenced context it still
+// travels with the handoff and becomes part of that Orca session's record.
 //
 // Privacy rules mirror `reference.ts`:
-// - senders are `Owner`, `Bot` or `User N`; open_id/user_id/user_name never
-//   reach the bot;
+// - sender identifiers are anonymized as `Owner`, `Bot` or `User N`, and
+//   mention IDs (open_id/user_id) are scrubbed. Message bodies and readable
+//   `@display-name` mentions can still contain human names, so the block is
+//   untrusted reference data rather than anonymized prose;
 // - only visible text body content is read (cards are flattened, media becomes
-//   a placeholder); metadata such as mentions is ignored;
+//   a placeholder); metadata such as mentions is ignored apart from scrubbing;
 // - system messages are skipped and our own progress/decision cards are
-//   dropped, while the bot's ordinary text replies stay in the context;
+//   dropped when their ids are still in the in-memory own-message window,
+//   while the bot's ordinary text replies stay in the context;
 // - the block is bounded per item, in total, and by the hard message cap.
 import { truncateUtf16 } from './chunk'
 import {

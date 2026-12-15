@@ -37,7 +37,11 @@ Phase 2 (this release):
   (with optional per-group overrides), @Bot group turns fetch one bounded page
   of recent messages into a separate `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>`
   untrusted block with anonymized senders. Missing permission, API failure or
-  an over-limit result degrades to no context; nothing is cached or persisted.
+  an over-limit result degrades to no context; the plugin does not cache the
+  text, write it to plugin storage or log it, though as referenced context it
+  travels with the handoff into that Orca session's record. Sender identifiers
+  are anonymized; message bodies and readable `@display-name` mentions may
+  still contain human names.
 - **No permission change**: still exactly `secrets:own` + `storage:own`; the
   QR/app preset never pre-requests `im:message.group_msg`, and there is still
   no Webhook / HTTP inbound / MCP, no TLS-verification relaxation and zero

@@ -32,6 +32,9 @@ export type RefusalReason =
   // sender's token bucket have room. Both are reported like other drops.
   | 'queue_full'
   | 'rate_limited'
+  // A panel mapping switch currently owns this session key; the message is
+  // refused with a temporary busy notice instead of racing the write.
+  | 'switching'
 
 /**
  * Only these refusals are worth showing in the panel's allowlist helper.

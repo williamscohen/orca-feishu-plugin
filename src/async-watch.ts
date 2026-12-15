@@ -89,6 +89,13 @@ function settledState(state: string | null | undefined): boolean {
  */
 export class AsyncWatchRegistry {
   private readonly watches = new Map<string, AsyncWatch>()
+  /**
+   * Deliveries whose `onReply` promise is still running after their watch was
+   * removed. Kept separately from `watches` so the one-delivery dedupe rule
+   * holds while the Bridge can still report the session as busy until the
+   * send promise settles (success or failure).
+   */
+  private readonly delivering = new Map<string, number>()
   private readonly deps: AsyncWatchDeps
   private readonly pollIntervalMs: number
   private readonly ttlMs: number
@@ -116,6 +123,11 @@ export class AsyncWatchRegistry {
 
   has(key: string): boolean {
     return this.watches.has(key)
+  }
+
+  /** True while an already-triggered async reply is still being delivered. */
+  isDelivering(key: string): boolean {
+    return (this.delivering.get(key) ?? 0) > 0
   }
 
   /**
@@ -190,10 +202,13 @@ export class AsyncWatchRegistry {
         if (!settledState(reply.state) && !stable) continue
 
         this.watches.delete(watch.key)
+        this.markDelivering(watch.key, 1)
         try {
           await this.deps.onReply(watch, text)
         } catch (error) {
           this.deps.log(`异步回推失败：${error instanceof Error ? error.message : String(error)}`)
+        } finally {
+          this.markDelivering(watch.key, -1)
         }
       }
     } finally {
@@ -210,6 +225,12 @@ export class AsyncWatchRegistry {
    */
   isStillAuthorized(watch: AsyncWatch): boolean {
     return asyncPushStillAllowed(watch.item, this.deps.getConfig(), this.deps.now())
+  }
+
+  private markDelivering(key: string, delta: number): void {
+    const next = (this.delivering.get(key) ?? 0) + delta
+    if (next <= 0) this.delivering.delete(key)
+    else this.delivering.set(key, next)
   }
 
   private ensureTimer(): void {

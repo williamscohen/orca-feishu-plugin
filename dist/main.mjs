@@ -139276,6 +139276,27 @@ async function discoverNewChat(options) {
   }
 }
 
+// src/session-gate.ts
+var SessionSwitchGate = class {
+  switching = /* @__PURE__ */ new Set();
+  /** Marks a key as switching; null when it is already switching. */
+  tryBegin(key) {
+    if (!key || this.switching.has(key)) return null;
+    this.switching.add(key);
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        this.switching.delete(key);
+      }
+    };
+  }
+  isSwitching(key) {
+    return key !== "" && this.switching.has(key);
+  }
+};
+
 // src/reference.ts
 var REFERENCE_LIMITS = {
   maxDepth: 3,
@@ -140931,6 +140952,13 @@ function settledState(state) {
 }
 var AsyncWatchRegistry = class {
   watches = /* @__PURE__ */ new Map();
+  /**
+   * Deliveries whose `onReply` promise is still running after their watch was
+   * removed. Kept separately from `watches` so the one-delivery dedupe rule
+   * holds while the Bridge can still report the session as busy until the
+   * send promise settles (success or failure).
+   */
+  delivering = /* @__PURE__ */ new Map();
   deps;
   pollIntervalMs;
   ttlMs;
@@ -140953,6 +140981,10 @@ var AsyncWatchRegistry = class {
   }
   has(key) {
     return this.watches.has(key);
+  }
+  /** True while an already-triggered async reply is still being delivered. */
+  isDelivering(key) {
+    return (this.delivering.get(key) ?? 0) > 0;
   }
   /**
    * Registers (or replaces) one watch. Replacing the same conversation+bot
@@ -141018,10 +141050,13 @@ var AsyncWatchRegistry = class {
         if (typeof text2 !== "string" || !text2.trim()) continue;
         if (!settledState(reply.state) && !stable) continue;
         this.watches.delete(watch.key);
+        this.markDelivering(watch.key, 1);
         try {
           await this.deps.onReply(watch, text2);
         } catch (error) {
           this.deps.log(`\u5F02\u6B65\u56DE\u63A8\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          this.markDelivering(watch.key, -1);
         }
       }
     } finally {
@@ -141037,6 +141072,11 @@ var AsyncWatchRegistry = class {
    */
   isStillAuthorized(watch) {
     return asyncPushStillAllowed(watch.item, this.deps.getConfig(), this.deps.now());
+  }
+  markDelivering(key, delta) {
+    const next = (this.delivering.get(key) ?? 0) + delta;
+    if (next <= 0) this.delivering.delete(key);
+    else this.delivering.set(key, next);
   }
   ensureTimer() {
     if (!this.autoStart || this.handle || this.watches.size === 0) return;
@@ -142285,6 +142325,7 @@ var NOTIFY = {
   forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
   queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
   senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
+  bindingSwitching: "\u8BE5\u4F1A\u8BDD\u7684\u7ED1\u5B9A\u6B63\u5728\u5207\u6362\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
   newChatStarted: "\u5DF2\u91CD\u7F6E\u5F53\u524D\u4F1A\u8BDD\u6620\u5C04\u3002\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u4E00\u4E2A Orca \u804A\u5929\u3002",
   emptyRoutedRequest: "\u8BF7\u5728 /Bot \u540D\u79F0\u540E\u5199\u660E\u9700\u6C42\uFF0C\u4F8B\u5982 /BotName \u5E2E\u6211\u603B\u7ED3\u8FD9\u6BB5\u5185\u5BB9\u3002",
   privateUnavailable: "\u65E0\u6CD5\u79C1\u804A\u539F\u6D88\u606F\u53D1\u9001\u8005\uFF08\u7F3A\u5C11 ou_ open_id\uFF09\uFF0C\u672C\u6B21\u7FA4\u804A\u89E6\u53D1\u4E0D\u56DE\u590D\u3002",
@@ -142375,6 +142416,7 @@ var Bridge = class {
   outboundImages;
   outboundFiles;
   groupHistory;
+  switchGate;
   ownMessages;
   onPair;
   /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
@@ -142424,6 +142466,7 @@ var Bridge = class {
     this.outboundImages = deps.outboundImages ?? null;
     this.outboundFiles = deps.outboundFiles ?? null;
     this.groupHistory = deps.groupHistory ?? null;
+    this.switchGate = deps.switchGate ?? new SessionSwitchGate();
     this.ownMessages = deps.ownMessages ?? null;
     this.onPair = deps.onPair;
     this.ownerActive = deps.isActive ?? (() => true);
@@ -142498,6 +142541,10 @@ var Bridge = class {
     }
     const admission = this.enqueue(message);
     if (admission === "queued") return decision;
+    if (admission === "switching") {
+      await this.notify(message, NOTIFY.bindingSwitching, true);
+      return { allowed: false, reason: "switching" };
+    }
     if (admission === "queue_full") {
       await this.noticeDrop(message, NOTIFY.queueFull);
       return { allowed: false, reason: "queue_full" };
@@ -142555,7 +142602,7 @@ var Bridge = class {
    */
   isSessionBusy(key) {
     if (!key) return true;
-    return (this.pendingKeys.get(key) ?? 0) > 0 || this.activeKeys.has(key) || this.asyncWatches.has(key);
+    return this.switchGate.isSwitching(key) || (this.pendingKeys.get(key) ?? 0) > 0 || this.activeKeys.has(key) || this.asyncWatches.has(key) || this.asyncWatches.isDelivering(key);
   }
   /** Resolves when every queue has drained. */
   whenIdle() {
@@ -142570,6 +142617,8 @@ var Bridge = class {
    * filling the queue instantly. A rejected message never reaches the queue.
    */
   enqueue(message) {
+    const key = this.admissionKey(message);
+    if (key && this.switchGate.isSwitching(key)) return "switching";
     const queue = this.queues.get(message.chatId);
     if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
       return "queue_full";
@@ -142577,7 +142626,6 @@ var Bridge = class {
     if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
       return "rate_limited";
     }
-    const key = this.admissionKey(message);
     let target = queue;
     if (!target) {
       target = { items: [], running: false };
@@ -145664,8 +145712,10 @@ function sessionScopeOf(mapping, parsed) {
   if (chatType === "group") return "group";
   return "unknown";
 }
-function sessionBotOf(mapping, parsed, primaryBot) {
-  return mapping.scope?.botName?.trim() || parsed.botName.trim() || primaryBot.trim();
+function sessionBotOf(_mapping, parsed, primaryBot) {
+  const explicit = parsed.botName.trim();
+  if (explicit) return explicit;
+  return primaryBot.trim();
 }
 function buildSessionBinding(input) {
   const { key, mapping, parsed, primaryBot, busy, status, title } = input;
@@ -145794,6 +145844,9 @@ function resetRuntimeOverrides() {
 }
 async function pollItemsOnceForTest() {
   await runtime?.pollItemsNow();
+}
+async function pollAsyncOnceForTest() {
+  await runtime?.pollAsyncNow();
 }
 async function dispatchCardActionForTest(profileId, event) {
   return runtime?.dispatchCardAction(profileId, event);
@@ -145967,6 +146020,12 @@ var FeishuBridgeRuntime = class {
   async pollItemsNow() {
     await this.pollItems();
   }
+  /** Test seam: runs each connected Bridge's async-watch poll once. */
+  async pollAsyncNow() {
+    for (const instance of this.instances.values()) {
+      if (instance.bridge) await instance.bridge.asyncWatcher.pollOnce();
+    }
+  }
   /** Test seam: dispatches one card action through the production handler. */
   async dispatchCardAction(profileId, event) {
     const instance = this.instances.get(profileId);
@@ -146090,6 +146149,7 @@ var FeishuBridgeRuntime = class {
       dedup: new Deduper(),
       chatNames: /* @__PURE__ */ new Map(),
       mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
+      sessionGate: new SessionSwitchGate(),
       refusedRecorder: new RefusedRecorder({
         initial: normalizeRefusedHistory(rawHistory),
         write: async (entries) => {
@@ -146911,15 +146971,34 @@ var FeishuBridgeRuntime = class {
     }
     return { ok: true, instance, mapping, parsed, bot };
   }
-  /** True while a turn, queued message or background watch owns the mapping. */
+  /**
+   * True while a turn, queued message, background watch, in-flight async
+   * delivery or another switch owns the mapping. The gate lives on the
+   * instance so a reconnect (new Bridge) cannot forget an in-flight switch.
+   */
   mappingBusy(instance, key) {
-    return instance.bridge?.isSessionBusy(key) ?? false;
+    return instance.sessionGate.isSwitching(key) || (instance.bridge?.isSessionBusy(key) ?? false);
   }
   busySwitchError() {
     return {
       ok: false,
       error: "\u8BE5\u4F1A\u8BDD\u6B63\u5728\u5904\u7406\u6D88\u606F\u6216\u7B49\u5F85\u56DE\u590D\uFF0C\u6682\u4E0D\u80FD\u5207\u6362\u7ED1\u5B9A\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"
     };
+  }
+  /**
+   * The final idleness check and registering "switching" must be one
+   * synchronous segment with no await between them. Everything after the gate
+   * is acquired is protected from new messages for this key and from a second
+   * switch for the same key; callers must release the lease in `finally`.
+   */
+  beginMappingSwitch(instance, key) {
+    if (!this.isCurrentInstance(instance)) {
+      return { result: { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" } };
+    }
+    if (this.mappingBusy(instance, key)) return { result: this.busySwitchError() };
+    const lease = instance.sessionGate.tryBegin(key);
+    if (!lease) return { result: this.busySwitchError() };
+    return { lease };
   }
   /** Reads one bot's Orca chats, or null with a sanitized error. */
   async readMappingChats(instance, bot) {
@@ -147039,37 +147118,43 @@ var FeishuBridgeRuntime = class {
     if (!target) return { ok: false, error: "\u8BF7\u9009\u62E9\u4E00\u4E2A\u76EE\u6807 Orca \u4F1A\u8BDD\u3002" };
     const listed = await this.readMappingChats(instance, resolved.bot);
     if (!listed.ok) return { ok: false, error: listed.error };
-    if (this.mappingBusy(instance, mappingKey2)) return this.busySwitchError();
     const found = listed.chats.find((chat) => chat.id === target);
     if (!found || found.closed === true) {
       return { ok: false, error: "\u76EE\u6807\u4F1A\u8BDD\u4E0D\u5B58\u5728\u6216\u5DF2\u5173\u95ED\uFF0C\u8BF7\u9009\u62E9\u5176\u4ED6\u4F1A\u8BDD\u3002" };
     }
+    const begun = this.beginMappingSwitch(instance, mappingKey2);
+    if ("result" in begun) return begun.result;
+    const { lease } = begun;
     try {
-      await instance.mappings.set(mappingKey2, target, Date.now(), mapping.scope);
+      const scope = mapping.scope ? { ...mapping.scope, botName: resolved.bot } : void 0;
+      await instance.mappings.set(mappingKey2, target, Date.now(), scope);
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      const updated = {
+        ...mapping,
+        orcaChatId: target,
+        updatedAt: Date.now(),
+        ...scope ? { scope } : {}
+      };
+      return {
+        ok: true,
+        session: buildSessionBinding({
+          key: mappingKey2,
+          mapping: updated,
+          parsed,
+          primaryBot: instance.profile.botName,
+          busy: this.mappingBusy(instance, mappingKey2),
+          status: "open",
+          title: found.title
+        })
+      };
     } catch (error) {
       this.log(`\u6539\u7ED1\u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`);
       return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
+    } finally {
+      lease.release();
     }
-    if (!this.isCurrentInstance(instance)) {
-      return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-    }
-    const updated = {
-      ...mapping,
-      orcaChatId: target,
-      updatedAt: Date.now()
-    };
-    return {
-      ok: true,
-      session: buildSessionBinding({
-        key: mappingKey2,
-        mapping: updated,
-        parsed,
-        primaryBot: instance.profile.botName,
-        busy: this.mappingBusy(instance, mappingKey2),
-        status: "open",
-        title: found.title
-      })
-    };
   }
   /** Resets one idle mapping so the next message starts a new Orca chat. */
   async resetMappingBinding(profileId, key) {
@@ -147077,17 +147162,21 @@ var FeishuBridgeRuntime = class {
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const { instance } = resolved;
     const mappingKey2 = key;
-    if (this.mappingBusy(instance, mappingKey2)) return this.busySwitchError();
+    const begun = this.beginMappingSwitch(instance, mappingKey2);
+    if ("result" in begun) return begun.result;
+    const { lease } = begun;
     try {
       await instance.mappings.remove(mappingKey2);
+      if (!this.isCurrentInstance(instance)) {
+        return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      return { ok: true };
     } catch (error) {
       this.log(`\u91CD\u7F6E\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF1A${describeError3(error)}`);
       return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
+    } finally {
+      lease.release();
     }
-    if (!this.isCurrentInstance(instance)) {
-      return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-    }
-    return { ok: true };
   }
   /**
    * The panel's "从已加入群中选择" source. Reads the connected bot's chat list
@@ -147262,6 +147351,8 @@ var FeishuBridgeRuntime = class {
         gateway: cli,
         channel: port,
         mappings: instance.mappings,
+        switchGate: instance.sessionGate,
+        options: runtimeOverrides.bridgeOptions,
         getConfig: () => instance.profile,
         log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
         onRefused: (refused) => this.recordRefused(instance, refused),
@@ -147821,6 +147912,7 @@ export {
   activate as default,
   describeChatListError,
   dispatchCardActionForTest,
+  pollAsyncOnceForTest,
   pollItemsOnceForTest,
   resetQrRuntimeOverrides,
   resetRuntimeOverrides,

@@ -48,20 +48,21 @@ export function sessionScopeOf(
 }
 
 /**
- * The bot a mapping belongs to: recorded scope first, then the key's routed
- * bot segment, then the profile's current primary bot. Only used for display
- * and for validating a rebind against that bot's own chat list.
+ * The bot a mapping belongs to. A key with an explicit routed bot segment
+ * (`chat\0Bot`) belongs to that bot, regardless of stale scope metadata. A
+ * key without one is the primary bot's legacy key shape, so its owner is the
+ * profile's *current* primary bot; a recorded old `scope.botName` is stale
+ * after the primary bot is renamed. Only used for display and for validating a
+ * switch against that bot's own configured list.
  */
 export function sessionBotOf(
-  mapping: ChatMapping,
+  _mapping: ChatMapping,
   parsed: ParsedMappingKey,
   primaryBot: string
 ): string {
-  return (
-    mapping.scope?.botName?.trim() ||
-    parsed.botName.trim() ||
-    primaryBot.trim()
-  )
+  const explicit = parsed.botName.trim()
+  if (explicit) return explicit
+  return primaryBot.trim()
 }
 
 export interface BuildSessionInput {
