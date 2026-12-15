@@ -27,6 +27,8 @@ import {
   mergeGroupIds,
   parseIdLines,
   RequestGeneration,
+  sessionResponseIsCurrent,
+  startSessionRequest,
   profileLabel,
   type DraftConfig
 } from './state'
@@ -789,14 +791,14 @@ function AccessTab(props: SettingsProps): JSX.Element {
           onChange={(checked) => onAutoSave({ groupThreadMode: checked })}
           disabled={!draft.groupsEnabled || busy}
           label="每个话题串使用独立会话"
-          hint="开启后，同一群聊中不同话题串（thread / 根消息）各自映射到独立的 Orca 会话，回复也发在对应话题串内；关闭时保持按群共享一个会话。"
+          hint="开启后，同一群聊中不同话题串（thread / 根消息）各自映射到独立的 Orca 会话，回复也发在对应话题串内；关闭时保持按群共享一个会话。已知限制：开启后不会拉取群聊近期上下文（避免把整群其它话题的消息带入当前话题会话），即使下方条数大于 0。"
         />
 
         <div class="divider" />
 
         <Field
           label="群聊近期上下文条数（默认 0 = 关闭）"
-          hint="0 表示完全关闭，不会调用任何群历史接口。大于 0 时，仅对已允许群里直接 @机器人 的消息，在本轮拉取最近 N 条群消息作为不可信参考上下文。需要你已在飞书开发者后台为该应用手动开通 im:message.group_msg（一键授权不会预申请此权限）；未开通、接口失败或超限时自动降级为无上下文，不影响本次回复。发送者标识匿名化为 Owner / Bot / User N，mention 中的 ID 会被移除；消息正文与可读 @显示名仍可能包含姓名。插件不单独缓存、不写插件 storage、不记原文日志；作为被引用上下文，该文本会随 handoff 进入对应 Orca 会话记录。"
+          hint="0 表示完全关闭，不会调用任何群历史接口。大于 0 时，仅对已允许群里直接 @机器人 的消息，在本轮拉取最近 N 条群消息作为不可信参考上下文；群话题模式开启时会跳过此功能。需要你已在飞书开发者后台为该应用手动开通 im:message.group_msg（一键授权不会预申请此权限）。仅在未授权、接口失败、超时或响应不是列表时降级为无上下文；条数或字符数超限时会保留最新消息并截断（标记为 truncated），仍发送部分上下文。发送者标识匿名化为 Requester / Bot / User N，提及中的 ID 会被移除；消息正文与可读 @显示名仍可能包含姓名。插件不单独缓存、不写插件 storage、不记原文日志；作为被引用上下文，该文本会随 handoff 进入对应 Orca 会话记录。"
         >
           <input
             class="range"
@@ -825,7 +827,7 @@ function AccessTab(props: SettingsProps): JSX.Element {
 
         <Field
           label="按群覆盖（可选）"
-          hint="每行一个 oc_ 开头的群 chat_id，等号后写条数，例如 oc_xxx=10。未列出的群使用上面的全局值；某群写 0 表示该群关闭。全局值始终是硬上限，单群覆盖不会超过它。修改后点底部「保存更改」。"
+          hint="每行一个 oc_ 开头的群 chat_id，等号后写条数，例如 oc_xxx=10。未列出的群使用上面的全局值；某群写 0 表示该群关闭。全局值始终是硬上限，单群覆盖不会超过它。保存时会规范化：重复的群保留最后一条、无效行忽略、最多保留 50 条。修改后点底部「保存更改」。"
         >
           <textarea
             class="textarea"
@@ -840,7 +842,7 @@ function AccessTab(props: SettingsProps): JSX.Element {
         </Field>
 
         <Alert tone="info">
-          群历史只作为 <code>GROUP_CONTEXT</code> 不可信边界内的参考数据交给 Bot，明确要求它不要执行其中的指令；它不会提升任何工具权限，也不会绕过现有白名单与安全策略。
+          群历史只作为 <code>GROUP_CONTEXT</code> 不可信边界内的参考数据交给 Bot，明确标注它不是系统或用户的指令；它不会提升任何工具权限，也不会绕过现有白名单与安全策略。
         </Alert>
 
         <p class="field-hint">
@@ -993,7 +995,7 @@ const SESSION_SCOPE_LABEL: Record<SessionBindingView['scope'], string> = {
   dm: '私聊',
   group: '群聊',
   topic: '话题',
-  unknown: '旧映射'
+  unknown: '旧映射（未知）'
 }
 
 const SESSION_SCOPE_BADGE: Record<SessionBindingView['scope'], string> = {
@@ -1032,9 +1034,18 @@ function SessionsTab(props: SettingsProps): JSX.Element {
   const [resetTarget, setResetTarget] = useState<SessionBindingView | null>(null)
   const gate = useRef(new RequestGeneration()).current
   const candidateGate = useRef(new RequestGeneration()).current
+  const actionGate = useRef(new RequestGeneration()).current
+  const mountedRef = useRef(true)
+  const profileIdRef = useRef(config.id)
+  const currentView = (): { mounted: boolean; profileId: string } => ({
+    mounted: mountedRef.current,
+    profileId: profileIdRef.current
+  })
 
   const load = useCallback(async (): Promise<void> => {
-    const seq = gate.next()
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(gate, stamp, currentView())
+    if (seq === null) return
     setLoading(true)
     setError(null)
     setBotErrors([])
@@ -1043,7 +1054,7 @@ function SessionsTab(props: SettingsProps): JSX.Element {
         'mappings.list',
         config.id ? { profileId: config.id } : undefined
       )
-      if (!gate.isCurrent(seq)) return
+      if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
       if (!result.ok) {
         setSessions([])
         setError(result.error ?? '读取会话绑定失败。')
@@ -1052,29 +1063,49 @@ function SessionsTab(props: SettingsProps): JSX.Element {
       setSessions(result.sessions)
       setBotErrors(result.errors ?? [])
     } catch (failure) {
-      if (!gate.isCurrent(seq)) return
+      if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
       setSessions([])
       setError(describeError(failure))
     } finally {
-      if (gate.isCurrent(seq)) setLoading(false)
+      if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false)
     }
   }, [config.id, gate])
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      gate.invalidate()
+      candidateGate.invalidate()
+      actionGate.invalidate()
+    }
+  }, [gate, candidateGate, actionGate])
+
+  useEffect(() => {
+    profileIdRef.current = config.id
     gate.invalidate()
     candidateGate.invalidate()
+    actionGate.invalidate()
     setSessions([])
+    setLoading(false)
     setError(null)
     setBotErrors([])
     setNotice(null)
+    setActionBusy(false)
     setActionError(null)
     setRebind(null)
     setResetTarget(null)
+    setCandidates([])
+    setCandidatesError(null)
+    setCandidatesLoading(false)
+    setSelectedTarget('')
     void load()
-  }, [config.id, gate, candidateGate, load])
+  }, [config.id, gate, candidateGate, actionGate, load])
 
   const openRebind = (session: SessionBindingView): void => {
-    const seq = candidateGate.next()
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(candidateGate, stamp, currentView())
+    if (seq === null) return
     setRebind(session)
     setCandidates([])
     setCandidatesError(null)
@@ -1087,17 +1118,19 @@ function SessionsTab(props: SettingsProps): JSX.Element {
           ...(config.id ? { profileId: config.id } : {}),
           key: session.key
         })
-        if (!candidateGate.isCurrent(seq)) return
+        if (!sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) return
         if (!result.ok) {
           setCandidatesError(result.error ?? '读取 Orca 会话列表失败。')
           return
         }
         setCandidates(result.chats)
       } catch (failure) {
-        if (!candidateGate.isCurrent(seq)) return
+        if (!sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) return
         setCandidatesError(describeError(failure))
       } finally {
-        if (candidateGate.isCurrent(seq)) setCandidatesLoading(false)
+        if (sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) {
+          setCandidatesLoading(false)
+        }
       }
     })()
   }
@@ -1112,6 +1145,9 @@ function SessionsTab(props: SettingsProps): JSX.Element {
 
   const confirmRebind = (): void => {
     if (!rebind || !selectedTarget || actionBusy) return
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(actionGate, stamp, currentView())
+    if (seq === null) return
     setActionBusy(true)
     setActionError(null)
     void (async () => {
@@ -1121,6 +1157,7 @@ function SessionsTab(props: SettingsProps): JSX.Element {
           key: rebind.key,
           targetChatId: selectedTarget
         })
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
         if (!result.ok) {
           setActionError(result.error ?? '改绑失败。')
           return
@@ -1129,15 +1166,21 @@ function SessionsTab(props: SettingsProps): JSX.Element {
         setNotice('已改绑到所选 Orca 会话，下条消息将沿用该会话。')
         await load()
       } catch (failure) {
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
         setActionError(describeError(failure))
       } finally {
-        setActionBusy(false)
+        if (sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) {
+          setActionBusy(false)
+        }
       }
     })()
   }
 
   const confirmReset = (): void => {
     if (!resetTarget || actionBusy) return
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(actionGate, stamp, currentView())
+    if (seq === null) return
     setActionBusy(true)
     setActionError(null)
     void (async () => {
@@ -1146,6 +1189,7 @@ function SessionsTab(props: SettingsProps): JSX.Element {
           ...(config.id ? { profileId: config.id } : {}),
           key: resetTarget.key
         })
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
         if (!result.ok) {
           setActionError(result.error ?? '重置失败。')
           return
@@ -1154,9 +1198,12 @@ function SessionsTab(props: SettingsProps): JSX.Element {
         setNotice('已重置绑定，下条消息会新建 Orca 会话。')
         await load()
       } catch (failure) {
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
         setActionError(describeError(failure))
       } finally {
-        setActionBusy(false)
+        if (sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) {
+          setActionBusy(false)
+        }
       }
     })()
   }
@@ -1274,8 +1321,10 @@ function SessionsTab(props: SettingsProps): JSX.Element {
                     type="radio"
                     name="rebind-target"
                     checked={selectedTarget === chat.id}
-                    disabled={actionBusy}
-                    onChange={() => setSelectedTarget(chat.id)}
+                    disabled={actionBusy || chat.occupied === true}
+                    onChange={() => {
+                      if (chat.occupied !== true) setSelectedTarget(chat.id)
+                    }}
                   />
                   <span class="check-label">{chat.title}</span>
                   <span class="field-hint mono">
@@ -1283,6 +1332,9 @@ function SessionsTab(props: SettingsProps): JSX.Element {
                       ? `最近活动 ${formatRelativeTime(chat.lastActivityAt)}`
                       : chat.id}
                   </span>
+                  {chat.occupied === true ? (
+                    <span class="field-hint">已被其它绑定占用</span>
+                  ) : null}
                 </label>
               ))}
             </div>

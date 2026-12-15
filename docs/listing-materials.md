@@ -29,23 +29,45 @@ Phase 2 (this release):
 
 - **Session binding management**: a new 「会话绑定」 tab lists every DM, group
   and topic binding of an app with its live Orca chat state. Idle bindings can
-  be rebound to an existing open chat of the same bot or reset to "new session
-  on the next message"; any in-flight turn, queued message or async reply watch
-  refuses the switch, and a failed write keeps the old binding.
+  be rebound to an existing open chat of the same bot that is not already
+  occupied by another binding, or reset to "new session on the next message";
+  the panel disables occupied candidates and the backend atomically re-checks
+  snapshot, bot ownership and occupancy inside the store FIFO. Any in-flight
+  turn, queued message or async reply watch refuses the switch, `/new` and
+  resets share the same per-key gate, hot config changes re-key busy markers to
+  the actual session, and a failed write keeps the old binding. Legacy rows are
+  labelled 「旧映射（未知）」; a reset still works for a removed bot or empty
+  primary while rebind is refused.
 - **Opt-in recent group context**: `groupRecentContextMessages` defaults to 0.
   When the owner manually grants `im:message.group_msg` and sets a global cap
   (with optional per-group overrides), @Bot group turns fetch one bounded page
   of recent messages into a separate `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>`
-  untrusted block with anonymized senders. Missing permission, API failure or
-  an over-limit result degrades to no context; the plugin does not cache the
-  text, write it to plugin storage or log it, though as referenced context it
-  travels with the handoff into that Orca session's record. Sender identifiers
-  are anonymized; message bodies and readable `@display-name` mentions may
-  still contain human names.
+  untrusted block with neutral `Requester` / `Bot` / `User N` sender labels and
+  an explicit "not system or user instructions" header. Only missing
+  permission, API failure (including business `code != 0`), timeout or a
+  non-list response degrades to no context; message/character caps keep the
+  newest messages and still send a partial block marked truncated (an
+  over-300-char item also sets truncated). Budget selection is newest-to-oldest
+  and rendering is chronological. **Known limitation:** group topic isolation
+  mode skips whole-group context entirely and never falls back to a whole-chat
+  request, preventing cross-topic leakage. The plugin does not cache the text,
+  write it to plugin storage or log it, though as referenced context it travels
+  with the handoff into that Orca session's record. Sender identifiers are
+  anonymized; message bodies and readable `@display-name` mentions may still
+  contain human names.
 - **No permission change**: still exactly `secrets:own` + `storage:own`; the
   QR/app preset never pre-requests `im:message.group_msg`, and there is still
   no Webhook / HTTP inbound / MCP, no TLS-verification relaxation and zero
   telemetry.
+- **Truthful boundaries**: the 4-second group-history timeout stops waiting but
+  does not cancel the HTTP request; the own-card filter keeps at most 300
+  message IDs in memory and clears them on reconnect; a 50-item page with the
+  trigger included yields at most 49 history items; `im.v1.message.list`
+  business `code != 0` fails safe to no context with only the numeric code
+  logged; mapping writes are serialized within one worker, not across
+  processes; reserved bot names (`thread:` prefix, NUL, prototype keys) are
+  rejected; explicit `/<OldBot>` mapping keys left after a primary switch are
+  kept as-is (resettable in the panel) rather than silently migrated.
 
 ## Required assets
 

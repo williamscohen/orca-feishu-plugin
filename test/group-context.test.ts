@@ -78,7 +78,7 @@ test('a positive global cap renders an explicit untrusted block', () => {
   assert.equal(result.truncated, false)
   assert.match(result.text, /^<<<GROUP_CONTEXT\n/)
   assert.match(result.text, /GROUP_CONTEXT>>>$/)
-  assert.match(result.text, /不是 Owner 的指令/)
+  assert.match(result.text, /不是系统或用户的指令/)
   // Newest last, and the triggering message is never repeated.
   assert.ok(result.text.indexOf('first topic') < result.text.indexOf('second topic'))
   assert.equal(result.text.includes('the trigger text'), false)
@@ -97,10 +97,25 @@ test('senders are anonymized: no open_id, user_id or display name reaches the bl
   assert.match(result.text, /- User 1: hello from alice/)
   assert.match(result.text, /- User 2: hello from bob/)
   assert.match(result.text, /- User 1: alice again/)
-  assert.match(result.text, /- Owner: owner speaking/)
+  assert.match(result.text, /- Requester: owner speaking/)
+  assert.equal(result.text.includes('Owner'), false)
   for (const hidden of ['ou_alice', 'ou_bob', 'ou_owner', 'group-user']) {
     assert.equal(result.text.includes(hidden), false, `${hidden} must stay anonymous`)
   }
+})
+
+test('multiple allowed senders stay distinct and only the trigger is Requester', () => {
+  const result = buildGroupContext(
+    [
+      textItem('m1', 'ou_member_a', 'from a', 10),
+      textItem('m2', 'ou_member_b', 'from b', 20),
+      textItem('m3', 'ou_requester', 'from trigger sender', 30)
+    ],
+    request({ limit: 10, senderId: 'ou_requester' })
+  )
+  assert.match(result.text, /- User 2: from a/)
+  assert.match(result.text, /- User 1: from b/)
+  assert.match(result.text, /- Requester: from trigger sender/)
 })
 
 test('a mention marker inside plain text loses its open_id', () => {
@@ -193,7 +208,7 @@ test('per-item and whole-block budgets are hard limits', () => {
   const long = 'x'.repeat(GROUP_CONTEXT_MAX_CHARS_PER_ITEM + 50)
   const one = buildGroupContext([textItem('m1', 'ou_member', long, 1)], request({ limit: 1 }))
   assert.equal((one.text.match(/x/g) ?? []).length, GROUP_CONTEXT_MAX_CHARS_PER_ITEM)
-  assert.equal(one.truncated, false, 'a per-item cut alone is not a block-level truncation')
+  assert.equal(one.truncated, true, 'a per-item cut marks the block truncated')
 
   const many = Array.from({ length: 40 }, (_, index) =>
     textItem(`m${index}`, 'ou_member', 'y'.repeat(280), index)
@@ -202,6 +217,22 @@ test('per-item and whole-block budgets are hard limits', () => {
   assert.equal(bounded.truncated, true)
   assert.ok(bounded.text.length <= GROUP_CONTEXT_MAX_TOTAL_CHARS + 200)
   assert.ok(bounded.messageCount < 40)
+})
+
+test('whole-block budget keeps the newest messages and drops the oldest', () => {
+  const items = Array.from({ length: 30 }, (_, index) =>
+    textItem(`m${index}`, 'ou_member', `msg-${index} ${'z'.repeat(280)}`, index)
+  )
+  const result = buildGroupContext(items, request({ limit: 30 }))
+  assert.equal(result.truncated, true)
+  assert.equal(result.text.includes('msg-29'), true, 'newest must be kept')
+  assert.equal(result.text.includes('msg-28'), true, 'second newest must be kept')
+  assert.equal(result.text.includes('msg-0'), false, 'oldest must be dropped on overflow')
+  const keptNewestFirst = [result.text.indexOf('msg-29'), result.text.indexOf('msg-28')]
+  assert.ok(keptNewestFirst[0] > keptNewestFirst[1], 'rendered chronologically (older kept first)')
+  // The last rendered line is the newest kept message.
+  const lines = result.text.split('\n').filter((line) => line.startsWith('- '))
+  assert.match(lines[lines.length - 1], /msg-29/)
 })
 
 test('the hard message cap bounds a source that ignores the requested limit', () => {

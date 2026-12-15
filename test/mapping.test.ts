@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { KeyedStorage, MappingStore, MAX_MAPPINGS, type JsonStorage } from '../src/mapping'
+import { KeyedStorage, MappingStore, MAX_MAPPINGS, type ChatMapping, type JsonStorage } from '../src/mapping'
 import { memoryStorage } from './helpers'
 
 test('a mapping survives store round-trips', async () => {
@@ -439,6 +439,148 @@ test('a concurrent rebind and another chat write keep both mappings', async () =
     orcaChatId: 'chat-c',
     updatedAt: 4,
     scope: { chatType: 'group', chatName: 'new-group' }
+  })
+})
+
+function rebindInput(
+  key: string,
+  expected: ChatMapping,
+  targetChatId: string,
+  overrides: Partial<Parameters<MappingStore['conditionalRebind']>[0]> = {}
+): Parameters<MappingStore['conditionalRebind']>[0] {
+  return {
+    key,
+    expected,
+    expectedBot: 'TestBot',
+    targetChatId,
+    now: 50,
+    botOf: () => 'TestBot',
+    isBotConfigured: () => true,
+    ...overrides
+  }
+}
+
+test('prototype-reserved keys are rejected for reads and writes without touching the table', async () => {
+  const stored = JSON.parse(
+    '{"__proto__":{"orcaChatId":"polluted","updatedAt":1},"constructor":{"orcaChatId":"c","updatedAt":1},"toString":{"orcaChatId":"t","updatedAt":1},"hasOwnProperty":{"orcaChatId":"h","updatedAt":1},"oc_ok":{"orcaChatId":"chat-ok","updatedAt":2}}'
+  )
+  const storage = memoryStorage({ mappings: stored })
+  const store = new MappingStore(storage)
+  const all = await store.load()
+  assert.deepEqual(Object.keys(all), ['oc_ok'])
+  assert.deepEqual(await store.get('oc_ok'), { orcaChatId: 'chat-ok', updatedAt: 2 })
+  for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'prototype', 'valueOf']) {
+    assert.equal(await store.get(key), null)
+    await assert.rejects(() => store.set(key, 'chat-evil', 3), /无效的会话映射键/)
+    await assert.rejects(() => store.remove(key), /无效的会话映射键/)
+    const result = await store.conditionalRebind(
+      rebindInput(key, { orcaChatId: 'chat-ok', updatedAt: 2 }, 'chat-target')
+    )
+    assert.equal(result.ok, false)
+    if (!result.ok) assert.equal(result.reason, 'reserved')
+    const removal = await store.removeIfUnchanged(key, { orcaChatId: 'chat-ok', updatedAt: 2 })
+    assert.equal(removal.ok, false)
+    if (!removal.ok) assert.equal(removal.reason, 'reserved')
+  }
+  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, 'orcaChatId'), false)
+  // Storage table still contains only the legacy malformed entries plus oc_ok.
+  const raw = (await storage.get('mappings')) as Record<string, unknown>
+  assert.equal(Object.hasOwn(raw, 'oc_ok'), true)
+  assert.equal(Object.hasOwn(raw, '__proto__'), true)
+})
+
+test('conditionalRebind rewrites only while snapshot, bot and target uniqueness all hold', async () => {
+  const storage = memoryStorage({
+    mappings: {
+      oc_a: { orcaChatId: 'chat-old', updatedAt: 1, scope: { chatType: 'p2p', botName: 'TestBot' } },
+      oc_b: { orcaChatId: 'chat-other', updatedAt: 2, scope: { chatType: 'group' } }
+    }
+  })
+  const store = new MappingStore(storage)
+  const snapshot = (await store.get('oc_a'))!
+  // Conflict: oc_b already owns chat-other.
+  const conflict = await store.conditionalRebind(rebindInput('oc_a', snapshot, 'chat-other'))
+  assert.equal(conflict.ok, false)
+  if (!conflict.ok) assert.equal(conflict.reason, 'conflict')
+  assert.equal((await store.get('oc_a'))?.orcaChatId, 'chat-old')
+
+  // Bot ownership no longer configured or no longer matches.
+  const botMismatch = await store.conditionalRebind(
+    rebindInput('oc_a', snapshot, 'chat-new', { expectedBot: 'OtherBot' })
+  )
+  assert.equal(botMismatch.ok, false)
+  if (!botMismatch.ok) assert.equal(botMismatch.reason, 'bot')
+  const botRemoved = await store.conditionalRebind(
+    rebindInput('oc_a', snapshot, 'chat-new', { isBotConfigured: () => false })
+  )
+  assert.equal(botRemoved.ok, false)
+  if (!botRemoved.ok) assert.equal(botRemoved.reason, 'bot')
+
+  // Stale snapshot after another mutation is rejected.
+  await store.set('oc_a', 'chat-newer', 10, { chatType: 'p2p', botName: 'TestBot' })
+  const stale = await store.conditionalRebind(rebindInput('oc_a', snapshot, 'chat-new'))
+  assert.equal(stale.ok, false)
+  if (!stale.ok) {
+    assert.equal(stale.reason, 'changed')
+    assert.equal(stale.error, '映射已变化，请刷新后重试。')
+  }
+  assert.equal((await store.get('oc_a'))?.orcaChatId, 'chat-newer')
+
+  // Fresh snapshot succeeds and preserves scope with the updated bot name.
+  const fresh = (await store.get('oc_a'))!
+  const ok = await store.conditionalRebind(
+    rebindInput('oc_a', fresh, 'chat-new', {
+      now: 12,
+      expectedBot: 'RenamedBot',
+      botOf: () => 'RenamedBot',
+      scope: { ...fresh.scope!, botName: 'RenamedBot' }
+    })
+  )
+  assert.equal(ok.ok, true)
+  assert.deepEqual(await store.get('oc_a'), {
+    orcaChatId: 'chat-new',
+    updatedAt: 12,
+    scope: { chatType: 'p2p', botName: 'RenamedBot' }
+  })
+})
+
+test('removeIfUnchanged deletes only the exact snapshot and releases the target', async () => {
+  const store = new MappingStore(memoryStorage())
+  await store.set('oc_a', 'chat-1', 1, { chatType: 'p2p' })
+  await store.set('oc_b', 'chat-2', 2, { chatType: 'p2p' })
+  const snapshot = (await store.get('oc_a'))!
+  await store.set('oc_a', 'chat-1', 9, { chatType: 'p2p' })
+  const stale = await store.removeIfUnchanged('oc_a', snapshot)
+  assert.equal(stale.ok, false)
+  if (!stale.ok) assert.equal(stale.reason, 'changed')
+  assert.equal((await store.get('oc_a'))?.updatedAt, 9)
+
+  const fresh = (await store.get('oc_a'))!
+  const removed = await store.removeIfUnchanged('oc_a', fresh)
+  assert.equal(removed.ok, true)
+  assert.equal(await store.get('oc_a'), null)
+  // After removal the target is free again for another mapping.
+  const rebound = await store.conditionalRebind(
+    rebindInput('oc_b', (await store.get('oc_b'))!, 'chat-1')
+  )
+  assert.equal(rebound.ok, true)
+  assert.equal((await store.get('oc_b'))?.orcaChatId, 'chat-1')
+})
+
+test('conditionalRebind refuses a retired store without writing', async () => {
+  const storage = memoryStorage({
+    mappings: { oc_a: { orcaChatId: 'chat-1', updatedAt: 1 } }
+  })
+  const store = new MappingStore(storage)
+  const snapshot = (await store.get('oc_a'))!
+  store.retire()
+  const result = await store.conditionalRebind(rebindInput('oc_a', snapshot, 'chat-2'))
+  assert.equal(result.ok, false)
+  if (!result.ok) assert.equal(result.reason, 'retired')
+  assert.deepEqual((await storage.get('mappings') as Record<string, unknown>).oc_a, {
+    orcaChatId: 'chat-1',
+    updatedAt: 1
   })
 })
 

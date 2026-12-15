@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { parseMappingKey } from '../src/route'
 import {
   buildSessionBinding,
-  canSwitchSession,
   sessionBotOf,
   sessionScopeOf,
   sortSessions,
@@ -187,12 +186,20 @@ test('sessions sort DM, group, topic, legacy, then by display name', () => {
   )
 })
 
-test('a binding may switch only when it exists and is completely idle', () => {
-  assert.equal(canSwitchSession({ busy: false, status: 'open' }), true)
-  assert.equal(canSwitchSession({ busy: false, status: 'unknown' }), true)
-  assert.equal(canSwitchSession({ busy: true, status: 'open' }), false)
-  assert.equal(canSwitchSession({ busy: false, status: 'closed' }), false)
-  assert.equal(canSwitchSession({ busy: false, status: 'missing' }), false)
+test('session scope labels legacy metadata as 旧映射（未知）', () => {
+  const legacy: ChatMapping = { orcaChatId: 'oc_chat', updatedAt: 1 }
+  const parsed = parseMappingKey('oc_dm')!
+  const view = buildSessionBinding({
+    key: 'oc_dm',
+    mapping: legacy,
+    parsed,
+    primaryBot: PRIMARY,
+    busy: false,
+    status: 'unknown',
+    title: null
+  })
+  assert.equal(view.scope, 'unknown')
+  assert.equal(view.orcaChatTitle, undefined)
 })
 
 test('the session switch gate is exclusive per key and releases idempotently', () => {

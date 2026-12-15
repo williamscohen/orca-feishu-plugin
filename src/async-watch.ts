@@ -178,7 +178,9 @@ export class AsyncWatchRegistry {
       // wait for the next poll, not join this pass midway.
       // eslint-disable-next-line unicorn/no-useless-spread
       for (const watch of [...this.watches.values()]) {
-        if (this.stopped || !this.watches.has(watch.key)) continue
+        // Object identity, not just the key: a cancel or a replacement for the
+        // same key must make this snapshot stale.
+        if (this.stopped || this.watches.get(watch.key) !== watch) continue
         const now = this.deps.now()
         if (now - watch.startedAt >= this.ttlMs) {
           this.watches.delete(watch.key)
@@ -191,6 +193,10 @@ export class AsyncWatchRegistry {
         } catch {
           continue
         }
+        // While `readReply` waited, this watch may have been cancelled,
+        // replaced by a new watch for the same key, or the registry stopped.
+        // Re-check identity before touching the table or delivering a reply.
+        if (this.stopped || this.watches.get(watch.key) !== watch) continue
         if (!reply || !Array.isArray(reply.entries)) continue
 
         const signature = JSON.stringify(transcriptSnapshot(reply.entries))
@@ -200,6 +206,7 @@ export class AsyncWatchRegistry {
         const text = handoffReplyText(reply.entries, watch.body)
         if (typeof text !== 'string' || !text.trim()) continue
         if (!settledState(reply.state) && !stable) continue
+        if (this.stopped || this.watches.get(watch.key) !== watch) continue
 
         this.watches.delete(watch.key)
         this.markDelivering(watch.key, 1)

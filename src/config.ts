@@ -5,6 +5,7 @@ import { REFUSED_ID_MAX_LENGTH } from './refused'
 import { collapseInlineUnrenderable } from './text'
 import { truncateUtf16 } from './chunk'
 import { normalizeReplyCardMode, type ReplyCardMode } from './reply-card'
+import { isReservedBotName } from './route'
 
 export type { ReplyCardMode } from './reply-card'
 
@@ -313,6 +314,18 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   groupRecentContextOverrides: []
 }
 
+/** A copy of the defaults with fresh arrays, so callers never share `DEFAULT_CONFIG` state. */
+export function cloneDefaultConfig(): BridgeConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    dmAllowlist: [...DEFAULT_CONFIG.dmAllowlist],
+    groupAllowlist: [...DEFAULT_CONFIG.groupAllowlist],
+    groupSenderAllowlist: [...DEFAULT_CONFIG.groupSenderAllowlist],
+    routableBots: [...DEFAULT_CONFIG.routableBots],
+    groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides]
+  }
+}
+
 /** Trims each line, drops blanks and `#` comments, and removes duplicates. */
 export function normalizeStringList(raw: unknown): string[] {
   if (typeof raw === 'string') return normalizeStringList([raw])
@@ -338,7 +351,7 @@ function asString(value: unknown): string {
 
 /** Reads a stored config value defensively: unknown or damaged shapes fall back to defaults. */
 export function normalizeConfig(raw: unknown): BridgeConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_CONFIG }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cloneDefaultConfig()
   const value = raw as Record<string, unknown>
   return {
     appId: asString(value.appId),
@@ -357,7 +370,11 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // Off by default: only an explicit `true` enables per-thread isolation, so
     // an older config keeps the exact pre-0.5.0 group mapping.
     groupThreadMode: value.groupThreadMode === true,
-    routableBots: normalizeStringList(value.routableBots).slice(0, MAX_ROUTABLE_BOTS),
+    // A `thread:`-prefixed or NUL-containing name would make the routed mapping
+    // key ambiguous with a topic key, so such names never become routable.
+    routableBots: normalizeStringList(value.routableBots)
+      .filter((name) => !isReservedBotName(name))
+      .slice(0, MAX_ROUTABLE_BOTS),
     // On by default. Only an explicit `false` turns the reaction off; an older
     // config (field absent) gets the new default, and a damaged value stays on.
     onItReaction: value.onItReaction !== false,
@@ -457,7 +474,7 @@ export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
     id,
     name: sanitizeAppName(name) || DEFAULT_APP_NAME,
     enabled: true,
-    ...DEFAULT_CONFIG
+    ...cloneDefaultConfig()
   }
 }
 

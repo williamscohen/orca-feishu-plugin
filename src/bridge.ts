@@ -10,7 +10,7 @@ import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore, type MappingScope } from './mapping'
-import { SessionSwitchGate } from './session-gate'
+import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
 import {
   loadGroupContext,
   type GroupContextResult,
@@ -485,6 +485,8 @@ export class Bridge {
   private readonly lastDropNoticeAt = new Map<string, number>()
   private readonly idleWaiters: Array<() => void> = []
   private stopped = false
+  /** Logged once when topic isolation skips the whole-group recent context. */
+  private threadContextSkipLogged = false
 
   constructor(deps: BridgeDeps) {
     this.gateway = deps.gateway
@@ -759,6 +761,12 @@ export class Bridge {
     else this.pendingKeys.set(key, count - 1)
   }
 
+  /** Claims one busy marker for a key a queued turn was re-keyed onto. */
+  private retainPending(key: string): void {
+    if (!key) return
+    this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1)
+  }
+
   /**
    * A token bucket per sender: `senderRateLimit` messages may burst, then the
    * bucket refills evenly over `senderRateWindowMs`. A non-positive limit
@@ -824,7 +832,7 @@ export class Bridge {
         const queued = queue.items.shift()
         if (!queued) break
         try {
-          await this.process(queued.message)
+          await this.process(queued)
         } catch (error) {
           this.log(`处理消息失败：${describeError(error)}`)
         } finally {
@@ -838,125 +846,175 @@ export class Bridge {
     }
   }
 
-  private async process(item: IncomingMessage): Promise<void> {
+  private async process(queued: QueuedTurn): Promise<void> {
+    const item = queued.message
     const config = this.getConfig()
     const primaryBot = config.botName.trim()
     const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
 
-    // `/pair` is always internal: a group trigger only learns it is DM-only,
-    // and an already-authorized DM is told so without probing or consuming a
-    // live code. Neither path touches a bot turn.
-    if (route.kind === 'pair') {
-      if (item.chatType === 'group') {
-        await this.notify(item, NOTIFY.privacyDmOnly, false)
-      } else {
-        await this.notify(item, NOTIFY.pairAlreadyAllowed, false)
+    // Resolve the ACTUAL session key with the config this turn will use, and
+    // claim its busy/gate state in this same synchronous segment - before any
+    // await (including `/new` reset, reaction, state or notice paths). A
+    // queued message whose route/config changed while waiting is re-keyed here.
+    let targetBot = ''
+    if (route.kind === 'route') targetBot = route.bot
+    else if (route.kind === 'new') targetBot = route.bot ?? primaryBot
+    else if (route.kind === 'status') targetBot = route.bot ?? primaryBot
+    else if (route.kind === 'message') targetBot = primaryBot
+    const actualKey =
+      targetBot !== '' ? this.sessionKey(item, targetBot, primaryBot, config) : null
+
+    if (actualKey && this.switchGate.isSwitching(actualKey)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true)
+      return
+    }
+    if (queued.key !== actualKey) {
+      // Move the admission busy marker to the key this turn actually owns so
+      // the old key is not left falsely busy and the new key is covered.
+      if (queued.key) this.releasePending(queued.key)
+      if (actualKey) this.retainPending(actualKey)
+      queued.key = actualKey
+    }
+    let activeKey: string | null = null
+    let resetLease: SessionSwitchLease | null = null
+    if (actualKey) {
+      activeKey = actualKey
+      this.activeKeys.add(actualKey)
+      if (route.kind === 'new') {
+        // `/new` mutates the mapping key; claim the exclusive switch gate so a
+        // panel reset/rebind and this reset cannot interleave.
+        resetLease = this.switchGate.tryBegin(actualKey)
+        if (!resetLease) {
+          this.activeKeys.delete(actualKey)
+          await this.notify(item, NOTIFY.bindingSwitching, true)
+          return
+        }
       }
-      return
     }
 
-    // Commands are answered directly and never reach a bot turn.
-    if (route.kind === 'status') {
-      await this.reportStatus(item, route.bot ?? primaryBot, config)
-      return
-    }
-    if (route.kind === 'help') {
-      await this.reportHelp(item, config)
-      return
-    }
-    if (route.kind === 'bots') {
-      await this.reportBots(item, config)
-      return
-    }
-    if (route.kind === 'items') {
-      await this.reportItems(item, config, route.bot, route.requested)
-      return
-    }
-    if (route.kind === 'answer') {
-      await this.handleAnswer(item, route.text)
-      return
-    }
-
-    // A private reply that quotes a tracked decision card is an answer. Only
-    // ordinary text qualifies: a slash command keeps its own meaning.
-    if (
-      route.kind === 'message' &&
-      item.chatType === 'p2p' &&
-      item.parentId &&
-      this.items &&
-      !textStartsWithSlash(route.text)
-    ) {
-      const card = this.items.cardFor(item.parentId)
-      if (card) {
-        const result = await this.items.answerFromCard(item.parentId, route.text)
-        await this.notify(item, result.message, true)
+    try {
+      // `/pair` is always internal: a group trigger only learns it is DM-only,
+      // and an already-authorized DM is told so without probing or consuming a
+      // live code. Neither path touches a bot turn.
+      if (route.kind === 'pair') {
+        if (item.chatType === 'group') {
+          await this.notify(item, NOTIFY.privacyDmOnly, false)
+        } else {
+          await this.notify(item, NOTIFY.pairAlreadyAllowed, false)
+        }
         return
       }
-    }
 
-    let bot = primaryBot
-    let requestText = route.kind === 'message' ? route.text : ''
-    if (route.kind === 'new') {
-      // `/new` targets the primary by default, or the routable bot it names.
-      // The reset is scoped to that bot's own mapping key.
-      bot = route.bot ?? primaryBot
+      // Commands are answered directly and never reach a bot turn.
+      if (route.kind === 'status') {
+        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey)
+        return
+      }
+      if (route.kind === 'help') {
+        await this.reportHelp(item, config)
+        return
+      }
+      if (route.kind === 'bots') {
+        await this.reportBots(item, config)
+        return
+      }
+      if (route.kind === 'items') {
+        await this.reportItems(item, config, route.bot, route.requested)
+        return
+      }
+      if (route.kind === 'answer') {
+        await this.handleAnswer(item, route.text)
+        return
+      }
+
+      // A private reply that quotes a tracked decision card is an answer. Only
+      // ordinary text qualifies: a slash command keeps its own meaning.
+      if (
+        route.kind === 'message' &&
+        item.chatType === 'p2p' &&
+        item.parentId &&
+        this.items &&
+        !textStartsWithSlash(route.text)
+      ) {
+        const card = this.items.cardFor(item.parentId)
+        if (card) {
+          const result = await this.items.answerFromCard(item.parentId, route.text)
+          await this.notify(item, result.message, true)
+          return
+        }
+      }
+
+      let bot = primaryBot
+      let requestText = route.kind === 'message' ? route.text : ''
+      if (route.kind === 'new') {
+        // `/new` targets the primary by default, or the routable bot it names.
+        // The reset is scoped to that bot's own frozen mapping key.
+        bot = route.bot ?? primaryBot
+        if (!bot) {
+          await this.notify(item, NOTIFY.noBot, false)
+          return
+        }
+        await this.resetMappingByKey(item, actualKey as string)
+        // Release the reset gate before a following turn re-checks it; the
+        // active key marker keeps the binding busy for the rest of process().
+        resetLease?.release()
+        resetLease = null
+        if (!route.text) {
+          await this.notify(item, NOTIFY.newChatStarted, false)
+          return
+        }
+        requestText = route.text
+      } else if (route.kind === 'route') {
+        bot = route.bot
+        requestText = route.text
+      }
+
       if (!bot) {
         await this.notify(item, NOTIFY.noBot, false)
         return
       }
-      await this.resetMapping(item, bot, primaryBot, config)
-      if (!route.text) {
-        await this.notify(item, NOTIFY.newChatStarted, false)
+
+      // A forwarded chat record has no text of its own by design; it becomes a
+      // read-only summary request. A pure image message likewise has no text,
+      // but its downloaded paths become the attachment block. Any other empty
+      // request is refused plainly.
+      const mergeForward = item.rawContentType === 'merge_forward'
+      const imageResources = imageResourcesOf(item)
+      const fileResources = fileResourcesOf(item)
+      // An image-only or file-only message is admitted even when its transfer
+      // switch is off: `runTurn` then emits a readable placeholder instead of
+      // refusing the turn outright.
+      if (
+        !requestText.trim() &&
+        !mergeForward &&
+        imageResources.length === 0 &&
+        fileResources.length === 0
+      ) {
+        await this.notify(
+          item,
+          route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
+          false
+        )
         return
       }
-      requestText = route.text
-    } else if (route.kind === 'route') {
-      bot = route.bot
-      requestText = route.text
-    }
+      // With transfer off an attachment-only message has no text; keep a
+      // readable placeholder instead of an empty turn.
+      const turnText =
+        !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
+          ? '[图片]'
+          : requestText
 
-    if (!bot) {
-      await this.notify(item, NOTIFY.noBot, false)
-      return
-    }
-
-    // A forwarded chat record has no text of its own by design; it becomes a
-    // read-only summary request. A pure image message likewise has no text,
-    // but its downloaded paths become the attachment block. Any other empty
-    // request is refused plainly.
-    const mergeForward = item.rawContentType === 'merge_forward'
-    const imageResources = imageResourcesOf(item)
-    const fileResources = fileResourcesOf(item)
-    // An image-only or file-only message is admitted even when its transfer
-    // switch is off: `runTurn` then emits a readable placeholder instead of
-    // refusing the turn outright.
-    if (
-      !requestText.trim() &&
-      !mergeForward &&
-      imageResources.length === 0 &&
-      fileResources.length === 0
-    ) {
-      await this.notify(
-        item,
-        route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
-        false
-      )
-      return
-    }
-    // With transfer off an attachment-only message has no text; keep a
-    // readable placeholder instead of an empty turn.
-    const turnText =
-      !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
-        ? '[图片]'
-        : requestText
-
-    // The reaction marks only a real turn, not commands or refusals. It is
-    // best-effort: a tenant that rejects the emoji never blocks the turn.
-    const reaction = await this.beginReaction(item, config)
-    try {
-      await this.runTurn(item, bot, primaryBot, turnText, config)
+      // The reaction marks only a real turn, not commands or refusals. It is
+      // best-effort: a tenant that rejects the emoji never blocks the turn.
+      const reaction = await this.beginReaction(item, config)
+      try {
+        await this.runTurn(item, bot, primaryBot, turnText, config, actualKey as string)
+      } finally {
+        await this.endReaction(item, reaction)
+      }
     } finally {
-      await this.endReaction(item, reaction)
+      resetLease?.release()
+      if (activeKey) this.activeKeys.delete(activeKey)
     }
   }
 
@@ -966,17 +1024,12 @@ export class Bridge {
     bot: string,
     primaryBot: string,
     requestText: string,
-    config: BridgeConfig
+    config: BridgeConfig,
+    key: string
   ): Promise<void> {
-    const key = this.sessionKey(item, bot, primaryBot, config)
-    // Mark the exact session busy for the whole foreground turn, including
-    // the handoff wait. The panel's rebind/reset refuses while this is set.
-    this.activeKeys.add(key)
-    try {
-      await this.runTurnForSession(item, bot, primaryBot, requestText, config, key)
-    } finally {
-      this.activeKeys.delete(key)
-    }
+    // `process()` registered this key as active before any await; the turn
+    // uses that exact frozen key and never recomputes it from a newer config.
+    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key)
   }
 
   private async runTurnForSession(
@@ -987,10 +1040,21 @@ export class Bridge {
     config: BridgeConfig,
     key: string
   ): Promise<void> {
+    // The key must not be mid-switch. The active marker normally makes this
+    // impossible, but a turn must never read or write a binding another
+    // switch owns.
+    if (this.switchGate.isSwitching(key)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true)
+      return
+    }
     // A new foreground turn supersedes a background watch for this exact
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
     const mapping = await this.mappings.get(key)
+    if (this.switchGate.isSwitching(key)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true)
+      return
+    }
     // The mapping read may have waited behind a delete commit (or the owner was
     // retired meanwhile). Re-check before this turn touches any network.
     if (!this.active()) return
@@ -1081,11 +1145,26 @@ export class Bridge {
       }
     }
     const attachment = attachmentParts.join('\n\n')
+    // A stop/delete committed while references or media were downloading must
+    // end the turn before any group history request or handoff begins.
+    if (!this.active()) return
     // Optional, opt-in recent group history. Never attempted for a DM, never
     // when the global/group limit is zero, and never allowed to block the
     // turn: `loadGroupContext` converts every failure into empty text.
+    // Known limitation: topic-isolated bindings must not receive whole-group
+    // history, because a chat-level request would cross topic boundaries. The
+    // Feishu API contract has no verified thread-level query, so skip it.
     let groupContext = ''
-    if (item.chatType === 'group' && this.groupHistory) {
+    if (
+      item.chatType === 'group' &&
+      this.groupHistory &&
+      config.groupThreadMode
+    ) {
+      if (!this.threadContextSkipLogged) {
+        this.threadContextSkipLogged = true
+        this.log('群话题模式已跳过整群近期上下文，以避免跨话题泄漏（已知限制）。')
+      }
+    } else if (item.chatType === 'group' && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId)
       if (limit > 0) {
         const result: GroupContextResult = await loadGroupContext(this.groupHistory, {
@@ -1095,6 +1174,8 @@ export class Bridge {
           limit,
           isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
         })
+        // A stop/delete may have committed while the history read waited.
+        if (!this.active()) return
         if (result.failed) {
           this.log('群聊近期上下文读取失败，已降级为无上下文。')
         } else {
@@ -1349,16 +1430,18 @@ export class Bridge {
     }
   }
 
-  /** Forgets one (Feishu chat, bot[, topic]) session mapping. */
-  private async resetMapping(
+  /**
+   * Forgets one (Feishu chat, bot[, topic]) session mapping by the exact key
+   * frozen when the `/new` turn started; never recomputed after an await.
+   */
+  private async resetMappingByKey(
     item: IncomingMessage,
-    bot: string,
-    primaryBot: string,
-    config: BridgeConfig
+    key: string
   ): Promise<void> {
-    this.cancelAsyncWatch(item, bot, primaryBot, config)
+    this.asyncWatches.cancel(key)
+    if (!this.active()) return
     try {
-      await this.mappings.remove(this.sessionKey(item, bot, primaryBot, config))
+      await this.mappings.remove(key)
     } catch (error) {
       this.log(`重置会话映射失败：${describeError(error)}`)
     }
@@ -1513,17 +1596,20 @@ export class Bridge {
   private async reportStatus(
     item: IncomingMessage,
     bot: string,
-    config: BridgeConfig
+    config: BridgeConfig,
+    key: string | null
   ): Promise<void> {
     if (!bot) {
       await this.notify(item, NOTIFY.noBot, false)
       return
     }
     let mapped = false
-    try {
-      mapped = (await this.mappings.get(this.sessionKey(item, bot, config.botName, config))) !== null
-    } catch {
-      mapped = false
+    if (key) {
+      try {
+        mapped = (await this.mappings.get(key)) !== null
+      } catch {
+        mapped = false
+      }
     }
     const target = this.replyTarget(item, config)
     if (!target.chatId) {

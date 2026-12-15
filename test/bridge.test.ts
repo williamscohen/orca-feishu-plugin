@@ -4207,3 +4207,189 @@ test('group context is fetched per turn and never cached or persisted', async ()
     ctx.stateFile.cleanup()
   }
 })
+
+test('groupThreadMode skips whole-group history and never leaks another topic text', async () => {
+  const { calls, source } = historySpy([
+    historyItem('g0', 'ou_other', 'other-topic-secret', 1)
+  ])
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupThreadMode: true, groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(groupMsg('m-topic-a', 'omt_a', 'root_a'))
+    await settle(ctx.bridge)
+    await ctx.bridge.handleMessage(groupMsg('m-topic-b', 'omt_b', 'root_b'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 0, 'topic-isolated turns must not request whole-group history')
+    assert.equal(scripted.handoffs.length, 2)
+    assert.ok(await ctx.mappings.get('oc_group\u0000thread:root_a'))
+    assert.ok(await ctx.mappings.get('oc_group\u0000thread:root_b'))
+    for (const body of scripted.handoffs) {
+      assert.equal(body.includes('GROUP_CONTEXT'), false)
+      assert.equal(body.includes('other-topic-secret'), false)
+    }
+    assert.equal(
+      ctx.logs.some((line) => line.includes('群话题模式已跳过整群近期上下文')),
+      true
+    )
+    assert.equal(ctx.logs.some((line) => line.includes('other-topic-secret')), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop during reference expansion prevents any group history request or handoff', async () => {
+  const expandEntered = deferred()
+  const releaseExpand = deferred()
+  const references: ReferencePort = {
+    async expand() {
+      expandEntered.resolve(undefined)
+      await releaseExpand.promise
+      return {
+        text: '<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>',
+        itemCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'history-secret', 1)])
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      groupHistory: source,
+      references,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    const message = { ...group('g-stop-ref'), parentId: 'om_parent' }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await expandEntered.promise
+    ctx.bridge.stop()
+    releaseExpand.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(calls.length, 0, 'stopped turn must not issue a group history request')
+    assert.equal(handoffs, 0)
+    assert.equal(ctx.sent.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop during media download prevents any group history request or handoff', async () => {
+  const mediaEntered = deferred()
+  const releaseMedia = deferred()
+  const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'history-secret', 1)])
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5, imageTransferEnabled: true },
+      media: {
+        async prepare() {
+          mediaEntered.resolve(undefined)
+          await releaseMedia.promise
+          return { text: '[Feishu 附件图片]\n- /tmp/pic.png' }
+        }
+      }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...group('g-stop-media', 'ou_user', ''),
+      content: '',
+      rawContentType: 'image',
+      resources: [{ type: 'image', fileKey: 'img_v2_1' }]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await mediaEntered.promise
+    ctx.bridge.stop()
+    releaseMedia.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(calls.length, 0, 'stopped turn must not issue a group history request')
+    assert.equal(handoffs, 0)
+    assert.equal(ctx.sent.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop while the group history read is pending prevents the handoff', async () => {
+  const historyEntered = deferred()
+  const releaseHistory = deferred()
+  const source: GroupHistorySource = {
+    async fetchRecent() {
+      historyEntered.resolve(undefined)
+      await releaseHistory.promise
+      return [historyItem('g0', 'ou_alice', 'late history', 1)]
+    }
+  }
+  let handoffs = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g-stop-history')), { allowed: true })
+    await historyEntered.promise
+    ctx.bridge.stop()
+    releaseHistory.resolve(undefined)
+    await flushEventLoop()
+    assert.equal(handoffs, 0, 'a late history response must not join a stopped turn')
+    assert.equal(ctx.sent.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})

@@ -50,6 +50,8 @@ export interface SessionCandidateView {
   id: string
   title: string
   lastActivityAt: number | null
+  /** True when another Feishu conversation in this app already owns it. */
+  occupied?: boolean
 }
 
 export interface SessionCandidateResult extends ActionResult {

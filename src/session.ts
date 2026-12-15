@@ -115,8 +115,3 @@ export function sortSessions(sessions: readonly SessionBindingView[]): SessionBi
 }
 
 /** True when the mapping may be switched: it must exist and be completely idle. */
-export function canSwitchSession(
-  view: Pick<SessionBindingView, 'busy' | 'status'>
-): boolean {
-  return !view.busy && view.status !== 'closed' && view.status !== 'missing'
-}

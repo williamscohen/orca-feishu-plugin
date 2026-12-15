@@ -12,7 +12,7 @@ import type {
   StatusView
 } from '../protocol'
 import type { ReplyCardMode } from '../reply-card'
-import { isBlankAppProfile } from '../config'
+import { isBlankAppProfile, normalizeGroupRecentContextOverrides } from '../config'
 
 export type PanelView = 'setup' | 'settings'
 
@@ -218,6 +218,21 @@ export function idsToText(ids: readonly string[]): string {
   return ids.join('\n')
 }
 
+/** Canonicalizes a `groupRecentContextOverrides` textarea draft. */
+export function parseGroupRecentContextOverrideText(text: string): string[] {
+  return normalizeGroupRecentContextOverrides([text])
+}
+
+/** The parsed value of one textarea key; overrides use their canonical form. */
+function parsedTextKey(
+  draft: Pick<DraftConfig, TextDraftKey>,
+  key: TextDraftKey
+): string[] {
+  return key === 'groupRecentContextOverrides'
+    ? parseGroupRecentContextOverrideText(draft[key])
+    : parseIdLines(draft[key])
+}
+
 /**
  * Appends an id to a textarea draft without rewriting what is already there:
  * comments, blank lines and spacing survive. Already-present ids leave the
@@ -255,6 +270,44 @@ export class RequestGeneration {
   isCurrent(token: number): boolean {
     return token === this.generation
   }
+}
+
+export interface SessionRequestStamp {
+  /** Whether the owning component was mounted when the request started. */
+  mounted: boolean
+  /** The profile id resolved when the request started. */
+  profileId: string
+}
+
+/**
+ * Starts a panel session request only for a mounted component on its current
+ * profile; otherwise returns null without bumping the generation. This keeps a
+ * stale callback from invalidating a newer profile's in-flight request.
+ */
+export function startSessionRequest(
+  gate: RequestGeneration,
+  stamp: SessionRequestStamp,
+  current: { mounted: boolean; profileId: string }
+): number | null {
+  if (!stamp.mounted || !current.mounted || stamp.profileId !== current.profileId) {
+    return null
+  }
+  return gate.next()
+}
+
+/** True only when a session response still belongs to the current view. */
+export function sessionResponseIsCurrent(
+  gate: RequestGeneration,
+  token: number,
+  stamp: SessionRequestStamp,
+  current: { mounted: boolean; profileId: string }
+): boolean {
+  return (
+    stamp.mounted &&
+    current.mounted &&
+    stamp.profileId === current.profileId &&
+    gate.isCurrent(token)
+  )
 }
 
 /**
@@ -298,7 +351,9 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     fileTransferEnabled: draft.fileTransferEnabled,
     replyCardMode: draft.replyCardMode,
     groupRecentContextMessages: draft.groupRecentContextMessages,
-    groupRecentContextOverrides: parseIdLines(draft.groupRecentContextOverrides)
+    groupRecentContextOverrides: parseGroupRecentContextOverrideText(
+      draft.groupRecentContextOverrides
+    )
   }
 }
 
@@ -327,7 +382,7 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.replyCardMode !== saved.replyCardMode ||
     draft.groupRecentContextMessages !== saved.groupRecentContextMessages ||
     !sameList(
-      parseIdLines(draft.groupRecentContextOverrides),
+      parseGroupRecentContextOverrideText(draft.groupRecentContextOverrides),
       saved.groupRecentContextOverrides
     )
   )
@@ -339,7 +394,9 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
 
 /** The allowlist textareas whose current text differs from what was saved. */
 export function dirtyTextKeys(draft: DraftConfig, saved: AppProfileView): TextDraftKey[] {
-  return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]))
+  return TEXT_DRAFT_KEYS.filter(
+    (key) => !sameList(parsedTextKey(draft, key), saved[key])
+  )
 }
 
 export function countDirtyTextKeys(draft: DraftConfig, saved: AppProfileView): number {
@@ -478,7 +535,16 @@ export function mergeConfigIntoDraft(
 ): DraftConfig {
   const merged = draftFromConfig(next)
   for (const key of TEXT_DRAFT_KEYS) {
-    if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key]
+    const draftList = parsedTextKey(draft, key)
+    if (key === 'groupRecentContextOverrides') {
+      // A saved noncanonical textarea (duplicate keys, stray spacing, invalid
+      // lines, over-limit entries) now means exactly the canonical server
+      // value: adopt the server text so the draft is not stuck dirty.
+      if (sameList(draftList, next[key])) continue
+      if (!sameList(draftList, previous[key])) merged[key] = draft[key]
+      continue
+    }
+    if (!sameList(draftList, previous[key])) merged[key] = draft[key]
   }
   // App identity is typed in the setup view and only saved by "保存并进入设置"
   // (or an auto-save). A `hasSecret: true` push or `config.changed` arriving

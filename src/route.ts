@@ -60,10 +60,55 @@ function pairCommand(text: string): { kind: 'pair'; code: string } | null {
   return sameName(token.slice(1), 'pair') ? { kind: 'pair', code: rest } : null
 }
 
+/** Matches the JS object-prototype key namespace used as mapping keys. */
+const OBJECT_RESERVED_NAMES = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  'toLocaleString',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__'
+])
+
+/**
+ * True for a key that collides with `Object.prototype` (or is empty). Mapping
+ * keys and parsed chat ids are used to index plain objects, so accepting one of
+ * these would produce fake existence or prototype pollution instead of a
+ * mapping lookup.
+ */
+export function isReservedObjectKey(key: unknown): boolean {
+  if (typeof key !== 'string' || key === '') return true
+  if (OBJECT_RESERVED_NAMES.has(key)) return true
+  return Object.prototype.hasOwnProperty.call(Object.prototype, key)
+}
+
+/**
+ * `thread:` starts the topic segment of a mapping key, and a NUL splits key
+ * segments. A routed Bot named `thread:foo` would produce a key that parses as
+ * a topic instead of a bot, so such names are refused as routing targets.
+ */
+export function isReservedBotName(name: unknown): boolean {
+  if (typeof name !== 'string') return true
+  const trimmed = name.trim()
+  if (!trimmed) return false
+  if (trimmed.includes('\u0000')) return true
+  if (isReservedObjectKey(trimmed)) return true
+  return /^thread:/i.test(trimmed)
+}
+
 /** Finds the configured name whose case-insensitive spelling matches `token`. */
 function matchBot(token: string, names: readonly string[]): string | null {
   for (const name of names) {
-    if (name.trim() && sameName(token, name.trim())) return name.trim()
+    if (name.trim() && !isReservedBotName(name) && sameName(token, name.trim())) {
+      return name.trim()
+    }
   }
   return null
 }
@@ -212,6 +257,9 @@ export function parseMappingKey(key: string): ParsedMappingKey | null {
   if (parts.length > 3) return null
   const chatId = parts[0] ?? ''
   if (!chatId.trim()) return null
+  // A reserved object key would be read as an own/prototype property instead
+  // of a mapping; reject it before any lookup or write could see it.
+  if (isReservedObjectKey(chatId) || isReservedObjectKey(key)) return null
   let botName = ''
   let threadKey = ''
   const second = parts[1]
@@ -224,7 +272,11 @@ export function parseMappingKey(key: string): ParsedMappingKey | null {
     if (!third.startsWith('thread:')) return null
     threadKey = third.slice('thread:'.length)
   }
-  return { chatId, botName: botName.trim(), threadKey: threadKey.trim() }
+  const trimmedBot = botName.trim()
+  const trimmedThread = threadKey.trim()
+  if (trimmedBot && isReservedObjectKey(trimmedBot)) return null
+  if (trimmedThread && isReservedObjectKey(trimmedThread)) return null
+  return { chatId, botName: trimmedBot, threadKey: trimmedThread }
 }
 
 /** `true` when the text is exactly one of the built-ins (no bot prefix). */

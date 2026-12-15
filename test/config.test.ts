@@ -438,3 +438,23 @@ test('a profile is blank only when every field is at its default', () => {
     assert.equal(isBlankAppProfile(app), false, `${field} must make the profile non-blank`)
   }
 })
+
+test('routable bot names that collide with key syntax or Object.prototype are filtered', () => {
+  const config = normalizeConfig({
+    routableBots: ['Claude', 'thread:root', 'THREAD:other', 'Bot\u0000X', 'constructor', '__proto__', 'codex']
+  })
+  assert.deepEqual(config.routableBots, ['Claude', 'codex'])
+})
+
+test('default config clones never share mutable array references', () => {
+  const first = emptyAppProfile('first')
+  const second = emptyAppProfile('second')
+  assert.notEqual(first.routableBots, second.routableBots)
+  assert.notEqual(first.dmAllowlist, second.dmAllowlist)
+  assert.notEqual(first.groupRecentContextOverrides, second.groupRecentContextOverrides)
+  first.routableBots.push('Mutated')
+  assert.deepEqual(second.routableBots, [])
+  assert.deepEqual(DEFAULT_CONFIG.routableBots, [])
+  const malformed = normalizeConfig(null)
+  assert.notEqual(malformed.routableBots, DEFAULT_CONFIG.routableBots)
+})

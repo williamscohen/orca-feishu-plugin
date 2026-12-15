@@ -70,6 +70,7 @@ import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { createRedactingLogger } from './logger'
 import {
+  findMapping,
   KeyedStorage,
   MappingStore,
   type ChatMapping,
@@ -1637,7 +1638,8 @@ class FeishuBridgeRuntime {
    */
   private async resolveMapping(
     profileId: string | undefined,
-    key: unknown
+    key: unknown,
+    requireConfiguredBot = true
   ): Promise<
     | {
         ok: true
@@ -1658,9 +1660,12 @@ class FeishuBridgeRuntime {
     } catch {
       return { ok: false, error: '读取会话映射失败，请稍后重试。' }
     }
-    const mapping = all[key as string]
+    const mapping = findMapping(all, key as string)
     if (!mapping) return { ok: false, error: '该会话没有可修改的映射。' }
     const bot = sessionBotOf(mapping, parsed, instance.profile.botName)
+    if (!requireConfiguredBot) {
+      return { ok: true, instance, mapping, parsed, bot }
+    }
     if (!bot) return { ok: false, error: '该映射没有目标 Bot，无法修改。' }
     const configured = configuredBots(instance.profile)
     if (!configured.some((name) => name.toLowerCase() === bot.toLowerCase())) {
@@ -1785,7 +1790,7 @@ class FeishuBridgeRuntime {
         if (!found) status = 'missing'
         else {
           status = found.closed === true ? 'closed' : 'open'
-          title = found.title
+          title = sanitizeCliText(found.title ?? '', 80) || null
         }
       }
       sessions.push(
@@ -1812,6 +1817,19 @@ class FeishuBridgeRuntime {
   ): Promise<SessionCandidateResult> {
     const resolved = await this.resolveMapping(profileId, key)
     if (!resolved.ok) return { ok: false, error: resolved.error, chats: [] }
+    let occupied = new Set<string>()
+    try {
+      const all = await resolved.instance.mappings.load()
+      occupied = new Set(
+        Object.entries(all)
+          .filter(([otherKey]) => otherKey !== (key as string))
+          .map(([, other]) => other.orcaChatId)
+      )
+    } catch {
+      // The backend still enforces uniqueness atomically on write; a failed
+      // hint read only means candidates cannot be pre-marked as occupied.
+      occupied = new Set()
+    }
     const result = await this.readMappingChats(resolved.instance, resolved.bot)
     if (!result.ok) return { ok: false, error: result.error, chats: [] }
     const sessions: SessionCandidateView[] = result.chats
@@ -1822,7 +1840,8 @@ class FeishuBridgeRuntime {
         lastActivityAt:
           typeof chat.lastActivityAt === 'number' && Number.isFinite(chat.lastActivityAt)
             ? chat.lastActivityAt
-            : null
+            : null,
+        ...(occupied.has(chat.id) ? { occupied: true } : {})
       }))
     sessions.sort(
       (left, right) =>
@@ -1863,41 +1882,52 @@ class FeishuBridgeRuntime {
     const begun = this.beginMappingSwitch(instance, mappingKey)
     if ('result' in begun) return begun.result
     const { lease } = begun
+    let updatedMapping: ChatMapping | null = null
     try {
-      // Scope metadata is preserved, but its bot attribution follows the
-      // current configured name (the primary bot may have been renamed).
+      const now = Date.now()
       const scope = mapping.scope
         ? { ...mapping.scope, botName: resolved.bot }
         : undefined
-      await instance.mappings.set(mappingKey, target, Date.now(), scope)
+      const written = await instance.mappings.conditionalRebind({
+        key: mappingKey,
+        expected: mapping,
+        expectedBot: resolved.bot,
+        targetChatId: target,
+        now,
+        scope,
+        botOf: (current) => sessionBotOf(current, parsed, instance.profile.botName),
+        isBotConfigured: (bot) =>
+          configuredBots(instance.profile).some(
+            (name) => name.toLowerCase() === bot.toLowerCase()
+          )
+      })
+      if (!written.ok) return { ok: false, error: written.error }
       // A delete may have retired the profile while the write was queued; the
       // write itself succeeded, but the panel must not claim a live binding.
-      if (!this.isCurrentInstance(instance)) {
-        return { ok: false, error: '应用已删除，操作已取消。' }
-      }
-      const updated: ChatMapping = {
-        ...mapping,
-        orcaChatId: target,
-        updatedAt: Date.now(),
-        ...(scope ? { scope } : {})
-      }
-      return {
-        ok: true,
-        session: buildSessionBinding({
-          key: mappingKey,
-          mapping: updated,
-          parsed,
-          primaryBot: instance.profile.botName,
-          busy: this.mappingBusy(instance, mappingKey),
-          status: 'open',
-          title: found.title
-        })
-      }
+      updatedMapping = written.mapping ?? null
     } catch (error) {
       this.log(`改绑会话失败：${describeError(error)}`)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
     } finally {
       lease.release()
+    }
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '应用已删除，操作已取消。' }
+    }
+    if (!updatedMapping) return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
+    // Built after releasing the lease so the panel receives the real live
+    // busy state (false unless another switch already started).
+    return {
+      ok: true,
+      session: buildSessionBinding({
+        key: mappingKey,
+        mapping: updatedMapping,
+        parsed,
+        primaryBot: instance.profile.botName,
+        busy: this.mappingBusy(instance, mappingKey),
+        status: 'open',
+        title: sanitizeCliText(found.title ?? '', 80) || null
+      })
     }
   }
 
@@ -1906,9 +1936,12 @@ class FeishuBridgeRuntime {
     profileId: string | undefined,
     key: unknown
   ): Promise<SessionMutationResult> {
-    const resolved = await this.resolveMapping(profileId, key)
+    // Reset is a safe local delete of this profile's key, so it does not
+    // require the mapping's Bot to still be configured (a removed Bot or an
+    // empty primary must remain resettable from the panel).
+    const resolved = await this.resolveMapping(profileId, key, false)
     if (!resolved.ok) return { ok: false, error: resolved.error }
-    const { instance } = resolved
+    const { instance, mapping } = resolved
     const mappingKey = key as string
     // One synchronous segment: idleness check + claiming the switch gate,
     // immediately after resolveMapping returns.
@@ -1916,7 +1949,16 @@ class FeishuBridgeRuntime {
     if ('result' in begun) return begun.result
     const { lease } = begun
     try {
-      await instance.mappings.remove(mappingKey)
+      const removed = await instance.mappings.removeIfUnchanged(mappingKey, mapping)
+      if (!removed.ok) {
+        return {
+          ok: false,
+          error:
+            removed.reason === 'changed'
+              ? '映射已变化，请刷新后重试。'
+              : removed.error
+        }
+      }
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: '应用已删除，操作已取消。' }
       }
@@ -2149,7 +2191,9 @@ class FeishuBridgeRuntime {
         groupHistory: {
           fetchRecent: async (chatId, limit) => {
             const live = instance.channel
-            if (!live) throw new Error('应用未连接。')
+            if (!live || !this.isCurrentChannel(instance, live)) {
+              throw new Error('应用未连接。')
+            }
             // One bounded page, never paginated: at most 50 items.
             const pageSize = Math.max(1, Math.min(50, Math.trunc(limit)))
             const response = await live.rawClient.im.v1.message.list({
@@ -2160,7 +2204,23 @@ class FeishuBridgeRuntime {
                 page_size: pageSize
               }
             })
-            const items = response?.data?.items
+            // A disconnect/delete/reconnect while the request was in flight
+            // must not let a late response join this or an old instance's body.
+            if (!this.isCurrentChannel(instance, live)) {
+              throw new Error('应用已断开或已删除。')
+            }
+            const raw = response as
+              | { code?: unknown; msg?: unknown; data?: { code?: unknown; items?: unknown } }
+              | null
+              | undefined
+            const code = raw?.code ?? raw?.data?.code
+            if (typeof code === 'number' && code !== 0) {
+              // Distinguish a business failure cheaply without logging raw
+              // response text; the caller degrades to "no context".
+              this.log(`群聊近期上下文读取失败：飞书返回错误码 ${code}`)
+              throw new Error('群聊近期上下文读取失败。')
+            }
+            const items = raw?.data?.items
             return Array.isArray(items) ? (items as RawReferenceItem[]) : []
           }
         } satisfies GroupHistorySource,

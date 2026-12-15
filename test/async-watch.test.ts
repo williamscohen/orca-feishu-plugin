@@ -88,6 +88,80 @@ test('the registry dedupes by key, evicts the oldest and stops cleanly', () => {
   assert.equal(registry.size, 0)
 })
 
+test('cancelling a watch while its transcript read is in flight suppresses delivery', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let calls = 0
+  const delivered: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => {
+      calls += 1
+      entered.resolve()
+      await release.promise
+      return {
+        state: 'done',
+        entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'late' }]
+      }
+    },
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-cancel'))
+  const polling = registry.pollOnce()
+  await entered.promise
+  assert.equal(calls, 1)
+  registry.cancel('k-cancel')
+  release.resolve()
+  await polling
+  assert.equal(delivered.length, 0)
+  assert.equal(registry.size, 0)
+})
+
+test('replacing a watch during its read keeps the new watch and does not deliver for the old one', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let calls = 0
+  const delivered: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => {
+      calls += 1
+      if (calls === 1) {
+        entered.resolve()
+        await release.promise
+      }
+      return {
+        state: 'done',
+        entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: `answer-${calls}` }]
+      }
+    },
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-replace'))
+  const firstPoll = registry.pollOnce()
+  await entered.promise
+  registry.register(watchRegistration('k-replace'))
+  assert.equal(registry.size, 1)
+  release.resolve()
+  await firstPoll
+  assert.equal(delivered.length, 0, 'the stale snapshot must not deliver')
+  assert.equal(registry.has('k-replace'), true, 'the replacement watch must be retained')
+  await registry.pollOnce()
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].includes('answer-2'), true)
+  assert.equal(registry.has('k-replace'), false)
+})
+
 test('the registry caps watches and drops the oldest', () => {
   const registry = new AsyncWatchRegistry({
     readReply: async () => ({ state: 'done', entries: [] }),

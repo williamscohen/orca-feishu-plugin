@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isBuiltInCommand, mappingKey, resolveRoute, threadSessionKey } from '../src/route'
+import { isBuiltInCommand, isReservedBotName, isReservedObjectKey, mappingKey, parseMappingKey, resolveRoute, threadSessionKey } from '../src/route'
 
 const ROUTABLE = ['Claude', 'codex-review', 'Bot B']
 
@@ -264,6 +264,28 @@ test('a thread key prioritizes root id, then message id, then topic id', () => {
   assert.equal(threadSessionKey('', '', 'omt_1'), 'omt_1')
   assert.equal(threadSessionKey('   ', '  om_root ', 'omt_1'), 'om_root')
   assert.equal(threadSessionKey(undefined, undefined, undefined), '')
+})
+
+test('object-prototype reserved names are never accepted as mapping keys', () => {
+  for (const key of ['__proto__', 'prototype', 'constructor', 'toString', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(isReservedObjectKey(key), true)
+    assert.equal(parseMappingKey(key), null)
+    assert.equal(parseMappingKey(`${key}\u0000Bot`), null)
+    assert.equal(parseMappingKey(`oc_ok\u0000${key}`), null)
+  }
+  assert.equal(isReservedObjectKey('oc_ok'), false)
+  assert.deepEqual(parseMappingKey('oc_ok'), { chatId: 'oc_ok', botName: '', threadKey: '' })
+})
+
+test('routed bot names that collide with topic or separator syntax are refused', () => {
+  assert.equal(isReservedBotName('thread:root'), true)
+  assert.equal(isReservedBotName(' THREAD:root '), true)
+  assert.equal(isReservedBotName('Bot\u0000X'), true)
+  assert.equal(isReservedBotName('Claude'), false)
+  assert.equal(isReservedBotName(''), false)
+  assert.equal(isReservedBotName(42), true)
+  const route = resolveRoute('/thread:root hello', 'Primary', ['thread:root', 'Claude'])
+  assert.equal(route.kind, 'message')
 })
 
 test('mappingKey adds a thread dimension only when one is supplied', () => {
