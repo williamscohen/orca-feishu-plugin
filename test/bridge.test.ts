@@ -3593,6 +3593,20 @@ function flushEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve))
 }
 
+/**
+ * Yields to the event loop until `done` holds. Like `settle`, this waits on
+ * real promise continuations only (no timers), but it stays usable after
+ * `Bridge.stop()` clears the queues: the stopped turn's cleanup still runs on
+ * its own microtasks. The attempt bound turns a missing cleanup into a normal
+ * assertion failure instead of a hang.
+ */
+async function drainUntil(done: () => Promise<boolean>, attempts = 1000): Promise<void> {
+  for (let i = 0; i < attempts; i += 1) {
+    if (await done()) return
+    await flushEventLoop()
+  }
+}
+
 function openChat(id: string): BotChatView {
   return { id, title: `Feishu: ${id}`, lastActivityAt: 0, lastSaid: null, closed: false }
 }
@@ -5032,7 +5046,312 @@ test('a normal turn keeps image and file attachments with the media activity tok
     assert.match(body, /note\.txt/)
     assert.ok(body.indexOf('[Feishu 附件图片]') < body.indexOf('[Feishu 附件文件]'))
     assert.deepEqual(mediaLogs, [])
+    // A successful handoff keeps every prepared attachment on disk and the
+    // body references those exact absolute paths.
+    const dir = join(root, 'normal-media')
+    const names = await readdir(dir)
+    assert.equal(names.some((name) => name.endsWith('.png')), true)
+    assert.equal(names.some((name) => name.endsWith('.txt')), true)
+    for (const name of names) {
+      assert.equal(body.includes(join(dir, name)), true, `handoff body must reference ${name}`)
+    }
   } finally {
+    rmSync(root, { recursive: true, force: true })
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop during the pre-handoff transcript read discards a completed image prepare', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+  const readEntered = deferred()
+  const readRelease = deferred()
+  const mediaLogs: string[] = []
+  let handoffs = 0
+  const store = new MediaStore({
+    profileId: 'readsnapshot-stop',
+    rootDir: root,
+    log: (message) => mediaLogs.push(message),
+    download: {
+      async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+        const png = makePng({ width: 10, height: 10, colorType: 6 })
+        await writeFile(destPath, png)
+        return { bytesWritten: png.length }
+      }
+    }
+  })
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      readEntered.resolve()
+      await readRelease.promise
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      media: store,
+      config: { imageTransferEnabled: true, fileTransferEnabled: false }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('readsnapshot-stop', 'hello'),
+      rawContentType: 'post',
+      resources: [{ type: 'image', fileKey: 'img_ok' }]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await readEntered.promise
+    const dir = join(root, 'readsnapshot-stop')
+    // The prepare has already returned successfully and written its image.
+    assert.deepEqual(await readdir(dir), ['readsnapshot-stop-1.png'])
+    const logsAtStop = ctx.logs.length
+    ctx.bridge.stop()
+    readRelease.resolve()
+    // `stop()` clears the queues, so `settle()` would return before the
+    // stopped turn reaches its cleanup; drain its own continuations instead.
+    await drainUntil(async () => (await readdir(dir)).length === 0)
+
+    assert.equal(handoffs, 0)
+    assert.equal(ctx.sent.length, 0)
+    assert.equal(ctx.logs.length, logsAtStop)
+    assert.deepEqual(mediaLogs, [])
+    assert.deepEqual(await readdir(dir), [], 'the prepared image belongs to no delivered handoff')
+  } finally {
+    readRelease.resolve()
+    rmSync(root, { recursive: true, force: true })
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop during the following file prepare discards the completed image and the file', async () => {
+  for (const outcome of ['resolve', 'reject'] as const) {
+    const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+    const fileEntered = deferred()
+    const fileRelease = deferred()
+    const mediaLogs: string[] = []
+    let handoffs = 0
+    const store = new MediaStore({
+      profileId: `inter-media-${outcome}`,
+      rootDir: root,
+      log: (message) => mediaLogs.push(message),
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, type, destPath) {
+          if (type === 'image') {
+            const png = makePng({ width: 10, height: 10, colorType: 6 })
+            await writeFile(destPath, png)
+            return { bytesWritten: png.length }
+          }
+          fileEntered.resolve()
+          await fileRelease.promise
+          if (outcome === 'reject') throw new Error('late file failure')
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async readReply() {
+        return emptyRead()
+      },
+      async sendHandoff() {
+        handoffs += 1
+      }
+    }
+    const ctx = setup(
+      { bots: [] },
+      {
+        gateway,
+        mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+        media: store,
+        config: { imageTransferEnabled: true, fileTransferEnabled: true }
+      }
+    )
+    try {
+      const message: IncomingMessage = {
+        ...dm(`inter-media-${outcome}`, 'hello'),
+        rawContentType: 'post',
+        resources: [
+          { type: 'image', fileKey: 'img_ok' },
+          { type: 'file', fileKey: 'file_ok', fileName: 'note.txt' }
+        ]
+      }
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      await fileEntered.promise
+      const dir = join(root, `inter-media-${outcome}`)
+      assert.deepEqual(await readdir(dir), [`inter-media-${outcome}-1.png`])
+      ctx.bridge.stop()
+      fileRelease.resolve()
+      await drainUntil(async () => (await readdir(dir)).length === 0)
+
+      assert.equal(handoffs, 0)
+      assert.equal(ctx.sent.length, 0)
+      assert.deepEqual(mediaLogs, [])
+      assert.deepEqual(
+        await readdir(dir),
+        [],
+        `${outcome}: neither the earlier image nor the file may remain`
+      )
+    } finally {
+      fileRelease.resolve()
+      rmSync(root, { recursive: true, force: true })
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a stop during the group history read discards media prepared earlier in the turn', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+  const historyEntered = deferred()
+  const historyRelease = deferred()
+  const mediaLogs: string[] = []
+  let handoffs = 0
+  const store = new MediaStore({
+    profileId: 'group-history-stop',
+    rootDir: root,
+    log: (message) => mediaLogs.push(message),
+    download: {
+      async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+        const png = makePng({ width: 10, height: 10, colorType: 6 })
+        await writeFile(destPath, png)
+        return { bytesWritten: png.length }
+      }
+    }
+  })
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff() {
+      handoffs += 1
+    }
+  }
+  const groupHistory: GroupHistorySource = {
+    async fetchRecent() {
+      historyEntered.resolve()
+      await historyRelease.promise
+      return []
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: {},
+      media: store,
+      groupHistory,
+      config: {
+        imageTransferEnabled: true,
+        fileTransferEnabled: false,
+        groupRecentContextMessages: 2
+      }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...group('group-history-stop'),
+      rawContentType: 'post',
+      resources: [{ type: 'image', fileKey: 'img_ok' }]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await historyEntered.promise
+    const dir = join(root, 'group-history-stop')
+    assert.deepEqual(await readdir(dir), ['group-history-stop-1.png'])
+    ctx.bridge.stop()
+    historyRelease.resolve()
+    await drainUntil(async () => (await readdir(dir)).length === 0)
+
+    assert.equal(handoffs, 0)
+    assert.equal(ctx.sent.length, 0)
+    assert.deepEqual(mediaLogs, [])
+    assert.deepEqual(await readdir(dir), [], 'media prepared before the stopped history read must go')
+  } finally {
+    historyRelease.resolve()
+    rmSync(root, { recursive: true, force: true })
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop after the handoff started keeps the attachment paths the body references', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-bridge-media-'))
+  const pollEntered = deferred()
+  const pollRelease = deferred()
+  const mediaLogs: string[] = []
+  const handoffBodies: string[] = []
+  let listCalls = 0
+  const store = new MediaStore({
+    profileId: 'after-handoff-stop',
+    rootDir: root,
+    log: (message) => mediaLogs.push(message),
+    download: {
+      async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+        const png = makePng({ width: 10, height: 10, colorType: 6 })
+        await writeFile(destPath, png)
+        return { bytesWritten: png.length }
+      }
+    }
+  })
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 2) {
+        pollEntered.resolve()
+        await pollRelease.promise
+      }
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead('working')
+    },
+    async sendHandoff(input) {
+      handoffBodies.push(input.body)
+    }
+  }
+  const ctx = setup(
+    { bots: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      media: store,
+      config: { imageTransferEnabled: true, fileTransferEnabled: false }
+    }
+  )
+  try {
+    const message: IncomingMessage = {
+      ...dm('after-handoff-stop', 'hello'),
+      rawContentType: 'post',
+      resources: [{ type: 'image', fileKey: 'img_ok' }]
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await pollEntered.promise
+    assert.equal(handoffBodies.length, 1)
+    const dir = join(root, 'after-handoff-stop')
+    const names = await readdir(dir)
+    assert.deepEqual(names, ['after-handoff-stop-1.png'])
+    assert.equal(handoffBodies[0]!.includes(join(dir, names[0]!)), true)
+    ctx.bridge.stop()
+    pollRelease.resolve()
+    // Let the stopped turn end; the files must survive it.
+    await flushEventLoop()
+    await flushEventLoop()
+
+    assert.deepEqual(mediaLogs, [])
+    assert.deepEqual(await readdir(dir), names, 'a started handoff keeps its referenced attachment')
+  } finally {
+    pollRelease.resolve()
     rmSync(root, { recursive: true, force: true })
     ctx.stateFile.cleanup()
   }

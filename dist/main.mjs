@@ -142964,6 +142964,19 @@ var Bridge = class {
     await this.runTurnForSession(item, bot, primaryBot, requestText, config, key);
   }
   async runTurnForSession(item, bot, primaryBot, requestText, config, key) {
+    const mediaState = { paths: [], handoffStarted: false };
+    try {
+      await this.runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState);
+    } finally {
+      if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
+        try {
+          await this.media?.discard?.(mediaState.paths);
+        } catch {
+        }
+      }
+    }
+  }
+  async runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState) {
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true);
       return;
@@ -143020,9 +143033,10 @@ var Bridge = class {
     if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
       if (!this.active()) return;
       try {
-        const text2 = (await this.media.prepare(item.messageId, item.resources)).text;
+        const prepared = await this.media.prepare(item.messageId, item.resources);
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths);
         if (!this.active()) return;
-        if (text2) attachmentParts.push(text2);
+        if (prepared.text) attachmentParts.push(prepared.text);
       } catch (error) {
         if (!this.active()) return;
         this.logActive(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
@@ -143032,9 +143046,10 @@ var Bridge = class {
     if (config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
       if (!this.active()) return;
       try {
-        const text2 = (await this.media.prepareFiles(item.messageId, item.resources)).text;
+        const prepared = await this.media.prepareFiles(item.messageId, item.resources);
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths);
         if (!this.active()) return;
-        if (text2) attachmentParts.push(text2);
+        if (prepared.text) attachmentParts.push(prepared.text);
       } catch (error) {
         if (!this.active()) return;
         this.logActive(`\u6587\u4EF6\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`);
@@ -143079,6 +143094,7 @@ var Bridge = class {
       const beforeIds = new Set(chats.map((chat) => chat.id));
       if (!this.active()) return;
       sentAt = this.now();
+      mediaState.handoffStarted = true;
       await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
       if (!this.active()) return;
       const discovered = await discoverNewChat({
@@ -143115,6 +143131,7 @@ var Bridge = class {
       baseline = await this.readSnapshot(orcaChatId);
       if (!this.active()) return;
       sentAt = this.now();
+      mediaState.handoffStarted = true;
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
     if (!this.active()) return;
@@ -144852,6 +144869,15 @@ var MediaStore = class {
    */
   invalidateActivity() {
     this.activityEpoch += 1;
+  }
+  /**
+   * Best-effort removal of exact paths a successful prepare returned. The
+   * bridge calls this when a turn ends before any handoff body references
+   * them. This is never a cache-wide cleanup: paths not returned by this
+   * store for that turn are not guessed, logged or touched.
+   */
+  async discard(paths) {
+    await this.discardPaths(paths);
   }
   /**
    * A token that turns false after the next `invalidateActivity()`, plus the

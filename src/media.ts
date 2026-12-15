@@ -476,6 +476,16 @@ export class MediaStore {
   }
 
   /**
+   * Best-effort removal of exact paths a successful prepare returned. The
+   * bridge calls this when a turn ends before any handoff body references
+   * them. This is never a cache-wide cleanup: paths not returned by this
+   * store for that turn are not guessed, logged or touched.
+   */
+  async discard(paths: readonly string[]): Promise<void> {
+    await this.discardPaths(paths)
+  }
+
+  /**
    * A token that turns false after the next `invalidateActivity()`, plus the
    * connection generation captured at the same instant.
    */

@@ -142,12 +142,18 @@ export interface MediaPort {
   prepare(
     messageId: string,
     resources: readonly MessageResource[] | undefined
-  ): Promise<{ text: string }>
+  ): Promise<{ text: string; paths?: readonly string[] }>
   /** Absent in older fakes/tests: inbound files are then simply not handled. */
   prepareFiles?(
     messageId: string,
     resources: readonly MessageResource[] | undefined
-  ): Promise<{ text: string }>
+  ): Promise<{ text: string; paths?: readonly string[] }>
+  /**
+   * Best-effort removal of exact paths a successful prepare returned. The
+   * bridge calls it when a turn ends before any handoff references them.
+   * Optional so older fakes stay valid; never a cache-wide cleanup.
+   */
+  discard?(paths: readonly string[]): Promise<void>
   /**
    * Invalidates every in-flight `prepare()`/`prepareFiles()` call. `stop()`
    * calls it synchronously so a parked download that settles after a
@@ -155,6 +161,16 @@ export interface MediaPort {
    * Absent in older fakes/tests, which never hold a download open.
    */
   invalidateActivity?(): void
+}
+
+/**
+ * Paths a turn's successful media prepares produced, plus whether any handoff
+ * body already references them. If the turn ends before the first handoff,
+ * these cache files belong to no delivered message and are discarded.
+ */
+interface TurnMediaState {
+  paths: string[]
+  handoffStarted: boolean
 }
 
 /** The outbound image seam; `OutboundImageCollector` implements it. */
@@ -1075,6 +1091,35 @@ export class Bridge {
     config: BridgeConfig,
     key: string
   ): Promise<void> {
+    // A successful media prepare writes files into the cache and its text is
+    // referenced by the handoff body. If the turn ends before that first
+    // handoff (stop/retire on any earlier await), the files belong to no
+    // delivered message: remove exactly the paths this turn prepared. Once a
+    // handoff has started, keep them because the platform may already hold a
+    // body that references them.
+    const mediaState: TurnMediaState = { paths: [], handoffStarted: false }
+    try {
+      await this.runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState)
+    } finally {
+      if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
+        try {
+          await this.media?.discard?.(mediaState.paths)
+        } catch {
+          // Best effort: a stopped turn must not throw while discarding.
+        }
+      }
+    }
+  }
+
+  private async runTurnFlow(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    requestText: string,
+    config: BridgeConfig,
+    key: string,
+    mediaState: TurnMediaState
+  ): Promise<void> {
     // The key must not be mid-switch. The active marker normally makes this
     // impossible, but a turn must never read or write a binding another
     // switch owns.
@@ -1170,9 +1215,12 @@ export class Bridge {
     ) {
       if (!this.active()) return
       try {
-        const text = (await this.media.prepare(item.messageId, item.resources)).text
+        const prepared = await this.media.prepare(item.messageId, item.resources)
+        // Record the returned paths before the stale check: a prepare that
+        // settled while stop committed may already have written files.
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths)
         if (!this.active()) return
-        if (text) attachmentParts.push(text)
+        if (prepared.text) attachmentParts.push(prepared.text)
       } catch (error) {
         if (!this.active()) return
         this.logActive(`图片附件处理失败，已降级：${describeError(error)}`)
@@ -1188,9 +1236,10 @@ export class Bridge {
     ) {
       if (!this.active()) return
       try {
-        const text = (await this.media.prepareFiles(item.messageId, item.resources)).text
+        const prepared = await this.media.prepareFiles(item.messageId, item.resources)
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths)
         if (!this.active()) return
-        if (text) attachmentParts.push(text)
+        if (prepared.text) attachmentParts.push(prepared.text)
       } catch (error) {
         if (!this.active()) return
         this.logActive(`文件附件处理失败，已降级：${describeError(error)}`)
@@ -1268,6 +1317,9 @@ export class Bridge {
       // attachment download; a committed stop retires the handoff itself.
       if (!this.active()) return
       sentAt = this.now()
+      // From here on the body may be visible to the platform: its attachment
+      // paths must survive even if the turn later stops.
+      mediaState.handoffStarted = true
       await this.gateway.sendHandoff({ bot, chat: 'new', subject, body })
       // The handoff is now in flight; do not start discovery, write the
       // mapping, or send a failure notice for a turn that was stopped.
@@ -1313,6 +1365,9 @@ export class Bridge {
       baseline = await this.readSnapshot(orcaChatId)
       if (!this.active()) return
       sentAt = this.now()
+      // The mapped-chat handoff is the same commit point: keep the paths the
+      // body references from here on.
+      mediaState.handoffStarted = true
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
