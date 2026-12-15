@@ -5304,6 +5304,15 @@ test('a stop after the handoff started keeps the attachment paths the body refer
       }
     }
   })
+  // Deterministic keep check: the bridge records its discard decision before
+  // awaiting the real removal, so this spy observes a wrong discard without
+  // depending on how long `fs.rm` takes to land on disk.
+  const discardCalls: string[][] = []
+  const realDiscard = store.discard.bind(store)
+  store.discard = async (paths) => {
+    discardCalls.push([...paths])
+    await realDiscard(paths)
+  }
   const gateway: BridgeGateway = {
     async listChats() {
       listCalls += 1
@@ -5344,10 +5353,12 @@ test('a stop after the handoff started keeps the attachment paths the body refer
     assert.equal(handoffBodies[0]!.includes(join(dir, names[0]!)), true)
     ctx.bridge.stop()
     pollRelease.resolve()
-    // Let the stopped turn end; the files must survive it.
-    await flushEventLoop()
+    // One event-loop turn drains the stopped turn's microtask chain through
+    // its finally. `discard` is recorded synchronously there, so a wrongly
+    // discarded attachment fails even while `fs.rm` is still in flight.
     await flushEventLoop()
 
+    assert.deepEqual(discardCalls, [], 'a started handoff must never be discarded')
     assert.deepEqual(mediaLogs, [])
     assert.deepEqual(await readdir(dir), names, 'a started handoff keeps its referenced attachment')
   } finally {
