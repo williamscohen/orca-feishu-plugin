@@ -675,7 +675,9 @@ test('a stop during a parked prune listing deletes no expired or over-limit file
         }
       }
     })
-    await mkdir(store.directory, { recursive: true })
+    // POSIX: the store refuses a pre-created profile directory that is not
+    // private (mode & 0o077), so seed it with the same mode it creates.
+    await mkdir(store.directory, { recursive: true, mode: 0o700 })
     const expired = join(store.directory, 'seed-expired.txt')
     await writeFile(expired, 'old')
     await utimes(expired, new Date(1_000), new Date(1_000))
