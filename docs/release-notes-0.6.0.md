@@ -1,6 +1,6 @@
-# Feishu Bridge 0.6.0 发布说明（草案）
+# Feishu Bridge 0.6.0 发布说明
 
-> 状态：Phase 1 已合并（PR #31），Phase 2 已在本分支完成，等待 Owner 本机实测后决定合并、打 tag 与发布。本文档是 Release Notes 草案。
+> 状态：Phase 1（PR #31）与 Phase 2（PR #32）已完成、通过三方只读门禁与 Owner 本机实测，随 v0.6.0 发布。
 
 ## 亮点
 
