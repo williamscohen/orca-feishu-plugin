@@ -658,6 +658,12 @@ export const READ_ONLY_SUMMARY_INSTRUCTION =
 export class ReferenceExpander {
   private readonly isOwnMessage: (messageId: string) => boolean
   private readonly isActive: () => boolean
+  /**
+   * Set synchronously by `invalidate()` (Bridge.stop). It is separate from the
+   * owner's `isActive` callback so a stop ends the expansion immediately, even
+   * if the instance/channel/epoch gate has not flipped yet.
+   */
+  private invalidated = false
 
   constructor(
     private readonly source: ReferenceSource,
@@ -668,11 +674,21 @@ export class ReferenceExpander {
     this.isActive = options.isActive ?? (() => true)
   }
 
+  /** Synchronously ends any in-flight expansion; no-op when already invalid. */
+  invalidate(): void {
+    this.invalidated = true
+  }
+
+  /** True while neither the local invalidation bit nor the owner's gate says stop. */
+  private isLive(): boolean {
+    return !this.invalidated && this.isActive()
+  }
+
   async expand(request: ReferenceRequest): Promise<ReferenceContext> {
     const hasParent = typeof request.parentId === 'string' && request.parentId.trim() !== ''
     if (!hasParent && request.mergeForward !== true) return { ...EMPTY }
     // A stopped/disconnected/deleted owner must not even start a read.
-    if (!this.isActive()) return { ...EMPTY }
+    if (!this.isLive()) return { ...EMPTY }
 
     let timedOut = false
     const work = this.build(request)
@@ -687,11 +703,11 @@ export class ReferenceExpander {
       const result = await Promise.race([work, timeout])
       // The owner may have stopped while the race was pending; never report a
       // timeout/failure for work that no longer belongs to a live connection.
-      if (!this.isActive()) return { ...EMPTY }
+      if (!this.isLive()) return { ...EMPTY }
       if (timedOut && !result.text) return { ...EMPTY, timedOut: true }
       return result
     } catch {
-      if (!this.isActive()) return { ...EMPTY }
+      if (!this.isLive()) return { ...EMPTY }
       return {
         text: wrap([], false, true),
         itemCount: 0,
@@ -716,28 +732,28 @@ export class ReferenceExpander {
       isOwnMessage: this.isOwnMessage
     }
     let failed = false
-    if (!this.isActive()) return { ...EMPTY }
+    if (!this.isLive()) return { ...EMPTY }
 
     if (request.mergeForward === true) {
       try {
         // The first read and the parent read are independent awaits. A stop or
         // delete that commits while the first one is parked must end the whole
         // expansion here instead of issuing the second read.
-        if (!this.isActive()) return { ...EMPTY }
+        if (!this.isLive()) return { ...EMPTY }
         const items = await this.source.fetchRawMessage(request.messageId)
-        if (!this.isActive()) return { ...EMPTY }
+        if (!this.isLive()) return { ...EMPTY }
         renderChildren(state, items, request.messageId, 1)
       } catch {
-        if (!this.isActive()) return { ...EMPTY }
+        if (!this.isLive()) return { ...EMPTY }
         failed = true
       }
     }
 
     if (request.parentId) {
       try {
-        if (!this.isActive()) return { ...EMPTY }
+        if (!this.isLive()) return { ...EMPTY }
         const items = await this.source.fetchRawMessage(request.parentId)
-        if (!this.isActive()) return { ...EMPTY }
+        if (!this.isLive()) return { ...EMPTY }
         const parent = items.find((item) => item.message_id === request.parentId) ??
           items.find((item) => item.message_id !== undefined)
         if (parent) {
@@ -749,13 +765,13 @@ export class ReferenceExpander {
           }
         }
       } catch {
-        if (!this.isActive()) return { ...EMPTY }
+        if (!this.isLive()) return { ...EMPTY }
         failed = true
       }
     }
 
     // No rendering (or failure notice) may be produced for a dead owner.
-    if (!this.isActive()) return { ...EMPTY }
+    if (!this.isLive()) return { ...EMPTY }
     if (!failed && state.lines.length === 0) return { ...EMPTY }
     return {
       text: wrap(state.lines, state.truncated, failed),

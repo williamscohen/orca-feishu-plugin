@@ -15,6 +15,7 @@ import {
   isTextualContent,
   MediaStore,
   MEDIA_MAX_IMAGES,
+  mediaLogAllowed,
   MEDIA_MAX_INBOUND_FILES,
   MISSING_SCOPE_NOTE,
   safeProfileSegment,
@@ -535,6 +536,170 @@ test('invalidateActivity stops a parked file download before rename or log', asy
   })
 })
 
+test('a stop during a parked image rename removes the final file and returns EMPTY', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'rename-image',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'rename') return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          const png = makePng({ width: 10, height: 10, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    const pending = store.prepare('om_rename', [imageResource('img')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    assert.deepEqual(await readdir(store.directory), [], 'the renamed final file must be removed')
+  })
+})
+
+test('a stop during a parked file rename removes the final file and returns EMPTY', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'rename-file',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'rename') return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    const pending = store.prepareFiles('om_rename_file', [fileResource('f_1', 'note.txt')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    assert.deepEqual(await readdir(store.directory), [], 'the renamed final file must be removed')
+  })
+})
+
+test('a stop during a parked slice write removes both the original and every slice', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'slice-window',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'writeFile') return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          const png = makePng({ width: 20, height: 2300, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    const pending = store.prepare('om_slice_window', [imageResource('img')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    const names = await readdir(store.directory)
+    assert.equal(
+      names.some((name) => name.endsWith('.png')),
+      false,
+      'the original image and all slices must be removed'
+    )
+  })
+})
+
+test('a stop during a parked prune listing deletes no expired or over-limit file', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'prune-window',
+      rootDir: root,
+      ttlMs: 10_000,
+      now: () => 100_000,
+      maxFiles: 1,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'readdir') return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          const png = makePng({ width: 10, height: 10, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    await mkdir(store.directory, { recursive: true })
+    const expired = join(store.directory, 'seed-expired.txt')
+    await writeFile(expired, 'old')
+    await utimes(expired, new Date(1_000), new Date(1_000))
+    // A second, recent file makes the cache exceed `maxFiles`, so the prune
+    // would also evict one file from the over-limit loop.
+    const recent = join(store.directory, 'seed-recent.txt')
+    await writeFile(recent, 'new')
+    await utimes(recent, new Date(), new Date())
+
+    const pending = store.prepare('om_prune', [imageResource('img')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    // Neither the expired seed nor an over-limit candidate may be deleted by a
+    // prune that ignored the activity token after listCachedFiles() returned.
+    assert.equal((await readFile(expired)).toString(), 'old')
+    assert.equal((await readFile(recent)).toString(), 'new')
+  })
+})
+
 test('cleanupDefaultMediaRoot leaves caller roots alone and removes its own empty root', async () => {
   await withRoot(async (root) => {
     const store = new MediaStore({ profileId: 'caller', rootDir: root, download: downloader({}) })
@@ -552,4 +717,19 @@ test('cleanupDefaultMediaRoot leaves caller roots alone and removes its own empt
   await store.cleanup()
   await cleanupDefaultMediaRoot()
   await assert.rejects(stat(root))
+})
+
+test('a media log needs the connection generation that started the prepare', () => {
+  assert.equal(mediaLogAllowed(true, true, 2, 2), true)
+  // The reconnect case: a channel is connected again, but this log belongs to
+  // the generation before it.
+  assert.equal(
+    mediaLogAllowed(true, true, 2, 4),
+    false,
+    'a stale connection generation must be dropped even while a channel is connected'
+  )
+  assert.equal(mediaLogAllowed(true, false, 2, 2), false)
+  assert.equal(mediaLogAllowed(false, true, 2, 2), false)
+  // A port that never captured a generation keeps the old behavior.
+  assert.equal(mediaLogAllowed(true, true, undefined, 4), true)
 })

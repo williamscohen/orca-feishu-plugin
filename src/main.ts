@@ -76,7 +76,7 @@ import {
   type ChatMapping,
   type JsonStorage
 } from './mapping'
-import { cleanupDefaultMediaRoot, inboundTextFor, MediaStore } from './media'
+import { cleanupDefaultMediaRoot, inboundTextFor, mediaLogAllowed, MediaStore } from './media'
 import { OutboundImageCollector } from './outbound-image'
 import { OutboundFileCollector } from './outbound-file'
 import { PairingStore } from './pairing'
@@ -604,13 +604,26 @@ class FeishuBridgeRuntime {
           return result
         }
       },
-      log: (message) => {
-        // MediaStore already suppresses every prepare-scoped log once its
-        // activity token is invalidated (stop/disconnect/reconnect/delete).
-        // This is the second gate: the instance must still exist AND still be
-        // the connected owner of a channel, so a late log cannot surface after
-        // the profile was disconnected.
-        if (!this.isCurrentInstance(instance) || instance.channel === null) return
+      // Every prepare captures the connection generation that started it.
+      // The callback can therefore distinguish a late log from an old
+      // connection after a reconnect on the same instance, not just "the
+      // instance still exists".
+      connection: () => instance.connectionEpoch,
+      log: (message, connection) => {
+        // MediaStore already suppresses prepare-scoped logs once its activity
+        // token is invalidated. This is the second gate: the instance must
+        // still exist, a prepare-scoped log must belong to the current
+        // connection generation, and the instance must still own a channel.
+        if (
+          !mediaLogAllowed(
+            this.isCurrentInstance(instance),
+            instance.channel !== null,
+            connection,
+            instance.connectionEpoch
+          )
+        ) {
+          return
+        }
         this.log(`[${profileDisplayName(profile)}] ${message}`)
       }
     })

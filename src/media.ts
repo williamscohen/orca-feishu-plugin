@@ -88,7 +88,14 @@ export interface MediaStoreOptions {
   /** Test/development override; defaults to `<tmp>/orca-feishu-bridge-media`. */
   rootDir?: string
   now?: () => number
-  log?: (message: string) => void
+  /**
+   * Captures the owning connection generation when a `prepare()` /
+   * `prepareFiles()` call starts. Every diagnostic from that call is passed to
+   * `log` with this value, so the owner can reject a late log from an older
+   * connection even when the shared instance still exists.
+   */
+  connection?: () => number
+  log?: (message: string, connection?: number) => void
   maxImages?: number
   maxImageBytes?: number
   /** Per-message inbound file cap (defaults to MEDIA_MAX_INBOUND_FILES). */
@@ -98,6 +105,19 @@ export interface MediaStoreOptions {
   ttlMs?: number
   maxFiles?: number
   maxTotalBytes?: number
+  /**
+   * Test-only seam: `before` is awaited immediately before one filesystem
+   * operation so a test can park it with a deferred promise. Production leaves
+   * it unset, and every operation runs directly.
+   */
+  io?: MediaIoSeam
+}
+
+export interface MediaIoSeam {
+  before?(
+    operation: 'rename' | 'readdir' | 'readFile' | 'writeFile',
+    path: string
+  ): Promise<void>
 }
 
 export interface MediaAttachment {
@@ -404,7 +424,9 @@ export class MediaStore {
   private readonly rootDir: string
   private readonly dir: string
   private readonly now: () => number
-  private readonly log: (message: string) => void
+  private readonly connection: (() => number) | undefined
+  private readonly log: (message: string, connection?: number) => void
+  private readonly io: MediaIoSeam | undefined
   private readonly maxImages: number
   private readonly maxImageBytes: number
   private readonly maxInboundFiles: number
@@ -427,7 +449,9 @@ export class MediaStore {
     this.rootDir = options.rootDir ?? mediaRoot()
     this.dir = join(this.rootDir, this.profileId)
     this.now = options.now ?? Date.now
+    this.connection = options.connection
     this.log = options.log ?? (() => undefined)
+    this.io = options.io
     this.maxImages = positive(options.maxImages, MEDIA_MAX_IMAGES)
     this.maxImageBytes = positive(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES)
     this.maxInboundFiles = positive(options.maxInboundFiles, MEDIA_MAX_INBOUND_FILES)
@@ -451,10 +475,24 @@ export class MediaStore {
     this.activityEpoch += 1
   }
 
-  /** A token that turns false after the next `invalidateActivity()`. */
-  private beginActivity(): () => boolean {
+  /**
+   * A token that turns false after the next `invalidateActivity()`, plus the
+   * connection generation captured at the same instant.
+   */
+  private beginActivity(): { active: () => boolean; connection: number | undefined } {
     const epoch = this.activityEpoch
-    return () => this.activityEpoch === epoch
+    return {
+      active: () => this.activityEpoch === epoch,
+      connection: this.connection?.()
+    }
+  }
+
+  /** Test-only parking seam; production runs the operation directly. */
+  private async beforeIo(
+    operation: 'rename' | 'readdir' | 'readFile' | 'writeFile',
+    path: string
+  ): Promise<void> {
+    await this.io?.before?.(operation, path)
   }
 
   /**
@@ -472,7 +510,7 @@ export class MediaStore {
         resource.fileKey.trim() !== ''
     )
     if (images.length === 0) return { ...EMPTY_ATTACHMENT }
-    const active = this.beginActivity()
+    const { active, connection } = this.beginActivity()
     if (!active()) return { ...EMPTY_ATTACHMENT }
     const notes: string[] = []
     if (images.length > this.maxImages) notes.push(tooManyNote(this.maxImages))
@@ -493,7 +531,7 @@ export class MediaStore {
       await ensurePrivateDirectory(this.dir)
     } catch (error) {
       if (!active()) return { ...EMPTY_ATTACHMENT }
-      this.log(`创建图片临时目录失败：${describeFailure(error)}`)
+      this.log(`创建图片临时目录失败：${describeFailure(error)}`, connection)
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] }
     }
 
@@ -559,10 +597,24 @@ export class MediaStore {
           return { ...EMPTY_ATTACHMENT }
         }
         const finalPath = join(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`)
+        await this.beforeIo('rename', finalPath)
         await rename(downloaded, finalPath)
+        // A stop may commit while the rename is in flight. The bytes are now at
+        // the final path, so the dead turn must remove them before returning.
+        if (!active()) {
+          await removeQuiet(finalPath)
+          return { ...EMPTY_ATTACHMENT }
+        }
         if (magic === 'png' && linked.size <= this.maxImageBytes) {
-          const sliced = await this.maybeSlice(finalPath, magic, active)
-          if (!active()) return { ...EMPTY_ATTACHMENT }
+          const sliced = await this.maybeSlice(finalPath, magic, active, connection)
+          // maybeSlice cleans its own slices when it sees the invalidation; if
+          // the stop landed just after it returned, the caller owns both the
+          // original file and those slices.
+          if (!active()) {
+            if (sliced) for (const slicePath of sliced.paths) await removeQuiet(slicePath)
+            await removeQuiet(finalPath)
+            return { ...EMPTY_ATTACHMENT }
+          }
           if (sliced) {
             paths.push(...sliced.paths)
             for (const [path, label] of sliced.labels) labels.set(path, label)
@@ -577,12 +629,12 @@ export class MediaStore {
         if (!active()) return { ...EMPTY_ATTACHMENT }
         if (isPermissionFailure(error)) notes.push(MISSING_SCOPE_NOTE)
         else notes.push(DOWNLOAD_FAILED_NOTE)
-        this.log(`下载图片失败：${describeFailure(error)}`)
+        this.log(`下载图片失败：${describeFailure(error)}`, connection)
       }
     }
 
     if (!active()) return { ...EMPTY_ATTACHMENT }
-    await this.prune()
+    await this.prune(active)
     if (!active()) return { ...EMPTY_ATTACHMENT }
     // `paths` stays a pure absolute-path list; slice numbering is a display
     // label only.
@@ -609,7 +661,7 @@ export class MediaStore {
         resource.fileKey.trim() !== ''
     )
     if (files.length === 0) return { ...EMPTY_ATTACHMENT }
-    const active = this.beginActivity()
+    const { active, connection } = this.beginActivity()
     if (!active()) return { ...EMPTY_ATTACHMENT }
     const notes: string[] = []
     // Deduplicate before applying the cap: a file repeated in one message must
@@ -631,7 +683,7 @@ export class MediaStore {
       await ensurePrivateDirectory(this.dir)
     } catch (error) {
       if (!active()) return { ...EMPTY_ATTACHMENT }
-      this.log(`创建文件临时目录失败：${describeFailure(error)}`)
+      this.log(`创建文件临时目录失败：${describeFailure(error)}`, connection)
       return {
         text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], new Map(), FILE_BLOCK_HEADER),
         paths: [],
@@ -697,7 +749,14 @@ export class MediaStore {
         }
         const shortId = randomUUID().replace(/-/g, '').slice(0, 8)
         const finalPath = join(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`)
+        await this.beforeIo('rename', finalPath)
         await rename(downloaded, finalPath)
+        // The rename may commit after a stop; remove the final file instead of
+        // leaving a cache entry for a turn that no longer exists.
+        if (!active()) {
+          await removeQuiet(finalPath)
+          return { ...EMPTY_ATTACHMENT }
+        }
         const display = sanitizedDisplayFileName(resource.fileName, extension)
         paths.push(finalPath)
         labels.set(
@@ -709,12 +768,12 @@ export class MediaStore {
         if (!active()) return { ...EMPTY_ATTACHMENT }
         if (isPermissionFailure(error)) notes.push(FILE_MISSING_SCOPE_NOTE)
         else notes.push(FILE_DOWNLOAD_FAILED_NOTE)
-        this.log(`下载文件失败：${describeFailure(error)}`)
+        this.log(`下载文件失败：${describeFailure(error)}`, connection)
       }
     }
 
     if (!active()) return { ...EMPTY_ATTACHMENT }
-    await this.prune()
+    await this.prune(active)
     if (!active()) return { ...EMPTY_ATTACHMENT }
     const text = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER)
     return { text, paths, notes }
@@ -724,11 +783,13 @@ export class MediaStore {
   private async maybeSlice(
     path: string,
     kind: ImageKind,
-    active: () => boolean
+    active: () => boolean,
+    connection: number | undefined
   ): Promise<{ paths: string[]; labels: Map<string, string> } | null> {
     if (kind !== 'png' || !active()) return null
     let buffer: Buffer
     try {
+      await this.beforeIo('readFile', path)
       buffer = await readFile(path)
     } catch {
       return null
@@ -748,6 +809,7 @@ export class MediaStore {
           return null
         }
         const slicePath = `${prefix}-slice-${index + 1}-of-${result.slices.length}.png`
+        await this.beforeIo('writeFile', slicePath)
         await writeFile(slicePath, result.slices[index]!, { mode: 0o600 })
         paths.push(slicePath)
         labels.set(
@@ -756,7 +818,7 @@ export class MediaStore {
         )
       }
     } catch (error) {
-      if (active()) this.log(`写入图片切片失败：${describeFailure(error)}`)
+      if (active()) this.log(`写入图片切片失败：${describeFailure(error)}`, connection)
       for (const slicePath of paths) await removeQuiet(slicePath)
       return null
     }
@@ -768,20 +830,29 @@ export class MediaStore {
     return { paths, labels }
   }
 
-  /** Applies the TTL and per-profile file/byte bounds. Best effort. */
-  async prune(): Promise<void> {
+  /**
+   * Applies the TTL and per-profile file/byte bounds. Best effort. The caller's
+   * activity token is honored before every deletion: a cache prune must not
+   * keep evicting files after the connection that started it stopped.
+   */
+  async prune(active: () => boolean = () => true): Promise<void> {
     const files = await this.listCachedFiles()
-    if (files.length === 0) return
+    // The directory listing is another await boundary.
+    if (!active() || files.length === 0) return
     const cutoff = this.now() - this.ttlMs
     let kept = files
     const expired = kept.filter((file) => file.mtimeMs < cutoff)
     if (expired.length > 0) {
-      for (const file of expired) await removeQuiet(join(this.dir, file.name))
+      for (const file of expired) {
+        if (!active()) return
+        await removeQuiet(join(this.dir, file.name))
+      }
       kept = kept.filter((file) => file.mtimeMs >= cutoff)
     }
     kept.sort((left, right) => left.mtimeMs - right.mtimeMs)
     let total = kept.reduce((sum, file) => sum + file.size, 0)
     while (kept.length > this.maxFiles || total > this.maxTotalBytes) {
+      if (!active()) return
       const oldest = kept.shift()
       if (!oldest) break
       total -= oldest.size
@@ -801,6 +872,7 @@ export class MediaStore {
   private async listCachedFiles(): Promise<CachedFile[]> {
     let names: string[]
     try {
+      await this.beforeIo('readdir', this.dir)
       names = await readdir(this.dir)
     } catch {
       return []
@@ -871,4 +943,22 @@ function isPermissionFailure(error: unknown): boolean {
 function describeFailure(error: unknown): string {
   if (error instanceof Error) return error.message.slice(0, 200)
   return String(error).slice(0, 200)
+}
+
+/**
+ * Whether a media log line may be written for the connection that produced it.
+ *
+ * A reconnect installs a new channel generation before the old prepare's last
+ * await settles; by then `channel !== null` is true again, so the callback must
+ * also compare the generation captured when the prepare began. `undefined`
+ * keeps older/fake media ports (which never captured one) logging as before.
+ */
+export function mediaLogAllowed(
+  isCurrent: boolean,
+  channelConnected: boolean,
+  connection: number | undefined,
+  currentConnection: number
+): boolean {
+  if (!isCurrent || !channelConnected) return false
+  return connection === undefined || connection === currentConnection
 }

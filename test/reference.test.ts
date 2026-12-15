@@ -283,6 +283,61 @@ test('a stop while the forwarded record read is parked never issues the parent r
   })
 })
 
+test('invalidate() ends a parked expansion even when the owner gate stays true', async () => {
+  let release!: (items: RawReferenceItem[]) => void
+  const gate = new Promise<RawReferenceItem[]>((resolve) => {
+    release = resolve
+  })
+  let entered!: () => void
+  const parked = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  const calls: string[] = []
+  const source: ReferenceSource = {
+    async fetchRawMessage(messageId: string) {
+      calls.push(messageId)
+      entered()
+      return gate
+    }
+  }
+  // isActive stays true for the whole test: only invalidate() may stop it.
+  const expander = new ReferenceExpander(source, LIMITS, { isActive: () => true })
+  const pending = expander.expand({
+    messageId: 'om_root',
+    parentId: 'om_parent',
+    mergeForward: true,
+    senderId: 'ou_owner'
+  })
+  await parked
+  expander.invalidate()
+  release([textItem('om_root', 'root'), textItem('om_child', 'child', 'ou_owner', 'user', 'om_root')])
+  const result = await pending
+
+  assert.deepEqual(calls, ['om_root'])
+  assert.deepEqual(result, {
+    text: '',
+    itemCount: 0,
+    truncated: false,
+    timedOut: false,
+    failed: false
+  })
+
+  // A fresh expand after invalidation never starts a read.
+  const after = await expander.expand({
+    messageId: 'om_other',
+    mergeForward: true,
+    senderId: 'ou_owner'
+  })
+  assert.deepEqual(calls, ['om_root'])
+  assert.deepEqual(after, {
+    text: '',
+    itemCount: 0,
+    truncated: false,
+    timedOut: false,
+    failed: false
+  })
+})
+
 test('a source failure produces a readable notice instead of throwing', async () => {
   const expander = new ReferenceExpander(sourceOf({}), LIMITS)
   const result = await expander.expand({

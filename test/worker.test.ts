@@ -6588,6 +6588,104 @@ test('D1 delete during media download makes no group history request or handoff'
   }
 })
 
+test('D1 reconnect invalidates an old media prepare log while the new connection can log', async () => {
+  const firstEntered = deferred()
+  const secondEntered = deferred()
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let downloadCalls = 0
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.downloadResourceToFile = async () => {
+    downloadCalls += 1
+    if (downloadCalls === 1) {
+      firstEntered.resolve()
+      await firstGate
+      throw new Error('old connection image failure')
+    }
+    secondEntered.resolve()
+    throw new Error('new connection image failure')
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    },
+    cli,
+    channel,
+    config: {
+      imageTransferEnabled: true,
+      fileTransferEnabled: false,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    channel.emit('message', {
+      ...dmEvent('d1-reconnect-media-old', 'oc_dm_1'),
+      rawContentType: 'image',
+      content: '',
+      resources: [{ type: 'image', fileKey: 'img_old' }]
+    })
+    await firstEntered.promise
+
+    const reconnected = (await rawRequest(host, 'bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reconnected.ok, true, reconnected.error)
+    const logsAfterReconnect = worker.logs.length
+
+    releaseFirst()
+    channel.emit('message', {
+      ...dmEvent('d1-reconnect-media-new', 'oc_dm_1'),
+      rawContentType: 'image',
+      content: '',
+      resources: [{ type: 'image', fileKey: 'img_new' }]
+    })
+    // The second download is the new connection's own prepare; wait until its
+    // failure has actually reached the log instead of counting event turns.
+    await secondEntered.promise
+    await waitFor(() => worker.logs.slice(logsAfterReconnect).join('\n').includes('下载图片失败'))
+    const afterReconnect = worker.logs.slice(logsAfterReconnect).join('\n')
+    assert.equal(
+      afterReconnect.includes('old connection image failure'),
+      false,
+      'the old prepare must not log after the reconnect'
+    )
+    assert.equal(
+      afterReconnect.includes('new connection image failure'),
+      true,
+      'the new connection must still be able to log its own download failure'
+    )
+    assert.equal(
+      (afterReconnect.match(/下载图片失败/g) ?? []).length,
+      1,
+      'only the new connection may add one download failure log'
+    )
+  } finally {
+    releaseFirst()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 test('a running turn marks its binding busy and refuses rebind and reset', async () => {
   const entered = deferred()
   const release = deferred()

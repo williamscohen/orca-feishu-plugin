@@ -4641,79 +4641,95 @@ test('a stop or retire during image download halts file download, outbound sends
   }
 })
 
-test('a stop parked in the first forwarded-record read never issues the parent read', async () => {
-  const entered = deferred()
-  const release = deferred<RawReferenceItem[]>()
-  const calls: string[] = []
-  let active = true
-  const expander = new ReferenceExpander(
-    {
-      async fetchRawMessage(messageId: string) {
-        calls.push(messageId)
-        entered.resolve()
-        return release.promise
-      }
-    },
-    { ...REFERENCE_LIMITS, timeoutMs: 1000 },
-    { isActive: () => active }
-  )
-  let handoffs = 0
-  const gateway: BridgeGateway = {
-    async listChats() {
-      return [openChat('chat-1')]
-    },
-    async readReply() {
-      return emptyRead()
-    },
-    async sendHandoff() {
-      handoffs += 1
-    }
-  }
-  const ctx = setup(
-    { bots: [] },
-    {
-      gateway,
-      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
-      references: expander,
-      // The same flag gates the bridge, so this is exactly the stop/retire
-      // boundary the owner applies to an in-flight turn.
-      isActive: () => active
-    }
-  )
-  try {
-    const message: IncomingMessage = {
-      ...dm('m-stop-expander', 'hello'),
-      parentId: 'om_parent',
-      rawContentType: 'merge_forward'
-    }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
-    await entered.promise
-    const logsAtStop = ctx.logs.length
-    active = false
-    release.resolve([
+test('a real Bridge.stop during a parked forwarded-record read never issues the parent read', async () => {
+  for (const outcome of ['resolve', 'reject'] as const) {
+    const entered = deferred()
+    let releaseRef!: (items: RawReferenceItem[]) => void
+    let rejectRef!: (error: Error) => void
+    const gate = new Promise<RawReferenceItem[]>((resolve, reject) => {
+      releaseRef = resolve
+      rejectRef = reject
+    })
+    const calls: string[] = []
+    const expander = new ReferenceExpander(
       {
-        message_id: 'om_root',
-        msg_type: 'merge_forward',
-        sender: { id: 'ou_user', sender_type: 'user' }
+        async fetchRawMessage(messageId: string) {
+          calls.push(messageId)
+          entered.resolve()
+          return gate
+        }
       },
-      {
-        message_id: 'om_child',
-        upper_message_id: 'om_root',
-        msg_type: 'text',
-        body: { content: JSON.stringify({ text: 'quoted child' }) },
-        sender: { id: 'ou_user', sender_type: 'user' }
+      { ...REFERENCE_LIMITS, timeoutMs: 1000 }
+      // The owner callback below always returns true. Only the real
+      // ctx.bridge.stop() -> expander.invalidate() may end this expansion.
+    )
+    let handoffs = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async readReply() {
+        return emptyRead()
+      },
+      async sendHandoff() {
+        handoffs += 1
       }
-    ])
-    await flushEventLoop()
-    await flushEventLoop()
+    }
+    const ctx = setup(
+      { bots: [] },
+      {
+        gateway,
+        mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+        references: expander,
+        // Deliberately true even after stop, so this test proves the expander
+        // invalidation bit alone stops the second read.
+        isActive: () => true
+      }
+    )
+    try {
+      const message: IncomingMessage = {
+        ...dm(`m-stop-expander-${outcome}`, 'hello'),
+        parentId: 'om_parent',
+        rawContentType: 'merge_forward'
+      }
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      await entered.promise
+      const logsAtStop = ctx.logs.length
+      // The real stop, not a test flag.
+      ctx.bridge.stop()
+      if (outcome === 'reject') rejectRef(new Error('late source failure'))
+      else {
+        releaseRef([
+          {
+            message_id: 'om_root',
+            msg_type: 'merge_forward',
+            sender: { id: 'ou_user', sender_type: 'user' }
+          },
+          {
+            message_id: 'om_child',
+            upper_message_id: 'om_root',
+            msg_type: 'text',
+            body: { content: JSON.stringify({ text: 'quoted child' }) },
+            sender: { id: 'ou_user', sender_type: 'user' }
+          }
+        ])
+      }
+      await flushEventLoop()
+      await flushEventLoop()
 
-    assert.deepEqual(calls, ['m-stop-expander'], 'the parent read must not start after the stop')
-    assert.equal(handoffs, 0)
-    assert.equal(ctx.sent.length, 0)
-    assert.equal(ctx.logs.length, logsAtStop, 'no late failure log')
-  } finally {
-    release.resolve([])
-    ctx.stateFile.cleanup()
+      assert.deepEqual(
+        calls,
+        [`m-stop-expander-${outcome}`],
+        `${outcome}: the parent read must not start after the real stop`
+      )
+      assert.equal(calls.includes('om_parent'), false)
+      assert.equal(handoffs, 0)
+      assert.equal(ctx.sent.length, 0)
+      assert.equal(ctx.logs.length, logsAtStop, `${outcome}: no late failure log`)
+    } finally {
+      releaseRef([])
+      ctx.stateFile.cleanup()
+    }
   }
 })
 

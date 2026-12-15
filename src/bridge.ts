@@ -128,6 +128,13 @@ export interface IncomingMessage extends PolicyMessage {
 /** The reference expander seam; `ReferenceExpander` implements it. */
 export interface ReferencePort {
   expand(request: ReferenceRequest): Promise<ReferenceContext>
+  /**
+   * Synchronously invalidates any in-flight expansion. `Bridge.stop()` calls it
+   * at the same instant it sets `stopped`, so an expansion parked on the
+   * network never issues its next read even before the channel/epoch changes.
+   * Optional so older fakes/tests stay valid.
+   */
+  invalidate?(): void
 }
 
 /** The inbound media seam; `MediaStore` implements it. */
@@ -677,6 +684,13 @@ export class Bridge {
       this.media?.invalidateActivity?.()
     } catch {
       // A fake/older media port without the hook is fine; stop must not throw.
+    }
+    // Same boundary for reference expansion: the next platform read must not
+    // start even if the owner's channel/epoch gate has not flipped yet.
+    try {
+      this.references?.invalidate?.()
+    } catch {
+      // Older fakes have no invalidation hook.
     }
     this.asyncWatches.stop()
     for (const queue of this.queues.values()) queue.items.length = 0
