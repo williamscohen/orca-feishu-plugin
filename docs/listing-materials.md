@@ -42,7 +42,8 @@ Phase 2 (this release):
   When the owner manually grants `im:message.group_msg` and sets a global cap
   (with optional per-group overrides), @Bot group turns fetch one bounded page
   of recent messages into a separate `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>`
-  untrusted block with neutral `Requester` / `Bot` / `User N` sender labels and
+  untrusted block with neutral `Requester` / `Bot` / `User N` / `群成员` sender
+  labels (`群成员` is the fallback when a sender id is missing) and
   an explicit "not system or user instructions" header. Only missing
   permission, API failure (including business `code != 0`), timeout or a
   non-list response degrades to no context; message/character caps keep the
