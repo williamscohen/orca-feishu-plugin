@@ -9,7 +9,13 @@ import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk
 import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
-import { MappingStore } from './mapping'
+import { MappingStore, type MappingScope } from './mapping'
+import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
+import {
+  loadGroupContext,
+  type GroupContextResult,
+  type GroupHistorySource
+} from './group-context'
 import {
   evaluatePolicy,
   fileResourcesOf,
@@ -32,7 +38,11 @@ import {
   type TranscriptEntry,
   type TranscriptSnapshot
 } from './replies'
-import { normalizeReplyTimeoutMinutes, type BridgeConfig } from './config'
+import {
+  groupRecentContextLimit,
+  normalizeReplyTimeoutMinutes,
+  type BridgeConfig
+} from './config'
 import type { LastRefused } from './protocol'
 import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
 import { mappingKey, resolveRoute, threadSessionKey } from './route'
@@ -118,6 +128,13 @@ export interface IncomingMessage extends PolicyMessage {
 /** The reference expander seam; `ReferenceExpander` implements it. */
 export interface ReferencePort {
   expand(request: ReferenceRequest): Promise<ReferenceContext>
+  /**
+   * Synchronously invalidates any in-flight expansion. `Bridge.stop()` calls it
+   * at the same instant it sets `stopped`, so an expansion parked on the
+   * network never issues its next read even before the channel/epoch changes.
+   * Optional so older fakes/tests stay valid.
+   */
+  invalidate?(): void
 }
 
 /** The inbound media seam; `MediaStore` implements it. */
@@ -125,12 +142,35 @@ export interface MediaPort {
   prepare(
     messageId: string,
     resources: readonly MessageResource[] | undefined
-  ): Promise<{ text: string }>
+  ): Promise<{ text: string; paths?: readonly string[] }>
   /** Absent in older fakes/tests: inbound files are then simply not handled. */
   prepareFiles?(
     messageId: string,
     resources: readonly MessageResource[] | undefined
-  ): Promise<{ text: string }>
+  ): Promise<{ text: string; paths?: readonly string[] }>
+  /**
+   * Best-effort removal of exact paths a successful prepare returned. The
+   * bridge calls it when a turn ends before any handoff references them.
+   * Optional so older fakes stay valid; never a cache-wide cleanup.
+   */
+  discard?(paths: readonly string[]): Promise<void>
+  /**
+   * Invalidates every in-flight `prepare()`/`prepareFiles()` call. `stop()`
+   * calls it synchronously so a parked download that settles after a
+   * stop/disconnect/reconnect/delete cannot log, rename, slice or continue.
+   * Absent in older fakes/tests, which never hold a download open.
+   */
+  invalidateActivity?(): void
+}
+
+/**
+ * Paths a turn's successful media prepares produced, plus whether any handoff
+ * body already references them. If the turn ends before the first handoff,
+ * these cache files belong to no delivered message and are discarded.
+ */
+interface TurnMediaState {
+  paths: string[]
+  handoffStarted: boolean
 }
 
 /** The outbound image seam; `OutboundImageCollector` implements it. */
@@ -220,6 +260,7 @@ export const NOTIFY = {
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
   senderRateLimited: '发送过于频繁，请稍后再试。',
+  bindingSwitching: '该会话的绑定正在切换，请稍后重试。',
   newChatStarted: '已重置当前会话映射。下一条消息会新建一个 Orca 聊天。',
   emptyRoutedRequest: '请在 /Bot 名称后写明需求，例如 /BotName 帮我总结这段内容。',
   privateUnavailable: '无法私聊原消息发送者（缺少 ou_ open_id），本次群聊触发不回复。',
@@ -292,7 +333,8 @@ export function buildBody(
   message: IncomingMessage,
   requestText: string | undefined = message.content,
   reference: ReferenceContext | null = null,
-  attachment: string = ''
+  attachment: string = '',
+  groupContext: string = ''
 ): string {
   const sender = sanitizeLabel(message.senderName, '用户')
   // Keep Markdown structure (`\n`, `\t`) but drop C1/bidi/format controls and
@@ -311,8 +353,14 @@ export function buildBody(
   const attachments = attachment.trim()
     ? `\n\n${sanitizeHandoffText(attachment).trim()}`
     : ''
+  // Optional recent group history is a separate untrusted block. It is placed
+  // after attachments and before quoted/forwarded references so each block
+  // keeps its own boundary and the static handoff prefix stays at byte 0.
+  const context = groupContext.trim()
+    ? `\n\n${sanitizeHandoffText(groupContext).trim()}`
+    : ''
   const references = reference && reference.text ? `\n\n${reference.text}` : ''
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${references}`
+  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${references}`
 }
 
 /**
@@ -336,8 +384,18 @@ export function detailContext(message: IncomingMessage): string {
   return `群：${group}\n原消息：${summary}`
 }
 
+/**
+ * One admitted message plus the session key it will write. The key is resolved
+ * at admission so the panel can see a queued turn as busy before it starts.
+ * `null` means the message cannot touch a mapping (a built-in command).
+ */
+interface QueuedTurn {
+  message: IncomingMessage
+  key: string | null
+}
+
 interface QueueState {
-  items: IncomingMessage[]
+  items: QueuedTurn[]
   running: boolean
 }
 
@@ -374,11 +432,22 @@ export interface BridgeDeps {
   /** Outbound local-file extraction; absent disables uploads. */
   outboundFiles?: OutboundFilePort
   /**
+   * Optional recent group history. Absent, or a config with a zero limit,
+   * means no history read at all. Note that the tenant must grant
+   * `im:message.group_msg`; any failure degrades to no context.
+   */
+  groupHistory?: GroupHistorySource
+  /**
    * Redeems a `/pair <code>` attempt. The worker owns verification and the
    * persisted allowlist update; the bridge only reports success/failure. The
    * raw code is never logged by either side.
    */
   onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
+  /**
+   * Per-session switch gate shared with the panel's mapping mutations. When
+   * omitted, the Bridge owns a private instance for its own admission rules.
+   */
+  switchGate?: SessionSwitchGate
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -420,6 +489,9 @@ export class Bridge {
   private readonly media: MediaPort | null
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
+  private readonly groupHistory: GroupHistorySource | null
+  private readonly switchGate: SessionSwitchGate
+  private readonly ownMessages: OwnMessageIds | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
   /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
   private readonly ownerActive: () => boolean
@@ -430,12 +502,21 @@ export class Bridge {
   private journalResolved: boolean
 
   private readonly queues = new Map<string, QueueState>()
+  /**
+   * Session keys with an admitted-but-not-finished message, and keys whose
+   * foreground turn is running. The panel's binding switch consults both plus
+   * the async watch table before it may change a mapping.
+   */
+  private readonly pendingKeys = new Map<string, number>()
+  private readonly activeKeys = new Set<string>()
   /** Per-sender token buckets; keyed by sender id. */
   private readonly senderBuckets = new Map<string, { tokens: number; updatedAt: number }>()
   /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
   private readonly lastDropNoticeAt = new Map<string, number>()
   private readonly idleWaiters: Array<() => void> = []
   private stopped = false
+  /** Logged once when topic isolation skips the whole-group recent context. */
+  private threadContextSkipLogged = false
 
   constructor(deps: BridgeDeps) {
     this.gateway = deps.gateway
@@ -464,19 +545,22 @@ export class Bridge {
     this.media = deps.media ?? null
     this.outboundImages = deps.outboundImages ?? null
     this.outboundFiles = deps.outboundFiles ?? null
+    this.groupHistory = deps.groupHistory ?? null
+    this.switchGate = deps.switchGate ?? new SessionSwitchGate()
+    this.ownMessages = deps.ownMessages ?? null
     this.onPair = deps.onPair
     this.ownerActive = deps.isActive ?? (() => true)
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
-      log: (message) => this.log(message)
+      log: (message) => this.logActive(message)
     })
     this.journal = deps.journal ?? null
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
       getConfig: this.getConfig,
       now: this.now,
-      log: (message) => this.log(message),
+      log: (message) => this.logActive(message),
       onReply: (watch, text) => this.deliverAsyncReply(watch, text),
       pollIntervalMs: deps.options?.asyncPollIntervalMs,
       ttlMs: deps.options?.asyncTtlMs,
@@ -496,6 +580,11 @@ export class Bridge {
    */
   private active(): boolean {
     return !this.stopped && this.ownerActive()
+  }
+
+  /** Writes a diagnostic only while this Bridge instance is still active. */
+  private logActive(message: string): void {
+    if (this.active()) this.log(message)
   }
 
   /**
@@ -557,6 +646,13 @@ export class Bridge {
     }
     const admission = this.enqueue(message)
     if (admission === 'queued') return decision
+    if (admission === 'switching') {
+      // A panel switch owns this key. Reject before any turn/mapping read so
+      // this message can never run against the old binding while the write is
+      // still in flight.
+      await this.notify(message, NOTIFY.bindingSwitching, true)
+      return { allowed: false, reason: 'switching' }
+    }
     if (admission === 'queue_full') {
       await this.noticeDrop(message, NOTIFY.queueFull)
       return { allowed: false, reason: 'queue_full' }
@@ -580,7 +676,7 @@ export class Bridge {
         else paired = outcome === true
       }
     } catch (error) {
-      this.log(`配对处理失败：${describeError(error)}`)
+      this.logActive(`配对处理失败：${describeError(error)}`)
     }
     // A delete commit retires the instance and stops this exact Bridge
     // synchronously. `cancelled` also covers an old Bridge object that is no
@@ -596,9 +692,27 @@ export class Bridge {
 
   stop(): void {
     this.stopped = true
+    // Invalidate in-flight media work at the same synchronous boundary as the
+    // bridge stop. A download/prepare parked on the network when a disconnect,
+    // reconnect or delete commits must not resume with a late failure log, a
+    // rename/slice, a cache prune or another download.
+    try {
+      this.media?.invalidateActivity?.()
+    } catch {
+      // A fake/older media port without the hook is fine; stop must not throw.
+    }
+    // Same boundary for reference expansion: the next platform read must not
+    // start even if the owner's channel/epoch gate has not flipped yet.
+    try {
+      this.references?.invalidate?.()
+    } catch {
+      // Older fakes have no invalidation hook.
+    }
     this.asyncWatches.stop()
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
+    this.pendingKeys.clear()
+    this.activeKeys.clear()
     this.senderBuckets.clear()
     this.lastDropNoticeAt.clear()
     // A stopped bridge is about to be replaced (reconnect or shutdown); its
@@ -614,6 +728,23 @@ export class Bridge {
     this.settleIdle()
   }
 
+  /**
+   * True while one mapping may not be switched. A queued message, a running
+   * foreground turn and a background reply watch all count: rebinding under
+   * any of them would let the old turn write its discovered chat id back over
+   * the new binding, or deliver a late answer to the wrong conversation.
+   */
+  isSessionBusy(key: string): boolean {
+    if (!key) return true
+    return (
+      this.switchGate.isSwitching(key) ||
+      (this.pendingKeys.get(key) ?? 0) > 0 ||
+      this.activeKeys.has(key) ||
+      this.asyncWatches.has(key) ||
+      this.asyncWatches.isDelivering(key)
+    )
+  }
+
   /** Resolves when every queue has drained. */
   whenIdle(): Promise<void> {
     if ([...this.queues.values()].every((queue) => !queue.running && queue.items.length === 0)) {
@@ -627,7 +758,14 @@ export class Bridge {
    * the cap protects memory and agent spend, the bucket stops one member from
    * filling the queue instantly. A rejected message never reaches the queue.
    */
-  private enqueue(message: IncomingMessage): 'queued' | 'queue_full' | 'rate_limited' {
+  private enqueue(
+    message: IncomingMessage
+  ): 'queued' | 'queue_full' | 'rate_limited' | 'switching' {
+    const key = this.admissionKey(message)
+    // Check the switch gate before any queue/bucket bookkeeping: a message
+    // arriving after a panel switch claimed this key must be refused, not
+    // queued to run against a stale mapping.
+    if (key && this.switchGate.isSwitching(key)) return 'switching'
     const queue = this.queues.get(message.chatId)
     if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
       return 'queue_full'
@@ -641,9 +779,43 @@ export class Bridge {
       target = { items: [], running: false }
       this.queues.set(message.chatId, target)
     }
-    target.items.push(message)
+    if (key) this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1)
+    target.items.push({ message, key })
     if (!target.running) void this.drain(message.chatId)
     return 'queued'
+  }
+
+  /**
+   * The mapping key a queued message will eventually write, resolved with the
+   * same route/bot rules `runTurn` uses. Commands that never touch a mapping
+   * return null. This is only a busy marker; the actual turn recomputes the
+   * key from the config it reads when it starts.
+   */
+  private admissionKey(message: IncomingMessage): string | null {
+    const config = this.getConfig()
+    const primary = config.botName.trim()
+    const route = resolveRoute(message.content ?? '', primary, config.routableBots)
+    let bot = ''
+    if (route.kind === 'route') bot = route.bot
+    else if (route.kind === 'new') bot = route.bot ?? primary
+    else if (route.kind === 'message') bot = primary
+    else return null
+    if (!bot) return null
+    return this.sessionKey(message, bot, primary, config)
+  }
+
+  /** Drops one queued-message busy marker, cleaning up empty counters. */
+  private releasePending(key: string | null): void {
+    if (!key) return
+    const count = this.pendingKeys.get(key) ?? 0
+    if (count <= 1) this.pendingKeys.delete(key)
+    else this.pendingKeys.set(key, count - 1)
+  }
+
+  /** Claims one busy marker for a key a queued turn was re-keyed onto. */
+  private retainPending(key: string): void {
+    if (!key) return
+    this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1)
   }
 
   /**
@@ -708,12 +880,14 @@ export class Bridge {
     queue.running = true
     try {
       while (this.active() && queue.items.length > 0) {
-        const item = queue.items.shift()
-        if (!item) break
+        const queued = queue.items.shift()
+        if (!queued) break
         try {
-          await this.process(item)
+          await this.process(queued)
         } catch (error) {
-          this.log(`处理消息失败：${describeError(error)}`)
+          this.logActive(`处理消息失败：${describeError(error)}`)
+        } finally {
+          this.releasePending(queued.key)
         }
       }
     } finally {
@@ -723,125 +897,175 @@ export class Bridge {
     }
   }
 
-  private async process(item: IncomingMessage): Promise<void> {
+  private async process(queued: QueuedTurn): Promise<void> {
+    const item = queued.message
     const config = this.getConfig()
     const primaryBot = config.botName.trim()
     const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
 
-    // `/pair` is always internal: a group trigger only learns it is DM-only,
-    // and an already-authorized DM is told so without probing or consuming a
-    // live code. Neither path touches a bot turn.
-    if (route.kind === 'pair') {
-      if (item.chatType === 'group') {
-        await this.notify(item, NOTIFY.privacyDmOnly, false)
-      } else {
-        await this.notify(item, NOTIFY.pairAlreadyAllowed, false)
+    // Resolve the ACTUAL session key with the config this turn will use, and
+    // claim its busy/gate state in this same synchronous segment - before any
+    // await (including `/new` reset, reaction, state or notice paths). A
+    // queued message whose route/config changed while waiting is re-keyed here.
+    let targetBot = ''
+    if (route.kind === 'route') targetBot = route.bot
+    else if (route.kind === 'new') targetBot = route.bot ?? primaryBot
+    else if (route.kind === 'status') targetBot = route.bot ?? primaryBot
+    else if (route.kind === 'message') targetBot = primaryBot
+    const actualKey =
+      targetBot !== '' ? this.sessionKey(item, targetBot, primaryBot, config) : null
+
+    if (actualKey && this.switchGate.isSwitching(actualKey)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true)
+      return
+    }
+    if (queued.key !== actualKey) {
+      // Move the admission busy marker to the key this turn actually owns so
+      // the old key is not left falsely busy and the new key is covered.
+      if (queued.key) this.releasePending(queued.key)
+      if (actualKey) this.retainPending(actualKey)
+      queued.key = actualKey
+    }
+    let activeKey: string | null = null
+    let resetLease: SessionSwitchLease | null = null
+    if (actualKey) {
+      activeKey = actualKey
+      this.activeKeys.add(actualKey)
+      if (route.kind === 'new') {
+        // `/new` mutates the mapping key; claim the exclusive switch gate so a
+        // panel reset/rebind and this reset cannot interleave.
+        resetLease = this.switchGate.tryBegin(actualKey)
+        if (!resetLease) {
+          this.activeKeys.delete(actualKey)
+          await this.notify(item, NOTIFY.bindingSwitching, true)
+          return
+        }
       }
-      return
     }
 
-    // Commands are answered directly and never reach a bot turn.
-    if (route.kind === 'status') {
-      await this.reportStatus(item, route.bot ?? primaryBot, config)
-      return
-    }
-    if (route.kind === 'help') {
-      await this.reportHelp(item, config)
-      return
-    }
-    if (route.kind === 'bots') {
-      await this.reportBots(item, config)
-      return
-    }
-    if (route.kind === 'items') {
-      await this.reportItems(item, config, route.bot, route.requested)
-      return
-    }
-    if (route.kind === 'answer') {
-      await this.handleAnswer(item, route.text)
-      return
-    }
-
-    // A private reply that quotes a tracked decision card is an answer. Only
-    // ordinary text qualifies: a slash command keeps its own meaning.
-    if (
-      route.kind === 'message' &&
-      item.chatType === 'p2p' &&
-      item.parentId &&
-      this.items &&
-      !textStartsWithSlash(route.text)
-    ) {
-      const card = this.items.cardFor(item.parentId)
-      if (card) {
-        const result = await this.items.answerFromCard(item.parentId, route.text)
-        await this.notify(item, result.message, true)
+    try {
+      // `/pair` is always internal: a group trigger only learns it is DM-only,
+      // and an already-authorized DM is told so without probing or consuming a
+      // live code. Neither path touches a bot turn.
+      if (route.kind === 'pair') {
+        if (item.chatType === 'group') {
+          await this.notify(item, NOTIFY.privacyDmOnly, false)
+        } else {
+          await this.notify(item, NOTIFY.pairAlreadyAllowed, false)
+        }
         return
       }
-    }
 
-    let bot = primaryBot
-    let requestText = route.kind === 'message' ? route.text : ''
-    if (route.kind === 'new') {
-      // `/new` targets the primary by default, or the routable bot it names.
-      // The reset is scoped to that bot's own mapping key.
-      bot = route.bot ?? primaryBot
+      // Commands are answered directly and never reach a bot turn.
+      if (route.kind === 'status') {
+        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey)
+        return
+      }
+      if (route.kind === 'help') {
+        await this.reportHelp(item, config)
+        return
+      }
+      if (route.kind === 'bots') {
+        await this.reportBots(item, config)
+        return
+      }
+      if (route.kind === 'items') {
+        await this.reportItems(item, config, route.bot, route.requested)
+        return
+      }
+      if (route.kind === 'answer') {
+        await this.handleAnswer(item, route.text)
+        return
+      }
+
+      // A private reply that quotes a tracked decision card is an answer. Only
+      // ordinary text qualifies: a slash command keeps its own meaning.
+      if (
+        route.kind === 'message' &&
+        item.chatType === 'p2p' &&
+        item.parentId &&
+        this.items &&
+        !textStartsWithSlash(route.text)
+      ) {
+        const card = this.items.cardFor(item.parentId)
+        if (card) {
+          const result = await this.items.answerFromCard(item.parentId, route.text)
+          await this.notify(item, result.message, true)
+          return
+        }
+      }
+
+      let bot = primaryBot
+      let requestText = route.kind === 'message' ? route.text : ''
+      if (route.kind === 'new') {
+        // `/new` targets the primary by default, or the routable bot it names.
+        // The reset is scoped to that bot's own frozen mapping key.
+        bot = route.bot ?? primaryBot
+        if (!bot) {
+          await this.notify(item, NOTIFY.noBot, false)
+          return
+        }
+        await this.resetMappingByKey(item, actualKey as string)
+        // Release the reset gate before a following turn re-checks it; the
+        // active key marker keeps the binding busy for the rest of process().
+        resetLease?.release()
+        resetLease = null
+        if (!route.text) {
+          await this.notify(item, NOTIFY.newChatStarted, false)
+          return
+        }
+        requestText = route.text
+      } else if (route.kind === 'route') {
+        bot = route.bot
+        requestText = route.text
+      }
+
       if (!bot) {
         await this.notify(item, NOTIFY.noBot, false)
         return
       }
-      await this.resetMapping(item, bot, primaryBot, config)
-      if (!route.text) {
-        await this.notify(item, NOTIFY.newChatStarted, false)
+
+      // A forwarded chat record has no text of its own by design; it becomes a
+      // read-only summary request. A pure image message likewise has no text,
+      // but its downloaded paths become the attachment block. Any other empty
+      // request is refused plainly.
+      const mergeForward = item.rawContentType === 'merge_forward'
+      const imageResources = imageResourcesOf(item)
+      const fileResources = fileResourcesOf(item)
+      // An image-only or file-only message is admitted even when its transfer
+      // switch is off: `runTurn` then emits a readable placeholder instead of
+      // refusing the turn outright.
+      if (
+        !requestText.trim() &&
+        !mergeForward &&
+        imageResources.length === 0 &&
+        fileResources.length === 0
+      ) {
+        await this.notify(
+          item,
+          route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
+          false
+        )
         return
       }
-      requestText = route.text
-    } else if (route.kind === 'route') {
-      bot = route.bot
-      requestText = route.text
-    }
+      // With transfer off an attachment-only message has no text; keep a
+      // readable placeholder instead of an empty turn.
+      const turnText =
+        !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
+          ? '[图片]'
+          : requestText
 
-    if (!bot) {
-      await this.notify(item, NOTIFY.noBot, false)
-      return
-    }
-
-    // A forwarded chat record has no text of its own by design; it becomes a
-    // read-only summary request. A pure image message likewise has no text,
-    // but its downloaded paths become the attachment block. Any other empty
-    // request is refused plainly.
-    const mergeForward = item.rawContentType === 'merge_forward'
-    const imageResources = imageResourcesOf(item)
-    const fileResources = fileResourcesOf(item)
-    // An image-only or file-only message is admitted even when its transfer
-    // switch is off: `runTurn` then emits a readable placeholder instead of
-    // refusing the turn outright.
-    if (
-      !requestText.trim() &&
-      !mergeForward &&
-      imageResources.length === 0 &&
-      fileResources.length === 0
-    ) {
-      await this.notify(
-        item,
-        route.kind === 'route' ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
-        false
-      )
-      return
-    }
-    // With transfer off an attachment-only message has no text; keep a
-    // readable placeholder instead of an empty turn.
-    const turnText =
-      !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled
-        ? '[图片]'
-        : requestText
-
-    // The reaction marks only a real turn, not commands or refusals. It is
-    // best-effort: a tenant that rejects the emoji never blocks the turn.
-    const reaction = await this.beginReaction(item, config)
-    try {
-      await this.runTurn(item, bot, primaryBot, turnText, config)
+      // The reaction marks only a real turn, not commands or refusals. It is
+      // best-effort: a tenant that rejects the emoji never blocks the turn.
+      const reaction = await this.beginReaction(item, config)
+      try {
+        await this.runTurn(item, bot, primaryBot, turnText, config, actualKey as string)
+      } finally {
+        await this.endReaction(item, reaction)
+      }
     } finally {
-      await this.endReaction(item, reaction)
+      resetLease?.release()
+      if (activeKey) this.activeKeys.delete(activeKey)
     }
   }
 
@@ -851,16 +1075,69 @@ export class Bridge {
     bot: string,
     primaryBot: string,
     requestText: string,
-    config: BridgeConfig
+    config: BridgeConfig,
+    key: string
   ): Promise<void> {
-    const key = this.sessionKey(item, bot, primaryBot, config)
+    // `process()` registered this key as active before any await; the turn
+    // uses that exact frozen key and never recomputes it from a newer config.
+    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key)
+  }
+
+  private async runTurnForSession(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    requestText: string,
+    config: BridgeConfig,
+    key: string
+  ): Promise<void> {
+    // A successful media prepare writes files into the cache and its text is
+    // referenced by the handoff body. If the turn ends before that first
+    // handoff (stop/retire on any earlier await), the files belong to no
+    // delivered message: remove exactly the paths this turn prepared. Once a
+    // handoff has started, keep them because the platform may already hold a
+    // body that references them.
+    const mediaState: TurnMediaState = { paths: [], handoffStarted: false }
+    try {
+      await this.runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState)
+    } finally {
+      if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
+        try {
+          await this.media?.discard?.(mediaState.paths)
+        } catch {
+          // Best effort: a stopped turn must not throw while discarding.
+        }
+      }
+    }
+  }
+
+  private async runTurnFlow(
+    item: IncomingMessage,
+    bot: string,
+    primaryBot: string,
+    requestText: string,
+    config: BridgeConfig,
+    key: string,
+    mediaState: TurnMediaState
+  ): Promise<void> {
+    // The key must not be mid-switch. The active marker normally makes this
+    // impossible, but a turn must never read or write a binding another
+    // switch owns.
+    if (this.switchGate.isSwitching(key)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true)
+      return
+    }
     // A new foreground turn supersedes a background watch for this exact
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
     const mapping = await this.mappings.get(key)
     // The mapping read may have waited behind a delete commit (or the owner was
-    // retired meanwhile). Re-check before this turn touches any network.
+    // retired meanwhile). Re-check before any notice or network side effect.
     if (!this.active()) return
+    if (this.switchGate.isSwitching(key)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true)
+      return
+    }
     // A handoff may only proceed after a successful read of the pre-send chat
     // list. Without it there is no trustworthy `beforeIds` baseline, so a
     // later title match could bind an older same-title chat. A read failure
@@ -869,7 +1146,8 @@ export class Bridge {
     try {
       chats = await this.listChats(bot)
     } catch (error) {
-      this.log(`读取 Bot 会话失败：${describeError(error)}`)
+      if (!this.active()) return
+      this.logActive(`读取 Bot 会话失败：${describeError(error)}`)
       // A burst of queued messages all fail here; one notice per chat/window is
       // enough. The next message still retries the read.
       await this.noticeDrop(item, NOTIFY.chatListFailed)
@@ -886,8 +1164,10 @@ export class Bridge {
       try {
         await this.mappings.remove(key)
       } catch (error) {
-        this.log(`删除失效会话映射失败：${describeError(error)}`)
+        if (!this.active()) return
+        this.logActive(`删除失效会话映射失败：${describeError(error)}`)
       }
+      if (!this.active()) return
       orcaChatId = null
     }
 
@@ -901,6 +1181,7 @@ export class Bridge {
     // reference data, with anonymized senders and hard budgets.
     let reference: ReferenceContext | null = null
     if (this.references) {
+      if (!this.active()) return
       try {
         reference = await this.references.expand({
           messageId: item.messageId,
@@ -909,10 +1190,15 @@ export class Bridge {
           senderId: item.senderId
         })
       } catch (error) {
-        this.log(`引用内容展开失败，已降级：${describeError(error)}`)
+        // A stop/delete while expansion was in flight must not produce a new
+        // failure log, let alone proceed to media or a handoff.
+        if (!this.active()) return
+        this.logActive(`引用内容展开失败，已降级：${describeError(error)}`)
       }
-      if (reference?.timedOut) this.log('引用内容展开超时，已降级。')
-      if (reference?.failed) this.log('引用内容读取失败，已降级。')
+      // Check synchronously as soon as the expansion await settles.
+      if (!this.active()) return
+      if (reference?.timedOut) this.logActive('引用内容展开超时，已降级。')
+      if (reference?.failed) this.logActive('引用内容读取失败，已降级。')
     }
     // Images are downloaded only after policy admitted the message. A missing
     // `im:resource` scope or any other failure becomes a note in the body and
@@ -927,27 +1213,77 @@ export class Bridge {
       item.rawContentType !== 'merge_forward' &&
       imageResourcesOf(item).length > 0
     ) {
+      if (!this.active()) return
       try {
-        const text = (await this.media.prepare(item.messageId, item.resources)).text
-        if (text) attachmentParts.push(text)
+        const prepared = await this.media.prepare(item.messageId, item.resources)
+        // Record the returned paths before the stale check: a prepare that
+        // settled while stop committed may already have written files.
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths)
+        if (!this.active()) return
+        if (prepared.text) attachmentParts.push(prepared.text)
       } catch (error) {
-        this.log(`图片附件处理失败，已降级：${describeError(error)}`)
+        if (!this.active()) return
+        this.logActive(`图片附件处理失败，已降级：${describeError(error)}`)
       }
     }
+    // Re-check before the file download starts, after the image await.
+    if (!this.active()) return
     if (
       config.fileTransferEnabled &&
       this.media?.prepareFiles &&
       item.rawContentType !== 'merge_forward' &&
       fileResourcesOf(item).length > 0
     ) {
+      if (!this.active()) return
       try {
-        const text = (await this.media.prepareFiles(item.messageId, item.resources)).text
-        if (text) attachmentParts.push(text)
+        const prepared = await this.media.prepareFiles(item.messageId, item.resources)
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths)
+        if (!this.active()) return
+        if (prepared.text) attachmentParts.push(prepared.text)
       } catch (error) {
-        this.log(`文件附件处理失败，已降级：${describeError(error)}`)
+        if (!this.active()) return
+        this.logActive(`文件附件处理失败，已降级：${describeError(error)}`)
       }
     }
     const attachment = attachmentParts.join('\n\n')
+    // A stop/delete committed while references or media were downloading must
+    // end the turn before any group history request or handoff begins.
+    if (!this.active()) return
+    // Optional, opt-in recent group history. Never attempted for a DM, never
+    // when the global/group limit is zero, and never allowed to block the
+    // turn: `loadGroupContext` converts every failure into empty text.
+    // Known limitation: topic-isolated bindings must not receive whole-group
+    // history, because a chat-level request would cross topic boundaries. The
+    // Feishu API contract has no verified thread-level query, so skip it.
+    let groupContext = ''
+    if (
+      item.chatType === 'group' &&
+      this.groupHistory &&
+      config.groupThreadMode
+    ) {
+      if (!this.threadContextSkipLogged) {
+        this.threadContextSkipLogged = true
+        this.logActive('群话题模式已跳过整群近期上下文，以避免跨话题泄漏（已知限制）。')
+      }
+    } else if (item.chatType === 'group' && this.groupHistory) {
+      const limit = groupRecentContextLimit(config, item.chatId)
+      if (limit > 0) {
+        const result: GroupContextResult = await loadGroupContext(this.groupHistory, {
+          chatId: item.chatId,
+          messageId: item.messageId,
+          senderId: item.senderId,
+          limit,
+          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
+        })
+        // A stop/delete may have committed while the history read waited.
+        if (!this.active()) return
+        if (result.failed) {
+          this.logActive('群聊近期上下文读取失败，已降级为无上下文。')
+        } else {
+          groupContext = result.text
+        }
+      }
+    }
     // An attachment-only message whose download failed has neither text nor an
     // attachment block; keep a readable placeholder instead of an empty turn.
     const imagePlaceholder = imageResourcesOf(item).length > 0
@@ -965,7 +1301,7 @@ export class Bridge {
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
     const body = appendHandoffRef(
-      buildBody(item, turnRequestText, reference, attachment),
+      buildBody(item, turnRequestText, reference, attachment, groupContext),
       handoffRefFor(item)
     )
     // Snapshot the transcript before sending: a reply is only forwarded when
@@ -981,6 +1317,9 @@ export class Bridge {
       // attachment download; a committed stop retires the handoff itself.
       if (!this.active()) return
       sentAt = this.now()
+      // From here on the body may be visible to the platform: its attachment
+      // paths must survive even if the turn later stops.
+      mediaState.handoffStarted = true
       await this.gateway.sendHandoff({ bot, chat: 'new', subject, body })
       // The handoff is now in flight; do not start discovery, write the
       // mapping, or send a failure notice for a turn that was stopped.
@@ -996,16 +1335,39 @@ export class Bridge {
       })
       if (!this.active()) return
       if (!discovered) {
-        this.log('新建 Bot 会话后没有找到新的会话 id')
+        this.logActive('新建 Bot 会话后没有找到新的会话 id')
         await this.notify(item, NOTIFY.createFailed, false)
         return
       }
       orcaChatId = discovered.id
-      await this.mappings.set(key, orcaChatId, this.now())
+      // Record the non-secret scope so the panel can tell DM, group and topic
+      // bindings apart later. The write stays inside the MappingStore FIFO, so
+      // it cannot erase another Feishu chat's concurrent mapping; target
+      // uniqueness is checked in that same FIFO and a conflict writes nothing.
+      const scope: MappingScope = { chatType: item.chatType, botName: bot }
+      const chatName = sanitizeLabel(item.chatName, '', 60)
+      if (chatName) scope.chatName = chatName
+      const thread =
+        item.chatType === 'group' && config.groupThreadMode
+          ? threadSessionKey(item.rootId, item.messageId, item.threadId)
+          : ''
+      if (thread) scope.threadKey = thread
+      const written = await this.mappings.set(key, orcaChatId, this.now(), scope)
+      if (!this.active()) return
+      if (!written.ok) {
+        if (written.reason === 'conflict') {
+          this.logActive('新建 Bot 会话已被其他飞书会话绑定，已放弃写入映射。')
+          await this.notify(item, NOTIFY.createFailed, false)
+        }
+        return
+      }
     } else {
       baseline = await this.readSnapshot(orcaChatId)
-      sentAt = this.now()
       if (!this.active()) return
+      sentAt = this.now()
+      // The mapped-chat handoff is the same commit point: keep the paths the
+      // body references from here on.
+      mediaState.handoffStarted = true
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
     }
 
@@ -1013,6 +1375,10 @@ export class Bridge {
     // and every later side effect stay behind the same synchronous gate.
     if (!this.active()) return
     const progress = await this.startProgressCard(item, bot, sentAt, config)
+    if (!this.active()) {
+      progress?.dispose()
+      return
+    }
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
     const reply = await this.waitForReply(
@@ -1132,12 +1498,12 @@ export class Bridge {
     if (!this.active() || !config.asyncPushEnabled) return
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
-      this.log('异步回推已取消：访问策略已变更。')
+      this.logActive('异步回推已取消：访问策略已变更。')
       return
     }
     const target = this.replyTarget(watch.item, config)
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return
     }
     const prepared = config.imageTransferEnabled
@@ -1159,7 +1525,7 @@ export class Bridge {
         mode
       ))
     ) {
-      this.log('异步回推发送失败。')
+      this.logActive('异步回推发送失败。')
       return
     }
     // Message-level key: `watch.key` is conversation-level, so reusing it
@@ -1179,23 +1545,25 @@ export class Bridge {
       try {
         await watch.completeProgress()
       } catch (error) {
-        this.log(`更新超时进度卡片失败：${describeError(error)}`)
+        this.logActive(`更新超时进度卡片失败：${describeError(error)}`)
       }
     }
   }
 
-  /** Forgets one (Feishu chat, bot[, topic]) session mapping. */
-  private async resetMapping(
+  /**
+   * Forgets one (Feishu chat, bot[, topic]) session mapping by the exact key
+   * frozen when the `/new` turn started; never recomputed after an await.
+   */
+  private async resetMappingByKey(
     item: IncomingMessage,
-    bot: string,
-    primaryBot: string,
-    config: BridgeConfig
+    key: string
   ): Promise<void> {
-    this.cancelAsyncWatch(item, bot, primaryBot, config)
+    this.asyncWatches.cancel(key)
+    if (!this.active()) return
     try {
-      await this.mappings.remove(this.sessionKey(item, bot, primaryBot, config))
+      await this.mappings.remove(key)
     } catch (error) {
-      this.log(`重置会话映射失败：${describeError(error)}`)
+      this.logActive(`重置会话映射失败：${describeError(error)}`)
     }
   }
 
@@ -1282,7 +1650,7 @@ export class Bridge {
           collected.push({ bot: owner, item: entry })
         }
       } catch (error) {
-        this.log(`读取事项失败：${describeError(error)}`)
+        this.logActive(`读取事项失败：${describeError(error)}`)
       }
     }
     if (collected.length === 0) {
@@ -1348,21 +1716,24 @@ export class Bridge {
   private async reportStatus(
     item: IncomingMessage,
     bot: string,
-    config: BridgeConfig
+    config: BridgeConfig,
+    key: string | null
   ): Promise<void> {
     if (!bot) {
       await this.notify(item, NOTIFY.noBot, false)
       return
     }
     let mapped = false
-    try {
-      mapped = (await this.mappings.get(this.sessionKey(item, bot, config.botName, config))) !== null
-    } catch {
-      mapped = false
+    if (key) {
+      try {
+        mapped = (await this.mappings.get(key)) !== null
+      } catch {
+        mapped = false
+      }
     }
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return
     }
     const routable = config.routableBots.length
@@ -1409,13 +1780,13 @@ export class Bridge {
         const added = await add.call(this.channel, item.messageId, emoji)
         const reactionId = typeof added === 'string' ? added.trim() : ''
         if (reactionId) return { emoji, reactionId }
-        this.log('添加处理中表情未返回 reaction id，跳过移除。')
+        this.logActive('添加处理中表情未返回 reaction id，跳过移除。')
         return null
       } catch {
         // Try the next fallback; the message is still processed.
       }
     }
-    this.log('添加处理中表情失败，继续处理消息。')
+    this.logActive('添加处理中表情失败，继续处理消息。')
     return null
   }
 
@@ -1430,7 +1801,7 @@ export class Bridge {
     try {
       await remove.call(this.channel, item.messageId, reaction.reactionId)
     } catch {
-      this.log('移除处理中表情失败，忽略。')
+      this.logActive('移除处理中表情失败，忽略。')
     }
   }
 
@@ -1462,7 +1833,7 @@ export class Bridge {
       // owner-dm: the group sees neither a card nor a reply; the detail card
       // goes privately to the triggering sender. No card is addressed by id.
       if (!target.chatId) {
-        this.log(NOTIFY.privateUnavailable)
+        this.logActive(NOTIFY.privateUnavailable)
         return null
       }
       const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
@@ -1550,18 +1921,18 @@ export class Bridge {
         // `Delivery` already logged the platform error; keep the per-card
         // label so a DM-specific failure remains recognizable in the log.
         const label = options.label ?? '进度卡片'
-        this.log(`${label}发送失败。`)
+        this.logActive(`${label}发送失败。`)
         if (label === '私聊细节卡') {
-          this.log('私聊细节卡不可用，仅保留群基础卡。')
+          this.logActive('私聊细节卡不可用，仅保留群基础卡。')
         }
         return null
       }
       const messageId = result.messageId
       if (typeof messageId !== 'string' || !messageId) {
-        this.log('进度卡片已发送但没有返回 messageId，跳过进度同步。')
+        this.logActive('进度卡片已发送但没有返回 messageId，跳过进度同步。')
         return null
       }
-      return new ProgressCard(this.channel, messageId, (message) => this.log(message), {
+      return new ProgressCard(this.channel, messageId, (message) => this.logActive(message), {
         botName: bot,
         startedAt,
         now: this.now,
@@ -1573,11 +1944,11 @@ export class Bridge {
       })
     } catch (error) {
       const label = options.label ?? '进度卡片'
-      this.log(`${label}发送失败：${describeError(error)}`)
+      this.logActive(`${label}发送失败：${describeError(error)}`)
       if (label === '私聊细节卡') {
         // The sender may never have opened a DM with the bot, or the app's DM
         // range excludes them. Keep the group card and the reply path working.
-        this.log('私聊细节卡不可用，仅保留群基础卡。')
+        this.logActive('私聊细节卡不可用，仅保留群基础卡。')
       }
       return null
     }
@@ -1614,9 +1985,14 @@ export class Bridge {
       let chatClosed = false
       try {
         const chats = await this.gateway.listChats(bot)
+        // A stop/delete may have committed while the chat list was in flight.
+        // The read below is a local transcript read with no outbound effect,
+        // but it still belongs to a turn that no longer exists.
+        if (!this.active()) return null
         chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed)
       } catch {
         // Unknown is not closed: the agent transcript is the stronger signal.
+        if (!this.active()) return null
       }
 
       let reply: ReadReplyResult | null = null
@@ -1625,10 +2001,13 @@ export class Bridge {
         reply = await this.gateway.readReply(orcaChatId)
       } catch (error) {
         if (!warned) {
-          this.log(`轮询 Bot 回复失败：${describeError(error)}`)
+          this.logActive(`轮询 Bot 回复失败：${describeError(error)}`)
           warned = true
         }
       }
+      // Re-check after the transcript read before any progress card, log or
+      // return path can use the late answer.
+      if (!this.active()) return null
 
       if (reply) {
         // The basic view never reads the journal: it is safe for a group card.
@@ -1676,7 +2055,7 @@ export class Bridge {
       const reply = await this.gateway.readReply(orcaChatId)
       return transcriptSnapshot(reply.entries)
     } catch (error) {
-      this.log(`发送前读取聊天记录失败，使用空基线：${describeError(error)}`)
+      this.logActive(`发送前读取聊天记录失败，使用空基线：${describeError(error)}`)
       return emptyTranscriptSnapshot()
     }
   }
@@ -1710,7 +2089,7 @@ export class Bridge {
       this.journalResolved = true
       try {
         this.journal = new JournalProgressReader({
-          log: (message) => this.log(message),
+          log: (message) => this.logActive(message),
           userDataPath: process.env.ORCA_USER_DATA_PATH
         })
       } catch {
@@ -1730,7 +2109,7 @@ export class Bridge {
     if (!this.active()) return false
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return false
     }
     // Outbound images are parsed only from the current assistant answer (the
@@ -1789,7 +2168,7 @@ export class Bridge {
     mode: ReplyCardMode
   ): Promise<boolean> {
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return false
     }
     const footer = target.appendLink ? `回到原群：${target.appendLink}` : undefined
@@ -1834,7 +2213,7 @@ export class Bridge {
         images: collected.images.map((image) => image.source)
       }
     } catch (error) {
-      this.log(`解析回复中的本地图片失败，已降级为纯文字：${describeError(error)}`)
+      this.logActive(`解析回复中的本地图片失败，已降级为纯文字：${describeError(error)}`)
       return { text, images: [] }
     }
   }
@@ -1848,7 +2227,7 @@ export class Bridge {
       const collected = await this.outboundFiles.collect(text)
       return { text: collected.text, files: collected.files }
     } catch (error) {
-      this.log(`解析回复中的本地文件失败，已降级为纯文字：${describeError(error)}`)
+      this.logActive(`解析回复中的本地文件失败，已降级为纯文字：${describeError(error)}`)
       return { text, files: [] }
     }
   }
@@ -1874,7 +2253,7 @@ export class Bridge {
       if (!result.delivered) {
         allSent = false
         permissionDenied ||= result.permissionDenied === true
-        this.log('图片上传失败，已保留文字回复。')
+        this.logActive('图片上传失败，已保留文字回复。')
       }
     }
     if (!allSent && this.active()) {
@@ -1913,7 +2292,7 @@ export class Bridge {
       if (!result.delivered) {
         allSent = false
         permissionDenied ||= result.permissionDenied === true
-        this.log('文件上传失败，已保留文字回复。')
+        this.logActive('文件上传失败，已保留文字回复。')
       }
     }
     if (!allSent && this.active()) {
@@ -1946,7 +2325,7 @@ export class Bridge {
     input: { markdown: string } | { text: string }
   ): Promise<boolean> {
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return false
     }
     const withLink =
@@ -1966,7 +2345,7 @@ export class Bridge {
     if (!this.active()) return
     const target = this.replyTarget(item, this.getConfig())
     if (!target.chatId) {
-      this.log(NOTIFY.privateUnavailable)
+      this.logActive(NOTIFY.privateUnavailable)
       return
     }
     const body = target.appendLink ? `${text}\n\n回到原群：${target.appendLink}` : text

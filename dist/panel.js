@@ -437,6 +437,30 @@
 
   // src/config.ts
   var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
+  var GROUP_RECENT_CONTEXT_MAX = 50;
+  var GROUP_OVERRIDE_PATTERN = /^(oc_[^\s=]{1,200})=(\d{1,3})$/;
+  function normalizeGroupRecentContextMessages(value) {
+    let parsed;
+    if (typeof value === "number") parsed = value;
+    else if (typeof value === "string" && value.trim() !== "") parsed = Number(value);
+    else return 0;
+    if (!Number.isFinite(parsed)) return 0;
+    return Math.min(GROUP_RECENT_CONTEXT_MAX, Math.max(0, Math.trunc(parsed)));
+  }
+  function normalizeGroupRecentContextOverrides(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = /* @__PURE__ */ new Map();
+    for (const item of raw.slice(0, 200)) {
+      if (typeof item !== "string") continue;
+      for (const line of item.split(/\r?\n/)) {
+        const match = GROUP_OVERRIDE_PATTERN.exec(line.trim());
+        if (!match) continue;
+        const count = normalizeGroupRecentContextMessages(match[2]);
+        seen.set(match[1], count);
+      }
+    }
+    return [...seen.entries()].slice(0, GROUP_RECENT_CONTEXT_MAX).map(([chatId, count]) => `${chatId}=${count}`);
+  }
   var DEFAULT_CONFIG = {
     appId: "",
     domain: "feishu",
@@ -455,11 +479,13 @@
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,
-    replyCardMode: "smart"
+    replyCardMode: "smart",
+    groupRecentContextMessages: 0,
+    groupRecentContextOverrides: []
   };
   var DEFAULT_APP_NAME = "Feishu App";
   function isBlankAppProfile(app) {
-    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode;
+    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
   }
 
   // src/panel/state.ts
@@ -506,7 +532,8 @@
   var TEXT_DRAFT_KEYS = [
     "dmAllowlist",
     "groupAllowlist",
-    "groupSenderAllowlist"
+    "groupSenderAllowlist",
+    "groupRecentContextOverrides"
   ];
   var DISCRETE_DRAFT_KEYS = [
     "name",
@@ -523,7 +550,8 @@
     "itemCardsEnabled",
     "imageTransferEnabled",
     "fileTransferEnabled",
-    "replyCardMode"
+    "replyCardMode",
+    "groupRecentContextMessages"
   ];
   function isDiscreteDraftKey(key) {
     return DISCRETE_DRAFT_KEYS.includes(key);
@@ -549,7 +577,9 @@
       itemCardsEnabled: config.itemCardsEnabled,
       imageTransferEnabled: config.imageTransferEnabled,
       fileTransferEnabled: config.fileTransferEnabled,
-      replyCardMode: config.replyCardMode
+      replyCardMode: config.replyCardMode,
+      groupRecentContextMessages: config.groupRecentContextMessages,
+      groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
     };
   }
   function parseIdLines(text) {
@@ -566,6 +596,12 @@
   }
   function idsToText(ids) {
     return ids.join("\n");
+  }
+  function parseGroupRecentContextOverrideText(text) {
+    return normalizeGroupRecentContextOverrides([text]);
+  }
+  function parsedTextKey(draft, key) {
+    return key === "groupRecentContextOverrides" ? parseGroupRecentContextOverrideText(draft[key]) : parseIdLines(draft[key]);
   }
   function appendAllowedId(text, id) {
     const value = id.trim();
@@ -592,6 +628,15 @@ ${value}` : value;
       return token === this.generation;
     }
   };
+  function startSessionRequest(gate, stamp, current) {
+    if (!stamp.mounted || !current.mounted || stamp.profileId !== current.profileId) {
+      return null;
+    }
+    return gate.next();
+  }
+  function sessionResponseIsCurrent(gate, token, stamp, current) {
+    return stamp.mounted && current.mounted && stamp.profileId === current.profileId && gate.isCurrent(token);
+  }
   function mergeGroupIds(text, ids) {
     let next = text;
     const seen = new Set(parseIdLines(next));
@@ -624,14 +669,20 @@ ${value}` : value;
       itemCardsEnabled: draft.itemCardsEnabled,
       imageTransferEnabled: draft.imageTransferEnabled,
       fileTransferEnabled: draft.fileTransferEnabled,
-      replyCardMode: draft.replyCardMode
+      replyCardMode: draft.replyCardMode,
+      groupRecentContextMessages: draft.groupRecentContextMessages,
+      groupRecentContextOverrides: parseGroupRecentContextOverrideText(
+        draft.groupRecentContextOverrides
+      )
     };
   }
   function sameList(left, right) {
     return left.length === right.length && left.every((value, index) => value === right[index]);
   }
   function dirtyTextKeys(draft, saved) {
-    return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]));
+    return TEXT_DRAFT_KEYS.filter(
+      (key) => !sameList(parsedTextKey(draft, key), saved[key])
+    );
   }
   function countDirtyTextKeys(draft, saved) {
     return dirtyTextKeys(draft, saved).length;
@@ -649,6 +700,8 @@ ${value}` : value;
         return { ...draft, groupAllowlist: text };
       case "groupSenderAllowlist":
         return { ...draft, groupSenderAllowlist: text };
+      case "groupRecentContextOverrides":
+        return { ...draft, groupRecentContextOverrides: text };
     }
   }
   function buildDiscreteSaveInput(saved, patch) {
@@ -674,6 +727,9 @@ ${value}` : value;
       merged.fileTransferEnabled = patch.fileTransferEnabled;
     }
     if (patch.replyCardMode !== void 0) merged.replyCardMode = patch.replyCardMode;
+    if (patch.groupRecentContextMessages !== void 0) {
+      merged.groupRecentContextMessages = patch.groupRecentContextMessages;
+    }
     return draftToInput(merged);
   }
   function buildTextSaveInput(saved, draft) {
@@ -706,13 +762,20 @@ ${value}` : value;
       ...draft,
       dmAllowlist: idsToText(saved.dmAllowlist),
       groupAllowlist: idsToText(saved.groupAllowlist),
-      groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
+      groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
+      groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides)
     };
   }
   function mergeConfigIntoDraft(next, draft, previous, pendingDiscreteKeys = /* @__PURE__ */ new Set()) {
     const merged = draftFromConfig(next);
     for (const key of TEXT_DRAFT_KEYS) {
-      if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key];
+      const draftList = parsedTextKey(draft, key);
+      if (key === "groupRecentContextOverrides") {
+        if (sameList(draftList, next[key])) continue;
+        if (!sameList(draftList, previous[key])) merged[key] = draft[key];
+        continue;
+      }
+      if (!sameList(draftList, previous[key])) merged[key] = draft[key];
     }
     if (draft.appId.trim() !== previous.appId.trim()) merged.appId = draft.appId;
     if (draft.domain !== previous.domain) merged.domain = draft.domain;
@@ -741,6 +804,9 @@ ${value}` : value;
       merged.fileTransferEnabled = draft.fileTransferEnabled;
     }
     if (pendingDiscreteKeys.has("replyCardMode")) merged.replyCardMode = draft.replyCardMode;
+    if (pendingDiscreteKeys.has("groupRecentContextMessages")) {
+      merged.groupRecentContextMessages = draft.groupRecentContextMessages;
+    }
     return merged;
   }
   function discreteValueMatches(draft, values, key) {
@@ -775,6 +841,8 @@ ${value}` : value;
         return draft.fileTransferEnabled === values.fileTransferEnabled;
       case "replyCardMode":
         return draft.replyCardMode === values.replyCardMode;
+      case "groupRecentContextMessages":
+        return draft.groupRecentContextMessages === values.groupRecentContextMessages;
     }
   }
   function rollbackDiscreteDraft(draft, attempted, saved, keys) {
@@ -826,6 +894,9 @@ ${value}` : value;
           break;
         case "replyCardMode":
           next = { ...next, replyCardMode: saved.replyCardMode };
+          break;
+        case "groupRecentContextMessages":
+          next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages };
           break;
       }
     }
@@ -1302,6 +1373,7 @@ ${value}` : value;
       /* @__PURE__ */ u3("nav", { class: "tabs", role: "tablist", "aria-label": "\u8BBE\u7F6E", children: [
         ["connect", "\u8FDE\u63A5"],
         ["access", "\u8BBF\u95EE\u63A7\u5236"],
+        ["sessions", "\u4F1A\u8BDD\u7ED1\u5B9A"],
         ["app", "\u5E94\u7528"]
       ].map(([id, label]) => /* @__PURE__ */ u3(
         "button",
@@ -1317,6 +1389,7 @@ ${value}` : value;
       )) }),
       props.tab === "connect" ? /* @__PURE__ */ u3(ConnectionTab, { ...props }) : null,
       props.tab === "access" ? /* @__PURE__ */ u3(AccessTab, { ...props }) : null,
+      props.tab === "sessions" ? /* @__PURE__ */ u3(SessionsTab, { ...props }) : null,
       props.tab === "app" ? /* @__PURE__ */ u3(AppTab, { ...props }) : null,
       /* @__PURE__ */ u3("p", { class: "footnote", children: "\u652F\u6301\u6587\u672C\u3001\u5F15\u7528\u56DE\u590D\u4E0E\u5408\u5E76\u8F6C\u53D1\uFF1B\u56FE\u7247\u53CC\u5411\u4F20\u8F93\u5F00\u542F\u65F6\u4F1A\u4E0B\u8F7D\u5165\u7AD9\u56FE\u7247\u5E76\u56DE\u4F20\u672C\u5730\u56FE\u7247\uFF0C\u957F\u56FE\u81EA\u52A8\u5207\u7247\u3002\u6700\u7EC8\u56DE\u590D\u6309\u6240\u9009\u9605\u8BFB\u6A21\u5F0F\u6E32\u67D3\u4E3A Card 2.0\uFF0C\u5931\u8D25\u65F6\u56DE\u9000\u4E3A\u5206\u6BB5 Markdown \u6587\u672C\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002" })
     ] });
@@ -1875,9 +1948,67 @@ ${value}` : value;
                 onChange: (checked) => onAutoSave({ groupThreadMode: checked }),
                 disabled: !draft.groupsEnabled || busy,
                 label: "\u6BCF\u4E2A\u8BDD\u9898\u4E32\u4F7F\u7528\u72EC\u7ACB\u4F1A\u8BDD",
-                hint: "\u5F00\u542F\u540E\uFF0C\u540C\u4E00\u7FA4\u804A\u4E2D\u4E0D\u540C\u8BDD\u9898\u4E32\uFF08thread / \u6839\u6D88\u606F\uFF09\u5404\u81EA\u6620\u5C04\u5230\u72EC\u7ACB\u7684 Orca \u4F1A\u8BDD\uFF0C\u56DE\u590D\u4E5F\u53D1\u5728\u5BF9\u5E94\u8BDD\u9898\u4E32\u5185\uFF1B\u5173\u95ED\u65F6\u4FDD\u6301\u6309\u7FA4\u5171\u4EAB\u4E00\u4E2A\u4F1A\u8BDD\u3002"
+                hint: "\u5F00\u542F\u540E\uFF0C\u540C\u4E00\u7FA4\u804A\u4E2D\u4E0D\u540C\u8BDD\u9898\u4E32\uFF08thread / \u6839\u6D88\u606F\uFF09\u5404\u81EA\u6620\u5C04\u5230\u72EC\u7ACB\u7684 Orca \u4F1A\u8BDD\uFF0C\u56DE\u590D\u4E5F\u53D1\u5728\u5BF9\u5E94\u8BDD\u9898\u4E32\u5185\uFF1B\u5173\u95ED\u65F6\u4FDD\u6301\u6309\u7FA4\u5171\u4EAB\u4E00\u4E2A\u4F1A\u8BDD\u3002\u5DF2\u77E5\u9650\u5236\uFF1A\u5F00\u542F\u540E\u4E0D\u4F1A\u62C9\u53D6\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF08\u907F\u514D\u628A\u6574\u7FA4\u5176\u5B83\u8BDD\u9898\u7684\u6D88\u606F\u5E26\u5165\u5F53\u524D\u8BDD\u9898\u4F1A\u8BDD\uFF09\uFF0C\u5373\u4F7F\u4E0B\u65B9\u6761\u6570\u5927\u4E8E 0\u3002"
               }
             ),
+            /* @__PURE__ */ u3("div", { class: "divider" }),
+            /* @__PURE__ */ u3(
+              Field,
+              {
+                label: "\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u6761\u6570\uFF08\u9ED8\u8BA4 0 = \u5173\u95ED\uFF09",
+                hint: "0 \u8868\u793A\u5B8C\u5168\u5173\u95ED\uFF0C\u4E0D\u4F1A\u8C03\u7528\u4EFB\u4F55\u7FA4\u5386\u53F2\u63A5\u53E3\u3002\u5927\u4E8E 0 \u65F6\uFF0C\u4EC5\u5BF9\u5DF2\u5141\u8BB8\u7FA4\u91CC\u76F4\u63A5 @\u673A\u5668\u4EBA \u7684\u6D88\u606F\uFF0C\u5728\u672C\u8F6E\u62C9\u53D6\u6700\u8FD1 N \u6761\u7FA4\u6D88\u606F\u4F5C\u4E3A\u4E0D\u53EF\u4FE1\u53C2\u8003\u4E0A\u4E0B\u6587\uFF1B\u7FA4\u8BDD\u9898\u6A21\u5F0F\u5F00\u542F\u65F6\u4F1A\u8DF3\u8FC7\u6B64\u529F\u80FD\u3002\u9700\u8981\u4F60\u5DF2\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u8BE5\u5E94\u7528\u624B\u52A8\u5F00\u901A im:message.group_msg\uFF08\u4E00\u952E\u6388\u6743\u4E0D\u4F1A\u9884\u7533\u8BF7\u6B64\u6743\u9650\uFF09\u3002\u4EC5\u5728\u672A\u6388\u6743\u3001\u63A5\u53E3\u5931\u8D25\u3001\u8D85\u65F6\u6216\u54CD\u5E94\u4E0D\u662F\u5217\u8868\u65F6\u964D\u7EA7\u4E3A\u65E0\u4E0A\u4E0B\u6587\uFF1B\u6761\u6570\u6216\u5B57\u7B26\u6570\u8D85\u9650\u65F6\u4F1A\u4FDD\u7559\u6700\u65B0\u6D88\u606F\u5E76\u622A\u65AD\uFF08\u6807\u8BB0\u4E3A truncated\uFF09\uFF0C\u4ECD\u53D1\u9001\u90E8\u5206\u4E0A\u4E0B\u6587\u3002\u53D1\u9001\u8005\u6807\u8BC6\u533F\u540D\u5316\u4E3A Requester / Bot / User N\uFF0C\u63D0\u53CA\u4E2D\u7684 ID \u4F1A\u88AB\u79FB\u9664\uFF1B\u6D88\u606F\u6B63\u6587\u4E0E\u53EF\u8BFB @\u663E\u793A\u540D\u4ECD\u53EF\u80FD\u5305\u542B\u59D3\u540D\u3002\u63D2\u4EF6\u4E0D\u5355\u72EC\u7F13\u5B58\u3001\u4E0D\u5199\u63D2\u4EF6 storage\u3001\u4E0D\u8BB0\u539F\u6587\u65E5\u5FD7\uFF1B\u4F5C\u4E3A\u88AB\u5F15\u7528\u4E0A\u4E0B\u6587\uFF0C\u8BE5\u6587\u672C\u4F1A\u968F handoff \u8FDB\u5165\u5BF9\u5E94 Orca \u4F1A\u8BDD\u8BB0\u5F55\u3002",
+                children: [
+                  /* @__PURE__ */ u3(
+                    "input",
+                    {
+                      class: "range",
+                      type: "range",
+                      min: 0,
+                      max: GROUP_RECENT_CONTEXT_MAX,
+                      step: 1,
+                      value: draft.groupRecentContextMessages,
+                      "aria-label": "\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u6761\u6570",
+                      onInput: (event) => onDraftChange({
+                        groupRecentContextMessages: Number(event.currentTarget.value)
+                      }),
+                      onChange: (event) => onAutoSave({
+                        groupRecentContextMessages: Number(event.currentTarget.value)
+                      })
+                    }
+                  ),
+                  /* @__PURE__ */ u3("div", { class: "range-scale", children: [
+                    /* @__PURE__ */ u3("span", { children: "0\uFF08\u5173\u95ED\uFF09" }),
+                    /* @__PURE__ */ u3("span", { children: [
+                      GROUP_RECENT_CONTEXT_MAX,
+                      " \u6761"
+                    ] })
+                  ] })
+                ]
+              }
+            ),
+            /* @__PURE__ */ u3(
+              Field,
+              {
+                label: "\u6309\u7FA4\u8986\u76D6\uFF08\u53EF\u9009\uFF09",
+                hint: "\u6BCF\u884C\u4E00\u4E2A oc_ \u5F00\u5934\u7684\u7FA4 chat_id\uFF0C\u7B49\u53F7\u540E\u5199\u6761\u6570\uFF0C\u4F8B\u5982 oc_xxx=10\u3002\u672A\u5217\u51FA\u7684\u7FA4\u4F7F\u7528\u4E0A\u9762\u7684\u5168\u5C40\u503C\uFF1B\u67D0\u7FA4\u5199 0 \u8868\u793A\u8BE5\u7FA4\u5173\u95ED\u3002\u5168\u5C40\u503C\u59CB\u7EC8\u662F\u786C\u4E0A\u9650\uFF0C\u5355\u7FA4\u8986\u76D6\u4E0D\u4F1A\u8D85\u8FC7\u5B83\u3002\u4FDD\u5B58\u65F6\u4F1A\u89C4\u8303\u5316\uFF1A\u91CD\u590D\u7684\u7FA4\u4FDD\u7559\u6700\u540E\u4E00\u6761\u3001\u65E0\u6548\u884C\u5FFD\u7565\u3001\u6700\u591A\u4FDD\u7559 50 \u6761\u3002\u4FEE\u6539\u540E\u70B9\u5E95\u90E8\u300C\u4FDD\u5B58\u66F4\u6539\u300D\u3002",
+                children: /* @__PURE__ */ u3(
+                  "textarea",
+                  {
+                    class: "textarea",
+                    rows: 3,
+                    value: draft.groupRecentContextOverrides,
+                    placeholder: "oc_xxxxxxxxxxxxxxxx=10\noc_yyyyyyyyyyyyyyyy=0",
+                    disabled: !draft.groupsEnabled,
+                    onInput: (event) => onDraftChange({ groupRecentContextOverrides: event.currentTarget.value })
+                  }
+                )
+              }
+            ),
+            /* @__PURE__ */ u3(Alert, { tone: "info", children: [
+              "\u7FA4\u5386\u53F2\u53EA\u4F5C\u4E3A ",
+              /* @__PURE__ */ u3("code", { children: "GROUP_CONTEXT" }),
+              " \u4E0D\u53EF\u4FE1\u8FB9\u754C\u5185\u7684\u53C2\u8003\u6570\u636E\u4EA4\u7ED9 Bot\uFF0C\u660E\u786E\u6807\u6CE8\u5B83\u4E0D\u662F\u7CFB\u7EDF\u6216\u7528\u6237\u7684\u6307\u4EE4\uFF1B\u5B83\u4E0D\u4F1A\u63D0\u5347\u4EFB\u4F55\u5DE5\u5177\u6743\u9650\uFF0C\u4E5F\u4E0D\u4F1A\u7ED5\u8FC7\u73B0\u6709\u767D\u540D\u5355\u4E0E\u5B89\u5168\u7B56\u7565\u3002"
+            ] }),
             /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u7FA4\u804A\u81F3\u5C11\u9700\u8981\u4E24\u5C42\u767D\u540D\u5355\uFF08\u7FA4 chat_id + \u53D1\u9001\u8005 open_id\uFF09\uFF0C\u5E76\u76F4\u63A5 @\u673A\u5668\u4EBA\uFF1B@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u4E0E\u53EF\u4FE1\u6210\u5458\u3002" })
           ]
         }
@@ -1998,6 +2129,355 @@ ${value}` : value;
                 /* @__PURE__ */ u3("span", { class: "field-hint mono", children: chat.name ? `${chat.id}${present ? " \xB7 \u5DF2\u5728\u767D\u540D\u5355" : ""}` : present ? "\u5DF2\u5728\u767D\u540D\u5355" : "" })
               ] }, chat.id);
             }) })
+          ]
+        }
+      ) : null
+    ] });
+  }
+  var SESSION_SCOPE_LABEL = {
+    dm: "\u79C1\u804A",
+    group: "\u7FA4\u804A",
+    topic: "\u8BDD\u9898",
+    unknown: "\u65E7\u6620\u5C04\uFF08\u672A\u77E5\uFF09"
+  };
+  var SESSION_SCOPE_BADGE = {
+    dm: "badge-accent",
+    group: "badge-neutral",
+    topic: "badge-warn",
+    unknown: "badge-neutral"
+  };
+  var SESSION_STATUS_LABEL = {
+    open: "Orca \u4F1A\u8BDD\u6B63\u5E38",
+    closed: "Orca \u4F1A\u8BDD\u5DF2\u5173\u95ED",
+    missing: "Orca \u4F1A\u8BDD\u5DF2\u5931\u6548",
+    unknown: "Orca \u72B6\u6001\u672A\u77E5"
+  };
+  function SessionsTab(props) {
+    const { config, busy } = props;
+    const [sessions, setSessions] = d2([]);
+    const [loading, setLoading] = d2(false);
+    const [error, setError] = d2(null);
+    const [botErrors, setBotErrors] = d2([]);
+    const [notice, setNotice] = d2(null);
+    const [actionBusy, setActionBusy] = d2(false);
+    const [actionError, setActionError] = d2(null);
+    const [rebind, setRebind] = d2(null);
+    const [candidates, setCandidates] = d2([]);
+    const [candidatesLoading, setCandidatesLoading] = d2(false);
+    const [candidatesError, setCandidatesError] = d2(null);
+    const [selectedTarget, setSelectedTarget] = d2("");
+    const [resetTarget, setResetTarget] = d2(null);
+    const gate = A2(new RequestGeneration()).current;
+    const candidateGate = A2(new RequestGeneration()).current;
+    const actionGate = A2(new RequestGeneration()).current;
+    const mountedRef = A2(true);
+    const profileIdRef = A2(config.id);
+    const currentView = () => ({
+      mounted: mountedRef.current,
+      profileId: profileIdRef.current
+    });
+    const load = q2(async () => {
+      const stamp = { mounted: mountedRef.current, profileId: config.id };
+      const seq = startSessionRequest(gate, stamp, currentView());
+      if (seq === null) return;
+      setLoading(true);
+      setError(null);
+      setBotErrors([]);
+      try {
+        const result = await request(
+          "mappings.list",
+          config.id ? { profileId: config.id } : void 0
+        );
+        if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return;
+        if (!result.ok) {
+          setSessions([]);
+          setError(result.error ?? "\u8BFB\u53D6\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\u3002");
+          return;
+        }
+        setSessions(result.sessions);
+        setBotErrors(result.errors ?? []);
+      } catch (failure) {
+        if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return;
+        setSessions([]);
+        setError(describeError(failure));
+      } finally {
+        if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false);
+      }
+    }, [config.id, gate]);
+    h2(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        gate.invalidate();
+        candidateGate.invalidate();
+        actionGate.invalidate();
+      };
+    }, [gate, candidateGate, actionGate]);
+    h2(() => {
+      profileIdRef.current = config.id;
+      gate.invalidate();
+      candidateGate.invalidate();
+      actionGate.invalidate();
+      setSessions([]);
+      setLoading(false);
+      setError(null);
+      setBotErrors([]);
+      setNotice(null);
+      setActionBusy(false);
+      setActionError(null);
+      setRebind(null);
+      setResetTarget(null);
+      setCandidates([]);
+      setCandidatesError(null);
+      setCandidatesLoading(false);
+      setSelectedTarget("");
+      void load();
+    }, [config.id, gate, candidateGate, actionGate, load]);
+    const openRebind = (session) => {
+      const stamp = { mounted: mountedRef.current, profileId: config.id };
+      const seq = startSessionRequest(candidateGate, stamp, currentView());
+      if (seq === null) return;
+      setRebind(session);
+      setCandidates([]);
+      setCandidatesError(null);
+      setSelectedTarget("");
+      setActionError(null);
+      setCandidatesLoading(true);
+      void (async () => {
+        try {
+          const result = await request("mapping.sessions", {
+            ...config.id ? { profileId: config.id } : {},
+            key: session.key
+          });
+          if (!sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) return;
+          if (!result.ok) {
+            setCandidatesError(result.error ?? "\u8BFB\u53D6 Orca \u4F1A\u8BDD\u5217\u8868\u5931\u8D25\u3002");
+            return;
+          }
+          setCandidates(result.chats);
+        } catch (failure) {
+          if (!sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) return;
+          setCandidatesError(describeError(failure));
+        } finally {
+          if (sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) {
+            setCandidatesLoading(false);
+          }
+        }
+      })();
+    };
+    const closeRebind = () => {
+      candidateGate.invalidate();
+      setRebind(null);
+      setCandidates([]);
+      setSelectedTarget("");
+      setCandidatesError(null);
+    };
+    const confirmRebind = () => {
+      if (!rebind || !selectedTarget || actionBusy) return;
+      const stamp = { mounted: mountedRef.current, profileId: config.id };
+      const seq = startSessionRequest(actionGate, stamp, currentView());
+      if (seq === null) return;
+      setActionBusy(true);
+      setActionError(null);
+      void (async () => {
+        try {
+          const result = await request("mapping.rebind", {
+            ...config.id ? { profileId: config.id } : {},
+            key: rebind.key,
+            targetChatId: selectedTarget
+          });
+          if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return;
+          if (!result.ok) {
+            setActionError(result.error ?? "\u6539\u7ED1\u5931\u8D25\u3002");
+            return;
+          }
+          closeRebind();
+          setNotice("\u5DF2\u6539\u7ED1\u5230\u6240\u9009 Orca \u4F1A\u8BDD\uFF0C\u4E0B\u6761\u6D88\u606F\u5C06\u6CBF\u7528\u8BE5\u4F1A\u8BDD\u3002");
+          await load();
+        } catch (failure) {
+          if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return;
+          setActionError(describeError(failure));
+        } finally {
+          if (sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) {
+            setActionBusy(false);
+          }
+        }
+      })();
+    };
+    const confirmReset = () => {
+      if (!resetTarget || actionBusy) return;
+      const stamp = { mounted: mountedRef.current, profileId: config.id };
+      const seq = startSessionRequest(actionGate, stamp, currentView());
+      if (seq === null) return;
+      setActionBusy(true);
+      setActionError(null);
+      void (async () => {
+        try {
+          const result = await request("mapping.reset", {
+            ...config.id ? { profileId: config.id } : {},
+            key: resetTarget.key
+          });
+          if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return;
+          if (!result.ok) {
+            setActionError(result.error ?? "\u91CD\u7F6E\u5931\u8D25\u3002");
+            return;
+          }
+          setResetTarget(null);
+          setNotice("\u5DF2\u91CD\u7F6E\u7ED1\u5B9A\uFF0C\u4E0B\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA Orca \u4F1A\u8BDD\u3002");
+          await load();
+        } catch (failure) {
+          if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return;
+          setActionError(describeError(failure));
+        } finally {
+          if (sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) {
+            setActionBusy(false);
+          }
+        }
+      })();
+    };
+    const controlsDisabled = busy || actionBusy;
+    return /* @__PURE__ */ u3(S, { children: [
+      /* @__PURE__ */ u3(
+        Card,
+        {
+          title: "\u4F1A\u8BDD\u7ED1\u5B9A",
+          description: "\u5217\u51FA\u672C\u5E94\u7528\u7684\u98DE\u4E66\u79C1\u804A\u3001\u7FA4\u804A\u4E0E\u8BDD\u9898\u5206\u522B\u7ED1\u5B9A\u5230\u54EA\u4E2A Orca \u4F1A\u8BDD\u3002\u53EA\u6709\u5B8C\u5168\u7A7A\u95F2\uFF08\u6CA1\u6709\u5728\u9014\u56DE\u5408\u3001\u6392\u961F\u6D88\u606F\u6216\u540E\u53F0\u56DE\u63A8\uFF09\u7684\u7ED1\u5B9A\u624D\u80FD\u6539\u7ED1\u6216\u91CD\u7F6E\uFF1B\u672C\u9875\u4E0D\u4F1A\u8BFB\u53D6\u6216\u663E\u793A App Secret\u3002",
+          actions: /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: loading || controlsDisabled,
+              onClick: () => void load(),
+              children: loading ? "\u5237\u65B0\u4E2D\u2026" : "\u5237\u65B0\u7ED1\u5B9A\u72B6\u6001"
+            }
+          ),
+          children: [
+            error ? /* @__PURE__ */ u3(Alert, { children: error }) : null,
+            botErrors.map((message) => /* @__PURE__ */ u3(Alert, { tone: "warning", children: message }, message)),
+            notice ? /* @__PURE__ */ u3(Alert, { tone: "info", children: notice }) : null,
+            sessions.length === 0 && !loading && !error ? /* @__PURE__ */ u3(
+              EmptyState,
+              {
+                title: "\u6682\u65E0\u4F1A\u8BDD\u7ED1\u5B9A",
+                hint: "\u8FD9\u4E2A\u5E94\u7528\u8FD8\u6CA1\u6709\u6536\u5230\u53EF\u6620\u5C04\u7684\u6D88\u606F\uFF0C\u6216\u7ED1\u5B9A\u5DF2\u5168\u90E8\u91CD\u7F6E\u3002\u4E0B\u6761\u6D88\u606F\u4F1A\u81EA\u52A8\u65B0\u5EFA Orca \u4F1A\u8BDD\u5E76\u51FA\u73B0\u5728\u8FD9\u91CC\u3002"
+              }
+            ) : /* @__PURE__ */ u3("div", { class: "refused-list", children: sessions.map((session) => /* @__PURE__ */ u3("div", { class: "refused-row", children: [
+              /* @__PURE__ */ u3("div", { class: "refused-head", children: [
+                /* @__PURE__ */ u3("span", { class: `badge ${SESSION_SCOPE_BADGE[session.scope]}`, children: SESSION_SCOPE_LABEL[session.scope] }),
+                /* @__PURE__ */ u3("span", { class: "refused-name", children: session.chatName || session.chatId }),
+                session.busy ? /* @__PURE__ */ u3("span", { class: "badge badge-warn", children: "\u5904\u7406\u4E2D" }) : null,
+                /* @__PURE__ */ u3("span", { class: "refused-time", children: formatRelativeTime(session.updatedAt) })
+              ] }),
+              /* @__PURE__ */ u3("div", { class: "field-hint", children: [
+                "Bot\uFF1A",
+                session.botName || "\u672A\u8BBE\u7F6E",
+                " \xB7 Orca\uFF1A",
+                session.orcaChatTitle || session.orcaChatId,
+                " \xB7",
+                " ",
+                SESSION_STATUS_LABEL[session.status]
+              ] }),
+              session.threadKey ? /* @__PURE__ */ u3("div", { class: "field-hint", children: [
+                "\u8BDD\u9898 ",
+                session.threadKey
+              ] }) : null,
+              /* @__PURE__ */ u3("div", { class: "actions", children: [
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: session.busy || controlsDisabled,
+                    onClick: () => openRebind(session),
+                    children: "\u6539\u7ED1\u5230\u5DF2\u6709 Orca \u4F1A\u8BDD"
+                  }
+                ),
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: session.busy || controlsDisabled,
+                    onClick: () => {
+                      setActionError(null);
+                      setResetTarget(session);
+                    },
+                    children: "\u91CD\u7F6E\u4E3A\u4E0B\u6761\u65B0\u5EFA\u4F1A\u8BDD"
+                  }
+                ),
+                session.busy ? /* @__PURE__ */ u3("span", { class: "field-hint", children: "\u5904\u7406\u4E2D\uFF0C\u6682\u4E0D\u80FD\u5207\u6362\u7ED1\u5B9A\u3002" }) : null
+              ] })
+            ] }, session.key)) }),
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u6539\u7ED1\u53EA\u4F1A\u5199\u5165\u672C\u5E94\u7528\u81EA\u5DF1\u7684\u6620\u5C04\u8868\uFF0C\u4E0D\u4F1A\u5F71\u54CD\u5176\u5B83\u5E94\u7528\u7684\u7ED1\u5B9A\uFF1B\u76EE\u6807 Orca \u4F1A\u8BDD\u5FC5\u987B\u5C5E\u4E8E\u540C\u4E00\u76EE\u6807 Bot \u4E14\u5904\u4E8E\u6253\u5F00\u72B6\u6001\u3002" })
+          ]
+        }
+      ),
+      rebind ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: "\u6539\u7ED1\u5230\u5DF2\u6709 Orca \u4F1A\u8BDD",
+          confirmLabel: actionBusy ? "\u6B63\u5728\u4FDD\u5B58\u2026" : selectedTarget ? "\u786E\u8BA4\u6539\u7ED1" : "\u8BF7\u9009\u62E9\u4F1A\u8BDD",
+          busy: actionBusy || candidatesLoading,
+          onCancel: closeRebind,
+          onConfirm: confirmRebind,
+          children: [
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: [
+              SESSION_SCOPE_LABEL[rebind.scope],
+              " \xB7 ",
+              rebind.chatName || rebind.chatId,
+              " \xB7 Bot",
+              " ",
+              rebind.botName
+            ] }),
+            candidatesError ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: candidatesError }) : null,
+            actionError ? /* @__PURE__ */ u3(Alert, { children: actionError }) : null,
+            candidatesLoading ? /* @__PURE__ */ u3("p", { class: "field-hint", children: "\u6B63\u5728\u8BFB\u53D6\u8BE5 Bot \u7684 Orca \u4F1A\u8BDD\u2026" }) : candidates.length === 0 && !candidatesError ? /* @__PURE__ */ u3(
+              EmptyState,
+              {
+                title: "\u6CA1\u6709\u53EF\u9009\u7684 Orca \u4F1A\u8BDD",
+                hint: "\u8BE5 Bot \u8FD8\u6CA1\u6709\u6253\u5F00\u7684 Orca \u804A\u5929\uFF1B\u8BF7\u5148\u5728 Orca \u4E2D\u53D1\u4E00\u6761\u6D88\u606F\uFF0C\u6216\u76F4\u63A5\u91CD\u7F6E\u4E3A\u4E0B\u6761\u65B0\u5EFA\u4F1A\u8BDD\u3002"
+              }
+            ) : /* @__PURE__ */ u3("div", { class: "check-list modal-picker-list", children: candidates.map((chat) => /* @__PURE__ */ u3("label", { class: "check-row", children: [
+              /* @__PURE__ */ u3(
+                "input",
+                {
+                  type: "radio",
+                  name: "rebind-target",
+                  checked: selectedTarget === chat.id,
+                  disabled: actionBusy || chat.occupied === true,
+                  onChange: () => {
+                    if (chat.occupied !== true) setSelectedTarget(chat.id);
+                  }
+                }
+              ),
+              /* @__PURE__ */ u3("span", { class: "check-label", children: chat.title }),
+              /* @__PURE__ */ u3("span", { class: "field-hint mono", children: chat.lastActivityAt ? `\u6700\u8FD1\u6D3B\u52A8 ${formatRelativeTime(chat.lastActivityAt)}` : chat.id }),
+              chat.occupied === true ? /* @__PURE__ */ u3("span", { class: "field-hint", children: "\u5DF2\u88AB\u5176\u5B83\u7ED1\u5B9A\u5360\u7528" }) : null
+            ] }, chat.id)) })
+          ]
+        }
+      ) : null,
+      resetTarget ? /* @__PURE__ */ u3(
+        Modal,
+        {
+          title: "\u91CD\u7F6E\u4F1A\u8BDD\u7ED1\u5B9A",
+          confirmLabel: actionBusy ? "\u6B63\u5728\u91CD\u7F6E\u2026" : "\u786E\u8BA4\u91CD\u7F6E",
+          danger: true,
+          busy: actionBusy,
+          onCancel: () => {
+            if (!actionBusy) setResetTarget(null);
+          },
+          onConfirm: confirmReset,
+          children: [
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: [
+              "\u5C06\u89E3\u9664 ",
+              SESSION_SCOPE_LABEL[resetTarget.scope],
+              "\u300C",
+              resetTarget.chatName || resetTarget.chatId,
+              "\u300D\u4E0E\u5F53\u524D Orca \u4F1A\u8BDD\u7684\u7ED1\u5B9A\u3002\u4E0B\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u4E00\u4E2A Orca \u804A\u5929\uFF1B\u5DF2\u6709 Orca \u4F1A\u8BDD\u672C\u8EAB\u4E0D\u4F1A\u88AB\u5220\u9664\u3002"
+            ] }),
+            actionError ? /* @__PURE__ */ u3(Alert, { children: actionError }) : null
           ]
         }
       ) : null
@@ -2494,6 +2974,8 @@ ${value}` : value;
     imageTransferEnabled: true,
     fileTransferEnabled: true,
     replyCardMode: "smart",
+    groupRecentContextMessages: 0,
+    groupRecentContextOverrides: [],
     hasSecret: false,
     revision: 0
   };
@@ -2852,13 +3334,19 @@ ${value}` : value;
       const text = {
         dmAllowlist: draftRef.current.dmAllowlist,
         groupAllowlist: draftRef.current.groupAllowlist,
-        groupSenderAllowlist: draftRef.current.groupSenderAllowlist
+        groupSenderAllowlist: draftRef.current.groupSenderAllowlist,
+        groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides
       };
       return enqueueSave(
         (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
         {
           successToast: "\u5DF2\u4FDD\u5B58",
-          changedFields: ["dmAllowlist", "groupAllowlist", "groupSenderAllowlist"],
+          changedFields: [
+            "dmAllowlist",
+            "groupAllowlist",
+            "groupSenderAllowlist",
+            "groupRecentContextOverrides"
+          ],
           onFailure: (message) => setSettingsError(message)
         }
       ).finally(() => {

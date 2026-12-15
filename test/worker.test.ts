@@ -28,6 +28,7 @@ const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWor
   setRuntimeOverrides: (overrides: RuntimeOverrides) => void
   resetRuntimeOverrides: () => void
   pollItemsOnceForTest: () => Promise<void>
+  pollAsyncOnceForTest: () => Promise<void>
   dispatchCardActionForTest: (profileId: string, event: unknown) => Promise<unknown>
 }
 
@@ -71,6 +72,8 @@ const EMPTY_PROFILE = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
+  groupRecentContextMessages: 0,
+  groupRecentContextOverrides: [],
   hasSecret: false,
   revision: 1
 }
@@ -4867,6 +4870,2948 @@ test('M3 a save queued before same-id app_ restore cannot use its pre-delete rev
     assert.equal(restored.appId, 'cli_app_one')
     assert.equal(restored.botName, 'App One')
   } finally {
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Panel session bindings (v0.6.0 Phase 2, Module C)
+// ---------------------------------------------------------------------------
+
+/** A CLI stand-in exposing only what the mapping handlers read. */
+function mappingCli(chats: Array<Record<string, unknown>>) {
+  const calls: string[] = []
+  let failure: Error | null = null
+  return {
+    calls,
+    cli: {
+      async listBots() {
+        return []
+      },
+      async listChats(bot: string) {
+        calls.push(bot)
+        if (failure) throw failure
+        return chats.map((chat) => ({ ...chat }))
+      }
+    },
+    fail(error: Error) {
+      failure = error
+    }
+  }
+}
+
+const MAPPING_STORAGE = {
+  mappings: {
+    oc_dm: {
+      orcaChatId: 'chat-open',
+      updatedAt: 3,
+      scope: { chatType: 'p2p', botName: 'TestBot' }
+    },
+    oc_group: {
+      orcaChatId: 'chat-closed',
+      updatedAt: 2,
+      scope: { chatType: 'group', chatName: 'security-group', botName: 'TestBot' }
+    },
+    'oc_group\u0000thread:root': {
+      orcaChatId: 'chat-gone',
+      updatedAt: 1,
+      scope: { chatType: 'group', chatName: 'security-group', botName: 'TestBot', threadKey: 'root' }
+    }
+  }
+}
+
+const MAPPING_CHATS = [
+  { id: 'chat-open', title: 'Open chat', lastActivityAt: 30, closed: false },
+  { id: 'chat-closed', title: 'Closed chat', lastActivityAt: 20, closed: true },
+  { id: 'chat-target', title: 'Target chat', lastActivityAt: 40, closed: false },
+  { id: 'chat-old', title: 'Older chat', lastActivityAt: 10, closed: false }
+]
+
+async function mappingWorker(
+  storage: Record<string, any> = MAPPING_STORAGE,
+  cli = mappingCli(MAPPING_CHATS)
+) {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } }, storage })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({ cli: () => cli.cli })
+  await worker.request('config.save', {
+    appId: 'cli_mapping',
+    botName: 'TestBot',
+    dmAllowlist: [],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  })
+  await worker.request('secret.set', { value: 'worker-secret-value' })
+  return { worker, host, cli }
+}
+
+test('mappings.list shows every scope with its live chat state and never a secret', async () => {
+  const { worker, cli } = await mappingWorker()
+  try {
+    const listed = await worker.request('mappings.list')
+    assert.equal(listed.ok, true)
+    assert.equal(listed.errors, undefined)
+    // One read per distinct bot, not one per mapping.
+    assert.deepEqual(cli.calls, ['TestBot'])
+    assert.deepEqual(
+      listed.sessions.map((row) => [row.key, row.scope, row.status]),
+      [
+        ['oc_dm', 'dm', 'open'],
+        ['oc_group', 'group', 'closed'],
+        ['oc_group\u0000thread:root', 'topic', 'missing']
+      ]
+    )
+    assert.equal(listed.sessions[0]!.orcaChatTitle, 'Open chat')
+    assert.equal(listed.sessions[0]!.busy, false)
+    assert.equal(listed.sessions[1]!.chatName, 'security-group')
+    assert.equal(listed.sessions[2]!.threadKey, 'root')
+    const serialized = JSON.stringify(listed)
+    assert.equal(serialized.includes('cli_mapping'), false)
+    assert.equal(/secret/i.test(serialized), false)
+    assert.equal(worker.refusals.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a CLI read failure during mappings.list degrades to unknown status with a sanitized error', async () => {
+  const cli = mappingCli(MAPPING_CHATS)
+  cli.fail(new Error('permission denied for worker-secret-value'))
+  const { worker } = await mappingWorker(MAPPING_STORAGE, cli)
+  try {
+    const listed = (await worker.request('mappings.list')) as {
+      ok: boolean
+      sessions: Array<{ status: string }>
+      errors?: string[]
+    }
+    assert.equal(listed.ok, true)
+    assert.equal(listed.sessions.every((row) => row.status === 'unknown'), true)
+    assert.equal(listed.errors?.length, 1)
+    assert.equal((listed.errors ?? []).join('').includes('worker-secret-value'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.sessions lists only open sessions of the mapping bot, newest first', async () => {
+  const { worker, cli } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.sessions', { key: 'oc_dm' })) as {
+      ok: boolean
+      chats: Array<{ id: string; title: string; lastActivityAt: number | null }>
+    }
+    assert.equal(result.ok, true)
+    assert.deepEqual(
+      result.chats.map((chat) => chat.id),
+      ['chat-target', 'chat-open', 'chat-old']
+    )
+    assert.equal(result.chats.some((chat) => chat.id === 'chat-closed'), false)
+    assert.deepEqual(cli.calls, ['TestBot'])
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.rebind moves only the chosen binding and keeps its scope', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_group\u0000thread:root',
+      targetChatId: 'chat-target'
+    })) as {
+      ok: boolean
+      error?: string
+      session?: Record<string, unknown>
+    }
+    assert.equal(result.ok, true, result.error)
+    assert.equal(result.session?.orcaChatId, 'chat-target')
+    assert.equal(result.session?.scope, 'topic')
+    assert.equal(result.session?.status, 'open')
+
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored['oc_group\u0000thread:root']!.orcaChatId, 'chat-target')
+    // The topic dimension and metadata survive; the other scopes never move.
+    assert.deepEqual(stored['oc_group\u0000thread:root']!.scope, {
+      chatType: 'group',
+      chatName: 'security-group',
+      botName: 'TestBot',
+      threadKey: 'root'
+    })
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+    assert.equal(stored.oc_group!.orcaChatId, 'chat-closed')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.rebind refuses a closed target and leaves the binding unchanged', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-closed'
+    })) as { ok: boolean; error?: string }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /不存在或已关闭/)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.reset removes one scope and keeps DM, group and topic bindings apart', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    const result = (await worker.request('mapping.reset', { key: 'oc_group' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(result.ok, true, result.error)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_group, undefined)
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+    assert.equal(stored['oc_group\u0000thread:root']!.orcaChatId, 'chat-gone')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a save failure during rebind keeps the old binding and reports it', async () => {
+  const { worker, host } = await mappingWorker()
+  try {
+    host.respond('storage.set', () => {
+      throw hostError('storage_failed', 'disk full')
+    })
+    const result = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string; session?: unknown }
+    assert.equal(result.ok, false)
+    assert.equal(result.session, undefined)
+    assert.match(result.error ?? '', /旧绑定已保留/)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-open')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a routed mapping whose bot is no longer configured cannot be rebound', async () => {
+  const cli = mappingCli(MAPPING_CHATS)
+  const goneKey = 'oc_dm\u0000GoneBot'
+  const storage = {
+    mappings: {
+      [goneKey]: {
+        orcaChatId: 'chat-open',
+        updatedAt: 3,
+        scope: { chatType: 'p2p', botName: 'GoneBot' }
+      }
+    }
+  }
+  const { worker } = await mappingWorker(storage, cli)
+  try {
+    const result = (await worker.request('mapping.rebind', {
+      key: goneKey,
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', /已不在当前应用配置中/)
+    assert.equal(cli.calls.includes('GoneBot'), false, 'never read a removed bot')
+    const listed = (await worker.request('mappings.list')) as {
+      sessions: Array<{ botName: string; status: string }>
+    }
+    assert.equal(listed.sessions[0]!.botName, 'GoneBot')
+    assert.equal(listed.sessions[0]!.status, 'unknown')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+
+async function connectedMappingWorker(options: {
+  storage?: Record<string, any>
+  cli: Record<string, any>
+  channel: ReturnType<typeof fakeChannel>
+  config?: Record<string, unknown>
+  bridgeOptions?: Record<string, unknown>
+}) {
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    ...(options.storage ? { storage: options.storage } : {})
+  })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    channelFactory: () => options.channel.channel,
+    cli: () => options.cli,
+    ...(options.bridgeOptions ? { bridgeOptions: options.bridgeOptions } : {})
+  })
+  await worker.request('config.save', {
+    appId: 'cli_mapping_bridge',
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true,
+    ...options.config
+  })
+  await worker.request('secret.set', { value: 'worker-secret-value' })
+  await worker.request('bridge.connect', { profileId: 'default' })
+  return { worker, host }
+}
+
+function dmEvent(messageId: string, chatId: string): Record<string, unknown> {
+  return {
+    messageId,
+    chatId,
+    chatType: 'p2p',
+    senderId: 'ou_user',
+    senderName: 'Owner',
+    senderType: 'user',
+    rawContentType: 'text',
+    content: 'hello',
+    mentionedBot: false,
+    createTime: Date.now()
+  }
+}
+
+test('a bare primary mapping follows the current primary after the bot is renamed', async () => {
+  const cli = mappingCli(MAPPING_CHATS)
+  const storage = {
+    mappings: {
+      oc_dm: {
+        orcaChatId: 'chat-open',
+        updatedAt: 3,
+        scope: { chatType: 'p2p', botName: 'OldPrimary' }
+      },
+      oc_group: {
+        orcaChatId: 'chat-closed',
+        updatedAt: 2,
+        scope: { chatType: 'group', botName: 'OldPrimary' }
+      }
+    }
+  }
+  const { worker, host } = await mappingWorker(storage, cli)
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_mapping',
+      botName: 'NewPrimary',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    const listed = (await worker.request('mappings.list')) as {
+      ok: boolean
+      sessions: Array<{ key: string; botName: string; status: string }>
+    }
+    assert.equal(listed.ok, true)
+    assert.deepEqual(
+      listed.sessions.map((row) => [row.key, row.botName, row.status]),
+      [
+        ['oc_dm', 'NewPrimary', 'open'],
+        ['oc_group', 'NewPrimary', 'closed']
+      ]
+    )
+    assert.equal(cli.calls.includes('OldPrimary'), false)
+    assert.deepEqual(cli.calls, ['NewPrimary'])
+
+    const candidates = (await worker.request('mapping.sessions', { key: 'oc_dm' })) as {
+      ok: boolean
+      chats: Array<{ id: string }>
+    }
+    assert.equal(candidates.ok, true)
+    assert.ok(candidates.chats.some((chat) => chat.id === 'chat-target'))
+    assert.deepEqual(cli.calls, ['NewPrimary', 'NewPrimary'])
+
+    const rebound = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string; session?: { botName?: string } }
+    assert.equal(rebound.ok, true, rebound.error)
+    assert.equal(rebound.session?.botName, 'NewPrimary')
+
+    const reset = (await worker.request('mapping.reset', { key: 'oc_group' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, true, reset.error)
+
+    const stored = host.data().storage.mappings as Record<string, Record<string, any>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-target')
+    assert.equal(stored.oc_dm!.scope.botName, 'NewPrimary')
+    assert.equal(stored.oc_group, undefined)
+    assert.equal(cli.calls.includes('OldPrimary'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a rebind queued behind another write rejects a new message instead of using the old mapping', async () => {
+  const firstList = deferred()
+  const secondList = deferred()
+  const firstListEntered = deferred()
+  const secondListEntered = deferred()
+  const listGates = [firstList, secondList]
+  let listCalls = 0
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      listCalls += 1
+      const index = listCalls
+      if (index === 1) firstListEntered.resolve()
+      if (index === 2) secondListEntered.resolve()
+      if (index <= 2) await listGates[index - 1]!.promise
+      return [
+        { id: 'chat-a', title: 'A', lastActivityAt: 1, closed: false },
+        { id: 'chat-old', title: 'Old', lastActivityAt: 2, closed: false },
+        { id: 'chat-a-target', title: 'A target', lastActivityAt: 3, closed: false },
+        { id: 'chat-target', title: 'Target', lastActivityAt: 4, closed: false }
+      ]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  let seq = 0
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    seq += 1
+    channel.sent.push({ chatId, input, messageId: `fake-${seq}` })
+    return { messageId: `fake-${seq}` }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_a: {
+          orcaChatId: 'chat-a',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        oc_target: {
+          orcaChatId: 'chat-old',
+          updatedAt: 2,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  const storage = takeoverStorage(host, 'mappings')
+  let releaseWrite = storage.releaseWrite
+  try {
+    const rebindA = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_a',
+      targetChatId: 'chat-a-target'
+    })
+    await firstListEntered.promise
+    const rebindTarget = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_target',
+      targetChatId: 'chat-target'
+    })
+    await secondListEntered.promise
+    // Let the first rebind reach its storage write and park there.
+    firstList.resolve()
+    await storage.writeEntered
+    // Release the second rebind's CLI read; it now claims oc_target's switch
+    // gate and queues its whole-table write behind the first one.
+    secondList.resolve()
+    await flushAsyncWork()
+    // A new message for oc_target arrives while its switch owns the gate.
+    channel.emit('message', dmEvent('m-during-rebind', 'oc_target'))
+    const switchingText = (record: FakeChannelRecord): boolean =>
+      String(record.input.text ?? record.input.markdown ?? '').includes('绑定正在切换')
+    await flushUntil(() => channel.sent.some(switchingText))
+    assert.ok(channel.sent.some(switchingText), 'the new message must be rejected with a busy notice')
+    assert.equal(handoffs.length, 0, 'the rejected message must not reach the old chat')
+    // Release both serialized writes.
+    releaseWrite()
+    const [resultA, resultTarget] = (await Promise.all([rebindA, rebindTarget])) as Array<{
+      ok: boolean
+      error?: string
+    }>
+    assert.equal(resultA.ok, true, resultA.error)
+    assert.equal(resultTarget.ok, true, resultTarget.error)
+    await flushAsyncWork()
+    assert.equal(handoffs.length, 0, 'no handoff may be sent to the old mapping')
+    const final = storage.store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(final.oc_a!.orcaChatId, 'chat-a-target')
+    assert.equal(final.oc_target!.orcaChatId, 'chat-target')
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a reset parked at storage rejects a new message and the next turn starts a new chat', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const newHandoff = deferred()
+  const chats: Array<{ id: string; title: string; lastActivityAt: number; closed: boolean }> = [
+    { id: 'chat-old', title: 'Old chat', lastActivityAt: 1, closed: false }
+  ]
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (input.chat === 'new') {
+        chats.push({
+          id: 'chat-created',
+          title: input.subject,
+          lastActivityAt: 2,
+          closed: false
+        })
+        newHandoff.resolve()
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  let seq = 0
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    seq += 1
+    channel.sent.push({ chatId, input, messageId: `fake-${seq}` })
+    return { messageId: `fake-${seq}` }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_target: {
+          orcaChatId: 'chat-old',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        oc_other: {
+          orcaChatId: 'chat-other',
+          updatedAt: 2,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  const storage = takeoverStorage(host, 'mappings')
+  let releaseWrite = storage.releaseWrite
+  try {
+    const resetting = rawRequest(host, 'mapping.reset', { key: 'oc_target' })
+    await storage.writeEntered
+    channel.emit('message', dmEvent('m-during-reset', 'oc_target'))
+    const switchingText = (record: FakeChannelRecord): boolean =>
+      String(record.input.text ?? record.input.markdown ?? '').includes('绑定正在切换')
+    await flushUntil(() => channel.sent.some(switchingText))
+    assert.ok(channel.sent.some(switchingText), 'the new message must be rejected with a busy notice')
+    assert.equal(handoffs.length, 0, 'the rejected message must not use the old mapping')
+    releaseWrite()
+    const reset = (await resetting) as { ok: boolean; error?: string }
+    assert.equal(reset.ok, true, reset.error)
+    await flushAsyncWork()
+    const afterReset = storage.store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(afterReset.oc_target, undefined)
+    assert.equal(afterReset.oc_other!.orcaChatId, 'chat-other')
+
+    // The next message for the reset key starts a brand-new Orca chat.
+    channel.emit('message', dmEvent('m-after-reset', 'oc_target'))
+    await newHandoff.promise
+    assert.equal(handoffs.length, 1)
+    assert.equal(handoffs[0]!.chat, 'new')
+    await flushUntil(() => {
+      const current = storage.store.get('mappings') as
+        | Record<string, { orcaChatId?: string }>
+        | undefined
+      return current?.oc_target?.orcaChatId === 'chat-created'
+    })
+    const afterNewTurn = storage.store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(afterNewTurn.oc_target!.orcaChatId, 'chat-created')
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a failed rebind releases its switch gate so a later switch succeeds', async () => {
+  const { worker, host } = await mappingWorker({
+    mappings: {
+      oc_dm: {
+        orcaChatId: 'chat-open',
+        updatedAt: 3,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      }
+    }
+  })
+  const store = new Map<string, unknown>(Object.entries(host.data().storage))
+  let failNext = true
+  host.respond('storage.get', async (call: { key?: string }) => ({
+    value: call.key && store.has(call.key) ? store.get(call.key) : null
+  }))
+  host.respond('storage.set', async (call: { key?: string; value?: unknown }) => {
+    if (call.key === 'mappings' && failNext) {
+      failNext = false
+      throw hostError('storage_failed', 'disk full')
+    }
+    if (call.key) store.set(call.key, call.value)
+    return { ok: true }
+  })
+  try {
+    const failed = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(failed.ok, false)
+    assert.match(failed.error ?? '', /旧绑定已保留/)
+    const listed = (await worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(listed.sessions.find((row) => row.key === 'oc_dm')?.busy, false)
+    const retried = (await worker.request('mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(retried.ok, true, retried.error)
+    const final = store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(final.oc_dm!.orcaChatId, 'chat-target')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('disconnect while a rebind is writing releases its switch gate afterwards', async () => {
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return MAPPING_CHATS.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 3,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel
+  })
+  const storage = takeoverStorage(host, 'mappings')
+  let releaseWrite = storage.releaseWrite
+  try {
+    const rebinding = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })
+    await storage.writeEntered
+    const disconnecting = rawRequest(host, 'bridge.disconnect', { profileId: 'default' })
+    releaseWrite()
+    await disconnecting
+    const rebound = (await rebinding) as { ok: boolean; error?: string }
+    assert.equal(rebound.ok, true, rebound.error)
+    // The stopped bridge must not leave the key permanently busy.
+    const reset = (await rawRequest(host, 'mapping.reset', { key: 'oc_dm' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, true, reset.error)
+    const final = storage.store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(final.oc_dm, undefined)
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+
+async function asyncDeliveringWorker(failSend: boolean) {
+  const timeoutNotice = deferred()
+  const pushEntered = deferred()
+  const releasePush = deferred()
+  let gatePush = false
+  let seq = 0
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  let handoffBody = ''
+  let replyEntries: Array<Record<string, unknown>> = []
+  let replyState: string | null = 'done'
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false },
+        { id: 'chat-target', title: 'Target', lastActivityAt: 2, closed: false }
+      ]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      handoffBody = input.body
+    },
+    async readReply() {
+      return { text: null, state: replyState, entries: replyEntries, limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    seq += 1
+    channel.sent.push({ chatId, input, messageId: `fake-${seq}` })
+    const text = input.text ?? input.markdown ?? ''
+    if (text.includes('后台运行')) timeoutNotice.resolve()
+    if (gatePush && text.includes('late answer')) {
+      pushEntered.resolve()
+      await releasePush.promise
+      if (failSend) throw new Error('push send failed')
+    }
+    return { messageId: `fake-${seq}` }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      asyncPushEnabled: true,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  return {
+    worker,
+    host,
+    channel,
+    timeoutNotice: timeoutNotice.promise,
+    pushEntered: pushEntered.promise,
+    releasePush: releasePush.resolve,
+    gateNextPush() {
+      gatePush = true
+      replyEntries = [
+        { kind: 'message', role: 'user', text: handoffBody },
+        { kind: 'message', role: 'assistant', text: 'late answer' }
+      ]
+      replyState = 'done'
+    },
+    handoffs
+  }
+}
+
+
+test('deleting the profile while a rebind writes cancels it and cleans the mapping', async () => {
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return MAPPING_CHATS.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 3,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel
+  })
+  await worker.request('profile.create', {})
+  const storage = takeoverStorage(host, 'mappings')
+  let releaseWrite = storage.releaseWrite
+  const secretDeleteSeen = deferred()
+  host.respond('secrets.delete', async () => {
+    secretDeleteSeen.resolve()
+    return null
+  })
+  try {
+    const rebinding = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })
+    await storage.writeEntered
+    const deleting = rawRequest(host, 'profile.delete', { profileId: 'default' })
+    // Wait until the delete commit retired the instance (secret cleanup runs
+    // after retirement) and is queued behind the in-flight mapping write.
+    await secretDeleteSeen.promise
+    releaseWrite()
+    const [deleted, rebound] = (await Promise.all([deleting, rebinding])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(rebound.ok, false)
+    assert.match(rebound.error ?? '', /应用已删除/)
+    await flushAsyncWork()
+    const final = storage.store.get('mappings')
+    const remaining = final && typeof final === 'object' ? Object.keys(final) : []
+    assert.ok(!remaining.includes('oc_dm'), 'the deleted profile mapping is not resurrected')
+  } finally {
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('an in-flight async delivery marks the binding busy until the push settles', async () => {
+  const ctx = await asyncDeliveringWorker(false)
+  let release = ctx.releasePush
+  try {
+    ctx.channel.emit('message', dmEvent('m-async-busy', 'oc_dm_1'))
+    await ctx.timeoutNotice
+    await flushAsyncWork()
+    assert.equal(ctx.handoffs.length, 1)
+    ctx.gateNextPush()
+    const polling = main.pollAsyncOnceForTest()
+    await ctx.pushEntered
+
+    const listed = (await ctx.worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(listed.sessions.find((row) => row.key === 'oc_dm_1')?.busy, true)
+    const rebind = (await ctx.worker.request('mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebind.ok, false)
+    assert.match(rebind.error ?? '', /暂不能切换绑定/)
+    const reset = (await ctx.worker.request('mapping.reset', { key: 'oc_dm_1' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, false)
+    assert.match(reset.error ?? '', /暂不能切换绑定/)
+    const stored = ctx.host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm_1!.orcaChatId, 'chat-1')
+
+    release()
+    await polling
+    await flushAsyncWork()
+    const after = (await ctx.worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(after.sessions.find((row) => row.key === 'oc_dm_1')?.busy, false)
+    const rebound = (await ctx.worker.request('mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebound.ok, true, rebound.error)
+    const final = ctx.host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(final.oc_dm_1!.orcaChatId, 'chat-target')
+  } finally {
+    release()
+    main.resetRuntimeOverrides()
+    await ctx.worker.deactivate()
+  }
+})
+
+test('a failed async delivery releases its busy marker', async () => {
+  const ctx = await asyncDeliveringWorker(true)
+  let release = ctx.releasePush
+  try {
+    ctx.channel.emit('message', dmEvent('m-async-fail', 'oc_dm_1'))
+    await ctx.timeoutNotice
+    await flushAsyncWork()
+    ctx.gateNextPush()
+    const polling = main.pollAsyncOnceForTest()
+    await ctx.pushEntered
+    const during = (await ctx.worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(during.sessions.find((row) => row.key === 'oc_dm_1')?.busy, true)
+
+    release()
+    await polling
+    await flushAsyncWork()
+    const after = (await ctx.worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(after.sessions.find((row) => row.key === 'oc_dm_1')?.busy, false)
+    const rebound = (await ctx.worker.request('mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebound.ok, true, rebound.error)
+  } finally {
+    release()
+    main.resetRuntimeOverrides()
+    await ctx.worker.deactivate()
+  }
+})
+
+
+test('group history production wiring asks im.v1.message.list once and degrades cleanly', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  let handoffSignal = deferred()
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false },
+        { id: 'chat-topic-a', title: 'Topic A', lastActivityAt: 2, closed: false },
+        { id: 'chat-topic-b', title: 'Topic B', lastActivityAt: 3, closed: false }
+      ]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      handoffSignal.resolve()
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const items = [
+    {
+      message_id: 'g-history',
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'group note' }) },
+      sender: { id: 'ou_alice', sender_type: 'user' },
+      create_time: '10'
+    },
+    {
+      message_id: 'g-history-bob',
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'bob note' }) },
+      sender: { id: 'ou_bob', sender_type: 'user' },
+      create_time: '5'
+    },
+    {
+      message_id: 'g-wire-ok',
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'trigger text' }) },
+      sender: { id: 'ou_user', sender_type: 'user' },
+      create_time: '20'
+    }
+  ]
+  const calls: Array<Record<string, unknown>> = []
+  let mode: 'items' | 'non-array' | 'missing' | 'throw' = 'items'
+  const channel = fakeChannel([])
+  channel.channel.rawClient = {
+    im: {
+      v1: {
+        message: {
+          async list(request: Record<string, unknown>) {
+            calls.push(request)
+            if (mode === 'throw') throw new Error('missing scope im:message.group_msg')
+            if (mode === 'non-array') return { data: { items: 'd1-raw-response-detail' } }
+            if (mode === 'missing') return { code: 0, data: { rawDetail: 'd1-raw-response-detail' } }
+            return { data: { items } }
+          }
+        }
+      }
+    }
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        },
+        'oc_group\u0000thread:om_root_a': {
+          orcaChatId: 'chat-topic-a',
+          updatedAt: 1,
+          scope: {
+            chatType: 'group',
+            chatName: 'Group',
+            botName: 'TestBot',
+            threadKey: 'om_root_a'
+          }
+        },
+        'oc_group\u0000thread:om_root_b': {
+          orcaChatId: 'chat-topic-b',
+          updatedAt: 1,
+          scope: {
+            chatType: 'group',
+            chatName: 'Group',
+            botName: 'TestBot',
+            threadKey: 'om_root_b'
+          }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 2,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  const groupEvent = (
+    messageId: string,
+    extra: Record<string, unknown> = {}
+  ): Record<string, unknown> => ({
+    messageId,
+    chatId: 'oc_group',
+    chatType: 'group',
+    senderId: 'ou_user',
+    senderName: 'Owner',
+    senderType: 'user',
+    rawContentType: 'text',
+    content: 'hello group',
+    mentionedBot: true,
+    createTime: Date.now(),
+    ...extra
+  })
+  try {
+    for (const [messageId, nextMode] of [
+      ['g-wire-ok', 'items'],
+      ['g-wire-non-array', 'non-array'],
+      ['g-wire-missing', 'missing'],
+      ['g-wire-throw', 'throw']
+    ] as const) {
+      mode = nextMode
+      handoffSignal = deferred()
+      channel.emit('message', groupEvent(messageId))
+      await handoffSignal.promise
+    }
+    assert.equal(handoffs.length, 4)
+    assert.deepEqual(calls[0], {
+      params: {
+        container_id_type: 'chat',
+        container_id: 'oc_group',
+        sort_type: 'ByCreateTimeDesc',
+        page_size: 3
+      }
+    })
+    assert.equal(calls.length, 4)
+    assert.match(handoffs[0]!.body, /<<<GROUP_CONTEXT\n/)
+    assert.match(handoffs[0]!.body, /- User 1: group note/)
+    assert.match(handoffs[0]!.body, /- User 2: bob note/)
+    assert.equal(handoffs[0]!.body.includes('ou_alice'), false)
+    assert.equal(handoffs[0]!.body.includes('ou_bob'), false)
+    assert.equal(handoffs[0]!.body.includes('trigger text'), false)
+    for (const index of [1, 2, 3]) {
+      assert.equal(handoffs[index]!.body.includes('GROUP_CONTEXT'), false)
+    }
+    const fallbackLogs = worker.logs.filter((line) =>
+      line.includes('群聊近期上下文读取失败，已降级为无上下文。')
+    )
+    assert.equal(
+      fallbackLogs.length,
+      3,
+      'non-array, missing and thrown history reads must all degrade through failed:true'
+    )
+    assert.equal(worker.logs.join('\n').includes('d1-raw-response-detail'), false)
+
+    // B2: turn on topic isolation while the bridge is live; topic turns must
+    // skip the whole-group history API entirely and never carry its text.
+    const saved = (await worker.request('config.save', {
+      appId: 'cli_mapping_bridge',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 2,
+      groupThreadMode: true,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic',
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    const callsBeforeTopics = calls.length
+    for (const [messageId, rootId] of [
+      ['g-topic-a', 'om_root_a'],
+      ['g-topic-b', 'om_root_b']
+    ] as const) {
+      handoffSignal = deferred()
+      channel.emit(
+        'message',
+        groupEvent(messageId, { rootId, content: `topic ${rootId}` })
+      )
+      await handoffSignal.promise
+    }
+    assert.equal(calls.length, callsBeforeTopics, 'topic mode must not call message.list')
+    assert.equal(handoffs.length, 6)
+    assert.equal(handoffs[4]!.chat, 'chat-topic-a')
+    assert.equal(handoffs[5]!.chat, 'chat-topic-b')
+    for (const index of [4, 5]) {
+      const body = handoffs[index]!.body
+      assert.equal(body.includes('GROUP_CONTEXT'), false)
+      assert.equal(body.includes('group note'), false)
+      assert.equal(body.includes('bob note'), false)
+    }
+    assert.match(handoffs[4]!.body, /topic om_root_a/)
+    assert.match(handoffs[5]!.body, /topic om_root_b/)
+
+    const logs = worker.logs.join('\n')
+    for (const raw of [
+      'group note',
+      'bob note',
+      'ou_alice',
+      'ou_bob',
+      'ou_user',
+      'g-history',
+      'd1-raw-response-detail'
+    ]) {
+      assert.equal(logs.includes(raw), false, `logs must not contain raw context/sender ${raw}`)
+    }
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 production group history fails safe on business errors and late responses after disconnect', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  let handoffSignal = deferred()
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      handoffSignal.resolve()
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const calls: Array<Record<string, unknown>> = []
+  let mode: 'code' | 'late' = 'code'
+  const lateEntered = deferred()
+  const releaseLate = deferred()
+  const lateItems = [
+    {
+      message_id: 'd1-late-message',
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'd1-late-secret-body' }) },
+      sender: { id: 'ou_late_sender', sender_type: 'user' },
+      create_time: '30'
+    }
+  ]
+  const channel = fakeChannel([])
+  channel.channel.rawClient = {
+    im: {
+      v1: {
+        message: {
+          async list(request: Record<string, unknown>) {
+            calls.push(request)
+            if (mode === 'code') {
+              return {
+                code: 99991663,
+                msg: 'd1-raw-business-detail',
+                data: { items: lateItems }
+              }
+            }
+            lateEntered.resolve()
+            await releaseLate.promise
+            return { code: 0, data: { items: lateItems } }
+          }
+        }
+      }
+    }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 2,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  const groupEvent = (messageId: string): Record<string, unknown> => ({
+    messageId,
+    chatId: 'oc_group',
+    chatType: 'group',
+    senderId: 'ou_user',
+    senderName: 'Owner',
+    senderType: 'user',
+    rawContentType: 'text',
+    content: 'hello group',
+    mentionedBot: true,
+    createTime: Date.now()
+  })
+  try {
+    channel.emit('message', groupEvent('d1-code-message'))
+    await handoffSignal.promise
+    assert.equal(handoffs.length, 1)
+    assert.equal(handoffs[0]!.body.includes('GROUP_CONTEXT'), false)
+    assert.equal(handoffs[0]!.body.includes('d1-late-secret-body'), false)
+    assert.ok(worker.logs.some((line) => line.includes('错误码 99991663')))
+    assert.equal(worker.logs.join('\n').includes('d1-raw-business-detail'), false)
+    assert.equal(worker.logs.join('\n').includes('d1-late-secret-body'), false)
+
+    mode = 'late'
+    handoffSignal = deferred()
+    channel.emit('message', groupEvent('d1-late-message'))
+    await lateEntered.promise
+    const disconnected = (await rawRequest(host, 'bridge.disconnect', {})) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(disconnected.ok, true, disconnected.error)
+    releaseLate.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+    assert.equal(calls.length, 2)
+    assert.equal(handoffs.length, 1, 'a late history response after disconnect must not hand off')
+    const logs = worker.logs.join('\n')
+    assert.equal(logs.includes('d1-late-secret-body'), false)
+    assert.equal(logs.includes('ou_late_sender'), false)
+  } finally {
+    releaseLate.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 delete during reference expansion makes no group history request or handoff', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const refEntered = deferred()
+  const releaseRef = deferred()
+  const listCalls: Array<Record<string, unknown>> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  let downloadCalls = 0
+  channel.channel.downloadResourceToFile = async () => {
+    downloadCalls += 1
+    return { contentType: 'image/png', bytesWritten: 8 }
+  }
+  channel.channel.fetchRawMessage = async () => {
+    refEntered.resolve()
+    await releaseRef.promise
+    throw new Error('late reference source failure')
+  }
+  channel.channel.rawClient = {
+    im: {
+      v1: {
+        message: {
+          async list(request: Record<string, unknown>) {
+            listCalls.push(request)
+            return { code: 0, data: { items: [] } }
+          }
+        }
+      }
+    }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 2,
+      imageTransferEnabled: true,
+      fileTransferEnabled: true,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    const created = (await rawRequest(host, 'profile.create', {})) as { ok: boolean; error?: string }
+    assert.equal(created.ok, true, created.error)
+    channel.emit('message', {
+      messageId: 'd1-delete-ref',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'post',
+      content: 'hello group',
+      mentionedBot: true,
+      replyToMessageId: 'om_parent',
+      resources: [
+        { type: 'image', fileKey: 'img_v2_1' },
+        { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
+      ],
+      createTime: Date.now()
+    })
+    await refEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    const logsAfterDelete = worker.logs.length
+    releaseRef.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+    assert.equal(listCalls.length, 0, 'deleted turn must not call message.list')
+    assert.equal(downloadCalls, 0, 'deleted turn must not start an image or file download')
+    assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDelete, 'deleted turn must not add failure logs')
+  } finally {
+    releaseRef.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 disconnect during a parked merge-forward read never issues the parent read', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const refEntered = deferred()
+  let releaseRef!: (items: Array<Record<string, unknown>>) => void
+  const refGate = new Promise<Array<Record<string, unknown>>>((resolve) => {
+    releaseRef = resolve
+  })
+  const fetchCalls: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.fetchRawMessage = async (messageId: string) => {
+    fetchCalls.push(messageId)
+    refEntered.resolve()
+    return refGate
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 0,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'd1-disconnect-merge',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'merge_forward',
+      content: 'hello group',
+      mentionedBot: true,
+      replyToMessageId: 'om_parent',
+      createTime: Date.now()
+    })
+    await refEntered.promise
+    const disconnected = (await rawRequest(host, 'bridge.disconnect', {})) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(disconnected.ok, true, disconnected.error)
+    const logsAfterDisconnect = worker.logs.length
+    releaseRef([
+      {
+        message_id: 'om_root',
+        msg_type: 'merge_forward',
+        sender: { id: 'ou_user', sender_type: 'user' }
+      },
+      {
+        message_id: 'om_child',
+        upper_message_id: 'om_root',
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'quoted child' }) },
+        sender: { id: 'ou_user', sender_type: 'user' }
+      }
+    ])
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    assert.deepEqual(fetchCalls, ['d1-disconnect-merge'])
+    assert.equal(fetchCalls.includes('om_parent'), false, 'no parent read after disconnect')
+    assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDisconnect, 'no late failure log')
+  } finally {
+    releaseRef([])
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 delete during a parked merge-forward read never issues the parent read', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const refEntered = deferred()
+  let releaseRef!: (items: Array<Record<string, unknown>>) => void
+  const refGate = new Promise<Array<Record<string, unknown>>>((resolve) => {
+    releaseRef = resolve
+  })
+  const fetchCalls: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.fetchRawMessage = async (messageId: string) => {
+    fetchCalls.push(messageId)
+    refEntered.resolve()
+    return refGate
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 0,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'd1-delete-merge',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'merge_forward',
+      content: 'hello group',
+      mentionedBot: true,
+      replyToMessageId: 'om_parent',
+      createTime: Date.now()
+    })
+    await refEntered.promise
+    // The runtime never deletes its last profile; add a spare one first.
+    const created = (await rawRequest(host, 'profile.create', {})) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(created.ok, true, created.error)
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    const logsAfterDelete = worker.logs.length
+    releaseRef([
+      {
+        message_id: 'om_root',
+        msg_type: 'merge_forward',
+        sender: { id: 'ou_user', sender_type: 'user' }
+      },
+      {
+        message_id: 'om_child',
+        upper_message_id: 'om_root',
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'quoted child' }) },
+        sender: { id: 'ou_user', sender_type: 'user' }
+      }
+    ])
+    await flushAsyncWork()
+    await flushAsyncWork()
+
+    assert.deepEqual(fetchCalls, ['d1-delete-merge'])
+    assert.equal(fetchCalls.includes('om_parent'), false, 'no parent read after delete')
+    assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDelete, 'no late failure log')
+  } finally {
+    releaseRef([])
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 delete during media download makes no group history request or handoff', async () => {
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const mediaEntered = deferred()
+  const releaseMedia = deferred()
+  const listCalls: Array<Record<string, unknown>> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  let downloadCalls = 0
+  channel.channel.downloadResourceToFile = async () => {
+    downloadCalls += 1
+    mediaEntered.resolve()
+    await releaseMedia.promise
+    return { contentType: 'image/png', bytesWritten: 8 }
+  }
+  channel.channel.rawClient = {
+    im: {
+      v1: {
+        message: {
+          async list(request: Record<string, unknown>) {
+            listCalls.push(request)
+            return { code: 0, data: { items: [] } }
+          }
+        }
+      }
+    }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 2,
+      imageTransferEnabled: true,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    const created = (await rawRequest(host, 'profile.create', {})) as { ok: boolean; error?: string }
+    assert.equal(created.ok, true, created.error)
+    channel.emit('message', {
+      messageId: 'd1-delete-media',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'image',
+      content: '',
+      mentionedBot: true,
+      resources: [
+        { type: 'image', fileKey: 'img_v2_1' },
+        { type: 'image', fileKey: 'img_v2_2' }
+      ],
+      createTime: Date.now()
+    })
+    await mediaEntered.promise
+    const deleted = (await rawRequest(host, 'profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    const logsAfterDelete = worker.logs.length
+    releaseMedia.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+    assert.equal(listCalls.length, 0, 'deleted turn must not call message.list after media')
+    assert.equal(downloadCalls, 1, 'the retired instance must not start a second download')
+    assert.equal(handoffs.length, 0)
+    assert.equal(worker.logs.length, logsAfterDelete, 'deleted media turn must not add failure logs')
+  } finally {
+    releaseMedia.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('D1 reconnect invalidates an old media prepare log while the new connection can log', async () => {
+  const firstEntered = deferred()
+  const secondEntered = deferred()
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let downloadCalls = 0
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.downloadResourceToFile = async () => {
+    downloadCalls += 1
+    if (downloadCalls === 1) {
+      firstEntered.resolve()
+      await firstGate
+      throw new Error('old connection image failure')
+    }
+    secondEntered.resolve()
+    throw new Error('new connection image failure')
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    },
+    cli,
+    channel,
+    config: {
+      imageTransferEnabled: true,
+      fileTransferEnabled: false,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    channel.emit('message', {
+      ...dmEvent('d1-reconnect-media-old', 'oc_dm_1'),
+      rawContentType: 'image',
+      content: '',
+      resources: [{ type: 'image', fileKey: 'img_old' }]
+    })
+    await firstEntered.promise
+
+    const reconnected = (await rawRequest(host, 'bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reconnected.ok, true, reconnected.error)
+    const logsAfterReconnect = worker.logs.length
+
+    releaseFirst()
+    channel.emit('message', {
+      ...dmEvent('d1-reconnect-media-new', 'oc_dm_1'),
+      rawContentType: 'image',
+      content: '',
+      resources: [{ type: 'image', fileKey: 'img_new' }]
+    })
+    // The second download is the new connection's own prepare; wait until its
+    // failure has actually reached the log instead of counting event turns.
+    await secondEntered.promise
+    await waitFor(() => worker.logs.slice(logsAfterReconnect).join('\n').includes('下载图片失败'))
+    const afterReconnect = worker.logs.slice(logsAfterReconnect).join('\n')
+    assert.equal(
+      afterReconnect.includes('old connection image failure'),
+      false,
+      'the old prepare must not log after the reconnect'
+    )
+    assert.equal(
+      afterReconnect.includes('new connection image failure'),
+      true,
+      'the new connection must still be able to log its own download failure'
+    )
+    assert.equal(
+      (afterReconnect.match(/下载图片失败/g) ?? []).length,
+      1,
+      'only the new connection may add one download failure log'
+    )
+  } finally {
+    releaseFirst()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a running turn marks its binding busy and refuses rebind and reset', async () => {
+  const entered = deferred()
+  const release = deferred()
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return MAPPING_CHATS.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff() {
+      entered.resolve()
+      await release.promise
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: {
+      mappings: { oc_dm_1: { orcaChatId: 'chat-open', updatedAt: 1, scope: { chatType: 'p2p' } } }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({ channelFactory: () => channel.channel, cli: () => cli })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_busy',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+
+    channel.emit('message', {
+      messageId: 'm-turn',
+      chatId: 'oc_dm_1',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: 'hello',
+      mentionedBot: false,
+      createTime: Date.now()
+    })
+    await entered.promise
+
+    const listed = (await worker.request('mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(listed.sessions.find((row) => row.key === 'oc_dm_1')?.busy, true)
+
+    const rebind = (await worker.request('mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebind.ok, false, 'mapping.rebind must refuse a busy binding')
+    assert.match(rebind.error ?? '', /暂不能切换绑定/)
+    const reset = (await worker.request('mapping.reset', { key: 'oc_dm_1' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, false, 'mapping.reset must refuse a busy binding')
+    assert.match(reset.error ?? '', /暂不能切换绑定/)
+    // Neither refusal touched storage.
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm_1!.orcaChatId, 'chat-open')
+  } finally {
+    release.resolve()
+    await worker.request('bridge.disconnect')
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B1 a reset during a rebind CLI read wins and the late rebind is rejected', async () => {
+  const listEntered = deferred()
+  const releaseList = deferred()
+  let listCalls = 0
+  const base = mappingCli(MAPPING_CHATS)
+  const cli = {
+    ...base.cli,
+    async listChats(bot: string) {
+      base.calls.push(bot)
+      listCalls += 1
+      if (listCalls === 1) {
+        listEntered.resolve()
+        await releaseList.promise
+      }
+      return MAPPING_CHATS.map((chat) => ({ ...chat }))
+    }
+  }
+  const { worker, host } = await mappingWorker(
+    {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 3,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    { calls: base.calls, cli, fail: base.fail }
+  )
+  try {
+    const rebinding = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })
+    await listEntered.promise
+    const reset = (await rawRequest(host, 'mapping.reset', { key: 'oc_dm' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, true, reset.error)
+    releaseList.resolve()
+    const late = (await rebinding) as { ok: boolean; error?: string }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '映射已变化，请刷新后重试。')
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm, undefined, 'the late rebind must not resurrect a reset mapping')
+  } finally {
+    releaseList.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B1 a late rebind cannot overwrite a mapping recreated by /new and a new turn', async () => {
+  const listEntered = deferred()
+  const releaseList = deferred()
+  let parkFirst = true
+  const chats: Array<{ id: string; title: string; lastActivityAt: number; closed: boolean }> = [
+    { id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false },
+    { id: 'chat-target', title: 'Target', lastActivityAt: 2, closed: false }
+  ]
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      if (parkFirst) {
+        parkFirst = false
+        listEntered.resolve()
+        await releaseList.promise
+      }
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      if (input.chat === 'new') {
+        chats.push({
+          id: 'chat-new',
+          title: input.subject,
+          lastActivityAt: 3,
+          closed: false
+        })
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false },
+    bridgeOptions: { replyTimeoutMs: 0, newChatTimeoutMs: 100, newChatPollMs: 1 }
+  })
+  try {
+    const rebinding = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })
+    await listEntered.promise
+    channel.emit('message', {
+      ...dmEvent('m-new-reset', 'oc_dm'),
+      content: '/new'
+    })
+    await flushUntil(() => {
+      const stored = host.data().storage.mappings as Record<string, unknown>
+      return stored.oc_dm === undefined
+    })
+    channel.emit('message', dmEvent('m-new-hello', 'oc_dm'))
+    await flushUntil(() => {
+      const stored = host.data().storage.mappings as
+        | Record<string, { orcaChatId?: string }>
+        | undefined
+      return stored?.oc_dm?.orcaChatId === 'chat-new'
+    })
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await flushAsyncWork()
+      const listed = (await rawRequest(host, 'mappings.list')) as {
+        sessions: Array<{ key: string; busy: boolean }>
+      }
+      if (listed.sessions.find((row) => row.key === 'oc_dm')?.busy === false) break
+    }
+    releaseList.resolve()
+    const late = (await rebinding) as { ok: boolean; error?: string }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '映射已变化，请刷新后重试。')
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-new')
+  } finally {
+    releaseList.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B1 two concurrent rebinds of one key: the stale snapshot is rejected', async () => {
+  const listEntered = deferred()
+  const releaseList = deferred()
+  let listCalls = 0
+  const base = mappingCli(MAPPING_CHATS)
+  const cli = {
+    ...base.cli,
+    async listChats(bot: string) {
+      base.calls.push(bot)
+      listCalls += 1
+      if (listCalls === 1) {
+        listEntered.resolve()
+        await releaseList.promise
+      }
+      return MAPPING_CHATS.map((chat) => ({ ...chat }))
+    }
+  }
+  const { worker, host } = await mappingWorker(
+    {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 3,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    { calls: base.calls, cli, fail: base.fail }
+  )
+  try {
+    const first = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-target'
+    })
+    await listEntered.promise
+    const second = (await rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm',
+      targetChatId: 'chat-old'
+    })) as { ok: boolean; error?: string; session?: { busy?: boolean; orcaChatId?: string } }
+    assert.equal(second.ok, true, second.error)
+    assert.equal(second.session?.busy, false)
+    releaseList.resolve()
+    const late = (await first) as { ok: boolean; error?: string }
+    assert.equal(late.ok, false)
+    assert.equal(late.error, '映射已变化，请刷新后重试。')
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm!.orcaChatId, 'chat-old')
+  } finally {
+    releaseList.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B1 two different keys cannot bind the same Orca chat; only one rebind succeeds', async () => {
+  const { worker, host } = await mappingWorker({
+    mappings: {
+      oc_a: {
+        orcaChatId: 'chat-open',
+        updatedAt: 1,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      oc_b: {
+        orcaChatId: 'chat-old',
+        updatedAt: 2,
+        scope: { chatType: 'group', botName: 'TestBot' }
+      }
+    }
+  })
+  try {
+    const [first, second] = (await Promise.all([
+      rawRequest(host, 'mapping.rebind', { key: 'oc_a', targetChatId: 'chat-target' }),
+      rawRequest(host, 'mapping.rebind', { key: 'oc_b', targetChatId: 'chat-target' })
+    ])) as Array<{ ok: boolean; error?: string }>
+    const results = [first, second]
+    assert.equal(results.filter((result) => result.ok).length, 1)
+    const failed = results.find((result) => !result.ok)!
+    assert.match(failed.error ?? '', /已绑定到其它飞书会话/)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    const targets = [stored.oc_a!.orcaChatId, stored.oc_b!.orcaChatId]
+    assert.equal(targets.filter((target) => target === 'chat-target').length, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B1 resetting a binding releases its Orca chat so another binding can rebind to it', async () => {
+  const { worker, host } = await mappingWorker({
+    mappings: {
+      oc_a: {
+        orcaChatId: 'chat-target',
+        updatedAt: 1,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      oc_b: {
+        orcaChatId: 'chat-old',
+        updatedAt: 2,
+        scope: { chatType: 'group', botName: 'TestBot' }
+      }
+    }
+  })
+  try {
+    const reset = (await worker.request('mapping.reset', { key: 'oc_a' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, true, reset.error)
+    const rebound = (await worker.request('mapping.rebind', {
+      key: 'oc_b',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string; session?: { orcaChatId?: string; busy?: boolean } }
+    assert.equal(rebound.ok, true, rebound.error)
+    assert.equal(rebound.session?.orcaChatId, 'chat-target')
+    assert.equal(rebound.session?.busy, false)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_b!.orcaChatId, 'chat-target')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B1 mapping.sessions marks targets already occupied by another binding', async () => {
+  const { worker } = await mappingWorker({
+    mappings: {
+      oc_dm: {
+        orcaChatId: 'chat-open',
+        updatedAt: 3,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      oc_other: {
+        orcaChatId: 'chat-target',
+        updatedAt: 2,
+        scope: { chatType: 'group', botName: 'TestBot' }
+      }
+    }
+  })
+  try {
+    const result = (await worker.request('mapping.sessions', { key: 'oc_dm' })) as {
+      ok: boolean
+      chats: Array<{ id: string; occupied?: boolean }>
+    }
+    assert.equal(result.ok, true)
+    const byId = new Map(result.chats.map((chat) => [chat.id, chat]))
+    assert.equal(byId.get('chat-target')?.occupied, true)
+    assert.equal(byId.get('chat-open')?.occupied, undefined, 'the current binding is never occupied for itself')
+    assert.equal(byId.get('chat-old')?.occupied, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('U1 a removed Bot or empty primary can still reset a mapping but cannot rebind it', async () => {
+  const goneKey = 'oc_dm\u0000GoneBot'
+  const { worker, host } = await mappingWorker({
+    mappings: {
+      [goneKey]: {
+        orcaChatId: 'chat-open',
+        updatedAt: 1,
+        scope: { chatType: 'p2p', botName: 'GoneBot' }
+      },
+      oc_dm: {
+        orcaChatId: 'chat-old',
+        updatedAt: 2,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      oc_keep: {
+        orcaChatId: 'chat-target',
+        updatedAt: 3,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      }
+    }
+  })
+  try {
+    const rebindGone = (await worker.request('mapping.rebind', {
+      key: goneKey,
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebindGone.ok, false)
+    assert.match(rebindGone.error ?? '', /已不在当前应用配置中/)
+    const resetGone = (await worker.request('mapping.reset', { key: goneKey })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(resetGone.ok, true, resetGone.error)
+    const saved = (await worker.request('config.save', {
+      appId: 'cli_mapping',
+      botName: '',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    const rebindEmpty = (await worker.request('mapping.rebind', {
+      key: 'oc_keep',
+      targetChatId: 'chat-old'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebindEmpty.ok, false)
+    assert.match(rebindEmpty.error ?? '', /没有目标 Bot/)
+    const resetPrimary = (await worker.request('mapping.reset', { key: 'oc_dm' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(resetPrimary.ok, true, resetPrimary.error)
+    const resetKeep = (await worker.request('mapping.reset', { key: 'oc_keep' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(resetKeep.ok, true, resetKeep.error)
+    const stored = host.data().storage.mappings as Record<string, unknown>
+    assert.equal(stored[goneKey], undefined)
+    assert.equal(stored.oc_dm, undefined)
+    assert.equal(stored.oc_keep, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('S3 listMappings and rebindMapping sanitize ANSI, newline, control, bidi and long titles', async () => {
+  const evilTitle = `\u001b[31mEvil\u0007\n‮Title\r ${'x'.repeat(120)}`
+  const cli = mappingCli([
+    { id: 'chat-bad', title: evilTitle, lastActivityAt: 3, closed: false },
+    { id: 'chat-free', title: evilTitle, lastActivityAt: 4, closed: false },
+    { id: 'chat-good', title: 'Good title', lastActivityAt: 2, closed: false }
+  ])
+  const { worker } = await mappingWorker(
+    {
+      mappings: {
+        oc_a: {
+          orcaChatId: 'chat-bad',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        oc_b: {
+          orcaChatId: 'chat-good',
+          updatedAt: 2,
+          scope: { chatType: 'group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli
+  )
+  const assertSanitized = (title: string): void => {
+    for (const forbidden of ['\u001b', '\u0007', '\n', '\r', '‮']) {
+      assert.equal(title.includes(forbidden), false, `title must not contain ${JSON.stringify(forbidden)}`)
+    }
+    assert.ok(title.length <= 81, `title must be bounded, got ${title.length}`)
+    assert.match(title, /^Evil/)
+  }
+  try {
+    const listed = (await worker.request('mappings.list')) as {
+      ok: boolean
+      sessions: Array<{ key: string; orcaChatTitle?: string }>
+    }
+    assert.equal(listed.ok, true)
+    const listedTitle = listed.sessions.find((row) => row.key === 'oc_a')?.orcaChatTitle
+    assert.ok(listedTitle)
+    assertSanitized(listedTitle!)
+
+    const rebound = (await worker.request('mapping.rebind', {
+      key: 'oc_b',
+      targetChatId: 'chat-free'
+    })) as { ok: boolean; error?: string; session?: { orcaChatTitle?: string } }
+    assert.equal(rebound.ok, true, rebound.error)
+    assert.ok(rebound.session?.orcaChatTitle)
+    assertSanitized(rebound.session!.orcaChatTitle!)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('S2 reserved prototype keys are rejected by mapping RPCs without touching storage', async () => {
+  const rawTable = JSON.parse(
+    '{"__proto__":{"orcaChatId":"evil","updatedAt":1},"constructor":{"orcaChatId":"evil2","updatedAt":1},"oc_dm":{"orcaChatId":"chat-open","updatedAt":2,"scope":{"chatType":"p2p","botName":"TestBot"}}}'
+  ) as Record<string, unknown>
+  const { worker, host } = await mappingWorker({ mappings: rawTable })
+  try {
+    const listed = (await worker.request('mappings.list')) as {
+      ok: boolean
+      sessions: Array<{ key: string }>
+    }
+    assert.equal(listed.ok, true)
+    assert.deepEqual(listed.sessions.map((row) => row.key), ['oc_dm'])
+    for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+      const rebind = (await worker.request('mapping.rebind', {
+        key,
+        targetChatId: 'chat-target'
+      })) as { ok: boolean; error?: string }
+      assert.equal(rebind.ok, false)
+      assert.equal(rebind.error, '会话映射无效。')
+      const reset = (await worker.request('mapping.reset', { key })) as {
+        ok: boolean
+        error?: string
+      }
+      assert.equal(reset.ok, false)
+      assert.equal(reset.error, '会话映射无效。')
+      const candidates = (await worker.request('mapping.sessions', { key })) as {
+        ok: boolean
+        error?: string
+        chats: unknown[]
+      }
+      assert.equal(candidates.ok, false)
+      assert.equal(candidates.error, '会话映射无效。')
+      assert.deepEqual(candidates.chats, [])
+    }
+    const stored = host.data().storage.mappings as Record<string, unknown>
+    assert.equal(Object.hasOwn(stored, 'oc_dm'), true)
+    assert.deepEqual(stored.oc_dm, {
+      orcaChatId: 'chat-open',
+      updatedAt: 2,
+      scope: { chatType: 'p2p', botName: 'TestBot' }
+    })
+    assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, 'orcaChatId'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B3 a queued message is rejected when its actual re-keyed binding gate is already held', async () => {
+  const firstHandoffEntered = deferred()
+  const releaseFirstHandoff = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const chats = [
+    { id: 'chat-a', title: 'A', lastActivityAt: 1, closed: false },
+    { id: 'chat-main', title: 'Main', lastActivityAt: 2, closed: false },
+    { id: 'chat-route', title: 'Route', lastActivityAt: 3, closed: false },
+    { id: 'chat-target', title: 'Target', lastActivityAt: 4, closed: false }
+  ]
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (handoffs.length === 1) {
+        firstHandoffEntered.resolve()
+        await releaseFirstHandoff.promise
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        'oc_dm_1\u0000BotA': {
+          orcaChatId: 'chat-a',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'BotA' }
+        },
+        oc_dm_1: {
+          orcaChatId: 'chat-main',
+          updatedAt: 2,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        'oc_dm_1\u0000RouteB': {
+          orcaChatId: 'chat-route',
+          updatedAt: 3,
+          scope: { chatType: 'p2p', botName: 'RouteB' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { routableBots: ['BotA', 'RouteB'] },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  let releaseFirst = releaseFirstHandoff.resolve
+  let releaseWrite = (): void => {}
+  try {
+    channel.emit('message', {
+      ...dmEvent('m-bota-block', 'oc_dm_1'),
+      content: '/BotA block'
+    })
+    await firstHandoffEntered.promise
+    const storage = takeoverStorage(host, 'mappings')
+    releaseWrite = storage.releaseWrite
+    const rebinding = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })
+    await storage.writeEntered
+    channel.emit('message', {
+      ...dmEvent('m-queued-gate', 'oc_dm_1'),
+      content: '/RouteB queued'
+    })
+    const saved = (await rawRequest(host, 'config.save', {
+      appId: 'cli_mapping_bridge',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      routableBots: ['BotA'],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    releaseFirst()
+    const switchingText = (record: FakeChannelRecord): boolean =>
+      String(record.input.text ?? record.input.markdown ?? '').includes('绑定正在切换')
+    await flushUntil(() => channel.sent.some(switchingText))
+    assert.ok(channel.sent.some(switchingText), 'the queued message must be rejected by the actual-key gate')
+    assert.equal(handoffs.length, 1, 'the rejected message must not send a handoff')
+    releaseWrite()
+    const rebound = (await rebinding) as { ok: boolean; error?: string }
+    assert.equal(rebound.ok, true, rebound.error)
+    const final = storage.store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(final.oc_dm_1!.orcaChatId, 'chat-target')
+    assert.equal(final['oc_dm_1\u0000RouteB']!.orcaChatId, 'chat-route')
+  } finally {
+    releaseFirst()
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B3 /new queued before a hot bot removal cannot bypass the primary switch gate', async () => {
+  const firstHandoffEntered = deferred()
+  const releaseFirstHandoff = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const chats = [
+    { id: 'chat-a', title: 'A', lastActivityAt: 1, closed: false },
+    { id: 'chat-open', title: 'Open', lastActivityAt: 2, closed: false },
+    { id: 'chat-route', title: 'Route', lastActivityAt: 3, closed: false },
+    { id: 'chat-target', title: 'Target', lastActivityAt: 4, closed: false }
+  ]
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (handoffs.length === 1) {
+        firstHandoffEntered.resolve()
+        await releaseFirstHandoff.promise
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        'oc_dm_1\u0000BotA': {
+          orcaChatId: 'chat-a',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'BotA' }
+        },
+        oc_dm_1: {
+          orcaChatId: 'chat-open',
+          updatedAt: 2,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        'oc_dm_1\u0000RouteB': {
+          orcaChatId: 'chat-route',
+          updatedAt: 3,
+          scope: { chatType: 'p2p', botName: 'RouteB' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { routableBots: ['BotA', 'RouteB'] },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  let releaseFirst = releaseFirstHandoff.resolve
+  let releaseWrite = (): void => {}
+  try {
+    const storage = takeoverStorage(host, 'mappings')
+    releaseWrite = storage.releaseWrite
+    channel.emit('message', {
+      ...dmEvent('m-bota-first', 'oc_dm_1'),
+      content: '/BotA first'
+    })
+    await firstHandoffEntered.promise
+    channel.emit('message', {
+      ...dmEvent('m-new-queued', 'oc_dm_1'),
+      content: '/new RouteB'
+    })
+    const saved = (await rawRequest(host, 'config.save', {
+      appId: 'cli_mapping_bridge',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      routableBots: ['BotA'],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    const rebinding = rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })
+    await storage.writeEntered
+    releaseFirst()
+    const switchingText = (record: FakeChannelRecord): boolean =>
+      String(record.input.text ?? record.input.markdown ?? '').includes('绑定正在切换')
+    await flushUntil(() => channel.sent.some(switchingText))
+    assert.ok(channel.sent.some(switchingText), '/new must be rejected while the key is switching')
+    releaseWrite()
+    const rebound = (await rebinding) as { ok: boolean; error?: string }
+    assert.equal(rebound.ok, true, rebound.error)
+    const final = storage.store.get('mappings') as Record<string, Record<string, unknown>>
+    assert.equal(final.oc_dm_1!.orcaChatId, 'chat-target', '/new must not delete the rebind result')
+    assert.equal(final['oc_dm_1\u0000RouteB']!.orcaChatId, 'chat-route')
+    assert.equal(handoffs.length, 1)
+  } finally {
+    releaseFirst()
+    releaseWrite()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B3 a queued /RouteB message re-keys to the primary after a hot config removal and protects it', async () => {
+  const firstHandoffEntered = deferred()
+  const releaseFirstHandoff = deferred()
+  const secondHandoffEntered = deferred()
+  const releaseSecondHandoff = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const chats = [
+    { id: 'chat-main', title: 'Main', lastActivityAt: 1, closed: false },
+    { id: 'chat-route', title: 'Route', lastActivityAt: 2, closed: false },
+    { id: 'chat-a', title: 'A', lastActivityAt: 3, closed: false },
+    { id: 'chat-target', title: 'Target', lastActivityAt: 4, closed: false }
+  ]
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (handoffs.length === 1) {
+        firstHandoffEntered.resolve()
+        await releaseFirstHandoff.promise
+      } else if (handoffs.length === 2) {
+        secondHandoffEntered.resolve()
+        await releaseSecondHandoff.promise
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-main',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        'oc_dm_1\u0000RouteB': {
+          orcaChatId: 'chat-route',
+          updatedAt: 2,
+          scope: { chatType: 'p2p', botName: 'RouteB' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { routableBots: ['RouteB'], asyncPushEnabled: false },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  let releaseFirst = releaseFirstHandoff.resolve
+  let releaseSecond = releaseSecondHandoff.resolve
+  try {
+    channel.emit('message', dmEvent('m-first', 'oc_dm_1'))
+    await firstHandoffEntered.promise
+    channel.emit('message', {
+      ...dmEvent('m-queued-route', 'oc_dm_1'),
+      content: '/RouteB queued'
+    })
+    const saved = (await rawRequest(host, 'config.save', {
+      appId: 'cli_mapping_bridge',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      routableBots: [],
+      asyncPushEnabled: false,
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    releaseFirst()
+    await secondHandoffEntered.promise
+    assert.equal(handoffs.length, 2)
+    assert.equal(handoffs[1]!.chat, 'chat-main', 're-keyed message must use the primary mapping')
+    assert.equal(handoffs[1]!.body.includes('/RouteB queued'), true)
+
+    const during = (await rawRequest(host, 'mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(during.sessions.find((row) => row.key === 'oc_dm_1')?.busy, true)
+    assert.equal(during.sessions.find((row) => row.key === 'oc_dm_1\u0000RouteB')?.busy, false)
+    const rebind = (await rawRequest(host, 'mapping.rebind', {
+      key: 'oc_dm_1',
+      targetChatId: 'chat-target'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebind.ok, false)
+    assert.match(rebind.error ?? '', /暂不能切换绑定/)
+    const reset = (await rawRequest(host, 'mapping.reset', { key: 'oc_dm_1' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, false)
+    assert.match(reset.error ?? '', /暂不能切换绑定/)
+
+    releaseSecond()
+    let after: { sessions: Array<{ key: string; busy: boolean; orcaChatId: string }> } = {
+      sessions: []
+    }
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await flushAsyncWork()
+      after = (await rawRequest(host, 'mappings.list')) as typeof after
+      if (after.sessions.length > 0 && after.sessions.every((row) => row.busy === false)) break
+    }
+    assert.equal(after.sessions.every((row) => row.busy === false), true)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_dm_1!.orcaChatId, 'chat-main')
+    assert.equal(stored['oc_dm_1\u0000RouteB']!.orcaChatId, 'chat-route')
+  } finally {
+    releaseFirst()
+    releaseSecond()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('B3 a queued group message re-keys to its topic after groupThreadMode is switched on', async () => {
+  const firstHandoffEntered = deferred()
+  const releaseFirstHandoff = deferred()
+  const secondHandoffEntered = deferred()
+  const releaseSecondHandoff = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const chats = [
+    { id: 'chat-group', title: 'Group', lastActivityAt: 1, closed: false },
+    { id: 'chat-topic', title: 'Topic', lastActivityAt: 2, closed: false }
+  ]
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (handoffs.length === 1) {
+        firstHandoffEntered.resolve()
+        await releaseFirstHandoff.promise
+      } else if (handoffs.length === 2) {
+        chats.push({
+          id: 'chat-topic-created',
+          title: input.subject,
+          lastActivityAt: 3,
+          closed: false
+        })
+        secondHandoffEntered.resolve()
+        await releaseSecondHandoff.promise
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-group',
+          updatedAt: 1,
+          scope: { chatType: 'group', botName: 'TestBot' }
+        },
+        'oc_group\u0000thread:om_root_t': {
+          orcaChatId: 'chat-topic',
+          updatedAt: 2,
+          scope: { chatType: 'group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupThreadMode: false,
+      asyncPushEnabled: false
+    },
+    bridgeOptions: { replyTimeoutMs: 0, newChatTimeoutMs: 100, newChatPollMs: 1 }
+  })
+  const groupEvent = (
+    messageId: string,
+    extra: Record<string, unknown> = {}
+  ): Record<string, unknown> => ({
+    messageId,
+    chatId: 'oc_group',
+    chatType: 'group',
+    senderId: 'ou_user',
+    senderName: 'Owner',
+    senderType: 'user',
+    rawContentType: 'text',
+    content: 'hello group',
+    mentionedBot: true,
+    createTime: Date.now(),
+    ...extra
+  })
+  let releaseFirst = releaseFirstHandoff.resolve
+  let releaseSecond = releaseSecondHandoff.resolve
+  try {
+    channel.emit('message', groupEvent('g-first'))
+    await firstHandoffEntered.promise
+    channel.emit('message', groupEvent('g-second', { rootId: 'om_root_t', content: 'second topic' }))
+    const saved = (await rawRequest(host, 'config.save', {
+      appId: 'cli_mapping_bridge',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupThreadMode: true,
+      asyncPushEnabled: false,
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    releaseFirst()
+    await secondHandoffEntered.promise
+    assert.equal(handoffs.length, 2)
+    assert.equal(handoffs[1]!.chat, 'chat-topic', 're-keyed group turn must use its topic mapping')
+    const topicKey = 'oc_group\u0000thread:om_root_t'
+    const during = (await rawRequest(host, 'mappings.list')) as {
+      sessions: Array<{ key: string; busy: boolean }>
+    }
+    assert.equal(during.sessions.find((row) => row.key === topicKey)?.busy, true)
+    assert.equal(during.sessions.find((row) => row.key === 'oc_group')?.busy, false)
+    const rebind = (await rawRequest(host, 'mapping.rebind', {
+      key: topicKey,
+      targetChatId: 'chat-topic-created'
+    })) as { ok: boolean; error?: string }
+    assert.equal(rebind.ok, false)
+    assert.match(rebind.error ?? '', /暂不能切换绑定/)
+    releaseSecond()
+    let after: { sessions: Array<{ key: string; busy: boolean }> } = { sessions: [] }
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await flushAsyncWork()
+      after = (await rawRequest(host, 'mappings.list')) as typeof after
+      if (after.sessions.length > 0 && after.sessions.every((row) => row.busy === false)) break
+    }
+    assert.equal(after.sessions.every((row) => row.busy === false), true)
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_group!.orcaChatId, 'chat-group')
+    assert.equal(stored[topicKey]!.orcaChatId, 'chat-topic')
+  } finally {
+    releaseFirst()
+    releaseSecond()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('R4 ordinary discovery conflicting with production mapping.rebind fails cleanly without duplicate target', async () => {
+  const discoveryEntered = deferred()
+  const releaseDiscovery = deferred()
+  const chats: Array<{ id: string; title: string; lastActivityAt: number; closed: boolean }> = [
+    { id: 'chat-old', title: 'Old', lastActivityAt: 1, closed: false }
+  ]
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  let listCalls = 0
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 2) {
+        discoveryEntered.resolve()
+        await releaseDiscovery.promise
+      }
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (input.chat === 'new') {
+        chats.push({
+          id: 'chat-new',
+          title: `plugin:feishu-bridge: ${input.subject}`,
+          lastActivityAt: 2,
+          closed: false
+        })
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_b: {
+          orcaChatId: 'chat-old',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false },
+    bridgeOptions: { replyTimeoutMs: 0, newChatTimeoutMs: 100, newChatPollMs: 1 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-ordinary-conflict', 'oc_a'))
+    await discoveryEntered.promise
+    const rebound = (await rawRequest(host, 'mapping.rebind', {
+      key: 'oc_b',
+      targetChatId: 'chat-new'
+    })) as { ok: boolean; error?: string; session?: { orcaChatId?: string } }
+    assert.equal(rebound.ok, true, rebound.error)
+    assert.equal(rebound.session?.orcaChatId, 'chat-new')
+
+    releaseDiscovery.resolve()
+    await flushUntil(() =>
+      channel.sent.some((record) => {
+        const text = String(record.input.text ?? record.input.markdown ?? '')
+        return text.includes('未能在 Orca 中创建 Bot 会话')
+      })
+    )
+    const stored = host.data().storage.mappings as Record<string, Record<string, unknown>>
+    assert.equal(stored.oc_a, undefined, 'the conflicting discovery must not create a mapping')
+    assert.equal(stored.oc_b!.orcaChatId, 'chat-new', 'the successful rebind must stay intact')
+    assert.equal(
+      Object.values(stored).filter((mapping) => mapping.orcaChatId === 'chat-new').length,
+      1,
+      'the target must have exactly one owner'
+    )
+    assert.equal(handoffs.length, 1)
+    assert.ok(worker.logs.some((line) => line.includes('已放弃写入映射')))
+  } finally {
+    releaseDiscovery.resolve()
+    main.resetRuntimeOverrides()
     await worker.deactivate()
   }
 })

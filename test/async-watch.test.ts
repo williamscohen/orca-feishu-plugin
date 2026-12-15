@@ -88,6 +88,80 @@ test('the registry dedupes by key, evicts the oldest and stops cleanly', () => {
   assert.equal(registry.size, 0)
 })
 
+test('cancelling a watch while its transcript read is in flight suppresses delivery', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let calls = 0
+  const delivered: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => {
+      calls += 1
+      entered.resolve()
+      await release.promise
+      return {
+        state: 'done',
+        entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'late' }]
+      }
+    },
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-cancel'))
+  const polling = registry.pollOnce()
+  await entered.promise
+  assert.equal(calls, 1)
+  registry.cancel('k-cancel')
+  release.resolve()
+  await polling
+  assert.equal(delivered.length, 0)
+  assert.equal(registry.size, 0)
+})
+
+test('replacing a watch during its read keeps the new watch and does not deliver for the old one', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let calls = 0
+  const delivered: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => {
+      calls += 1
+      if (calls === 1) {
+        entered.resolve()
+        await release.promise
+      }
+      return {
+        state: 'done',
+        entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: `answer-${calls}` }]
+      }
+    },
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-replace'))
+  const firstPoll = registry.pollOnce()
+  await entered.promise
+  registry.register(watchRegistration('k-replace'))
+  assert.equal(registry.size, 1)
+  release.resolve()
+  await firstPoll
+  assert.equal(delivered.length, 0, 'the stale snapshot must not deliver')
+  assert.equal(registry.has('k-replace'), true, 'the replacement watch must be retained')
+  await registry.pollOnce()
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].includes('answer-2'), true)
+  assert.equal(registry.has('k-replace'), false)
+})
+
 test('the registry caps watches and drops the oldest', () => {
   const registry = new AsyncWatchRegistry({
     readReply: async () => ({ state: 'done', entries: [] }),
@@ -125,7 +199,17 @@ test('the delayed authorization check follows the current allowlists', () => {
   assert.equal(asyncPushStillAllowed(item, { ...config, dmAllowlist: [] }, 10), false)
 })
 
-function setupBridge(overrides: { config?: Partial<BridgeConfig> } = {}) {
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+function setupBridge(
+  overrides: { config?: Partial<BridgeConfig>; channelOverrides?: Partial<ChannelPort> } = {}
+) {
   const config: BridgeConfig = {
     ...DEFAULT_CONFIG,
     botName: 'TestBot',
@@ -145,7 +229,10 @@ function setupBridge(overrides: { config?: Partial<BridgeConfig> } = {}) {
   const logs: string[] = []
   const gateway: BridgeGateway = {
     async listChats() {
-      return [{ id: 'chat-1', title: null, lastActivityAt: null, lastSaid: null, closed: false }]
+      return [
+        { id: 'chat-1', title: null, lastActivityAt: null, lastSaid: null, closed: false },
+        { id: 'chat-group', title: null, lastActivityAt: null, lastSaid: null, closed: false }
+      ]
     },
     async readReply() {
       return { text: null, state, entries, limited: false }
@@ -158,6 +245,7 @@ function setupBridge(overrides: { config?: Partial<BridgeConfig> } = {}) {
       return { messageId: 'out-1' }
     }
   }
+  if (overrides.channelOverrides) Object.assign(channel, overrides.channelOverrides)
   const bridge = new Bridge({
     gateway,
     channel,
@@ -165,7 +253,7 @@ function setupBridge(overrides: { config?: Partial<BridgeConfig> } = {}) {
       memoryStorage({
         mappings: {
           oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 },
-          oc_group: { orcaChatId: 'chat-1', updatedAt: 1 }
+          oc_group: { orcaChatId: 'chat-group', updatedAt: 1 }
         }
       })
     ),
@@ -418,6 +506,81 @@ test('owner-dm async push goes to the sender and appends the group link', async 
     assert.equal(push.chatId, 'ou_user')
     assert.match(push.input.markdown, /回到原群：https:\/\/applink\.feishu\.cn/)
   } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('the registry keeps an in-flight onReply marked until it succeeds or fails', async () => {
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  for (const fail of [false, true]) {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const registry = new AsyncWatchRegistry({
+      readReply: async () => ({ state: 'done', entries }),
+      getConfig: () => DEFAULT_CONFIG,
+      now: () => 1000,
+      log: (message) => logs.push(message),
+      onReply: async () => {
+        entered.resolve()
+        await release.promise
+        if (fail) throw new Error('push failed')
+      },
+      autoStart: false
+    })
+    registry.register(watchRegistration(fail ? 'k-fail' : 'k-ok'))
+    const polling = registry.pollOnce()
+    await entered.promise
+    // The watch is removed for one-delivery dedupe, but the in-flight marker
+    // stays true until the onReply promise settles.
+    assert.equal(registry.has(fail ? 'k-fail' : 'k-ok'), false)
+    assert.equal(registry.isDelivering(fail ? 'k-fail' : 'k-ok'), true)
+    release.resolve()
+    await polling
+    assert.equal(registry.isDelivering(fail ? 'k-fail' : 'k-ok'), false)
+    if (fail) assert.ok(logs.some((line) => line.includes('异步回推失败')))
+    else assert.equal(logs.length, 0)
+  }
+})
+
+test('Bridge.isSessionBusy is true while the async push send is pending', async () => {
+  const entered = deferred()
+  const release = deferred()
+  let hold = false
+  const ctx = setupBridge({
+    channelOverrides: {
+      async send(chatId, input) {
+        if (hold && 'markdown' in input && input.markdown.includes('late answer')) {
+          entered.resolve()
+          await release.promise
+        }
+        ctx.sent.push({ chatId, input: input as { markdown: string } | { text: string } })
+        return { messageId: 'out-hold' }
+      }
+    }
+  })
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_dm_1'), true)
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'late answer' }]
+    })
+    hold = true
+    const polling = ctx.bridge.asyncWatcher.pollOnce()
+    await entered.promise
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_dm_1'), false)
+    assert.equal(ctx.bridge.asyncWatcher.isDelivering('oc_dm_1'), true)
+    assert.equal(ctx.bridge.isSessionBusy('oc_dm_1'), true)
+    release.resolve()
+    await polling
+    assert.equal(ctx.bridge.asyncWatcher.isDelivering('oc_dm_1'), false)
+    assert.equal(ctx.bridge.isSessionBusy('oc_dm_1'), false)
+  } finally {
+    release.resolve()
     ctx.bridge.stop()
   }
 })

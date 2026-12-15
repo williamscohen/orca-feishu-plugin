@@ -23,6 +23,7 @@ import {
   isUnconfiguredProfile,
   mergeConfigIntoDraft,
   mergeGroupIds,
+  parseGroupRecentContextOverrideText,
   parseIdLines,
   PendingDiscreteTracker,
   RequestGeneration,
@@ -33,7 +34,9 @@ import {
   rollbackDiscreteDraft,
   saveTargetProfile,
   SaveQueue,
+  sessionResponseIsCurrent,
   setupDeleteNeedsOwnerConfirm,
+  startSessionRequest,
   statusForProfile,
   withTextDraft,
   type DiscreteDraftKey,
@@ -64,6 +67,8 @@ const CONFIG: AppProfileView = {
   imageTransferEnabled: true,
   fileTransferEnabled: true,
   replyCardMode: 'smart',
+  groupRecentContextMessages: 0,
+  groupRecentContextOverrides: [],
   hasSecret: true,
   revision: 1
 }
@@ -151,7 +156,9 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,
-    replyCardMode: 'smart'
+    replyCardMode: 'smart',
+    groupRecentContextMessages: 0,
+    groupRecentContextOverrides: []
   })
 })
 
@@ -783,6 +790,70 @@ test('the reply reading mode is dirty, saves discretely and rolls back', () => {
   assert.equal(rolledBack.replyCardMode, 'smart')
 })
 
+test('group recent context: the cap is discrete, the overrides textarea is text', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(isConfigDirty({ ...draft, groupRecentContextMessages: 5 }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, groupRecentContextMessages: 0 }, CONFIG), false)
+  assert.equal(
+    isConfigDirty({ ...draft, groupRecentContextOverrides: 'oc_group=5' }, CONFIG),
+    true
+  )
+
+  // The slider saves like every other discrete switch and never carries the
+  // half-typed override textarea.
+  const discrete = buildDiscreteSaveInput(CONFIG, {
+    groupRecentContextMessages: 5,
+    groupRecentContextOverrides: 'oc_group=5'
+  })
+  assert.equal(discrete.groupRecentContextMessages, 5)
+  assert.deepEqual(discrete.groupRecentContextOverrides, [])
+
+  // The textarea saves only through the explicit text save.
+  const overrides = withTextDraft(draft, 'groupRecentContextOverrides', 'oc_group=5\noc_off=0')
+  assert.deepEqual(dirtyTextKeys(overrides, CONFIG), ['groupRecentContextOverrides'])
+  assert.deepEqual(buildTextSaveInput(CONFIG, overrides).groupRecentContextOverrides, [
+    'oc_group=5',
+    'oc_off=0'
+  ])
+  assert.equal(
+    buildTextSaveInput(CONFIG, overrides).groupRecentContextMessages,
+    CONFIG.groupRecentContextMessages
+  )
+
+  // A failed slider save restores the server value; a server push wins only
+  // once the optimistic save is settled.
+  const rolledBack = rollbackDiscreteDraft(
+    { ...draft, groupRecentContextMessages: 9 },
+    { groupRecentContextMessages: 9 },
+    CONFIG,
+    ['groupRecentContextMessages']
+  )
+  assert.equal(rolledBack.groupRecentContextMessages, 0)
+  const pending = mergeConfigIntoDraft(
+    { ...CONFIG, groupRecentContextMessages: 8 },
+    { ...draft, groupRecentContextMessages: 9 },
+    CONFIG,
+    new Set(['groupRecentContextMessages'])
+  )
+  assert.equal(pending.groupRecentContextMessages, 9)
+
+  // Unsaved override text survives a server refresh.
+  const merged = mergeConfigIntoDraft(
+    { ...CONFIG, groupRecentContextOverrides: ['oc_server=2'] },
+    overrides,
+    CONFIG,
+    new Set()
+  )
+  assert.equal(merged.groupRecentContextOverrides, 'oc_group=5\noc_off=0')
+
+  // Reverting the textarea restores the saved overrides.
+  assert.equal(
+    revertTextDraft(overrides, { ...CONFIG, groupRecentContextOverrides: ['oc_saved=1'] })
+      .groupRecentContextOverrides,
+    'oc_saved=1'
+  )
+})
+
 test('a failed switch rollback restores only the failed keys', () => {
   const failed = {
     ...draftFromConfig(CONFIG),
@@ -869,7 +940,9 @@ test('a profile is blank only when untouched and secret-free', () => {
     ['itemCardsEnabled', { itemCardsEnabled: false }],
     ['imageTransferEnabled', { imageTransferEnabled: false }],
     ['fileTransferEnabled', { fileTransferEnabled: false }],
-    ['replyCardMode', { replyCardMode: 'classic' }]
+    ['replyCardMode', { replyCardMode: 'classic' }],
+    ['groupRecentContextMessages', { groupRecentContextMessages: 5 }],
+    ['groupRecentContextOverrides', { groupRecentContextOverrides: ['oc_x=5'] }]
   ]
   for (const [field, patch] of edits) {
     assert.equal(isBlankProfile({ ...BLANK, ...patch }), false, `${field} must be non-blank`)
@@ -897,4 +970,70 @@ test('RequestGeneration drops every response older than the newest request', () 
   const third = gate.next()
   assert.equal(gate.isCurrent(third), true)
   assert.equal(gate.isCurrent(second), false)
+})
+
+test('session request helpers discard stale profile/mounted responses and never bump a newer gate', () => {
+  const gate = new RequestGeneration()
+  const stampA = { mounted: true, profileId: 'app_a' }
+  const viewA = { mounted: true, profileId: 'app_a' }
+  const tokenA = startSessionRequest(gate, stampA, viewA)
+  assert.ok(tokenA !== null)
+  assert.equal(sessionResponseIsCurrent(gate, tokenA, stampA, viewA), true)
+
+  // Switch to app_b: invalidate the old view and start a new request there.
+  gate.invalidate()
+  const stampB = { mounted: true, profileId: 'app_b' }
+  const viewB = { mounted: true, profileId: 'app_b' }
+  const tokenB = startSessionRequest(gate, stampB, viewB)
+  assert.ok(tokenB !== null)
+  // A stale callback from app_a must neither start a request nor bump app_b.
+  assert.equal(startSessionRequest(gate, stampA, viewB), null)
+  assert.equal(gate.isCurrent(tokenB), true)
+  // Even if an old token number were reissued, the profile mismatch rejects it.
+  assert.equal(sessionResponseIsCurrent(gate, tokenA, stampA, viewB), false)
+  assert.equal(sessionResponseIsCurrent(gate, tokenB, stampB, viewB), true)
+  // Unmounting makes every in-flight response stale.
+  assert.equal(
+    sessionResponseIsCurrent(gate, tokenB, stampB, { mounted: false, profileId: 'app_b' }),
+    false
+  )
+  assert.equal(
+    startSessionRequest(gate, stampB, { mounted: false, profileId: 'app_b' }),
+    null
+  )
+})
+
+test('noncanonical override text is normalized for dirty checks and adopts the saved canonical value', () => {
+  const previous: AppProfileView = { ...CONFIG, groupRecentContextOverrides: [] }
+  const saved: AppProfileView = {
+    ...CONFIG,
+    groupRecentContextOverrides: ['oc_x=5', 'oc_huge=50']
+  }
+  const draft = {
+    ...draftFromConfig(saved),
+    groupRecentContextOverrides:
+      '  oc_x=5  \noc_x=5\noc_huge=999\nnot-a-chat=3\noc_bad=abc\n'
+  }
+  assert.deepEqual(
+    parseGroupRecentContextOverrideText(draft.groupRecentContextOverrides),
+    ['oc_x=5', 'oc_huge=50']
+  )
+  // The canonical worker value means the noncanonical draft is not dirty.
+  assert.equal(isConfigDirty(draft, saved), false)
+  assert.deepEqual(dirtyTextKeys(draft, saved), [])
+  assert.deepEqual(draftToInput(draft).groupRecentContextOverrides, ['oc_x=5', 'oc_huge=50'])
+  // When the save response arrives, the draft adopts the canonical text.
+  const merged = mergeConfigIntoDraft(saved, draft, previous)
+  assert.equal(merged.groupRecentContextOverrides, 'oc_x=5\noc_huge=50')
+  assert.equal(isConfigDirty(merged, saved), false)
+  // A genuinely unsaved value is still preserved across an unrelated update.
+  const typed = { ...draftFromConfig(saved), groupRecentContextOverrides: 'oc_z=3' }
+  const kept = mergeConfigIntoDraft(saved, typed, saved)
+  assert.equal(kept.groupRecentContextOverrides, 'oc_z=3')
+  // Over 50 entries: bounded, duplicates keep the last value.
+  const many = Array.from({ length: 60 }, (_, index) => `oc_g${index}=${index % 5}`)
+  many.push('oc_g0=9')
+  const normalized = parseGroupRecentContextOverrideText(many.join('\n'))
+  assert.equal(normalized.length, 50)
+  assert.equal(normalized[0], 'oc_g0=9')
 })

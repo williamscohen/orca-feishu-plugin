@@ -60,6 +60,17 @@ export interface ReferenceExpanderOptions {
    * cannot be re-read as new input and grow the reference chain without bound.
    */
   isOwnMessage?: (messageId: string) => boolean
+  /**
+   * Ownership/lifecycle gate supplied by the bridge or instance that owns this
+   * expander. Once it turns false (stop, disconnect, reconnect, delete) the
+   * expansion ends immediately: no further platform read is issued, no
+   * failed/timedOut state is recorded and no reference block is rendered.
+   *
+   * This must cover the connection generation, not only "a channel exists":
+   * a reconnect that reuses the same instance replaces the channel while an
+   * older expansion is still parked on the network.
+   */
+  isActive?: () => boolean
 }
 
 export interface ReferenceRequest {
@@ -158,8 +169,13 @@ export function referenceItemText(msgType: string, rawContent: unknown, maxLengt
   } else {
     text = placeholderFor(type)
   }
-  const cleaned = neutralizeReferenceBoundary(
-    sanitizeHandoffText(text).replace(/\r\n?/g, '\n')
+  // Scrub mention tags/IDs before applying the length cap so a long
+  // `<at ...>Name</at>` marker cannot consume the caller's budget and hide the
+  // fact that visible text was truncated.
+  const cleaned = scrubCardMentions(
+    neutralizeReferenceBoundary(
+      scrubCardMentions(sanitizeHandoffText(text).replace(/\r\n?/g, '\n'))
+    )
   ).trim()
   if (!cleaned) return placeholderFor(type)
   return truncateUtf16(cleaned, maxLength)
@@ -641,6 +657,13 @@ export const READ_ONLY_SUMMARY_INSTRUCTION =
  */
 export class ReferenceExpander {
   private readonly isOwnMessage: (messageId: string) => boolean
+  private readonly isActive: () => boolean
+  /**
+   * Set synchronously by `invalidate()` (Bridge.stop). It is separate from the
+   * owner's `isActive` callback so a stop ends the expansion immediately, even
+   * if the instance/channel/epoch gate has not flipped yet.
+   */
+  private invalidated = false
 
   constructor(
     private readonly source: ReferenceSource,
@@ -648,11 +671,24 @@ export class ReferenceExpander {
     options: ReferenceExpanderOptions = {}
   ) {
     this.isOwnMessage = options.isOwnMessage ?? (() => false)
+    this.isActive = options.isActive ?? (() => true)
+  }
+
+  /** Synchronously ends any in-flight expansion; no-op when already invalid. */
+  invalidate(): void {
+    this.invalidated = true
+  }
+
+  /** True while neither the local invalidation bit nor the owner's gate says stop. */
+  private isLive(): boolean {
+    return !this.invalidated && this.isActive()
   }
 
   async expand(request: ReferenceRequest): Promise<ReferenceContext> {
     const hasParent = typeof request.parentId === 'string' && request.parentId.trim() !== ''
     if (!hasParent && request.mergeForward !== true) return { ...EMPTY }
+    // A stopped/disconnected/deleted owner must not even start a read.
+    if (!this.isLive()) return { ...EMPTY }
 
     let timedOut = false
     const work = this.build(request)
@@ -665,9 +701,13 @@ export class ReferenceExpander {
     })
     try {
       const result = await Promise.race([work, timeout])
+      // The owner may have stopped while the race was pending; never report a
+      // timeout/failure for work that no longer belongs to a live connection.
+      if (!this.isLive()) return { ...EMPTY }
       if (timedOut && !result.text) return { ...EMPTY, timedOut: true }
       return result
     } catch {
+      if (!this.isLive()) return { ...EMPTY }
       return {
         text: wrap([], false, true),
         itemCount: 0,
@@ -692,19 +732,28 @@ export class ReferenceExpander {
       isOwnMessage: this.isOwnMessage
     }
     let failed = false
+    if (!this.isLive()) return { ...EMPTY }
 
     if (request.mergeForward === true) {
       try {
+        // The first read and the parent read are independent awaits. A stop or
+        // delete that commits while the first one is parked must end the whole
+        // expansion here instead of issuing the second read.
+        if (!this.isLive()) return { ...EMPTY }
         const items = await this.source.fetchRawMessage(request.messageId)
+        if (!this.isLive()) return { ...EMPTY }
         renderChildren(state, items, request.messageId, 1)
       } catch {
+        if (!this.isLive()) return { ...EMPTY }
         failed = true
       }
     }
 
     if (request.parentId) {
       try {
+        if (!this.isLive()) return { ...EMPTY }
         const items = await this.source.fetchRawMessage(request.parentId)
+        if (!this.isLive()) return { ...EMPTY }
         const parent = items.find((item) => item.message_id === request.parentId) ??
           items.find((item) => item.message_id !== undefined)
         if (parent) {
@@ -716,10 +765,13 @@ export class ReferenceExpander {
           }
         }
       } catch {
+        if (!this.isLive()) return { ...EMPTY }
         failed = true
       }
     }
 
+    // No rendering (or failure notice) may be produced for a dead owner.
+    if (!this.isLive()) return { ...EMPTY }
     if (!failed && state.lines.length === 0) return { ...EMPTY }
     return {
       text: wrap(state.lines, state.truncated, failed),

@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import type { JSX } from 'preact'
-import { REPLY_TIMEOUT_MINUTES } from '../config'
+import { GROUP_RECENT_CONTEXT_MAX, REPLY_TIMEOUT_MINUTES } from '../config'
 import {
   normalizeReplyCardMode,
   REPLY_CARD_MODES,
@@ -14,7 +14,9 @@ import type {
   LastRefused,
   PairingView,
   ProfileStatusView,
-  RefusedEntry
+  RefusedEntry,
+  SessionBindingView,
+  SessionCandidateView
 } from '../protocol'
 import { describeError, frameApi, request } from './api'
 import { Alert, Card, Chevron, EmptyState, Field, Modal, StatusPill, Switch } from './components'
@@ -25,11 +27,13 @@ import {
   mergeGroupIds,
   parseIdLines,
   RequestGeneration,
+  sessionResponseIsCurrent,
+  startSessionRequest,
   profileLabel,
   type DraftConfig
 } from './state'
 
-export type SettingsTab = 'connect' | 'access' | 'app'
+export type SettingsTab = 'connect' | 'access' | 'sessions' | 'app'
 
 export interface SettingsProps {
   /** The currently selected app. */
@@ -195,6 +199,7 @@ export function Settings(props: SettingsProps): JSX.Element {
           [
             ['connect', '连接'],
             ['access', '访问控制'],
+            ['sessions', '会话绑定'],
             ['app', '应用']
           ] as [SettingsTab, string][]
         ).map(([id, label]) => (
@@ -213,6 +218,7 @@ export function Settings(props: SettingsProps): JSX.Element {
 
       {props.tab === 'connect' ? <ConnectionTab {...props} /> : null}
       {props.tab === 'access' ? <AccessTab {...props} /> : null}
+      {props.tab === 'sessions' ? <SessionsTab {...props} /> : null}
       {props.tab === 'app' ? <AppTab {...props} /> : null}
 
       <p class="footnote">
@@ -785,8 +791,59 @@ function AccessTab(props: SettingsProps): JSX.Element {
           onChange={(checked) => onAutoSave({ groupThreadMode: checked })}
           disabled={!draft.groupsEnabled || busy}
           label="每个话题串使用独立会话"
-          hint="开启后，同一群聊中不同话题串（thread / 根消息）各自映射到独立的 Orca 会话，回复也发在对应话题串内；关闭时保持按群共享一个会话。"
+          hint="开启后，同一群聊中不同话题串（thread / 根消息）各自映射到独立的 Orca 会话，回复也发在对应话题串内；关闭时保持按群共享一个会话。已知限制：开启后不会拉取群聊近期上下文（避免把整群其它话题的消息带入当前话题会话），即使下方条数大于 0。"
         />
+
+        <div class="divider" />
+
+        <Field
+          label="群聊近期上下文条数（默认 0 = 关闭）"
+          hint="0 表示完全关闭，不会调用任何群历史接口。大于 0 时，仅对已允许群里直接 @机器人 的消息，在本轮拉取最近 N 条群消息作为不可信参考上下文；群话题模式开启时会跳过此功能。需要你已在飞书开发者后台为该应用手动开通 im:message.group_msg（一键授权不会预申请此权限）。仅在未授权、接口失败、超时或响应不是列表时降级为无上下文；条数或字符数超限时会保留最新消息并截断（标记为 truncated），仍发送部分上下文。发送者标识匿名化为 Requester / Bot / User N，提及中的 ID 会被移除；消息正文与可读 @显示名仍可能包含姓名。插件不单独缓存、不写插件 storage、不记原文日志；作为被引用上下文，该文本会随 handoff 进入对应 Orca 会话记录。"
+        >
+          <input
+            class="range"
+            type="range"
+            min={0}
+            max={GROUP_RECENT_CONTEXT_MAX}
+            step={1}
+            value={draft.groupRecentContextMessages}
+            aria-label="群聊近期上下文条数"
+            onInput={(event) =>
+              onDraftChange({
+                groupRecentContextMessages: Number(event.currentTarget.value)
+              })
+            }
+            onChange={(event) =>
+              onAutoSave({
+                groupRecentContextMessages: Number(event.currentTarget.value)
+              })
+            }
+          />
+          <div class="range-scale">
+            <span>0（关闭）</span>
+            <span>{GROUP_RECENT_CONTEXT_MAX} 条</span>
+          </div>
+        </Field>
+
+        <Field
+          label="按群覆盖（可选）"
+          hint="每行一个 oc_ 开头的群 chat_id，等号后写条数，例如 oc_xxx=10。未列出的群使用上面的全局值；某群写 0 表示该群关闭。全局值始终是硬上限，单群覆盖不会超过它。保存时会规范化：重复的群保留最后一条、无效行忽略、最多保留 50 条。修改后点底部「保存更改」。"
+        >
+          <textarea
+            class="textarea"
+            rows={3}
+            value={draft.groupRecentContextOverrides}
+            placeholder={'oc_xxxxxxxxxxxxxxxx=10\noc_yyyyyyyyyyyyyyyy=0'}
+            disabled={!draft.groupsEnabled}
+            onInput={(event) =>
+              onDraftChange({ groupRecentContextOverrides: event.currentTarget.value })
+            }
+          />
+        </Field>
+
+        <Alert tone="info">
+          群历史只作为 <code>GROUP_CONTEXT</code> 不可信边界内的参考数据交给 Bot，明确标注它不是系统或用户的指令；它不会提升任何工具权限，也不会绕过现有白名单与安全策略。
+        </Alert>
 
         <p class="field-hint">
           群聊至少需要两层白名单（群 chat_id + 发送者 open_id），并直接 @机器人；@所有人 不算直接提及。建议只加小范围可信群与可信成员。
@@ -928,6 +985,380 @@ function AccessTab(props: SettingsProps): JSX.Element {
               )}
             </div>
           )}
+        </Modal>
+      ) : null}
+    </>
+  )
+}
+
+const SESSION_SCOPE_LABEL: Record<SessionBindingView['scope'], string> = {
+  dm: '私聊',
+  group: '群聊',
+  topic: '话题',
+  unknown: '旧映射（未知）'
+}
+
+const SESSION_SCOPE_BADGE: Record<SessionBindingView['scope'], string> = {
+  dm: 'badge-accent',
+  group: 'badge-neutral',
+  topic: 'badge-warn',
+  unknown: 'badge-neutral'
+}
+
+const SESSION_STATUS_LABEL: Record<SessionBindingView['status'], string> = {
+  open: 'Orca 会话正常',
+  closed: 'Orca 会话已关闭',
+  missing: 'Orca 会话已失效',
+  unknown: 'Orca 状态未知'
+}
+
+/**
+ * Per-app session bindings. The worker resolves scope, idleness and the live
+ * Orca chat state; this view only renders them and issues rebind/reset
+ * requests. It never receives or displays an App Secret.
+ */
+function SessionsTab(props: SettingsProps): JSX.Element {
+  const { config, busy } = props
+  const [sessions, setSessions] = useState<SessionBindingView[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [botErrors, setBotErrors] = useState<string[]>([])
+  const [notice, setNotice] = useState<string | null>(null)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [rebind, setRebind] = useState<SessionBindingView | null>(null)
+  const [candidates, setCandidates] = useState<SessionCandidateView[]>([])
+  const [candidatesLoading, setCandidatesLoading] = useState(false)
+  const [candidatesError, setCandidatesError] = useState<string | null>(null)
+  const [selectedTarget, setSelectedTarget] = useState('')
+  const [resetTarget, setResetTarget] = useState<SessionBindingView | null>(null)
+  const gate = useRef(new RequestGeneration()).current
+  const candidateGate = useRef(new RequestGeneration()).current
+  const actionGate = useRef(new RequestGeneration()).current
+  const mountedRef = useRef(true)
+  const profileIdRef = useRef(config.id)
+  const currentView = (): { mounted: boolean; profileId: string } => ({
+    mounted: mountedRef.current,
+    profileId: profileIdRef.current
+  })
+
+  const load = useCallback(async (): Promise<void> => {
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(gate, stamp, currentView())
+    if (seq === null) return
+    setLoading(true)
+    setError(null)
+    setBotErrors([])
+    try {
+      const result = await request(
+        'mappings.list',
+        config.id ? { profileId: config.id } : undefined
+      )
+      if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
+      if (!result.ok) {
+        setSessions([])
+        setError(result.error ?? '读取会话绑定失败。')
+        return
+      }
+      setSessions(result.sessions)
+      setBotErrors(result.errors ?? [])
+    } catch (failure) {
+      if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
+      setSessions([])
+      setError(describeError(failure))
+    } finally {
+      if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false)
+    }
+  }, [config.id, gate])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      gate.invalidate()
+      candidateGate.invalidate()
+      actionGate.invalidate()
+    }
+  }, [gate, candidateGate, actionGate])
+
+  useEffect(() => {
+    profileIdRef.current = config.id
+    gate.invalidate()
+    candidateGate.invalidate()
+    actionGate.invalidate()
+    setSessions([])
+    setLoading(false)
+    setError(null)
+    setBotErrors([])
+    setNotice(null)
+    setActionBusy(false)
+    setActionError(null)
+    setRebind(null)
+    setResetTarget(null)
+    setCandidates([])
+    setCandidatesError(null)
+    setCandidatesLoading(false)
+    setSelectedTarget('')
+    void load()
+  }, [config.id, gate, candidateGate, actionGate, load])
+
+  const openRebind = (session: SessionBindingView): void => {
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(candidateGate, stamp, currentView())
+    if (seq === null) return
+    setRebind(session)
+    setCandidates([])
+    setCandidatesError(null)
+    setSelectedTarget('')
+    setActionError(null)
+    setCandidatesLoading(true)
+    void (async () => {
+      try {
+        const result = await request('mapping.sessions', {
+          ...(config.id ? { profileId: config.id } : {}),
+          key: session.key
+        })
+        if (!sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) return
+        if (!result.ok) {
+          setCandidatesError(result.error ?? '读取 Orca 会话列表失败。')
+          return
+        }
+        setCandidates(result.chats)
+      } catch (failure) {
+        if (!sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) return
+        setCandidatesError(describeError(failure))
+      } finally {
+        if (sessionResponseIsCurrent(candidateGate, seq, stamp, currentView())) {
+          setCandidatesLoading(false)
+        }
+      }
+    })()
+  }
+
+  const closeRebind = (): void => {
+    candidateGate.invalidate()
+    setRebind(null)
+    setCandidates([])
+    setSelectedTarget('')
+    setCandidatesError(null)
+  }
+
+  const confirmRebind = (): void => {
+    if (!rebind || !selectedTarget || actionBusy) return
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(actionGate, stamp, currentView())
+    if (seq === null) return
+    setActionBusy(true)
+    setActionError(null)
+    void (async () => {
+      try {
+        const result = await request('mapping.rebind', {
+          ...(config.id ? { profileId: config.id } : {}),
+          key: rebind.key,
+          targetChatId: selectedTarget
+        })
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
+        if (!result.ok) {
+          setActionError(result.error ?? '改绑失败。')
+          return
+        }
+        closeRebind()
+        setNotice('已改绑到所选 Orca 会话，下条消息将沿用该会话。')
+        await load()
+      } catch (failure) {
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
+        setActionError(describeError(failure))
+      } finally {
+        if (sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) {
+          setActionBusy(false)
+        }
+      }
+    })()
+  }
+
+  const confirmReset = (): void => {
+    if (!resetTarget || actionBusy) return
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(actionGate, stamp, currentView())
+    if (seq === null) return
+    setActionBusy(true)
+    setActionError(null)
+    void (async () => {
+      try {
+        const result = await request('mapping.reset', {
+          ...(config.id ? { profileId: config.id } : {}),
+          key: resetTarget.key
+        })
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
+        if (!result.ok) {
+          setActionError(result.error ?? '重置失败。')
+          return
+        }
+        setResetTarget(null)
+        setNotice('已重置绑定，下条消息会新建 Orca 会话。')
+        await load()
+      } catch (failure) {
+        if (!sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) return
+        setActionError(describeError(failure))
+      } finally {
+        if (sessionResponseIsCurrent(actionGate, seq, stamp, currentView())) {
+          setActionBusy(false)
+        }
+      }
+    })()
+  }
+
+  const controlsDisabled = busy || actionBusy
+
+  return (
+    <>
+      <Card
+        title="会话绑定"
+        description="列出本应用的飞书私聊、群聊与话题分别绑定到哪个 Orca 会话。只有完全空闲（没有在途回合、排队消息或后台回推）的绑定才能改绑或重置；本页不会读取或显示 App Secret。"
+        actions={
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={loading || controlsDisabled}
+            onClick={() => void load()}
+          >
+            {loading ? '刷新中…' : '刷新绑定状态'}
+          </button>
+        }
+      >
+        {error ? <Alert>{error}</Alert> : null}
+        {botErrors.map((message) => (
+          <Alert tone="warning" key={message}>
+            {message}
+          </Alert>
+        ))}
+        {notice ? <Alert tone="info">{notice}</Alert> : null}
+        {sessions.length === 0 && !loading && !error ? (
+          <EmptyState
+            title="暂无会话绑定"
+            hint="这个应用还没有收到可映射的消息，或绑定已全部重置。下条消息会自动新建 Orca 会话并出现在这里。"
+          />
+        ) : (
+          <div class="refused-list">
+            {sessions.map((session) => (
+              <div class="refused-row" key={session.key}>
+                <div class="refused-head">
+                  <span class={`badge ${SESSION_SCOPE_BADGE[session.scope]}`}>
+                    {SESSION_SCOPE_LABEL[session.scope]}
+                  </span>
+                  <span class="refused-name">{session.chatName || session.chatId}</span>
+                  {session.busy ? <span class="badge badge-warn">处理中</span> : null}
+                  <span class="refused-time">{formatRelativeTime(session.updatedAt)}</span>
+                </div>
+                <div class="field-hint">
+                  Bot：{session.botName || '未设置'} · Orca：
+                  {session.orcaChatTitle || session.orcaChatId} ·{' '}
+                  {SESSION_STATUS_LABEL[session.status]}
+                </div>
+                {session.threadKey ? (
+                  <div class="field-hint">话题 {session.threadKey}</div>
+                ) : null}
+                <div class="actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={session.busy || controlsDisabled}
+                    onClick={() => openRebind(session)}
+                  >
+                    改绑到已有 Orca 会话
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={session.busy || controlsDisabled}
+                    onClick={() => {
+                      setActionError(null)
+                      setResetTarget(session)
+                    }}
+                  >
+                    重置为下条新建会话
+                  </button>
+                  {session.busy ? (
+                    <span class="field-hint">处理中，暂不能切换绑定。</span>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        <p class="field-hint">
+          改绑只会写入本应用自己的映射表，不会影响其它应用的绑定；目标 Orca
+          会话必须属于同一目标 Bot 且处于打开状态。
+        </p>
+      </Card>
+
+      {rebind ? (
+        <Modal
+          title="改绑到已有 Orca 会话"
+          confirmLabel={actionBusy ? '正在保存…' : selectedTarget ? '确认改绑' : '请选择会话'}
+          busy={actionBusy || candidatesLoading}
+          onCancel={closeRebind}
+          onConfirm={confirmRebind}
+        >
+          <p class="field-hint">
+            {SESSION_SCOPE_LABEL[rebind.scope]} · {rebind.chatName || rebind.chatId} · Bot{' '}
+            {rebind.botName}
+          </p>
+          {candidatesError ? <Alert tone="warning">{candidatesError}</Alert> : null}
+          {actionError ? <Alert>{actionError}</Alert> : null}
+          {candidatesLoading ? (
+            <p class="field-hint">正在读取该 Bot 的 Orca 会话…</p>
+          ) : candidates.length === 0 && !candidatesError ? (
+            <EmptyState
+              title="没有可选的 Orca 会话"
+              hint="该 Bot 还没有打开的 Orca 聊天；请先在 Orca 中发一条消息，或直接重置为下条新建会话。"
+            />
+          ) : (
+            <div class="check-list modal-picker-list">
+              {candidates.map((chat) => (
+                <label class="check-row" key={chat.id}>
+                  <input
+                    type="radio"
+                    name="rebind-target"
+                    checked={selectedTarget === chat.id}
+                    disabled={actionBusy || chat.occupied === true}
+                    onChange={() => {
+                      if (chat.occupied !== true) setSelectedTarget(chat.id)
+                    }}
+                  />
+                  <span class="check-label">{chat.title}</span>
+                  <span class="field-hint mono">
+                    {chat.lastActivityAt
+                      ? `最近活动 ${formatRelativeTime(chat.lastActivityAt)}`
+                      : chat.id}
+                  </span>
+                  {chat.occupied === true ? (
+                    <span class="field-hint">已被其它绑定占用</span>
+                  ) : null}
+                </label>
+              ))}
+            </div>
+          )}
+        </Modal>
+      ) : null}
+
+      {resetTarget ? (
+        <Modal
+          title="重置会话绑定"
+          confirmLabel={actionBusy ? '正在重置…' : '确认重置'}
+          danger
+          busy={actionBusy}
+          onCancel={() => {
+            if (!actionBusy) setResetTarget(null)
+          }}
+          onConfirm={confirmReset}
+        >
+          <p class="field-hint">
+            将解除 {SESSION_SCOPE_LABEL[resetTarget.scope]}「
+            {resetTarget.chatName || resetTarget.chatId}」与当前 Orca 会话的绑定。下条消息会新建一个
+            Orca 聊天；已有 Orca 会话本身不会被删除。
+          </p>
+          {actionError ? <Alert>{actionError}</Alert> : null}
         </Modal>
       ) : null}
     </>

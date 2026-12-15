@@ -12,7 +12,7 @@ import type {
   StatusView
 } from '../protocol'
 import type { ReplyCardMode } from '../reply-card'
-import { isBlankAppProfile } from '../config'
+import { isBlankAppProfile, normalizeGroupRecentContextOverrides } from '../config'
 
 export type PanelView = 'setup' | 'settings'
 
@@ -108,10 +108,18 @@ export interface DraftConfig {
   fileTransferEnabled: boolean
   /** Card 2.0 reply reading mode; saved as soon as it changes. */
   replyCardMode: ReplyCardMode
+  /** Global cap for optional recent group context; 0 keeps it off. */
+  groupRecentContextMessages: number
+  /** Per-group overrides, one canonical `oc_xxx=n` line each. */
+  groupRecentContextOverrides: string
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
-export type TextDraftKey = 'dmAllowlist' | 'groupAllowlist' | 'groupSenderAllowlist'
+export type TextDraftKey =
+  | 'dmAllowlist'
+  | 'groupAllowlist'
+  | 'groupSenderAllowlist'
+  | 'groupRecentContextOverrides'
 
 /**
  * Fields whose controls save on change. They never carry the raw allowlist
@@ -133,11 +141,13 @@ export type DiscreteDraftKey =
   | 'imageTransferEnabled'
   | 'fileTransferEnabled'
   | 'replyCardMode'
+  | 'groupRecentContextMessages'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
   'groupAllowlist',
-  'groupSenderAllowlist'
+  'groupSenderAllowlist',
+  'groupRecentContextOverrides'
 ]
 
 export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
@@ -155,7 +165,8 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'itemCardsEnabled',
   'imageTransferEnabled',
   'fileTransferEnabled',
-  'replyCardMode'
+  'replyCardMode',
+  'groupRecentContextMessages'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -183,7 +194,9 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     itemCardsEnabled: config.itemCardsEnabled,
     imageTransferEnabled: config.imageTransferEnabled,
     fileTransferEnabled: config.fileTransferEnabled,
-    replyCardMode: config.replyCardMode
+    replyCardMode: config.replyCardMode,
+    groupRecentContextMessages: config.groupRecentContextMessages,
+    groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
   }
 }
 
@@ -203,6 +216,21 @@ export function parseIdLines(text: string): string[] {
 
 export function idsToText(ids: readonly string[]): string {
   return ids.join('\n')
+}
+
+/** Canonicalizes a `groupRecentContextOverrides` textarea draft. */
+export function parseGroupRecentContextOverrideText(text: string): string[] {
+  return normalizeGroupRecentContextOverrides([text])
+}
+
+/** The parsed value of one textarea key; overrides use their canonical form. */
+function parsedTextKey(
+  draft: Pick<DraftConfig, TextDraftKey>,
+  key: TextDraftKey
+): string[] {
+  return key === 'groupRecentContextOverrides'
+    ? parseGroupRecentContextOverrideText(draft[key])
+    : parseIdLines(draft[key])
 }
 
 /**
@@ -244,6 +272,44 @@ export class RequestGeneration {
   }
 }
 
+export interface SessionRequestStamp {
+  /** Whether the owning component was mounted when the request started. */
+  mounted: boolean
+  /** The profile id resolved when the request started. */
+  profileId: string
+}
+
+/**
+ * Starts a panel session request only for a mounted component on its current
+ * profile; otherwise returns null without bumping the generation. This keeps a
+ * stale callback from invalidating a newer profile's in-flight request.
+ */
+export function startSessionRequest(
+  gate: RequestGeneration,
+  stamp: SessionRequestStamp,
+  current: { mounted: boolean; profileId: string }
+): number | null {
+  if (!stamp.mounted || !current.mounted || stamp.profileId !== current.profileId) {
+    return null
+  }
+  return gate.next()
+}
+
+/** True only when a session response still belongs to the current view. */
+export function sessionResponseIsCurrent(
+  gate: RequestGeneration,
+  token: number,
+  stamp: SessionRequestStamp,
+  current: { mounted: boolean; profileId: string }
+): boolean {
+  return (
+    stamp.mounted &&
+    current.mounted &&
+    stamp.profileId === current.profileId &&
+    gate.isCurrent(token)
+  )
+}
+
 /**
  * Appends every selected `oc_…` group id to the group allowlist draft, keeping
  * comments, blank lines and every other unsaved textarea untouched. Ids already
@@ -283,7 +349,11 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     itemCardsEnabled: draft.itemCardsEnabled,
     imageTransferEnabled: draft.imageTransferEnabled,
     fileTransferEnabled: draft.fileTransferEnabled,
-    replyCardMode: draft.replyCardMode
+    replyCardMode: draft.replyCardMode,
+    groupRecentContextMessages: draft.groupRecentContextMessages,
+    groupRecentContextOverrides: parseGroupRecentContextOverrideText(
+      draft.groupRecentContextOverrides
+    )
   }
 }
 
@@ -309,7 +379,12 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.itemCardsEnabled !== saved.itemCardsEnabled ||
     draft.imageTransferEnabled !== saved.imageTransferEnabled ||
     draft.fileTransferEnabled !== saved.fileTransferEnabled ||
-    draft.replyCardMode !== saved.replyCardMode
+    draft.replyCardMode !== saved.replyCardMode ||
+    draft.groupRecentContextMessages !== saved.groupRecentContextMessages ||
+    !sameList(
+      parseGroupRecentContextOverrideText(draft.groupRecentContextOverrides),
+      saved.groupRecentContextOverrides
+    )
   )
 }
 
@@ -319,7 +394,9 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
 
 /** The allowlist textareas whose current text differs from what was saved. */
 export function dirtyTextKeys(draft: DraftConfig, saved: AppProfileView): TextDraftKey[] {
-  return TEXT_DRAFT_KEYS.filter((key) => !sameList(parseIdLines(draft[key]), saved[key]))
+  return TEXT_DRAFT_KEYS.filter(
+    (key) => !sameList(parsedTextKey(draft, key), saved[key])
+  )
 }
 
 export function countDirtyTextKeys(draft: DraftConfig, saved: AppProfileView): number {
@@ -348,6 +425,8 @@ export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: strin
       return { ...draft, groupAllowlist: text }
     case 'groupSenderAllowlist':
       return { ...draft, groupSenderAllowlist: text }
+    case 'groupRecentContextOverrides':
+      return { ...draft, groupRecentContextOverrides: text }
   }
 }
 
@@ -383,6 +462,9 @@ export function buildDiscreteSaveInput(
     merged.fileTransferEnabled = patch.fileTransferEnabled
   }
   if (patch.replyCardMode !== undefined) merged.replyCardMode = patch.replyCardMode
+  if (patch.groupRecentContextMessages !== undefined) {
+    merged.groupRecentContextMessages = patch.groupRecentContextMessages
+  }
   return draftToInput(merged)
 }
 
@@ -433,7 +515,8 @@ export function revertTextDraft(draft: DraftConfig, saved: AppProfileView): Draf
     ...draft,
     dmAllowlist: idsToText(saved.dmAllowlist),
     groupAllowlist: idsToText(saved.groupAllowlist),
-    groupSenderAllowlist: idsToText(saved.groupSenderAllowlist)
+    groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
+    groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides)
   }
 }
 
@@ -452,7 +535,16 @@ export function mergeConfigIntoDraft(
 ): DraftConfig {
   const merged = draftFromConfig(next)
   for (const key of TEXT_DRAFT_KEYS) {
-    if (!sameList(parseIdLines(draft[key]), previous[key])) merged[key] = draft[key]
+    const draftList = parsedTextKey(draft, key)
+    if (key === 'groupRecentContextOverrides') {
+      // A saved noncanonical textarea (duplicate keys, stray spacing, invalid
+      // lines, over-limit entries) now means exactly the canonical server
+      // value: adopt the server text so the draft is not stuck dirty.
+      if (sameList(draftList, next[key])) continue
+      if (!sameList(draftList, previous[key])) merged[key] = draft[key]
+      continue
+    }
+    if (!sameList(draftList, previous[key])) merged[key] = draft[key]
   }
   // App identity is typed in the setup view and only saved by "保存并进入设置"
   // (or an auto-save). A `hasSecret: true` push or `config.changed` arriving
@@ -485,6 +577,9 @@ export function mergeConfigIntoDraft(
     merged.fileTransferEnabled = draft.fileTransferEnabled
   }
   if (pendingDiscreteKeys.has('replyCardMode')) merged.replyCardMode = draft.replyCardMode
+  if (pendingDiscreteKeys.has('groupRecentContextMessages')) {
+    merged.groupRecentContextMessages = draft.groupRecentContextMessages
+  }
   return merged
 }
 
@@ -524,6 +619,8 @@ function discreteValueMatches(
       return draft.fileTransferEnabled === values.fileTransferEnabled
     case 'replyCardMode':
       return draft.replyCardMode === values.replyCardMode
+    case 'groupRecentContextMessages':
+      return draft.groupRecentContextMessages === values.groupRecentContextMessages
   }
 }
 
@@ -585,6 +682,9 @@ export function rollbackDiscreteDraft(
         break
       case 'replyCardMode':
         next = { ...next, replyCardMode: saved.replyCardMode }
+        break
+      case 'groupRecentContextMessages':
+        next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages }
         break
     }
   }
