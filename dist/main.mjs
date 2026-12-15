@@ -144869,6 +144869,17 @@ var MediaStore = class {
     await this.io?.before?.(operation, path2);
   }
   /**
+   * Removes every final path this prepare already produced. Used only when the
+   * activity token makes the whole turn stale: the caller returns an empty
+   * attachment, so no file from this prepare may stay in the cache. Best
+   * effort and silent by design (no log, handoff or send).
+   */
+  async discardPaths(paths) {
+    for (const path2 of paths) {
+      await removeQuiet(path2);
+    }
+  }
+  /**
    * Downloads up to `maxImages` images for one admitted message and returns
    * the attachment block. Never throws: every failure degrades to a note.
    */
@@ -144901,7 +144912,10 @@ var MediaStore = class {
     const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
     for (const [index, resource] of unique.entries()) {
-      if (!active()) return { ...EMPTY_ATTACHMENT };
+      if (!active()) {
+        await this.discardPaths(paths);
+        return { ...EMPTY_ATTACHMENT };
+      }
       const fileKey = resource.fileKey.trim();
       const ordinal = index + 1;
       const downloaded = join3(this.dir, `${base}-${ordinal}.download`);
@@ -144910,11 +144924,13 @@ var MediaStore = class {
         await this.download.downloadResourceToFile(messageId, fileKey, "image", downloaded);
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         const linked = await lstat(downloaded);
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         if (linked.isSymbolicLink() || !linked.isFile()) {
@@ -144932,6 +144948,7 @@ var MediaStore = class {
         magic = detectImageMagic(await readImageHeader(downloaded));
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         if (!magic) {
@@ -144942,6 +144959,7 @@ var MediaStore = class {
         await restrictFile(downloaded);
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         const finalPath = join3(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`);
@@ -144949,6 +144967,7 @@ var MediaStore = class {
         await rename(downloaded, finalPath);
         if (!active()) {
           await removeQuiet(finalPath);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         if (magic === "png" && linked.size <= this.maxImageBytes) {
@@ -144956,6 +144975,7 @@ var MediaStore = class {
           if (!active()) {
             if (sliced) for (const slicePath of sliced.paths) await removeQuiet(slicePath);
             await removeQuiet(finalPath);
+            await this.discardPaths(paths);
             return { ...EMPTY_ATTACHMENT };
           }
           if (sliced) {
@@ -144967,15 +144987,24 @@ var MediaStore = class {
         paths.push(finalPath);
       } catch (error) {
         await removeQuiet(downloaded);
-        if (!active()) return { ...EMPTY_ATTACHMENT };
+        if (!active()) {
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
         if (isPermissionFailure2(error)) notes.push(MISSING_SCOPE_NOTE);
         else notes.push(DOWNLOAD_FAILED_NOTE);
         this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`, connection);
       }
     }
-    if (!active()) return { ...EMPTY_ATTACHMENT };
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
     await this.prune(active);
-    if (!active()) return { ...EMPTY_ATTACHMENT };
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
     const text2 = attachmentBlock(paths, notes, labels);
     return { text: text2, paths, notes };
   }
@@ -145022,7 +145051,10 @@ var MediaStore = class {
     const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
     for (const [index, resource] of selected.entries()) {
-      if (!active()) return { ...EMPTY_ATTACHMENT };
+      if (!active()) {
+        await this.discardPaths(paths);
+        return { ...EMPTY_ATTACHMENT };
+      }
       const fileKey = resource.fileKey.trim();
       const ordinal = index + 1;
       const extension = fileExtensionOf(resource.fileName);
@@ -145035,11 +145067,13 @@ var MediaStore = class {
         await this.download.downloadResourceToFile(messageId, fileKey, "file", downloaded);
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         const linked = await lstat(downloaded);
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         if (linked.isSymbolicLink() || !linked.isFile()) {
@@ -145060,6 +145094,7 @@ var MediaStore = class {
         const textual = isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES));
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         if (!textual) {
@@ -145070,6 +145105,7 @@ var MediaStore = class {
         await restrictFile(downloaded);
         if (!active()) {
           await removeQuiet(downloaded);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         const shortId = randomUUID4().replace(/-/g, "").slice(0, 8);
@@ -145078,6 +145114,7 @@ var MediaStore = class {
         await rename(downloaded, finalPath);
         if (!active()) {
           await removeQuiet(finalPath);
+          await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
         const display = sanitizedDisplayFileName(resource.fileName, extension);
@@ -145088,15 +145125,24 @@ var MediaStore = class {
         );
       } catch (error) {
         await removeQuiet(downloaded);
-        if (!active()) return { ...EMPTY_ATTACHMENT };
+        if (!active()) {
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
         if (isPermissionFailure2(error)) notes.push(FILE_MISSING_SCOPE_NOTE);
         else notes.push(FILE_DOWNLOAD_FAILED_NOTE);
         this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure2(error)}`, connection);
       }
     }
-    if (!active()) return { ...EMPTY_ATTACHMENT };
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
     await this.prune(active);
-    if (!active()) return { ...EMPTY_ATTACHMENT };
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
     const text2 = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER);
     return { text: text2, paths, notes };
   }

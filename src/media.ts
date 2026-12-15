@@ -496,6 +496,18 @@ export class MediaStore {
   }
 
   /**
+   * Removes every final path this prepare already produced. Used only when the
+   * activity token makes the whole turn stale: the caller returns an empty
+   * attachment, so no file from this prepare may stay in the cache. Best
+   * effort and silent by design (no log, handoff or send).
+   */
+  private async discardPaths(paths: readonly string[]): Promise<void> {
+    for (const path of paths) {
+      await removeQuiet(path)
+    }
+  }
+
+  /**
    * Downloads up to `maxImages` images for one admitted message and returns
    * the attachment block. Never throws: every failure degrades to a note.
    */
@@ -540,7 +552,10 @@ export class MediaStore {
     const base = safeMessageId(messageId)
     for (const [index, resource] of unique.entries()) {
       // Never start another download for a connection that stopped earlier.
-      if (!active()) return { ...EMPTY_ATTACHMENT }
+      if (!active()) {
+        await this.discardPaths(paths)
+        return { ...EMPTY_ATTACHMENT }
+      }
       const fileKey = (resource.fileKey as string).trim()
       const ordinal = index + 1
       const downloaded = join(this.dir, `${base}-${ordinal}.download`)
@@ -552,6 +567,7 @@ export class MediaStore {
         // remove the partial file and return without notes, logs or renames.
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         // The downloader writes to a path we chose, but a hostile local user
@@ -560,6 +576,7 @@ export class MediaStore {
         const linked = await lstat(downloaded)
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         if (linked.isSymbolicLink() || !linked.isFile()) {
@@ -584,6 +601,7 @@ export class MediaStore {
         magic = detectImageMagic(await readImageHeader(downloaded))
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         if (!magic) {
@@ -594,6 +612,7 @@ export class MediaStore {
         await restrictFile(downloaded)
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         const finalPath = join(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`)
@@ -603,6 +622,7 @@ export class MediaStore {
         // the final path, so the dead turn must remove them before returning.
         if (!active()) {
           await removeQuiet(finalPath)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         if (magic === 'png' && linked.size <= this.maxImageBytes) {
@@ -613,6 +633,7 @@ export class MediaStore {
           if (!active()) {
             if (sliced) for (const slicePath of sliced.paths) await removeQuiet(slicePath)
             await removeQuiet(finalPath)
+            await this.discardPaths(paths)
             return { ...EMPTY_ATTACHMENT }
           }
           if (sliced) {
@@ -626,16 +647,25 @@ export class MediaStore {
         await removeQuiet(downloaded)
         // The late failure that prompted this fix: no log/note for a stopped
         // connection, only the local cleanup above.
-        if (!active()) return { ...EMPTY_ATTACHMENT }
+        if (!active()) {
+          await this.discardPaths(paths)
+          return { ...EMPTY_ATTACHMENT }
+        }
         if (isPermissionFailure(error)) notes.push(MISSING_SCOPE_NOTE)
         else notes.push(DOWNLOAD_FAILED_NOTE)
         this.log(`下载图片失败：${describeFailure(error)}`, connection)
       }
     }
 
-    if (!active()) return { ...EMPTY_ATTACHMENT }
+    if (!active()) {
+      await this.discardPaths(paths)
+      return { ...EMPTY_ATTACHMENT }
+    }
     await this.prune(active)
-    if (!active()) return { ...EMPTY_ATTACHMENT }
+    if (!active()) {
+      await this.discardPaths(paths)
+      return { ...EMPTY_ATTACHMENT }
+    }
     // `paths` stays a pure absolute-path list; slice numbering is a display
     // label only.
     const text = attachmentBlock(paths, notes, labels)
@@ -695,7 +725,10 @@ export class MediaStore {
     const labels = new Map<string, string>()
     const base = safeMessageId(messageId)
     for (const [index, resource] of selected.entries()) {
-      if (!active()) return { ...EMPTY_ATTACHMENT }
+      if (!active()) {
+        await this.discardPaths(paths)
+        return { ...EMPTY_ATTACHMENT }
+      }
       const fileKey = (resource.fileKey as string).trim()
       const ordinal = index + 1
       const extension = fileExtensionOf(resource.fileName)
@@ -710,11 +743,13 @@ export class MediaStore {
         // stop must not be sniffed, renamed, logged or counted.
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         const linked = await lstat(downloaded)
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         if (linked.isSymbolicLink() || !linked.isFile()) {
@@ -735,6 +770,7 @@ export class MediaStore {
         const textual = isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES))
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         if (!textual) {
@@ -745,6 +781,7 @@ export class MediaStore {
         await restrictFile(downloaded)
         if (!active()) {
           await removeQuiet(downloaded)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         const shortId = randomUUID().replace(/-/g, '').slice(0, 8)
@@ -755,6 +792,7 @@ export class MediaStore {
         // leaving a cache entry for a turn that no longer exists.
         if (!active()) {
           await removeQuiet(finalPath)
+          await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
         const display = sanitizedDisplayFileName(resource.fileName, extension)
@@ -765,16 +803,25 @@ export class MediaStore {
         )
       } catch (error) {
         await removeQuiet(downloaded)
-        if (!active()) return { ...EMPTY_ATTACHMENT }
+        if (!active()) {
+          await this.discardPaths(paths)
+          return { ...EMPTY_ATTACHMENT }
+        }
         if (isPermissionFailure(error)) notes.push(FILE_MISSING_SCOPE_NOTE)
         else notes.push(FILE_DOWNLOAD_FAILED_NOTE)
         this.log(`下载文件失败：${describeFailure(error)}`, connection)
       }
     }
 
-    if (!active()) return { ...EMPTY_ATTACHMENT }
+    if (!active()) {
+      await this.discardPaths(paths)
+      return { ...EMPTY_ATTACHMENT }
+    }
     await this.prune(active)
-    if (!active()) return { ...EMPTY_ATTACHMENT }
+    if (!active()) {
+      await this.discardPaths(paths)
+      return { ...EMPTY_ATTACHMENT }
+    }
     const text = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER)
     return { text, paths, notes }
   }

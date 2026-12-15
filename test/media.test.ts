@@ -648,7 +648,7 @@ test('a stop during a parked slice write removes both the original and every sli
   })
 })
 
-test('a stop during a parked prune listing deletes no expired or over-limit file', async () => {
+test('a stop during a parked prune listing keeps seeds but discards this prepare image', async () => {
   await withRoot(async (root) => {
     const entered = deferred()
     const release = deferred()
@@ -699,6 +699,207 @@ test('a stop during a parked prune listing deletes no expired or over-limit file
     // prune that ignored the activity token after listCachedFiles() returned.
     assert.equal((await readFile(expired)).toString(), 'old')
     assert.equal((await readFile(recent)).toString(), 'new')
+    // The image this prepare already renamed into the cache belongs to the
+    // stale turn too: EMPTY must not leave it behind.
+    assert.deepEqual(
+      (await readdir(store.directory)).sort(),
+      ['seed-expired.txt', 'seed-recent.txt'],
+      'only the pre-existing seeds may remain'
+    )
+  })
+})
+
+test('a stop during the second image rename discards the first completed image', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    let renames = 0
+    const store = new MediaStore({
+      profileId: 'second-image',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'rename') return
+          renames += 1
+          if (renames !== 2) return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          const png = makePng({ width: 10, height: 10, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    const pending = store.prepare('om_two', [imageResource('a'), imageResource('b')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    assert.deepEqual(await readdir(store.directory), [], 'neither the first nor the second image may remain')
+  })
+})
+
+test('a stop during the second file rename discards the first completed file', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    let renames = 0
+    const store = new MediaStore({
+      profileId: 'second-file',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'rename') return
+          renames += 1
+          if (renames !== 2) return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    const pending = store.prepareFiles('om_two_files', [
+      fileResource('a', 'a.txt'),
+      fileResource('b', 'b.txt')
+    ])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    assert.deepEqual(await readdir(store.directory), [], 'neither completed file may remain')
+  })
+})
+
+test('a stop during the prune after slicing discards every slice this prepare kept', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'slice-prune',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'readdir') return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          const png = makePng({ width: 20, height: 2300, colorType: 6 })
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    const pending = store.prepare('om_slice_prune', [imageResource('img')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    assert.deepEqual(await readdir(store.directory), [], 'the original and every slice must be removed')
+  })
+})
+
+test('a stop during the file prune listing keeps seeds but discards this prepare file', async () => {
+  await withRoot(async (root) => {
+    const entered = deferred()
+    const release = deferred()
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'files-prune',
+      rootDir: root,
+      ttlMs: 10_000,
+      now: () => 100_000,
+      maxFiles: 1,
+      log: (message) => logs.push(message),
+      io: {
+        async before(operation) {
+          if (operation !== 'readdir') return
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    await mkdir(store.directory, { recursive: true, mode: 0o700 })
+    const expired = join(store.directory, 'seed-expired.txt')
+    await writeFile(expired, 'old')
+    await utimes(expired, new Date(1_000), new Date(1_000))
+    const recent = join(store.directory, 'seed-recent.txt')
+    await writeFile(recent, 'new')
+    await utimes(recent, new Date(), new Date())
+
+    const pending = store.prepareFiles('om_files_prune', [fileResource('f', 'note.txt')])
+    await entered.promise
+    store.invalidateActivity()
+    release.resolve()
+    const result = await pending
+
+    assert.deepEqual(result, { text: '', paths: [], notes: [] })
+    assert.deepEqual(logs, [])
+    assert.deepEqual(
+      (await readdir(store.directory)).sort(),
+      ['seed-expired.txt', 'seed-recent.txt'],
+      'only the pre-existing seeds may remain'
+    )
+  })
+})
+
+test('a normal failure of one file keeps the earlier completed file', async () => {
+  await withRoot(async (root) => {
+    const logs: string[] = []
+    const store = new MediaStore({
+      profileId: 'partial-file',
+      rootDir: root,
+      log: (message) => logs.push(message),
+      download: {
+        async downloadResourceToFile(_messageId, fileKey, _type, destPath) {
+          if (fileKey === 'bad') throw new Error('network failed')
+          await writeFile(destPath, 'plain text attachment')
+          return { bytesWritten: 21 }
+        }
+      }
+    })
+    const result = await store.prepareFiles('om_partial', [
+      fileResource('ok', 'a.txt'),
+      fileResource('bad', 'b.txt')
+    ])
+
+    assert.equal(result.paths.length, 1, 'the completed file must stay in the result')
+    assert.match(result.text, /a\.txt/)
+    assert.ok(await stat(result.paths[0]!))
+    assert.equal(logs.length, 1)
+    assert.deepEqual(logs[0]!.includes('下载文件失败'), true)
   })
 })
 
