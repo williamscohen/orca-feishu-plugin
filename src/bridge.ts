@@ -68,6 +68,13 @@ import {
   type OrcaItemDetail
 } from './items'
 import type { TrackedDecisionCard } from './decision-card'
+import {
+  commandKindOfRoute,
+  taskScopeOf,
+  type BridgeObserver,
+  type TaskHandle,
+  type TaskOutcome
+} from './panel-metrics'
 import { READ_ONLY_SUMMARY_INSTRUCTION, type ReferenceContext, type ReferenceRequest } from './reference'
 import {
   ProgressCard,
@@ -448,6 +455,19 @@ export interface BridgeDeps {
    * omitted, the Bridge owns a private instance for its own admission rules.
    */
   switchGate?: SessionSwitchGate
+  /**
+   * Optional memory-only observability port (counters, recent-task metadata).
+   * Every callback is optional and invoked inside try/catch; a broken observer
+   * can never affect admission or a turn.
+   */
+  observer?: BridgeObserver
+}
+
+/** One in-flight task's completion handle as tracked by the Bridge. */
+interface ObservedTask {
+  isFinished(): boolean
+  markForeground(): void
+  finish(outcome: TaskOutcome): void
 }
 
 /** The bridge-side seam for Orca `Needs you` items (implemented in main.ts). */
@@ -493,6 +513,9 @@ export class Bridge {
   private readonly switchGate: SessionSwitchGate
   private readonly ownMessages: OwnMessageIds | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
+  private readonly observer: BridgeObserver
+  /** Running observed tasks; `stop()` finishes every one as cancelled. */
+  private readonly runningTasks = new Set<ObservedTask>()
   /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
   private readonly ownerActive: () => boolean
   /** Every outbound send goes through this one seam. */
@@ -549,6 +572,7 @@ export class Bridge {
     this.switchGate = deps.switchGate ?? new SessionSwitchGate()
     this.ownMessages = deps.ownMessages ?? null
     this.onPair = deps.onPair
+    this.observer = deps.observer ?? {}
     this.ownerActive = deps.isActive ?? (() => true)
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => !this.active(),
@@ -585,6 +609,64 @@ export class Bridge {
   /** Writes a diagnostic only while this Bridge instance is still active. */
   private logActive(message: string): void {
     if (this.active()) this.log(message)
+  }
+
+  /** Reports one mapping mutation to the optional observer (never throws). */
+  private notifyMappingChanged(): void {
+    try {
+      this.observer.mappingChanged?.()
+    } catch {
+      // Observability must never affect binding writes.
+    }
+  }
+
+  /** Starts one observed task; a missing or throwing observer is a no-op. */
+  private beginObservedTask(
+    item: IncomingMessage,
+    route: ReturnType<typeof resolveRoute>,
+    config: BridgeConfig,
+    botName: string
+  ): ObservedTask {
+    let handle: TaskHandle | null = null
+    try {
+      handle =
+        this.observer.taskStarted?.({
+          messageId: item.messageId,
+          scope: taskScopeOf(item, config),
+          botName,
+          commandKind: commandKindOfRoute(route),
+          // Only a real foreground turn counts as active; commands do not.
+          foreground: false
+        }) ?? null
+    } catch {
+      handle = null
+    }
+    let finished = false
+    let foregroundSent = false
+    const task: ObservedTask = {
+      isFinished: () => finished,
+      markForeground: () => {
+        if (foregroundSent || finished) return
+        foregroundSent = true
+        try {
+          handle?.setForeground?.(true)
+        } catch {
+          // Observability must never affect a turn.
+        }
+      },
+      finish: (outcome: TaskOutcome) => {
+        if (finished) return
+        finished = true
+        this.runningTasks.delete(task)
+        try {
+          handle?.finish(outcome)
+        } catch {
+          // Observability must never affect a turn.
+        }
+      }
+    }
+    this.runningTasks.add(task)
+    return task
   }
 
   /**
@@ -645,7 +727,16 @@ export class Bridge {
       return { allowed: false, reason: 'duplicate' }
     }
     const admission = this.enqueue(message)
-    if (admission === 'queued') return decision
+    if (admission === 'queued') {
+      // Only policy-admitted messages that actually entered a queue count
+      // toward today's message total.
+      try {
+        this.observer.admitted?.()
+      } catch {
+        // Observability must never affect admission.
+      }
+      return decision
+    }
     if (admission === 'switching') {
       // A panel switch owns this key. Reject before any turn/mapping read so
       // this message can never run against the old binding while the write is
@@ -692,6 +783,10 @@ export class Bridge {
 
   stop(): void {
     this.stopped = true
+    // Every still-running observed task becomes `cancelled` at the same
+    // synchronous boundary as the stop; later finish calls are ignored.
+    for (const task of this.runningTasks) task.finish('cancelled')
+    this.runningTasks.clear()
     // Invalidate in-flight media work at the same synchronous boundary as the
     // bridge stop. A download/prepare parked on the network when a disconnect,
     // reconnect or delete commits must not resume with a late failure log, a
@@ -943,6 +1038,7 @@ export class Bridge {
       }
     }
 
+    const task = this.beginObservedTask(item, route, config, targetBot || primaryBot)
     try {
       // `/pair` is always internal: a group trigger only learns it is DM-only,
       // and an already-authorized DM is told so without probing or consuming a
@@ -1059,11 +1155,17 @@ export class Bridge {
       // best-effort: a tenant that rejects the emoji never blocks the turn.
       const reaction = await this.beginReaction(item, config)
       try {
-        await this.runTurn(item, bot, primaryBot, turnText, config, actualKey as string)
+        // A real foreground turn is what `activeCount` counts.
+        task.markForeground()
+        await this.runTurn(item, bot, primaryBot, turnText, config, actualKey as string, task)
       } finally {
         await this.endReaction(item, reaction)
       }
+    } catch (error) {
+      task.finish('error')
+      throw error
     } finally {
+      if (!task.isFinished()) task.finish(this.active() ? 'done' : 'cancelled')
       resetLease?.release()
       if (activeKey) this.activeKeys.delete(activeKey)
     }
@@ -1076,11 +1178,12 @@ export class Bridge {
     primaryBot: string,
     requestText: string,
     config: BridgeConfig,
-    key: string
+    key: string,
+    task: ObservedTask
   ): Promise<void> {
     // `process()` registered this key as active before any await; the turn
     // uses that exact frozen key and never recomputes it from a newer config.
-    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key)
+    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key, task)
   }
 
   private async runTurnForSession(
@@ -1089,7 +1192,8 @@ export class Bridge {
     primaryBot: string,
     requestText: string,
     config: BridgeConfig,
-    key: string
+    key: string,
+    task: ObservedTask
   ): Promise<void> {
     // A successful media prepare writes files into the cache and its text is
     // referenced by the handoff body. If the turn ends before that first
@@ -1099,7 +1203,7 @@ export class Bridge {
     // body that references them.
     const mediaState: TurnMediaState = { paths: [], handoffStarted: false }
     try {
-      await this.runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState)
+      await this.runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState, task)
     } finally {
       if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
         try {
@@ -1118,7 +1222,8 @@ export class Bridge {
     requestText: string,
     config: BridgeConfig,
     key: string,
-    mediaState: TurnMediaState
+    mediaState: TurnMediaState,
+    task: ObservedTask
   ): Promise<void> {
     // The key must not be mid-switch. The active marker normally makes this
     // impossible, but a turn must never read or write a binding another
@@ -1163,6 +1268,7 @@ export class Bridge {
       // or closed; read that as a dead end and start over.
       try {
         await this.mappings.remove(key)
+        this.notifyMappingChanged()
       } catch (error) {
         if (!this.active()) return
         this.logActive(`删除失效会话映射失败：${describeError(error)}`)
@@ -1353,6 +1459,7 @@ export class Bridge {
           : ''
       if (thread) scope.threadKey = thread
       const written = await this.mappings.set(key, orcaChatId, this.now(), scope)
+      if (written.ok) this.notifyMappingChanged()
       if (!this.active()) return
       if (!written.ok) {
         if (written.reason === 'conflict') {
@@ -1427,6 +1534,7 @@ export class Bridge {
       } else if (!forwarded) {
         await this.notify(item, NOTIFY.forwardFailed, false)
       }
+      task.finish(forwarded ? 'done' : 'error')
       return
     }
 
@@ -1459,6 +1567,7 @@ export class Bridge {
           : undefined
       })
     }
+    task.finish('timeout')
   }
 
   /**
@@ -1562,6 +1671,7 @@ export class Bridge {
     if (!this.active()) return
     try {
       await this.mappings.remove(key)
+      this.notifyMappingChanged()
     } catch (error) {
       this.logActive(`重置会话映射失败：${describeError(error)}`)
     }

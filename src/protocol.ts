@@ -190,6 +190,62 @@ export interface ConfigInput {
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
+/** One profile's rolling observability counters (worker memory, never persisted). */
+export interface ProfileMetricsView {
+  /** Messages admitted and processed today (local calendar date; resets at local midnight). */
+  messagesToday: number
+  /** Foreground turns in flight plus async reply watches. */
+  activeCount: number
+  /** Session bindings currently active for this profile. */
+  activeBindings: number
+  /** Cumulative unauthorized sources blocked (sum of refused-history counts). */
+  refusedCount: number
+}
+
+export type TaskScope = 'dm' | 'group' | 'topic'
+export type TaskStatus = 'running' | 'done' | 'error' | 'timeout' | 'cancelled'
+export type TaskCommandKind =
+  | 'message'
+  | '/help'
+  | '/bots'
+  | '/items'
+  | '/answer'
+  | '/pair'
+  | '/new'
+  | '/status'
+
+/** One recent-task summary. Metadata only: never message text, ids or credentials. */
+export interface RecentTaskView {
+  id: string
+  at: number
+  scope: TaskScope
+  botName: string
+  status: TaskStatus
+  durationMs: number
+  commandKind: TaskCommandKind
+}
+
+export type LogLevel = 'info' | 'warn' | 'error'
+
+export interface LogEntryView {
+  id: string
+  at: number
+  level: LogLevel
+  scope: string
+  message: string
+  profileId?: string
+}
+
+export interface LogsListResult extends ActionResult {
+  /** Newest first. */
+  entries: LogEntryView[]
+}
+
+export interface AvatarRefreshResult extends ActionResult {
+  avatarDataUri?: string
+  botDisplayName?: string
+}
+
 /** One profile's live connection state and refused history. */
 export interface ProfileStatusView {
   id: string
@@ -202,6 +258,16 @@ export interface ProfileStatusView {
   hasSecret: boolean
   botName: string
   refusedHistory: RefusedEntry[]
+  /** The profile's bot avatar as a bounded `data:image/...;base64,...` URI, when known. */
+  avatarDataUri?: string
+  /** The bot's platform display name, sanitized, when known. */
+  botDisplayName?: string
+  /** Rolling memory-only observability counters. */
+  metrics?: ProfileMetricsView
+  /** Up to the last 10 task summaries, newest first. Metadata only. */
+  recentTasks?: RecentTaskView[]
+  /** The profile's `needs-you` items counted by its most recent item scan; absent before one runs. */
+  pendingItemsCount?: number
 }
 
 export interface StatusView {
@@ -217,6 +283,8 @@ export interface StatusView {
   profiles: ProfileStatusView[]
   connectedCount: number
   totalCount: number
+  /** System root CA merge result from activation; counts only, never certificates. */
+  systemCa?: { installed: boolean; system: number; total: number }
 }
 
 /**
@@ -375,6 +443,18 @@ declare module 'orca' {
     'backup.import': {
       input: { json: string; dryRun?: boolean }
       output: BackupImportResult
+    }
+    'avatar.refresh': {
+      input: { profileId?: string } | undefined
+      output: AvatarRefreshResult
+    }
+    'logs.list': {
+      input: { profileId?: string; level?: LogLevel } | undefined
+      output: LogsListResult
+    }
+    'logs.clear': {
+      input: { profileId?: string } | undefined
+      output: ActionResult
     }
   }
   interface PluginPanelEvents {

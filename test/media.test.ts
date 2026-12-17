@@ -100,6 +100,12 @@ test('a long PNG is sliced and the original file is removed', async () => {
     assert.match(result.text, /长图切片 1\/\d+/)
     const names = await readdir(store.directory)
     assert.equal(names.includes('om_2-1.png'), false, 'the unsliced original is deleted')
+    // Every slice shares the one per-call nonce and none keeps the old bare name.
+    const nonces = new Set(
+      names.map((name) => /^om_2-([0-9a-f]{8})-1-slice-\d+-of-\d+\.png$/.exec(name)?.[1])
+    )
+    assert.equal(nonces.has(undefined), false)
+    assert.equal(nonces.size, 1)
     for (const path of result.paths) {
       // The contract is a pure absolute path: annotations stay in `text`.
       assert.equal(path.includes('（'), false)
@@ -313,6 +319,7 @@ test('a valid inbound text file is stored under a generated name', async () => {
     assert.equal(result.paths.length, 1)
     const path = result.paths[0]!
     assert.match(path, /om_f1-file-1-[0-9a-f]{8}\.md$/)
+    assert.equal(path.includes('-file-'), true)
     assert.equal(path.includes('report'), false, 'the untrusted name never names the file')
     assert.match(result.text, /^\[Feishu 附件文件\]/)
     assert.match(result.text, /report\.md（\d+ 字节，不可信用户附件）：/)
@@ -935,4 +942,84 @@ test('a media log needs the connection generation that started the prepare', () 
   assert.equal(mediaLogAllowed(false, true, 2, 2), false)
   // A port that never captured a generation keeps the old behavior.
   assert.equal(mediaLogAllowed(true, true, undefined, 4), true)
+})
+
+test('prepare and prepareFiles temp downloads use a fresh 8-hex nonce per call', async () => {
+  await withRoot(async (root) => {
+    const tempNames: string[] = []
+    const store = new MediaStore({
+      profileId: 'nonce-temp',
+      rootDir: root,
+      download: {
+        async downloadResourceToFile(_messageId, fileKey, _type, destPath) {
+          tempNames.push(destPath)
+          const bytes =
+            fileKey === 'img'
+              ? makePng({ width: 2, height: 2, colorType: 6 })
+              : Buffer.from('text attachment body')
+          await writeFile(destPath, bytes)
+          return { bytesWritten: bytes.length }
+        }
+      }
+    })
+    await store.prepare('om_t', [imageResource('img')])
+    await store.prepare('om_t', [imageResource('img')])
+    await store.prepareFiles('om_t', [fileResource('f_1', 'a.txt')])
+    await store.prepareFiles('om_t', [fileResource('f_1', 'a.txt')])
+    assert.equal(tempNames.length, 4)
+    assert.match(tempNames[0]!, /om_t-[0-9a-f]{8}-1\.download$/)
+    assert.match(tempNames[1]!, /om_t-[0-9a-f]{8}-1\.download$/)
+    assert.notEqual(tempNames[0], tempNames[1])
+    assert.match(tempNames[2]!, /om_t-file-[0-9a-f]{8}-1\.download$/)
+    assert.match(tempNames[3]!, /om_t-file-[0-9a-f]{8}-1\.download$/)
+    assert.notEqual(tempNames[2], tempNames[3])
+  })
+})
+
+test('a parked prepare and a fresh prepare of the same message never collide on paths', async () => {
+  await withRoot(async (root) => {
+    let parked = false
+    const entered = deferred()
+    const release = deferred()
+    const png = makePng({ width: 20, height: 2300, colorType: 6 })
+    const store = new MediaStore({
+      profileId: 'nonce-collision',
+      rootDir: root,
+      io: {
+        async before(operation) {
+          if (operation !== 'rename' || parked) return
+          parked = true
+          entered.resolve()
+          await release.promise
+        }
+      },
+      download: {
+        async downloadResourceToFile(_messageId, _fileKey, _type, destPath) {
+          await writeFile(destPath, png)
+          return { bytesWritten: png.length }
+        }
+      }
+    })
+    const first = store.prepare('om_same', [imageResource('img')])
+    await entered.promise
+    // The second prepare runs to completion while the first is parked before
+    // its rename. It owns a different nonce, so its final image and slices sit
+    // at different paths from the first call's.
+    const second = await store.prepare('om_same', [imageResource('img')])
+    assert.ok(second.paths.length >= 2)
+    store.invalidateActivity()
+    release.resolve()
+    const firstResult = await first
+    assert.deepEqual(firstResult, { text: '', paths: [], notes: [] })
+    // The invalidated first prepare cleaned up only its own nonce paths; every
+    // slice returned by the completed second prepare is still intact.
+    for (const path of second.paths) {
+      assert.equal(detectImageMagic(await readFile(path)), 'png')
+    }
+    const names = await readdir(store.directory)
+    assert.ok(names.length >= second.paths.length)
+    for (const name of names) {
+      assert.match(name, /^om_same-[0-9a-f]{8}-1-slice-\d+-of-\d+\.png$/)
+    }
+  })
 })

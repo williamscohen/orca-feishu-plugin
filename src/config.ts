@@ -122,7 +122,9 @@ export const STORAGE_KEYS = {
   refusedHistory: 'refusedHistory',
   lastStatus: 'lastStatus',
   /** Bounded `"<itemNumber>:<askEventId>"` history; never part of a backup. */
-  pushedItems: 'pushedItems'
+  pushedItems: 'pushedItems',
+  /** Last fetched bot avatar (`data:image/...;base64,...`); never part of a backup. */
+  avatar: 'avatar'
 } as const
 
 /**
@@ -596,6 +598,13 @@ export function pushedItemsKeyForProfile(profileId: string): string {
   return profileId === DEFAULT_PROFILE_ID
     ? STORAGE_KEYS.pushedItems
     : `${STORAGE_KEYS.pushedItems}.${profileId}`
+}
+
+/** Per-profile cached bot avatar; never exported and cleaned on profile delete. */
+export function avatarKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.avatar
+    : `${STORAGE_KEYS.avatar}.${profileId}`
 }
 
 /** Display name: the configured name, else the bound bot, else a generic label. */

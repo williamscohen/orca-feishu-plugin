@@ -560,6 +560,10 @@ export class MediaStore {
     const paths: string[] = []
     const labels = new Map<string, string>()
     const base = safeMessageId(messageId)
+    // A fresh per-call nonce keeps two overlapping prepares of the same
+    // message id (e.g. one parked on a rename and one invalidated slice pass)
+    // from colliding on temp or final image paths.
+    const nonce = randomUUID().replace(/-/g, '').slice(0, 8)
     for (const [index, resource] of unique.entries()) {
       // Never start another download for a connection that stopped earlier.
       if (!active()) {
@@ -568,7 +572,7 @@ export class MediaStore {
       }
       const fileKey = (resource.fileKey as string).trim()
       const ordinal = index + 1
-      const downloaded = join(this.dir, `${base}-${ordinal}.download`)
+      const downloaded = join(this.dir, `${base}-${nonce}-${ordinal}.download`)
       let magic: ImageKind | null = null
       try {
         await this.download.downloadResourceToFile(messageId, fileKey, 'image', downloaded)
@@ -625,7 +629,7 @@ export class MediaStore {
           await this.discardPaths(paths)
           return { ...EMPTY_ATTACHMENT }
         }
-        const finalPath = join(this.dir, `${base}-${ordinal}${extensionForKind(magic)}`)
+        const finalPath = join(this.dir, `${base}-${nonce}-${ordinal}${extensionForKind(magic)}`)
         await this.beforeIo('rename', finalPath)
         await rename(downloaded, finalPath)
         // A stop may commit while the rename is in flight. The bytes are now at
@@ -734,6 +738,8 @@ export class MediaStore {
     const paths: string[] = []
     const labels = new Map<string, string>()
     const base = safeMessageId(messageId)
+    // Per-call nonce for downloaded temp files, mirroring `prepare()`.
+    const nonce = randomUUID().replace(/-/g, '').slice(0, 8)
     for (const [index, resource] of selected.entries()) {
       if (!active()) {
         await this.discardPaths(paths)
@@ -746,7 +752,7 @@ export class MediaStore {
         notes.push(FILE_TYPE_NOTE)
         continue
       }
-      const downloaded = join(this.dir, `${base}-file-${ordinal}.download`)
+      const downloaded = join(this.dir, `${base}-file-${nonce}-${ordinal}.download`)
       try {
         await this.download.downloadResourceToFile(messageId, fileKey, 'file', downloaded)
         // Same boundary as images: a parked file download that settles after

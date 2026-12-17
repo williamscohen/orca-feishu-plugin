@@ -45,7 +45,7 @@ function readField(value: object, key: string): unknown {
   }
 }
 
-function scrubSecrets(text: string, secrets: readonly string[]): string {
+export function scrubSecrets(text: string, secrets: readonly string[]): string {
   let result = text
   for (const secret of secrets) {
     if (secret.length === 0) continue
@@ -175,6 +175,30 @@ export function redactLogArgs(args: readonly unknown[], options: RedactionOption
     .map((arg) => stringifySafe(redactLogValue(arg, options)))
     .join(' ')
     .trim()
+}
+
+/**
+ * Prepares one short diagnostic line for a bounded log ring: scrub every known
+ * secret and credential pattern, collapse CR/LF/C0 controls (and other
+ * whitespace runs) onto one line, then truncate to `maxLength` UTF-16 units.
+ * Never returns more than `maxLength` characters.
+ */
+export function redactLogLine(
+  text: unknown,
+  secrets: Iterable<string> = [],
+  maxLength = 500
+): string {
+  const secretList = [...secrets].filter(
+    (secret): secret is string => typeof secret === 'string' && secret.length > 0
+  )
+  const source = typeof text === 'string' ? text : String(text ?? '')
+  const scrubbed = scrubSecrets(source, secretList)
+  const single = scrubbed
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const limit = typeof maxLength === 'number' && maxLength > 0 ? Math.trunc(maxLength) : DEFAULT_MAX_LENGTH
+  return single.length > limit ? single.slice(0, limit) : single
 }
 
 /**

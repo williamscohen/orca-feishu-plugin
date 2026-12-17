@@ -5111,7 +5111,9 @@ test('a stop during the pre-handoff transcript read discards a completed image p
     await readEntered.promise
     const dir = join(root, 'readsnapshot-stop')
     // The prepare has already returned successfully and written its image.
-    assert.deepEqual(await readdir(dir), ['readsnapshot-stop-1.png'])
+    const stopNames = await readdir(dir)
+    assert.equal(stopNames.length, 1)
+    assert.match(stopNames[0]!, /^readsnapshot-stop-[0-9a-f]{8}-1\.png$/)
     const logsAtStop = ctx.logs.length
     ctx.bridge.stop()
     readRelease.resolve()
@@ -5189,7 +5191,9 @@ test('a stop during the following file prepare discards the completed image and 
       assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
       await fileEntered.promise
       const dir = join(root, `inter-media-${outcome}`)
-      assert.deepEqual(await readdir(dir), [`inter-media-${outcome}-1.png`])
+      const interNames = await readdir(dir)
+      assert.equal(interNames.length, 1)
+      assert.match(interNames[0]!, new RegExp(`^inter-media-${outcome}-[0-9a-f]{8}-1\\.png$`))
       ctx.bridge.stop()
       fileRelease.resolve()
       await drainUntil(async () => (await readdir(dir)).length === 0)
@@ -5269,7 +5273,9 @@ test('a stop during the group history read discards media prepared earlier in th
     assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
     await historyEntered.promise
     const dir = join(root, 'group-history-stop')
-    assert.deepEqual(await readdir(dir), ['group-history-stop-1.png'])
+    const historyNames = await readdir(dir)
+    assert.equal(historyNames.length, 1)
+    assert.match(historyNames[0]!, /^group-history-stop-[0-9a-f]{8}-1\.png$/)
     ctx.bridge.stop()
     historyRelease.resolve()
     await drainUntil(async () => (await readdir(dir)).length === 0)
@@ -5349,7 +5355,8 @@ test('a stop after the handoff started keeps the attachment paths the body refer
     assert.equal(handoffBodies.length, 1)
     const dir = join(root, 'after-handoff-stop')
     const names = await readdir(dir)
-    assert.deepEqual(names, ['after-handoff-stop-1.png'])
+    assert.equal(names.length, 1)
+    assert.match(names[0]!, /^after-handoff-stop-[0-9a-f]{8}-1\.png$/)
     assert.equal(handoffBodies[0]!.includes(join(dir, names[0]!)), true)
     ctx.bridge.stop()
     pollRelease.resolve()

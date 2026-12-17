@@ -20,6 +20,7 @@ const bundlePath = '../dist/main.mjs'
 interface RuntimeOverrides {
   channelFactory?: (options: unknown) => unknown
   cli?: () => unknown
+  avatar?: Record<string, unknown>
 }
 
 const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
@@ -1316,6 +1317,20 @@ test('worker logs redact secrets before sanitizing', async () => {
     assert.ok(line, 'expected a QR failure log line')
     assert.equal(line.includes('log-secret-value'), false)
     assert.match(line, /\[已隐藏\]/)
+
+    // The per-profile diagnostic ring applies the same redaction.
+    const listed = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<{ level: string; scope: string; message: string; profileId?: string }>
+    }
+    assert.equal(listed.ok, true)
+    const ringLine = listed.entries.find((entry) => entry.message.includes('二维码授权失败'))
+    assert.ok(ringLine, 'expected the QR failure in the log ring')
+    assert.equal(ringLine!.level, 'info')
+    assert.equal(ringLine!.scope, 'worker')
+    assert.equal(ringLine!.profileId, 'default')
+    assert.equal(ringLine!.message.includes('log-secret-value'), false)
+    assert.match(ringLine!.message, /\[已隐藏\]/)
   } finally {
     await worker.deactivate()
     main.resetQrRuntimeOverrides()
@@ -1628,7 +1643,15 @@ test('the item scan pre-dedupes, pushes one card, and card actions answer once',
   const cli = fakeCli(row, { questionCount: 2, multiSelect: true })
   const { worker } = await connectedWorker({ channel, cli })
   try {
+    const beforeScan = (await worker.request('status.get')) as {
+      profiles: Array<{ pendingItemsCount?: number }>
+    }
+    assert.equal(beforeScan.profiles[0]!.pendingItemsCount, undefined)
     await main.pollItemsOnceForTest()
+    const afterScan = (await worker.request('status.get')) as {
+      profiles: Array<{ pendingItemsCount?: number }>
+    }
+    assert.equal(afterScan.profiles[0]!.pendingItemsCount, 1)
     const cardSend = channel.sent.find((record) => record.input.card)
     assert.ok(cardSend)
     const cardJson = JSON.stringify(cardSend.input.card)
@@ -7811,6 +7834,489 @@ test('R4 ordinary discovery conflicting with production mapping.rebind fails cle
     assert.ok(worker.logs.some((line) => line.includes('已放弃写入映射')))
   } finally {
     releaseDiscovery.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v0.7.0 Phase 1: avatar sync + observability
+// ---------------------------------------------------------------------------
+
+async function waitForStatus(
+  worker: Awaited<ReturnType<typeof mountWorker>>,
+  predicate: (status: {
+    profiles: Array<Record<string, any>>
+    systemCa?: { installed: boolean; system: number; total: number }
+  }) => boolean,
+  timeoutMs = 2000
+): Promise<{ profiles: Array<Record<string, any>>; systemCa?: { installed: boolean; system: number; total: number } }> {
+  const started = Date.now()
+  for (;;) {
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+      systemCa?: { installed: boolean; system: number; total: number }
+    }
+    if (predicate(status)) return status
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`timed out waiting for status: ${JSON.stringify(status)}`)
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+async function avatarWorker(options: {
+  avatar: Record<string, unknown>
+  channel?: ReturnType<typeof fakeChannel>
+  cli?: ReturnType<typeof fakeCli>['cli'] | Record<string, unknown>
+  config?: Record<string, unknown>
+}) {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const channel = options.channel ?? fakeChannel([])
+  const cli =
+    options.cli ??
+    fakeCli({
+      uid: 'u1',
+      number: 7,
+      owner: { name: 'TestBot' },
+      title: 'Ship?',
+      status: 'needs_you',
+      chat: null,
+      question: null,
+      version: 1,
+      lastEventId: 'evt',
+      updatedAt: 0
+    }).cli
+  main.setRuntimeOverrides({
+    channelFactory: () => channel.channel,
+    cli: () => cli,
+    avatar: options.avatar
+  })
+  await worker.request('config.save', {
+    appId: 'cli_avatar_test',
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    itemCardsEnabled: true,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true,
+    ...options.config
+  })
+  await worker.request('secret.set', { value: 'avatar-secret-value' })
+  await worker.request('bridge.connect', { profileId: 'default' })
+  return { worker, host, channel, cli }
+}
+
+test('connect syncs the bot avatar, persists it once, and exposes it in status', async () => {
+  const firstUri = `data:image/png;base64,${Buffer.from('first-avatar-bytes').toString('base64')}`
+  const secondUri = `data:image/png;base64,${Buffer.from('second-avatar-bytes').toString('base64')}`
+  let downloads = 0
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/obj/avatar.png',
+        botDisplayName: 'Avatar Bot'
+      }),
+      download: async () => {
+        downloads += 1
+        return {
+          ok: true,
+          avatarDataUri: downloads === 1 ? firstUri : secondUri,
+          mime: 'image/png',
+          bytes: 10
+        }
+      }
+    }
+  })
+  try {
+    const status = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.avatarDataUri === firstUri
+    )
+    const profile = status.profiles[0]!
+    assert.equal(profile.botDisplayName, 'Avatar Bot')
+    assert.deepEqual(profile.metrics, {
+      messagesToday: 0,
+      activeCount: 0,
+      activeBindings: 0,
+      refusedCount: 0
+    })
+    assert.deepEqual(profile.recentTasks, [])
+    assert.equal(profile.pendingItemsCount, undefined)
+    // System CA merge result is counts only and present after activation.
+    assert.ok(status.systemCa)
+    assert.equal(typeof status.systemCa!.installed, 'boolean')
+    assert.equal(typeof status.systemCa!.system, 'number')
+    assert.equal(typeof status.systemCa!.total, 'number')
+    assert.equal('certificates' in (status.systemCa as unknown as Record<string, unknown>), false)
+
+    const stored = host.data().storage.avatar as Record<string, unknown>
+    assert.equal(stored.dataUri, firstUri)
+    assert.equal(stored.mime, 'image/png')
+    assert.equal(stored.botDisplayName, 'Avatar Bot')
+    assert.equal(typeof stored.fetchedAt, 'number')
+    assert.ok((stored.fetchedAt as number) > 0)
+    assert.equal(JSON.stringify(stored).includes('https://'), false, 'the raw avatar URL is never persisted')
+
+    // Manual refresh replaces the cached avatar and returns the bounded data URI.
+    const refreshed = (await worker.request('avatar.refresh', { profileId: 'default' })) as {
+      ok: boolean
+      avatarDataUri?: string
+      botDisplayName?: string
+      error?: string
+    }
+    assert.equal(refreshed.ok, true, refreshed.error)
+    assert.equal(refreshed.avatarDataUri, secondUri)
+    assert.equal(refreshed.botDisplayName, 'Avatar Bot')
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, secondUri)
+    const updated = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.avatarDataUri === secondUri
+    )
+    assert.equal(updated.profiles[0]!.avatarDataUri, secondUri)
+
+    // Backup export never carries the avatar cache.
+    const backup = (await worker.request('backup.export')) as { ok: boolean; json?: string }
+    assert.equal(backup.ok, true)
+    assert.equal((backup.json ?? '').includes(secondUri), false)
+    assert.equal((backup.json ?? '').includes('"avatar"'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('avatar.refresh reports missing profiles and a disconnected channel', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const disconnected = (await worker.request('avatar.refresh', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.deepEqual(disconnected, { ok: false, error: '应用未连接。' })
+    const missing = (await worker.request('avatar.refresh', { profileId: 'nope' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.deepEqual(missing, { ok: false, error: '目标应用不存在。' })
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+
+test('a disconnect while bot info is in flight drops the avatar refresh', async () => {
+  const infoEntered = deferred()
+  const infoRelease = deferred()
+  let downloads = 0
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => {
+        infoEntered.resolve()
+        await infoRelease.promise
+        return { ok: true, avatarUrl: 'https://a.feishucdn.com/a.png' }
+      },
+      download: async () => {
+        downloads += 1
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,AAAA',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await infoEntered.promise
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    infoRelease.resolve()
+    await flushAsyncWork()
+    assert.equal(downloads, 0, 'a stale bot-info answer must not start a download')
+    assert.equal(host.data().storage.avatar, undefined)
+    const status = (await worker.request('status.get')) as { profiles: Array<Record<string, any>> }
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a disconnect while the avatar download is in flight drops the cache write', async () => {
+  const downloadEntered = deferred()
+  const downloadRelease = deferred()
+  const { worker, host, channel } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Late Bot'
+      }),
+      download: async () => {
+        downloadEntered.resolve()
+        await downloadRelease.promise
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,AAAA',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await downloadEntered.promise
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    downloadRelease.resolve()
+    await flushAsyncWork()
+    assert.equal(host.data().storage.avatar, undefined)
+    const status = (await worker.request('status.get')) as { profiles: Array<Record<string, any>> }
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+    // A manual refresh on the disconnected channel is refused without writing.
+    const refused = (await worker.request('avatar.refresh', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.deepEqual(refused, { ok: false, error: '应用未连接。' })
+    assert.equal(channel.sent.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a reconnected channel triggers a fresh avatar sync', async () => {
+  const firstUri = 'data:image/png;base64,AAAA'
+  const secondUri = 'data:image/png;base64,BBBB'
+  let downloads = 0
+  const { worker, channel } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Reconnect Bot'
+      }),
+      download: async () => {
+        downloads += 1
+        return {
+          ok: true,
+          avatarDataUri: downloads === 1 ? firstUri : secondUri,
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === firstUri)
+    channel.emit('reconnected', undefined)
+    const status = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.avatarDataUri === secondUri
+    )
+    assert.equal(status.profiles[0]!.avatarDataUri, secondUri)
+    assert.equal(downloads, 2)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('avatar failures log one sanitized warning and logs.list/clear operate per profile', async () => {
+  const { worker } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/secret-path/avatar.png'
+      }),
+      download: async () => ({ ok: false, reason: 'http_status' })
+    }
+  })
+  try {
+    // Poll until the failed connect refresh has written its ring entry.
+    let logs = { ok: false, entries: [] as Array<Record<string, any>> }
+    for (let i = 0; i < 100; i += 1) {
+      logs = (await worker.request('logs.list', { profileId: 'default' })) as typeof logs
+      if (logs.entries.some((entry) => entry.scope === 'avatar')) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 5))
+    }
+    const avatarEntry = logs.entries.find((entry) => entry.scope === 'avatar')
+    assert.ok(avatarEntry, 'expected an avatar log entry')
+    assert.equal(avatarEntry!.level, 'warn')
+    assert.equal(avatarEntry!.message, '头像同步失败。')
+    assert.equal(avatarEntry!.profileId, 'default')
+    assert.equal(typeof avatarEntry!.id, 'string')
+    assert.equal(JSON.stringify(logs).includes('secret-path'), false)
+    assert.equal(JSON.stringify(logs).includes('https://'), false)
+    assert.equal(JSON.stringify(logs).includes('avatar-secret-value'), false)
+
+    const errors = (await worker.request('logs.list', { profileId: 'default', level: 'error' })) as {
+      ok: boolean
+      entries: unknown[]
+    }
+    assert.equal(errors.ok, true)
+    assert.deepEqual(errors.entries, [])
+    const infos = (await worker.request('logs.list', { profileId: 'default', level: 'info' })) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(infos.entries.some((entry) => entry.scope === 'avatar'), false)
+
+    const missing = (await worker.request('logs.list', { profileId: 'nope' })) as {
+      ok: boolean
+      entries: unknown[]
+      error?: string
+    }
+    assert.equal(missing.ok, false)
+    assert.deepEqual(missing.entries, [])
+
+    const cleared = (await worker.request('logs.clear', { profileId: 'default' })) as { ok: boolean }
+    assert.equal(cleared.ok, true)
+    const afterClear = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: unknown[]
+    }
+    assert.deepEqual(afterClear.entries, [])
+    const clearMissing = (await worker.request('logs.clear', { profileId: 'nope' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(clearMissing.ok, false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('profile.delete removes the cached avatar key', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({ ok: true, avatarUrl: 'https://a.feishucdn.com/a.png' }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, uri)
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile: { id: string }
+    }
+    assert.equal(created.ok, true)
+    const deleted = (await worker.request('profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(host.data().storage.avatar, undefined)
+    const deletes = host.callsOf('storage.delete') as Array<{ key?: string }>
+    assert.equal(deletes.some((call) => call.key === 'avatar'), true)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('bridge turns update messagesToday, activeCount, recentTasks and activeBindings', async () => {
+  const replyEntered = deferred()
+  const replyRelease = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      replyEntered.resolve()
+      await replyRelease.promise
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false },
+    bridgeOptions: { replyTimeoutMs: 30, pollIntervalMs: 5 }
+  })
+  try {
+    const seeded = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.metrics?.activeBindings === 1
+    )
+    assert.equal(seeded.profiles[0]!.metrics.messagesToday, 0)
+    assert.equal(seeded.profiles[0]!.metrics.activeCount, 0)
+
+    channel.emit('message', dmEvent('om_metric_1', 'oc_dm'))
+    const running = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.metrics?.activeCount === 1
+    )
+    const runningTask = running.profiles[0]!.recentTasks[0]!
+    assert.equal(runningTask.id, 'om_metric_1')
+    assert.equal(runningTask.scope, 'dm')
+    assert.equal(runningTask.botName, 'TestBot')
+    assert.equal(runningTask.commandKind, 'message')
+    assert.equal(runningTask.status, 'running')
+    assert.equal(typeof runningTask.durationMs, 'number')
+    assert.equal(running.profiles[0]!.metrics.messagesToday, 1)
+
+    replyRelease.resolve()
+    const timedOut = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.recentTasks?.[0]?.status === 'timeout'
+    )
+    assert.equal(timedOut.profiles[0]!.metrics.activeCount, 0)
+    assert.equal(timedOut.profiles[0]!.metrics.messagesToday, 1)
+    assert.equal(timedOut.profiles[0]!.metrics.activeBindings, 1)
+    assert.equal(timedOut.profiles[0]!.recentTasks[0]!.durationMs >= 0, true)
+    assert.equal(handoffs.length, 1)
+    assert.equal(JSON.stringify(timedOut.profiles[0]!.recentTasks).includes('hello'), false)
+
+    // A zero-token command is recorded as a finished command task and never
+    // counts as an active foreground turn.
+    const commandEvent = { ...dmEvent('om_metric_2', 'oc_group_help'), content: '/help' }
+    channel.emit('message', commandEvent)
+    const command = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.recentTasks?.[0]?.id === 'om_metric_2' &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'done'
+    )
+    assert.equal(command.profiles[0]!.recentTasks[0]!.commandKind, '/help')
+    assert.equal(command.profiles[0]!.recentTasks[0]!.status, 'done')
+    assert.equal(command.profiles[0]!.metrics.messagesToday, 2)
+    assert.equal(command.profiles[0]!.metrics.activeCount, 0)
+    assert.equal(command.profiles[0]!.recentTasks[0]!.scope, 'dm')
+  } finally {
+    replyRelease.resolve()
     main.resetRuntimeOverrides()
     await worker.deactivate()
   }
