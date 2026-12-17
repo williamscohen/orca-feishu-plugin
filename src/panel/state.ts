@@ -12,7 +12,14 @@ import type {
   StatusView
 } from '../protocol'
 import type { ReplyCardMode } from '../reply-card'
-import { isBlankAppProfile, normalizeGroupRecentContextOverrides } from '../config'
+import {
+  isBlankAppProfile,
+  normalizeAsyncReplyTitleCustom,
+  normalizeAsyncReplyTitleMode,
+  normalizeAsyncWaitNotice,
+  normalizeGroupRecentContextOverrides,
+  type AsyncReplyTitleMode
+} from '../config'
 
 export type PanelView = 'setup' | 'settings'
 
@@ -101,6 +108,14 @@ export interface DraftConfig {
   showProgress: boolean
   replyTimeoutMinutes: number
   asyncPushEnabled: boolean
+  /** Custom timeout wait notice for DM/owner-dm pushes; text draft. */
+  asyncWaitNoticeDm: string
+  /** Custom timeout wait notice for in-place group pushes; text draft. */
+  asyncWaitNoticeGroup: string
+  /** Async reply header mode; discrete. */
+  asyncReplyTitleMode: AsyncReplyTitleMode
+  /** Custom async reply header text; text draft. */
+  asyncReplyTitleCustom: string
   itemCardsEnabled: boolean
   /** Inbound image download and outbound local-image upload. */
   imageTransferEnabled: boolean
@@ -117,11 +132,14 @@ export interface DraftConfig {
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
-export type TextDraftKey =
+export type ListTextDraftKey =
   | 'dmAllowlist'
   | 'groupAllowlist'
   | 'groupSenderAllowlist'
   | 'groupRecentContextOverrides'
+/** Single/multi-line custom copy text fields: edited as text, saved explicitly. */
+export type StringTextDraftKey = 'asyncWaitNoticeDm' | 'asyncWaitNoticeGroup' | 'asyncReplyTitleCustom'
+export type TextDraftKey = ListTextDraftKey | StringTextDraftKey
 
 /**
  * Fields whose controls save on change. They never carry the raw allowlist
@@ -139,6 +157,7 @@ export type DiscreteDraftKey =
   | 'showProgress'
   | 'replyTimeoutMinutes'
   | 'asyncPushEnabled'
+  | 'asyncReplyTitleMode'
   | 'itemCardsEnabled'
   | 'imageTransferEnabled'
   | 'fileTransferEnabled'
@@ -150,7 +169,10 @@ export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
   'groupAllowlist',
   'groupSenderAllowlist',
-  'groupRecentContextOverrides'
+  'groupRecentContextOverrides',
+  'asyncWaitNoticeDm',
+  'asyncWaitNoticeGroup',
+  'asyncReplyTitleCustom'
 ]
 
 export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
@@ -165,6 +187,7 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'showProgress',
   'replyTimeoutMinutes',
   'asyncPushEnabled',
+  'asyncReplyTitleMode',
   'itemCardsEnabled',
   'imageTransferEnabled',
   'fileTransferEnabled',
@@ -195,6 +218,10 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     showProgress: config.showProgress,
     replyTimeoutMinutes: config.replyTimeoutMinutes,
     asyncPushEnabled: config.asyncPushEnabled,
+    asyncWaitNoticeDm: config.asyncWaitNoticeDm,
+    asyncWaitNoticeGroup: config.asyncWaitNoticeGroup,
+    asyncReplyTitleMode: config.asyncReplyTitleMode,
+    asyncReplyTitleCustom: config.asyncReplyTitleCustom,
     itemCardsEnabled: config.itemCardsEnabled,
     imageTransferEnabled: config.imageTransferEnabled,
     fileTransferEnabled: config.fileTransferEnabled,
@@ -228,10 +255,23 @@ export function parseGroupRecentContextOverrideText(text: string): string[] {
   return normalizeGroupRecentContextOverrides([text])
 }
 
+export function isStringTextDraftKey(key: TextDraftKey): key is StringTextDraftKey {
+  return key === 'asyncWaitNoticeDm' || key === 'asyncWaitNoticeGroup' || key === 'asyncReplyTitleCustom'
+}
+
+export function isListTextDraftKey(key: TextDraftKey): key is ListTextDraftKey {
+  return !isStringTextDraftKey(key)
+}
+
+/** Normalizes a string text draft the same way the worker stores it. */
+function normalizeStringTextDraft(key: StringTextDraftKey, text: string): string {
+  return key === 'asyncReplyTitleCustom' ? normalizeAsyncReplyTitleCustom(text) : normalizeAsyncWaitNotice(text)
+}
+
 /** The parsed value of one textarea key; overrides use their canonical form. */
 function parsedTextKey(
-  draft: Pick<DraftConfig, TextDraftKey>,
-  key: TextDraftKey
+  draft: Pick<DraftConfig, ListTextDraftKey>,
+  key: ListTextDraftKey
 ): string[] {
   return key === 'groupRecentContextOverrides'
     ? parseGroupRecentContextOverrideText(draft[key])
@@ -351,6 +391,10 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     showProgress: draft.showProgress,
     replyTimeoutMinutes: draft.replyTimeoutMinutes,
     asyncPushEnabled: draft.asyncPushEnabled,
+    asyncWaitNoticeDm: normalizeAsyncWaitNotice(draft.asyncWaitNoticeDm),
+    asyncWaitNoticeGroup: normalizeAsyncWaitNotice(draft.asyncWaitNoticeGroup),
+    asyncReplyTitleMode: normalizeAsyncReplyTitleMode(draft.asyncReplyTitleMode),
+    asyncReplyTitleCustom: normalizeAsyncReplyTitleCustom(draft.asyncReplyTitleCustom),
     itemCardsEnabled: draft.itemCardsEnabled,
     imageTransferEnabled: draft.imageTransferEnabled,
     fileTransferEnabled: draft.fileTransferEnabled,
@@ -382,6 +426,10 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.showProgress !== saved.showProgress ||
     draft.replyTimeoutMinutes !== saved.replyTimeoutMinutes ||
     draft.asyncPushEnabled !== saved.asyncPushEnabled ||
+    normalizeAsyncWaitNotice(draft.asyncWaitNoticeDm) !== saved.asyncWaitNoticeDm ||
+    normalizeAsyncWaitNotice(draft.asyncWaitNoticeGroup) !== saved.asyncWaitNoticeGroup ||
+    draft.asyncReplyTitleMode !== saved.asyncReplyTitleMode ||
+    normalizeAsyncReplyTitleCustom(draft.asyncReplyTitleCustom) !== saved.asyncReplyTitleCustom ||
     draft.itemCardsEnabled !== saved.itemCardsEnabled ||
     draft.imageTransferEnabled !== saved.imageTransferEnabled ||
     draft.fileTransferEnabled !== saved.fileTransferEnabled ||
@@ -399,11 +447,14 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
-/** The allowlist textareas whose current text differs from what was saved. */
+/** The textareas and custom text fields whose current text differs from what was saved. */
 export function dirtyTextKeys(draft: DraftConfig, saved: AppProfileView): TextDraftKey[] {
-  return TEXT_DRAFT_KEYS.filter(
-    (key) => !sameList(parsedTextKey(draft, key), saved[key])
-  )
+  return TEXT_DRAFT_KEYS.filter((key) => {
+    if (isStringTextDraftKey(key)) {
+      return normalizeStringTextDraft(key, draft[key]) !== saved[key]
+    }
+    return !sameList(parsedTextKey(draft, key), saved[key])
+  })
 }
 
 export function countDirtyTextKeys(draft: DraftConfig, saved: AppProfileView): number {
@@ -434,6 +485,12 @@ export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: strin
       return { ...draft, groupSenderAllowlist: text }
     case 'groupRecentContextOverrides':
       return { ...draft, groupRecentContextOverrides: text }
+    case 'asyncWaitNoticeDm':
+      return { ...draft, asyncWaitNoticeDm: text }
+    case 'asyncWaitNoticeGroup':
+      return { ...draft, asyncWaitNoticeGroup: text }
+    case 'asyncReplyTitleCustom':
+      return { ...draft, asyncReplyTitleCustom: text }
   }
 }
 
@@ -461,6 +518,9 @@ export function buildDiscreteSaveInput(
     merged.replyTimeoutMinutes = patch.replyTimeoutMinutes
   }
   if (patch.asyncPushEnabled !== undefined) merged.asyncPushEnabled = patch.asyncPushEnabled
+  if (patch.asyncReplyTitleMode !== undefined) {
+    merged.asyncReplyTitleMode = patch.asyncReplyTitleMode
+  }
   if (patch.itemCardsEnabled !== undefined) merged.itemCardsEnabled = patch.itemCardsEnabled
   if (patch.imageTransferEnabled !== undefined) {
     merged.imageTransferEnabled = patch.imageTransferEnabled
@@ -519,14 +579,17 @@ export function appendRefusedToDraft(
   return withTextDraft(draft, key, appendAllowedId(draft[key], id))
 }
 
-/** Restores every allowlist textarea from the last saved config. */
+/** Restores every allowlist textarea and custom text field from the last saved config. */
 export function revertTextDraft(draft: DraftConfig, saved: AppProfileView): DraftConfig {
   return {
     ...draft,
     dmAllowlist: idsToText(saved.dmAllowlist),
     groupAllowlist: idsToText(saved.groupAllowlist),
     groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
-    groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides)
+    groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides),
+    asyncWaitNoticeDm: saved.asyncWaitNoticeDm,
+    asyncWaitNoticeGroup: saved.asyncWaitNoticeGroup,
+    asyncReplyTitleCustom: saved.asyncReplyTitleCustom
   }
 }
 
@@ -545,6 +608,14 @@ export function mergeConfigIntoDraft(
 ): DraftConfig {
   const merged = draftFromConfig(next)
   for (const key of TEXT_DRAFT_KEYS) {
+    if (isStringTextDraftKey(key)) {
+      const draftValue = normalizeStringTextDraft(key, draft[key])
+      // Adopt the canonical server text once the normalised draft matches it,
+      // so a normalised or truncated saved value never stays stuck dirty.
+      if (draftValue === next[key]) continue
+      if (draftValue !== previous[key]) merged[key] = draft[key]
+      continue
+    }
     const draftList = parsedTextKey(draft, key)
     if (key === 'groupRecentContextOverrides') {
       // A saved noncanonical textarea (duplicate keys, stray spacing, invalid
@@ -576,6 +647,9 @@ export function mergeConfigIntoDraft(
   }
   if (pendingDiscreteKeys.has('asyncPushEnabled')) {
     merged.asyncPushEnabled = draft.asyncPushEnabled
+  }
+  if (pendingDiscreteKeys.has('asyncReplyTitleMode')) {
+    merged.asyncReplyTitleMode = draft.asyncReplyTitleMode
   }
   if (pendingDiscreteKeys.has('itemCardsEnabled')) {
     merged.itemCardsEnabled = draft.itemCardsEnabled
@@ -624,6 +698,8 @@ function discreteValueMatches(
       return draft.replyTimeoutMinutes === values.replyTimeoutMinutes
     case 'asyncPushEnabled':
       return draft.asyncPushEnabled === values.asyncPushEnabled
+    case 'asyncReplyTitleMode':
+      return draft.asyncReplyTitleMode === values.asyncReplyTitleMode
     case 'itemCardsEnabled':
       return draft.itemCardsEnabled === values.itemCardsEnabled
     case 'imageTransferEnabled':
@@ -685,6 +761,9 @@ export function rollbackDiscreteDraft(
         break
       case 'asyncPushEnabled':
         next = { ...next, asyncPushEnabled: saved.asyncPushEnabled }
+        break
+      case 'asyncReplyTitleMode':
+        next = { ...next, asyncReplyTitleMode: saved.asyncReplyTitleMode }
         break
       case 'itemCardsEnabled':
         next = { ...next, itemCardsEnabled: saved.itemCardsEnabled }

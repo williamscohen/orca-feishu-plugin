@@ -138842,6 +138842,35 @@ function parseMappingKey(key) {
 }
 
 // src/config.ts
+var ASYNC_REPLY_TITLE_MODES = [
+  "default",
+  "custom",
+  "hidden"
+];
+function isAsyncReplyTitleMode(value) {
+  return typeof value === "string" && ASYNC_REPLY_TITLE_MODES.includes(value);
+}
+function normalizeAsyncReplyTitleMode(value) {
+  return isAsyncReplyTitleMode(value) ? value : "default";
+}
+var MAX_ASYNC_WAIT_NOTICE_LENGTH = 300;
+var MAX_ASYNC_REPLY_TITLE_LENGTH = 120;
+function normalizeAsyncWaitNotice(value) {
+  if (typeof value !== "string") return "";
+  const text2 = truncateUtf16(
+    sanitizeHandoffText(value.replace(/\r\n?/g, "\n")).trim(),
+    MAX_ASYNC_WAIT_NOTICE_LENGTH
+  );
+  return text2.trimEnd();
+}
+function normalizeAsyncReplyTitleCustom(value) {
+  if (typeof value !== "string") return "";
+  const text2 = truncateUtf16(
+    collapseInlineUnrenderable(value).replace(/\s+/g, " ").trim(),
+    MAX_ASYNC_REPLY_TITLE_LENGTH
+  );
+  return text2.trimEnd();
+}
 var STORAGE_KEYS = {
   config: "config",
   mappings: "mappings",
@@ -138935,6 +138964,10 @@ var DEFAULT_CONFIG = {
   showProgress: false,
   replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
   asyncPushEnabled: true,
+  asyncWaitNoticeDm: "",
+  asyncWaitNoticeGroup: "",
+  asyncReplyTitleMode: "default",
+  asyncReplyTitleCustom: "",
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
@@ -139007,6 +139040,10 @@ function normalizeConfig(raw) {
     // On by default: only an explicit `false` opts out, so a v0.4.0 upgrade
     // gets the zero-config background push.
     asyncPushEnabled: value.asyncPushEnabled !== false,
+    asyncWaitNoticeDm: normalizeAsyncWaitNotice(value.asyncWaitNoticeDm),
+    asyncWaitNoticeGroup: normalizeAsyncWaitNotice(value.asyncWaitNoticeGroup),
+    asyncReplyTitleMode: normalizeAsyncReplyTitleMode(value.asyncReplyTitleMode),
+    asyncReplyTitleCustom: normalizeAsyncReplyTitleCustom(value.asyncReplyTitleCustom),
     itemCardsEnabled: value.itemCardsEnabled !== false,
     // On by default: only an explicit `false` opts out, so an older config
     // keeps the new image capability without any migration.
@@ -139038,7 +139075,7 @@ function sanitizeAppName(value) {
   return truncateUtf16(cleaned, MAX_APP_NAME_LENGTH).trimEnd();
 }
 function isBlankAppProfile(app) {
-  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
+  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
 }
 function emptyAppProfile(id, name = "") {
   return {
@@ -139144,6 +139181,10 @@ var APP_FIELDS = [
   "showProgress",
   "replyTimeoutMinutes",
   "asyncPushEnabled",
+  "asyncWaitNoticeDm",
+  "asyncWaitNoticeGroup",
+  "asyncReplyTitleMode",
+  "asyncReplyTitleCustom",
   "itemCardsEnabled",
   "imageTransferEnabled",
   "fileTransferEnabled",
@@ -139191,6 +139232,10 @@ function exportApp(app) {
     showProgress: app.showProgress,
     replyTimeoutMinutes: app.replyTimeoutMinutes,
     asyncPushEnabled: app.asyncPushEnabled,
+    asyncWaitNoticeDm: app.asyncWaitNoticeDm,
+    asyncWaitNoticeGroup: app.asyncWaitNoticeGroup,
+    asyncReplyTitleMode: app.asyncReplyTitleMode,
+    asyncReplyTitleCustom: app.asyncReplyTitleCustom,
     itemCardsEnabled: app.itemCardsEnabled,
     imageTransferEnabled: app.imageTransferEnabled,
     fileTransferEnabled: app.fileTransferEnabled,
@@ -143730,6 +143775,24 @@ var NOTIFY = {
   pairFailed: "\u914D\u5BF9\u7801\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5728 Orca \u9762\u677F\u91CD\u65B0\u751F\u6210\u540E\u91CD\u8BD5\u3002",
   mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
 };
+function resolveAsyncWaitNotice(item, config) {
+  const custom = item.chatType === "group" && config.groupReplyMode !== "owner-dm" ? normalizeAsyncWaitNotice(config.asyncWaitNoticeGroup) : normalizeAsyncWaitNotice(config.asyncWaitNoticeDm);
+  return custom || NOTIFY.asyncQueued;
+}
+function resolveAsyncReplyHeader(config, botName) {
+  const safeBot = sanitizeLabel(botName, "Bot", 60);
+  const defaultTitle = `\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08${safeBot}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09`;
+  const mode = normalizeAsyncReplyTitleMode(config.asyncReplyTitleMode);
+  if (mode === "hidden") return "";
+  if (mode === "custom") {
+    const custom = normalizeAsyncReplyTitleCustom(config.asyncReplyTitleCustom);
+    if (custom) {
+      const expanded = custom.replace(/\{bot\}/g, () => safeBot).trim();
+      if (expanded) return expanded;
+    }
+  }
+  return defaultTitle;
+}
 function groupAppLink(chatId, domain) {
   const host = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
   return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`;
@@ -144734,14 +144797,15 @@ var Bridge = class {
       task.finish(forwarded ? "done" : "error");
       return;
     }
+    const timeoutNotice = config.asyncPushEnabled ? resolveAsyncWaitNotice(item, config) : NOTIFY.timedOut;
     if (progress) {
       const finished = await progress.finish("timeout", lastBasic, lastDetail);
       control.progress = null;
       if (!finished && !this.turnCancelled(item, control)) {
-        await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true);
+        await this.notify(item, timeoutNotice, true);
       }
     } else if (!this.turnCancelled(item, control)) {
-      await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true);
+      await this.notify(item, timeoutNotice, true);
     }
     if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
       this.asyncWatches.register({
@@ -144793,23 +144857,59 @@ var Bridge = class {
     if (blocked()) return;
     const hasText = withFiles.text.trim() !== "";
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return;
-    const prefix = `\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08${sanitizeLabel(watch.bot, "Bot", 60)}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09
-
-`;
     const mode = normalizeReplyCardMode(config.replyCardMode);
-    if (!await this.sendReplyText(
-      target,
-      hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
-      mode,
-      blocked
-    )) {
-      if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
-      return;
+    const header = resolveAsyncReplyHeader(config, watch.bot);
+    if (hasText) {
+      const cleanBody = withFiles.text.replace(/^(?:[ \t]*\r?\n)+/, "");
+      const text2 = header !== "" ? `${header}
+
+${cleanBody}` : cleanBody;
+      if (!await this.sendReplyText(target, text2, mode, blocked)) {
+        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        return;
+      }
+      if (blocked()) return;
+      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
+      if (blocked()) return;
+      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
+    } else if (header !== "") {
+      if (!await this.sendReplyText(target, header, mode, blocked)) {
+        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        return;
+      }
+      if (blocked()) return;
+      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
+      if (blocked()) return;
+      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
+    } else {
+      const imagesOk = await this.sendImages(
+        target,
+        prepared.images,
+        `async:${watch.item.messageId}`,
+        blocked
+      );
+      if (blocked()) return;
+      const filesOk = await this.sendFiles(
+        target,
+        withFiles.files,
+        `async:${watch.item.messageId}`,
+        blocked
+      );
+      if (blocked()) return;
+      if (target.appendLink) {
+        await this.sendWithFallback(
+          target.chatId,
+          `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
+          target.replyTo,
+          target.replyInThread
+        );
+      }
+      if (blocked()) return;
+      if (!imagesOk || !filesOk) {
+        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        return;
+      }
     }
-    if (blocked()) return;
-    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
-    if (blocked()) return;
-    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
     if (blocked()) return;
     if (watch.completeProgress) {
       try {
@@ -148903,6 +149003,10 @@ var FeishuBridgeRuntime = class {
           showProgress: payload.showProgress ?? target2?.showProgress,
           replyTimeoutMinutes: payload.replyTimeoutMinutes ?? target2?.replyTimeoutMinutes,
           asyncPushEnabled: payload.asyncPushEnabled ?? target2?.asyncPushEnabled,
+          asyncWaitNoticeDm: payload.asyncWaitNoticeDm ?? target2?.asyncWaitNoticeDm,
+          asyncWaitNoticeGroup: payload.asyncWaitNoticeGroup ?? target2?.asyncWaitNoticeGroup,
+          asyncReplyTitleMode: payload.asyncReplyTitleMode ?? target2?.asyncReplyTitleMode,
+          asyncReplyTitleCustom: payload.asyncReplyTitleCustom ?? target2?.asyncReplyTitleCustom,
           itemCardsEnabled: payload.itemCardsEnabled ?? target2?.itemCardsEnabled,
           imageTransferEnabled: payload.imageTransferEnabled ?? target2?.imageTransferEnabled,
           fileTransferEnabled: payload.fileTransferEnabled ?? target2?.fileTransferEnabled,

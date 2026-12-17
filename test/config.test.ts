@@ -1,18 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  ASYNC_REPLY_TITLE_MODES,
   DEFAULT_APP_NAME,
   DEFAULT_CONFIG,
   DEFAULT_PROFILE_ID,
   emptyAppProfile,
   findDuplicateAppId,
+  isAsyncReplyTitleMode,
   isBlankAppProfile,
   isValidProfileId,
   mappingKeyForProfile,
   MAX_APPS,
+  MAX_ASYNC_REPLY_TITLE_LENGTH,
+  MAX_ASYNC_WAIT_NOTICE_LENGTH,
   nextProfileId,
   normalizeAppProfile,
   normalizeAppProfiles,
+  normalizeAsyncReplyTitleCustom,
+  normalizeAsyncReplyTitleMode,
+  normalizeAsyncWaitNotice,
   normalizeConfig,
   normalizeRefused,
   normalizeReplyTimeoutMinutes,
@@ -64,6 +71,10 @@ test('a valid config is normalised, including string textareas', () => {
       showProgress: false,
       replyTimeoutMinutes: 2,
       asyncPushEnabled: true,
+      asyncWaitNoticeDm: '',
+      asyncWaitNoticeGroup: '',
+      asyncReplyTitleMode: 'default',
+      asyncReplyTitleCustom: '',
       itemCardsEnabled: true,
       imageTransferEnabled: true,
       fileTransferEnabled: true,
@@ -438,6 +449,10 @@ test('a profile is blank only when every field is at its default', () => {
     ['showProgress', (app) => { app.showProgress = true }],
     ['replyTimeoutMinutes', (app) => { app.replyTimeoutMinutes = 5 }],
     ['asyncPushEnabled', (app) => { app.asyncPushEnabled = false }],
+    ['asyncWaitNoticeDm', (app) => { app.asyncWaitNoticeDm = '稍后私聊推送' }],
+    ['asyncWaitNoticeGroup', (app) => { app.asyncWaitNoticeGroup = '稍后群内推送' }],
+    ['asyncReplyTitleMode', (app) => { app.asyncReplyTitleMode = 'hidden' }],
+    ['asyncReplyTitleCustom', (app) => { app.asyncReplyTitleCustom = '结果如下' }],
     ['itemCardsEnabled', (app) => { app.itemCardsEnabled = false }],
     ['imageTransferEnabled', (app) => { app.imageTransferEnabled = false }],
     ['fileTransferEnabled', (app) => { app.fileTransferEnabled = false }],
@@ -469,4 +484,128 @@ test('default config clones never share mutable array references', () => {
   assert.deepEqual(DEFAULT_CONFIG.routableBots, [])
   const malformed = normalizeConfig(null)
   assert.notEqual(malformed.routableBots, DEFAULT_CONFIG.routableBots)
+})
+
+test('async notice and reply title fields default to empty/default and survive old configs', () => {
+  for (const config of [DEFAULT_CONFIG, normalizeConfig({}), normalizeConfig(null), emptyAppProfile('app_1')]) {
+    assert.equal(config.asyncWaitNoticeDm, '')
+    assert.equal(config.asyncWaitNoticeGroup, '')
+    assert.equal(config.asyncReplyTitleMode, 'default')
+    assert.equal(config.asyncReplyTitleCustom, '')
+  }
+  const old = normalizeConfig({ appId: 'cli_1', botName: 'Bot', asyncPushEnabled: false })
+  assert.equal(old.appId, 'cli_1')
+  assert.equal(old.botName, 'Bot')
+  assert.equal(old.asyncPushEnabled, false)
+  assert.equal(old.asyncWaitNoticeDm, '')
+  assert.equal(old.asyncWaitNoticeGroup, '')
+  assert.equal(old.asyncReplyTitleMode, 'default')
+  assert.equal(old.asyncReplyTitleCustom, '')
+  const cloned = normalizeConfig({ asyncWaitNoticeDm: 'custom', asyncReplyTitleMode: 'hidden' })
+  assert.equal(cloned.asyncWaitNoticeDm, 'custom')
+  assert.equal(cloned.asyncReplyTitleMode, 'hidden')
+})
+
+test('normalizeAsyncWaitNotice rejects non-strings and cleans line endings and controls', () => {
+  assert.equal(normalizeAsyncWaitNotice(undefined), '')
+  assert.equal(normalizeAsyncWaitNotice(null), '')
+  assert.equal(normalizeAsyncWaitNotice(42), '')
+  assert.equal(normalizeAsyncWaitNotice({ text: 'x' }), '')
+  assert.equal(normalizeAsyncWaitNotice(['x']), '')
+  assert.equal(normalizeAsyncWaitNotice('  line1\r\nline2\rline3  '), 'line1\nline2\nline3')
+  assert.equal(normalizeAsyncWaitNotice('\u0000a\u0007b\u0085c\u202Ed\uD800e'), 'abcde')
+  // Legal newlines and tabs survive; ZWNJ/ZWJ stay.
+  assert.equal(normalizeAsyncWaitNotice('a\tb\n\nc\u200Cd\u200De'), 'a\tb\n\nc\u200Cd\u200De')
+  assert.equal(normalizeAsyncWaitNotice('a\u2028b\u2029c'), 'a\nb\nc')
+  assert.equal(normalizeAsyncWaitNotice('\uD83D\uDE00 ok'), '\uD83D\uDE00 ok')
+})
+
+test('normalizeAsyncWaitNotice bounds to 300 UTF-16 units without leaving a lone surrogate', () => {
+  assert.equal(MAX_ASYNC_WAIT_NOTICE_LENGTH, 300)
+  const short = 'x'.repeat(300)
+  assert.equal(normalizeAsyncWaitNotice(short), short)
+  const over = `  ${'x'.repeat(301)}  `
+  assert.equal(normalizeAsyncWaitNotice(over).length, 300)
+  // Two-unit emoji straddling the boundary is dropped as a whole.
+  const emoji = `${'a'.repeat(299)}😀tail`
+  const cut = normalizeAsyncWaitNotice(emoji)
+  assert.equal(cut, 'a'.repeat(299))
+  assert.equal(/[\uD800-\uDFFF]$/.test(cut), false)
+  // Continuation spaces exposed by the cut are trimmed without shortening the cut.
+  const padded = `${'a'.repeat(299)} ${'b'.repeat(10)}`
+  assert.equal(normalizeAsyncWaitNotice(padded), 'a'.repeat(299))
+  const trailing = `${'a'.repeat(300)}   `
+  assert.equal(normalizeAsyncWaitNotice(trailing).length, 300)
+})
+
+test('normalizeAsyncReplyTitleCustom collapses to one clean bounded line', () => {
+  assert.equal(normalizeAsyncReplyTitleCustom(undefined), '')
+  assert.equal(normalizeAsyncReplyTitleCustom(null), '')
+  assert.equal(normalizeAsyncReplyTitleCustom(12), '')
+  assert.equal(normalizeAsyncReplyTitleCustom({}), '')
+  assert.equal(normalizeAsyncReplyTitleCustom('  Hello\r\n\tWorld   {bot}  '), 'Hello World {bot}')
+  assert.equal(normalizeAsyncReplyTitleCustom('\u0000A\u202E\u0085B'), 'A B')
+  assert.equal(normalizeAsyncReplyTitleCustom('a\uD800b'), 'ab')
+  assert.equal(MAX_ASYNC_REPLY_TITLE_LENGTH, 120)
+  assert.equal(normalizeAsyncReplyTitleCustom('x'.repeat(120)), 'x'.repeat(120))
+  assert.equal(normalizeAsyncReplyTitleCustom(`  ${'x'.repeat(121)}  `), 'x'.repeat(120))
+  const emoji = normalizeAsyncReplyTitleCustom(`${'a'.repeat(119)}😀tail`)
+  assert.equal(emoji, 'a'.repeat(119))
+})
+
+test('async reply title mode accepts only the three known values', () => {
+  assert.deepEqual([...ASYNC_REPLY_TITLE_MODES], ['default', 'custom', 'hidden'])
+  for (const mode of ASYNC_REPLY_TITLE_MODES) {
+    assert.equal(isAsyncReplyTitleMode(mode), true)
+    assert.equal(normalizeAsyncReplyTitleMode(mode), mode)
+  }
+  for (const invalid of ['DEFAULT', 'hidden ', 'other', '', 42, null, undefined, {}, ['custom']]) {
+    assert.equal(isAsyncReplyTitleMode(invalid), false)
+    assert.equal(normalizeAsyncReplyTitleMode(invalid), 'default')
+  }
+})
+
+test('normalizeConfig normalizes the four async notice/title fields', () => {
+  const config = normalizeConfig({
+    asyncWaitNoticeDm: '  dm\r\nnotice\u0000  ',
+    asyncWaitNoticeGroup: ` ${'g'.repeat(400)} `,
+    asyncReplyTitleMode: 'custom',
+    asyncReplyTitleCustom: '  {bot}\r\n完成\t了 ' + 'z'.repeat(200)
+  })
+  assert.equal(config.asyncWaitNoticeDm, 'dm\nnotice')
+  assert.equal(config.asyncWaitNoticeGroup.length, 300)
+  assert.equal(config.asyncReplyTitleMode, 'custom')
+  assert.equal(config.asyncReplyTitleCustom.startsWith('{bot} 完成 了 z'), true)
+  assert.equal(config.asyncReplyTitleCustom.length, 120)
+  const fallback = normalizeConfig({
+    asyncReplyTitleMode: 'bogus',
+    asyncWaitNoticeDm: 123,
+    asyncReplyTitleCustom: null
+  })
+  assert.equal(fallback.asyncReplyTitleMode, 'default')
+  assert.equal(fallback.asyncWaitNoticeDm, '')
+  assert.equal(fallback.asyncReplyTitleCustom, '')
+})
+
+test('the four async notice/title fields never trigger a reconnect on change', () => {
+  const previous = emptyAppProfile('app_1')
+  const next = {
+    ...previous,
+    asyncWaitNoticeDm: 'custom dm',
+    asyncWaitNoticeGroup: 'custom group',
+    asyncReplyTitleMode: 'hidden' as const,
+    asyncReplyTitleCustom: '标题 {bot}'
+  }
+  assert.equal(
+    shouldReconnectProfileChange(previous, next, { hasChannel: true, hasSecret: true }),
+    false
+  )
+  // App ID changes still reconnect, as the control.
+  assert.equal(
+    shouldReconnectProfileChange(previous, { ...next, appId: 'cli_2' }, {
+      hasChannel: true,
+      hasSecret: true
+    }),
+    true
+  )
 })

@@ -117,3 +117,52 @@ test('loadLanguage and saveLanguage persist the preference safely', () => {
   assert.equal(loadLanguage(storage), 'en')
   assert.doesNotThrow(() => saveLanguage('zh', null))
 })
+
+test('async wait notice and reply title copy exists in both locales', () => {
+  const keys = [
+    'asyncWaitNoticeDmLabel',
+    'asyncWaitNoticeGroupLabel',
+    'asyncWaitNoticeDmPlaceholder',
+    'asyncWaitNoticeGroupPlaceholder',
+    'asyncWaitNoticeHint',
+    'asyncReplyTitleLabel',
+    'asyncReplyTitleModeDefault',
+    'asyncReplyTitleModeCustom',
+    'asyncReplyTitleModeHidden',
+    'asyncReplyTitleHint',
+    'asyncReplyTitleCustomLabel',
+    'asyncReplyTitleCustomPlaceholder',
+    'asyncReplyTitleCustomHint',
+    'asyncReplyTitleHiddenHint',
+    'asyncCopyDisabledHint'
+  ]
+  for (const lang of LANGS) {
+    for (const key of keys) {
+      assert.equal(typeof I18N[lang][key], 'string', `${lang}.${key}`)
+      assert.ok(I18N[lang][key].trim().length > 0, `${lang}.${key} is empty`)
+    }
+  }
+  for (const lang of LANGS) {
+    const modes = [
+      I18N[lang].asyncReplyTitleModeDefault,
+      I18N[lang].asyncReplyTitleModeCustom,
+      I18N[lang].asyncReplyTitleModeHidden
+    ]
+    assert.equal(new Set(modes).size, 3, `${lang} title mode labels must differ`)
+    assert.ok(I18N[lang].asyncWaitNoticeHint.includes('私聊') || I18N[lang].asyncWaitNoticeHint.includes('DM'))
+    assert.ok(I18N[lang].asyncReplyTitleCustomPlaceholder.includes('{bot}'))
+    assert.ok(I18N[lang].asyncReplyTitleCustomHint.includes('{bot}'))
+  }
+})
+
+test('text draft save copy covers every text draft, not just allowlists', () => {
+  assert.ok(I18N.zh.saveBarLabel.includes('{count}'))
+  assert.equal(I18N.zh.saveBarLabel.includes('白名单'), false)
+  assert.equal(I18N.en.saveBarLabel.toLowerCase().includes('allowlist'), false)
+  assert.equal(I18N.zh.modalLeaveTitle.includes('白名单'), false)
+  assert.ok(I18N.zh.modalLeaveBody.includes('{count}'))
+  assert.equal(I18N.zh.savedTextToast.includes('白名单'), false)
+  assert.equal(I18N.en.savedTextToast.toLowerCase().includes('allowlist'), false)
+  assert.ok(I18N.zh.routingFootnote.includes('异步'))
+  assert.ok(I18N.en.routingFootnote.toLowerCase().includes('async'))
+})

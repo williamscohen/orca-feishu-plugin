@@ -40,6 +40,9 @@ import {
 } from './replies'
 import {
   groupRecentContextLimit,
+  normalizeAsyncReplyTitleCustom,
+  normalizeAsyncReplyTitleMode,
+  normalizeAsyncWaitNotice,
   normalizeReplyTimeoutMinutes,
   type BridgeConfig
 } from './config'
@@ -294,6 +297,46 @@ export const NOTIFY = {
   pairFailed: '配对码无效或已过期，请在 Orca 面板重新生成后重试。',
   mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
 } as const
+
+/**
+ * The timeout notice for one message: the custom notice for the location the
+ * async push will actually land in (a group for in-place group replies, a DM
+ * for private chats and group `owner-dm` mode), else the default text.
+ */
+export function resolveAsyncWaitNotice(
+  item: Pick<IncomingMessage, 'chatType'>,
+  config: Pick<BridgeConfig, 'groupReplyMode' | 'asyncWaitNoticeDm' | 'asyncWaitNoticeGroup'>
+): string {
+  const custom =
+    item.chatType === 'group' && config.groupReplyMode !== 'owner-dm'
+      ? normalizeAsyncWaitNotice(config.asyncWaitNoticeGroup)
+      : normalizeAsyncWaitNotice(config.asyncWaitNoticeDm)
+  return custom || NOTIFY.asyncQueued
+}
+
+/**
+ * The header prepended to a late async reply. `hidden` returns an empty string
+ * so callers skip the header entirely; `custom` expands `{bot}` with a callback
+ * so replacement patterns in the bot name stay literal, and falls back to the
+ * default header whenever the custom text is blank.
+ */
+export function resolveAsyncReplyHeader(
+  config: Pick<BridgeConfig, 'asyncReplyTitleMode' | 'asyncReplyTitleCustom'>,
+  botName: string
+): string {
+  const safeBot = sanitizeLabel(botName, 'Bot', 60)
+  const defaultTitle = `📬 异步回推（${safeBot}，任务已完成）`
+  const mode = normalizeAsyncReplyTitleMode(config.asyncReplyTitleMode)
+  if (mode === 'hidden') return ''
+  if (mode === 'custom') {
+    const custom = normalizeAsyncReplyTitleCustom(config.asyncReplyTitleCustom)
+    if (custom) {
+      const expanded = custom.replace(/\{bot\}/g, () => safeBot).trim()
+      if (expanded) return expanded
+    }
+  }
+  return defaultTitle
+}
 
 /** One-click jump back to the group a private reply came from. */
 export function groupAppLink(chatId: string, domain: 'feishu' | 'lark'): string {
@@ -1802,14 +1845,17 @@ export class Bridge {
       return
     }
 
+    const timeoutNotice = config.asyncPushEnabled
+      ? resolveAsyncWaitNotice(item, config)
+      : NOTIFY.timedOut
     if (progress) {
       const finished = await progress.finish('timeout', lastBasic, lastDetail)
       control.progress = null
       if (!finished && !this.turnCancelled(item, control)) {
-        await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
+        await this.notify(item, timeoutNotice, true)
       }
     } else if (!this.turnCancelled(item, control)) {
-      await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
+      await this.notify(item, timeoutNotice, true)
     }
 
     if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
@@ -1895,27 +1941,65 @@ export class Bridge {
     if (blocked()) return
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return
-    const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    // An attachment-only late reply still carries the push header, so the
-    // owner sees which task finished before the pictures/files.
-    if (
-      !(await this.sendReplyText(
+    const header = resolveAsyncReplyHeader(config, watch.bot)
+    if (hasText) {
+      // Drop only leading blank lines so a hidden header starts at the reply's
+      // own first line; the first line's indentation and all inner formatting stay.
+      const cleanBody = withFiles.text.replace(/^(?:[ \t]*\r?\n)+/, '')
+      const text = header !== '' ? `${header}\n\n${cleanBody}` : cleanBody
+      if (!(await this.sendReplyText(target, text, mode, blocked))) {
+        if (!blocked()) this.logActive('异步回推发送失败。', 'error')
+        return
+      }
+      if (blocked()) return
+      // Message-level key: `watch.key` is conversation-level, so reusing it
+      // would silently drop every later async image/file in the same chat.
+      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
+      if (blocked()) return
+      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked)
+    } else if (header !== '') {
+      // An attachment-only late reply still carries the push header, so the
+      // owner sees which task finished before the pictures/files.
+      if (!(await this.sendReplyText(target, header, mode, blocked))) {
+        if (!blocked()) this.logActive('异步回推发送失败。', 'error')
+        return
+      }
+      if (blocked()) return
+      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
+      if (blocked()) return
+      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked)
+    } else {
+      // Hidden header with no text: never send an empty text reply, only the
+      // attachments, then the owner-dm AppLink the text would have carried.
+      const imagesOk = await this.sendImages(
         target,
-        hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
-        mode,
+        prepared.images,
+        `async:${watch.item.messageId}`,
         blocked
-      ))
-    ) {
-      if (!blocked()) this.logActive('异步回推发送失败。', 'error')
-      return
+      )
+      if (blocked()) return
+      const filesOk = await this.sendFiles(
+        target,
+        withFiles.files,
+        `async:${watch.item.messageId}`,
+        blocked
+      )
+      if (blocked()) return
+      if (target.appendLink) {
+        await this.sendWithFallback(
+          target.chatId,
+          `回到原群：${target.appendLink}`,
+          target.replyTo,
+          target.replyInThread
+        )
+      }
+      if (blocked()) return
+      if (!imagesOk || !filesOk) {
+        if (!blocked()) this.logActive('异步回推发送失败。', 'error')
+        return
+      }
     }
-    if (blocked()) return
-    // Message-level key: `watch.key` is conversation-level, so reusing it
-    // would silently drop every later async image/file in the same chat.
-    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
-    if (blocked()) return
-    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked)
     // The sends above may have been the last work before a stop/delete/recall.
     // The entry check is not enough: the push can complete after the stop
     // commits, and `completeProgress` writes the card through `updateCard`.

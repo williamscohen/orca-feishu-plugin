@@ -70,6 +70,10 @@ const EMPTY_PROFILE = {
   showProgress: false,
   replyTimeoutMinutes: 2,
   asyncPushEnabled: true,
+  asyncWaitNoticeDm: '',
+  asyncWaitNoticeGroup: '',
+  asyncReplyTitleMode: 'default',
+  asyncReplyTitleCustom: '',
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
@@ -9659,6 +9663,287 @@ test('doc reading failures emit warn logs retrievable by logs.list level filter'
     assert.equal(JSON.stringify(warns).includes('raw error secret body'), false)
   } finally {
     main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('async wait notice and reply title settings save, normalize, clear and keep omitted values', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = {
+      profileId: 'default',
+      appId: 'cli_async_copy',
+      botName: 'Async Bot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    }
+
+    const saved = (await worker.request('config.save', {
+      ...base,
+      asyncWaitNoticeDm: '  私聊\r\n第一行\r第二行  ',
+      asyncWaitNoticeGroup: '群\u0007提醒\n请稍候',
+      asyncReplyTitleMode: 'custom',
+      asyncReplyTitleCustom: '  ✅   完成\t了 {bot}  '
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+
+    const view = appOf(await worker.request('config.get'))
+    assert.equal(view.asyncWaitNoticeDm, '私聊\n第一行\n第二行')
+    assert.equal(view.asyncWaitNoticeGroup, '群提醒\n请稍候')
+    assert.equal(view.asyncReplyTitleMode, 'custom')
+    assert.equal(view.asyncReplyTitleCustom, '✅ 完成 了 {bot}')
+
+    const post = worker.posts.filter((entry) => entry.event === 'config.changed').at(-1)
+    assert.ok(post, 'a saved config must post config.changed')
+    const posted = appOf(post.payload)
+    assert.equal(posted.asyncWaitNoticeDm, '私聊\n第一行\n第二行')
+    assert.equal(posted.asyncWaitNoticeGroup, '群提醒\n请稍候')
+    assert.equal(posted.asyncReplyTitleMode, 'custom')
+    assert.equal(posted.asyncReplyTitleCustom, '✅ 完成 了 {bot}')
+
+    const keptSave = (await worker.request('config.save', {
+      ...base,
+      botName: 'Renamed'
+    })) as { ok: boolean; error?: string }
+    assert.equal(keptSave.ok, true, keptSave.error)
+    const kept = appOf(await worker.request('config.get'))
+    assert.equal(kept.botName, 'Renamed')
+    assert.equal(kept.asyncWaitNoticeDm, '私聊\n第一行\n第二行', 'omitted wait notice must persist')
+    assert.equal(kept.asyncWaitNoticeGroup, '群提醒\n请稍候', 'omitted group notice must persist')
+    assert.equal(kept.asyncReplyTitleMode, 'custom', 'omitted title mode must persist')
+    assert.equal(kept.asyncReplyTitleCustom, '✅ 完成 了 {bot}', 'omitted custom title must persist')
+
+    const clearedSave = (await rawRequest(host, 'config.save', {
+      ...base,
+      asyncWaitNoticeDm: '',
+      asyncWaitNoticeGroup: '',
+      asyncReplyTitleMode: 'bogus',
+      asyncReplyTitleCustom: ''
+    })) as { ok: boolean; error?: string }
+    assert.equal(clearedSave.ok, true, clearedSave.error)
+    const cleared = appOf(await worker.request('config.get'))
+    assert.equal(cleared.asyncWaitNoticeDm, '', 'an explicit empty string must clear the DM notice')
+    assert.equal(cleared.asyncWaitNoticeGroup, '', 'an explicit empty string must clear the group notice')
+    assert.equal(cleared.asyncReplyTitleMode, 'default', 'an invalid title mode falls back to default')
+    assert.equal(cleared.asyncReplyTitleCustom, '', 'an explicit empty string must clear the custom title')
+
+    const boundedSave = (await worker.request('config.save', {
+      ...base,
+      asyncWaitNoticeDm: 'x'.repeat(350),
+      asyncWaitNoticeGroup: 'a\u0000\u0007b\nc',
+      asyncReplyTitleMode: 'custom',
+      asyncReplyTitleCustom: `  ${'y'.repeat(200)}  `
+    })) as { ok: boolean; error?: string }
+    assert.equal(boundedSave.ok, true, boundedSave.error)
+    const bounded = appOf(await worker.request('config.get'))
+    assert.equal(bounded.asyncWaitNoticeDm, 'x'.repeat(300))
+    assert.equal(bounded.asyncWaitNoticeGroup, 'ab\nc')
+    assert.equal(bounded.asyncReplyTitleMode, 'custom')
+    assert.equal(bounded.asyncReplyTitleCustom, 'y'.repeat(120))
+
+    const hostileSave = (await rawRequest(host, 'config.save', {
+      ...base,
+      asyncWaitNoticeDm: 42,
+      asyncWaitNoticeGroup: false,
+      asyncReplyTitleMode: 7,
+      asyncReplyTitleCustom: ['not', 'text']
+    })) as { ok: boolean; error?: string }
+    assert.equal(hostileSave.ok, true, hostileSave.error)
+    const hostile = appOf(await worker.request('config.get'))
+    assert.equal(hostile.asyncWaitNoticeDm, '')
+    assert.equal(hostile.asyncWaitNoticeGroup, '')
+    assert.equal(hostile.asyncReplyTitleMode, 'default')
+    assert.equal(hostile.asyncReplyTitleCustom, '')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('changing only the async notice and reply title settings never reconnects the app', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const oldChannel = controlledChannel({ gateConnect: false })
+  const newChannel = controlledChannel({ gateConnect: false })
+  const channels = [oldChannel, newChannel]
+  let factoryCalls = 0
+  main.setRuntimeOverrides({
+    channelFactory: () => {
+      factoryCalls += 1
+      const next = channels.shift()
+      if (!next) throw new Error('unexpected extra channel')
+      return next.channel
+    },
+    cli: () =>
+      fakeCli({
+        uid: 'u1',
+        number: 1,
+        owner: { name: 'TestBot' },
+        title: 'Idle',
+        status: 'needs_you',
+        chat: null,
+        question: null,
+        version: 1,
+        lastEventId: 'evt-idle',
+        updatedAt: 0
+      }).cli
+  })
+  try {
+    const base = {
+      profileId: 'default',
+      appId: 'cli_async_reconnect',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    }
+    await saveKeepConfig(worker, { ...base, skipReconnect: true })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+    const connected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(connected.ok, true, connected.error)
+    assert.equal(oldChannel.state.connected, true)
+    assert.equal(oldChannel.state.connects, 1)
+    assert.equal(factoryCalls, 1)
+
+    const saved = (await worker.request('config.save', {
+      ...base,
+      asyncWaitNoticeDm: '稍候',
+      asyncWaitNoticeGroup: '群稍候',
+      asyncReplyTitleMode: 'custom',
+      asyncReplyTitleCustom: '完成 {bot}'
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    await flushAsyncWork()
+    await flushAsyncWork()
+    assert.equal(factoryCalls, 1, 'async text settings must not reconnect')
+    assert.equal(oldChannel.state.connects, 1)
+    assert.equal(oldChannel.state.disconnects, 0)
+    assert.equal(oldChannel.state.connected, true)
+
+    const domainSaved = (await worker.request('config.save', {
+      ...base,
+      domain: 'lark',
+      asyncWaitNoticeDm: '稍候',
+      asyncWaitNoticeGroup: '群稍候',
+      asyncReplyTitleMode: 'custom',
+      asyncReplyTitleCustom: '完成 {bot}'
+    })) as { ok: boolean; error?: string }
+    assert.equal(domainSaved.ok, true, domainSaved.error)
+    await flushUntil(() => newChannel.state.connected, 100)
+    assert.equal(factoryCalls, 2, 'a domain change still reconnects')
+    assert.ok(oldChannel.state.disconnects >= 1, 'the old channel must be closed')
+    assert.equal(oldChannel.state.connected, false)
+    assert.equal(newChannel.state.connects, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('M3 two queued saves of one profile merge all four async settings', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await saveKeepConfig(worker, {
+      appId: 'cli_base',
+      botName: 'Base'
+    })
+    const before = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{ id: string; revision: number }>
+    }
+    const revision = before.apps.find((app) => app.id === 'default')!.revision
+    assert.ok(revision > 0, 'the config view must expose a real revision')
+
+    let writes = 0
+    const firstEntered = deferred()
+    const releaseFirst = deferred()
+    host.respond('storage.set', async () => {
+      writes += 1
+      if (writes === 1) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      return { ok: true }
+    })
+
+    const first = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_base',
+      botName: 'Base',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      asyncWaitNoticeDm: '稍候',
+      asyncWaitNoticeGroup: '',
+      asyncReplyTitleMode: 'default',
+      asyncReplyTitleCustom: '完成 {bot}',
+      baseRevision: revision,
+      clientId: 'panel-async',
+      clientSeq: 1,
+      changedFields: ['asyncWaitNoticeDm', 'asyncReplyTitleCustom']
+    })
+    await firstEntered.promise
+    const second = rawRequest(host, 'config.save', {
+      profileId: 'default',
+      appId: 'cli_base',
+      botName: 'Base',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true,
+      asyncWaitNoticeDm: '',
+      asyncWaitNoticeGroup: '群稍候',
+      asyncReplyTitleMode: 'custom',
+      asyncReplyTitleCustom: '',
+      baseRevision: revision,
+      clientId: 'panel-async',
+      clientSeq: 2,
+      changedFields: ['asyncWaitNoticeGroup', 'asyncReplyTitleMode']
+    })
+    releaseFirst.resolve()
+    const [a, b] = (await Promise.all([first, second])) as [
+      { ok: boolean; error?: string },
+      { ok: boolean; error?: string }
+    ]
+    assert.equal(a.ok, true, a.error)
+    assert.equal(b.ok, true, b.error)
+
+    const config = (await rawRequest(host, 'config.get')) as {
+      apps: Array<{
+        id: string
+        asyncWaitNoticeDm: string
+        asyncWaitNoticeGroup: string
+        asyncReplyTitleMode: string
+        asyncReplyTitleCustom: string
+      }>
+    }
+    const app = config.apps.find((candidate) => candidate.id === 'default')!
+    assert.equal(app.asyncWaitNoticeDm, '稍候', 'the first queued DM notice was reverted')
+    assert.equal(app.asyncWaitNoticeGroup, '群稍候', 'the second queued group notice was lost')
+    assert.equal(app.asyncReplyTitleMode, 'custom', 'the second queued title mode was lost')
+    assert.equal(app.asyncReplyTitleCustom, '完成 {bot}', 'the first queued custom title was reverted')
+  } finally {
     await worker.deactivate()
   }
 })

@@ -84,6 +84,10 @@ const EMPTY_PROFILE: AppProfileView = {
   showProgress: false,
   replyTimeoutMinutes: 2,
   asyncPushEnabled: true,
+  asyncWaitNoticeDm: '',
+  asyncWaitNoticeGroup: '',
+  asyncReplyTitleMode: 'default',
+  asyncReplyTitleCustom: '',
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
@@ -598,7 +602,7 @@ export function App(): JSX.Element {
     [commitDraft, enqueueSave, showToast, tr]
   )
 
-  /** Saves the three allowlist textareas; ignores re-entry while in flight. */
+  /** Saves the allowlist textareas and custom text drafts; ignores re-entry while in flight. */
   const saveText = useCallback((): Promise<boolean> => {
     if (savingTextRef.current) return Promise.resolve(false)
     savingTextRef.current = true
@@ -610,7 +614,10 @@ export function App(): JSX.Element {
       dmAllowlist: draftRef.current.dmAllowlist,
       groupAllowlist: draftRef.current.groupAllowlist,
       groupSenderAllowlist: draftRef.current.groupSenderAllowlist,
-      groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides
+      groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides,
+      asyncWaitNoticeDm: draftRef.current.asyncWaitNoticeDm,
+      asyncWaitNoticeGroup: draftRef.current.asyncWaitNoticeGroup,
+      asyncReplyTitleCustom: draftRef.current.asyncReplyTitleCustom
     }
     return enqueueSave(
       (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
@@ -620,7 +627,10 @@ export function App(): JSX.Element {
           'dmAllowlist',
           'groupAllowlist',
           'groupSenderAllowlist',
-          'groupRecentContextOverrides'
+          'groupRecentContextOverrides',
+          'asyncWaitNoticeDm',
+          'asyncWaitNoticeGroup',
+          'asyncReplyTitleCustom'
         ],
         onFailure: (message) => setSettingsError(message)
       }
