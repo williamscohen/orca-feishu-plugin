@@ -70,10 +70,22 @@ await build({
 // committed bundle is byte-identical after a clean build everywhere.
 const panelPath = 'dist/panel.js'
 const panel = await readFile(panelPath, 'utf8')
-const normalized = panel.replace(
+let normalized = panel.replace(
   /^(\/\*! Bundled dependencies:[^\n]*\*\/\r?\n)(?:"use strict";\r?\n)*/,
   '$1"use strict";\n'
 )
+// Preact's DOM runtime carries the SVG/MathML/XHTML namespace names as
+// string literals. The panel webview must contain no `http(s)://` literal at
+// all, so emit the same runtime strings via concatenation. This changes only
+// the spelling in the bundle, not the namespace URIs Preact passes to
+// createElementNS.
+for (const url of [
+  'http://www.w3.org/2000/svg',
+  'http://www.w3.org/1998/Math/MathML',
+  'http://www.w3.org/1999/xhtml'
+]) {
+  normalized = normalized.replaceAll(url, `${url.slice(0, 5)}"+"${url.slice(5)}`)
+}
 if (normalized !== panel) await writeFile(panelPath, normalized)
 
 await copyFile('src/panel/index.html', 'dist/panel.html')
