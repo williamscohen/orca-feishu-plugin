@@ -1,6 +1,13 @@
 /** @jsxImportSource preact */
 import type { JSX } from 'preact'
-import { GROUP_RECENT_CONTEXT_MAX, REPLY_TIMEOUT_MINUTES } from '../config'
+import {
+  ASYNC_REPLY_TITLE_MODES,
+  GROUP_RECENT_CONTEXT_MAX,
+  MAX_ASYNC_REPLY_TITLE_LENGTH,
+  MAX_ASYNC_WAIT_NOTICE_LENGTH,
+  REPLY_TIMEOUT_MINUTES,
+  type AsyncReplyTitleMode
+} from '../config'
 import { normalizeReplyCardMode, REPLY_CARD_MODES } from '../reply-card'
 import type { BotView } from '../protocol'
 import { Alert, Chevron, Switch } from './components'
@@ -13,6 +20,12 @@ const MODE_KEYS: Record<string, { title: string; desc: string; tag?: string }> =
   compact: { title: 'modeCompact', desc: 'modeCompactDesc' },
   expanded: { title: 'modeExpanded', desc: 'modeExpandedDesc' },
   classic: { title: 'modeClassic', desc: 'modeClassicDesc' }
+}
+
+const TITLE_MODE_KEYS: Record<AsyncReplyTitleMode, string> = {
+  default: 'asyncReplyTitleModeDefault',
+  custom: 'asyncReplyTitleModeCustom',
+  hidden: 'asyncReplyTitleModeHidden'
 }
 
 function botOptions(
@@ -211,6 +224,97 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
             label={tr('capAsync')}
             hint={tr('capAsyncHint')}
           />
+
+          <div class="async-copy-settings">
+            <div class="field">
+              <label class="field-label" for="routing-async-wait-dm">
+                {tr('asyncWaitNoticeDmLabel')}
+              </label>
+              <textarea
+                id="routing-async-wait-dm"
+                class="textarea"
+                rows={2}
+                maxLength={MAX_ASYNC_WAIT_NOTICE_LENGTH}
+                value={draft.asyncWaitNoticeDm}
+                placeholder={tr('asyncWaitNoticeDmPlaceholder')}
+                disabled={!draft.asyncPushEnabled}
+                aria-label={tr('asyncWaitNoticeDmLabel')}
+                onInput={(event) =>
+                  props.onDraftChange({ asyncWaitNoticeDm: event.currentTarget.value })
+                }
+              />
+            </div>
+            <div class="field">
+              <label class="field-label" for="routing-async-wait-group">
+                {tr('asyncWaitNoticeGroupLabel')}
+              </label>
+              <textarea
+                id="routing-async-wait-group"
+                class="textarea"
+                rows={2}
+                maxLength={MAX_ASYNC_WAIT_NOTICE_LENGTH}
+                value={draft.asyncWaitNoticeGroup}
+                placeholder={tr('asyncWaitNoticeGroupPlaceholder')}
+                disabled={!draft.asyncPushEnabled}
+                aria-label={tr('asyncWaitNoticeGroupLabel')}
+                onInput={(event) =>
+                  props.onDraftChange({ asyncWaitNoticeGroup: event.currentTarget.value })
+                }
+              />
+            </div>
+            <p class="field-hint">{tr('asyncWaitNoticeHint')}</p>
+
+            <div>
+              <div class="field-label">{tr('asyncReplyTitleLabel')}</div>
+              <div
+                class="async-title-modes"
+                role="group"
+                aria-label={tr('asyncReplyTitleLabel')}
+              >
+                {ASYNC_REPLY_TITLE_MODES.map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    class={`choice-card async-title-mode${draft.asyncReplyTitleMode === mode ? ' is-selected' : ''}`}
+                    aria-pressed={draft.asyncReplyTitleMode === mode ? 'true' : 'false'}
+                    disabled={!draft.asyncPushEnabled || busy}
+                    onClick={() => props.onAutoSave({ asyncReplyTitleMode: mode })}
+                  >
+                    <strong class="choice-title">{tr(TITLE_MODE_KEYS[mode])}</strong>
+                  </button>
+                ))}
+              </div>
+              <p class="field-hint">{tr('asyncReplyTitleHint')}</p>
+              {draft.asyncReplyTitleMode === 'custom' ? (
+                <div class="field">
+                  <label class="field-label" for="routing-async-title-custom">
+                    {tr('asyncReplyTitleCustomLabel')}
+                  </label>
+                  <input
+                    id="routing-async-title-custom"
+                    class="input"
+                    type="text"
+                    maxLength={MAX_ASYNC_REPLY_TITLE_LENGTH}
+                    value={draft.asyncReplyTitleCustom}
+                    placeholder={tr('asyncReplyTitleCustomPlaceholder')}
+                    disabled={!draft.asyncPushEnabled}
+                    aria-label={tr('asyncReplyTitleCustomLabel')}
+                    onInput={(event) =>
+                      props.onDraftChange({ asyncReplyTitleCustom: event.currentTarget.value })
+                    }
+                  />
+                  <p class="field-hint">{tr('asyncReplyTitleCustomHint')}</p>
+                </div>
+              ) : null}
+              {draft.asyncReplyTitleMode === 'hidden' ? (
+                <p class="field-hint">{tr('asyncReplyTitleHiddenHint')}</p>
+              ) : null}
+            </div>
+
+            {!draft.asyncPushEnabled ? (
+              <p class="field-hint">{tr('asyncCopyDisabledHint')}</p>
+            ) : null}
+          </div>
           <Switch
             checked={draft.itemCardsEnabled}
             onChange={(checked) => props.onAutoSave({ itemCardsEnabled: checked })}

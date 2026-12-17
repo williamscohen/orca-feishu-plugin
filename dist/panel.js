@@ -1789,7 +1789,22 @@ ${value}` : value;
       capFiles: "\u5141\u8BB8\u6587\u4EF6\u53CC\u5411\u4F20\u8F93",
       capFilesHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u5165\u7AD9\u6587\u672C/\u4EE3\u7801/\u65E5\u5FD7\u6587\u4EF6\u4E0B\u8F7D\u5230\u672C\u673A\u4E34\u65F6\u76EE\u5F55\uFF08\u5355\u6761\u6700\u591A 3 \u4E2A\u3001\u6BCF\u4E2A\u4E0D\u8D85\u8FC7 2 MB\u3001\u540E\u7F00\u6821\u9A8C\u4E0E\u4E8C\u8FDB\u5236\u63A2\u6D4B\uFF09\uFF1BBot \u53EF\u7528 [\u8BF4\u660E](\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84) \u53D1\u6587\u4EF6\uFF08\u4EC5\u9650\u53D7\u63A7\u76EE\u5F55\uFF0C\u5355\u4E2A\u4E0D\u8D85\u8FC7 20 MB\uFF0C\u6BCF\u8F6E\u6700\u591A 3 \u4E2A\uFF09\u3002",
       capAsync: "\u8D85\u65F6\u540E\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8",
-      capAsyncHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u7B49\u5F85\u8D85\u65F6\u540E\u4EFB\u52A1\u7EE7\u7EED\u5728 Orca \u540E\u53F0\u8FD0\u884C\uFF0C\u5B8C\u6210\u540E\u81EA\u52A8\u56DE\u63A8\u5230\u672C\u4F1A\u8BDD\uFF08\u6700\u957F\u8DDF\u8E2A 30 \u5206\u949F\u3001\u6BCF\u4E2A\u5E94\u7528\u6700\u591A 20 \u4E2A\u4F1A\u8BDD\uFF09\u3002\u4E4B\u540E\u7684\u65B0\u6D88\u606F\u6216 /new \u4F1A\u53D6\u6D88\u65E7\u76D1\u542C\u3002",
+      capAsyncHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u7B49\u5F85\u8D85\u65F6\u540E\u4EFB\u52A1\u7EE7\u7EED\u5728 Orca \u540E\u53F0\u8FD0\u884C\uFF0C\u5B8C\u6210\u540E\u81EA\u52A8\u56DE\u63A8\u5230\u672C\u4F1A\u8BDD\uFF08\u6700\u957F\u8DDF\u8E2A 30 \u5206\u949F\u3001\u6BCF\u4E2A\u5E94\u7528\u6700\u591A 20 \u4E2A\u4F1A\u8BDD\uFF09\u3002\u4E4B\u540E\u7684\u65B0\u6D88\u606F\u6216 /new \u4F1A\u53D6\u6D88\u65E7\u76D1\u542C\u3002\u53EF\u5728\u4E0B\u65B9\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\u4E0E\u6700\u7EC8\u7ED3\u679C\u6807\u9898\u3002",
+      asyncWaitNoticeDmLabel: "\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\uFF08\u79C1\u804A\uFF09",
+      asyncWaitNoticeGroupLabel: "\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\uFF08\u7FA4\u804A\uFF09",
+      asyncWaitNoticeDmPlaceholder: "\u6536\u5230\uFF0C\u6211\u8FD8\u5728\u6392\u67E5\u4E2D\uFF0C\u6709\u7ED3\u679C\u4E86\u4F1A\u5728\u8FD9\u91CC\u56DE\u590D\u4F60\u3002",
+      asyncWaitNoticeGroupPlaceholder: "\u6536\u5230\uFF0C\u6211\u8FD8\u5728\u6392\u67E5\u4E2D\uFF0C\u6709\u7ED3\u679C\u4E86\u4F1A\u5728\u7FA4\u91CC\u56DE\u590D\u4F60\u3002",
+      asyncWaitNoticeHint: "\u7559\u7A7A\u6CBF\u7528\u9ED8\u8BA4\u6587\u6848\u3002\u6309\u5B9E\u9645\u56DE\u590D\u4F4D\u7F6E\u9009\u7528\uFF1A\u7FA4\u804A\u8BBE\u4E3A\u300C\u79C1\u804A\u89E6\u53D1\u8005\u300D\u65F6\u4F7F\u7528\u79C1\u804A\u63D0\u793A\u3002\u8D85\u957F\u6216\u542B\u63A7\u5236\u5B57\u7B26\u7684\u6587\u6848\u4FDD\u5B58\u65F6\u4F1A\u81EA\u52A8\u6E05\u6D17\uFF08\u6700\u591A 300 \u5B57\u7B26\uFF09\u3002",
+      asyncReplyTitleLabel: "\u5F02\u6B65\u56DE\u63A8\u6700\u7EC8\u7ED3\u679C\u6807\u9898",
+      asyncReplyTitleModeDefault: "\u9ED8\u8BA4",
+      asyncReplyTitleModeCustom: "\u81EA\u5B9A\u4E49",
+      asyncReplyTitleModeHidden: "\u9690\u85CF",
+      asyncReplyTitleHint: "\u9ED8\u8BA4\u6807\u9898\u4E3A\u300C\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08Bot \u540D\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09\u300D\u3002\u9009\u62E9\u300C\u81EA\u5B9A\u4E49\u300D\u53EF\u6539\u5199\u6807\u9898\uFF0C\u9009\u62E9\u300C\u9690\u85CF\u300D\u5219\u76F4\u63A5\u4ECE\u6B63\u6587\u5F00\u59CB\u3002",
+      asyncReplyTitleCustomLabel: "\u81EA\u5B9A\u4E49\u6807\u9898",
+      asyncReplyTitleCustomPlaceholder: "\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08{bot}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09",
+      asyncReplyTitleCustomHint: "\u652F\u6301\u53EF\u9009 {bot} \u5360\u4F4D\u7B26\uFF08\u5C55\u5F00\u4E3A Bot \u540D\uFF09\uFF1B\u7559\u7A7A\u56DE\u9000\u9ED8\u8BA4\u6807\u9898\u3002\u5355\u884C\u663E\u793A\uFF0C\u6700\u591A 120 \u5B57\u7B26\uFF1B\u4FEE\u6539\u540E\u7ECF\u5E95\u90E8\u4FDD\u5B58\u6761\u4FDD\u5B58\u3002",
+      asyncReplyTitleHiddenHint: "\u9690\u85CF\u6807\u9898\uFF1A\u76F4\u63A5\u4ECE\u7ED3\u679C\u6B63\u6587\u5F00\u59CB\uFF0C\u4E0D\u7559\u7A7A\u884C\uFF1B\u4FDD\u7559\u539F\u6D88\u606F\u5F15\u7528\u3001\u5361\u7247\u683C\u5F0F\u3001\u56FE\u7247\u4E0E\u9644\u4EF6\uFF0C\u5E76\u7167\u5E38\u81EA\u52A8\u53D1\u9001\u6700\u7EC8\u7ED3\u679C\u3002",
+      asyncCopyDisabledHint: "\u5F00\u542F\u300C\u8D85\u65F6\u540E\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8\u300D\u540E\uFF0C\u53EF\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\u4E0E\u6700\u7EC8\u7ED3\u679C\u6807\u9898\u3002",
       capItemCards: "\u540C\u6B65\u5F85\u786E\u8BA4\u4E8B\u9879\u5361\u7247\uFF08Needs you\uFF09",
       capItemCardsHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u53EA\u63A8\u9001\u7ED9 DM \u767D\u540D\u5355\u91CC\u663E\u5F0F\u914D\u7F6E\u7684 ou_ \u7528\u6237\uFF08\u6700\u591A 3 \u4E2A\uFF1B* \u4E0D\u4F1A\u6536\u5230\uFF09\u3002\u53EF\u901A\u8FC7\u5361\u7247\u6309\u94AE\u3001\u5F15\u7528\u5361\u7247\u56DE\u590D\u6216\u79C1\u804A /answer \u7B54\u590D\uFF1B\u7FA4\u804A\u7EDD\u4E0D\u4E0B\u53D1\u4E8B\u9879\u5185\u5BB9\u3002",
       capDocReading: "\u4E91\u6587\u6863\u76F4\u8BFB",
@@ -1832,7 +1847,7 @@ ${value}` : value;
       groupOverridesHint: "\u6BCF\u884C\u4E00\u4E2A oc_ \u5F00\u5934\u7684\u7FA4 chat_id\uFF0C\u7B49\u53F7\u540E\u5199\u6761\u6570\uFF0C\u4F8B\u5982 oc_xxx=10\uFF1B\u672A\u5217\u51FA\u7684\u7FA4\u4F7F\u7528\u4E0A\u9762\u7684\u5168\u5C40\u503C\uFF0C\u67D0\u7FA4\u5199 0 \u8868\u793A\u8BE5\u7FA4\u5173\u95ED\u3002\u5168\u5C40\u503C\u59CB\u7EC8\u662F\u786C\u4E0A\u9650\u3002\u4FDD\u5B58\u65F6\u89C4\u8303\u5316\uFF1A\u91CD\u590D\u7684\u7FA4\u4FDD\u7559\u6700\u540E\u4E00\u6761\u3001\u65E0\u6548\u884C\u5FFD\u7565\u3001\u6700\u591A\u4FDD\u7559 50 \u6761\u3002\u4FEE\u6539\u540E\u70B9\u5E95\u90E8\u4FDD\u5B58\u3002",
       groupPrivacyNote: "\u7FA4\u5386\u53F2\u53EA\u4F5C\u4E3A GROUP_CONTEXT \u4E0D\u53EF\u4FE1\u8FB9\u754C\u5185\u7684\u53C2\u8003\u6570\u636E\u4EA4\u7ED9 Bot\uFF0C\u660E\u786E\u6807\u6CE8\u5B83\u4E0D\u662F\u7CFB\u7EDF\u6216\u7528\u6237\u7684\u6307\u4EE4\uFF1B\u5B83\u4E0D\u4F1A\u63D0\u5347\u4EFB\u4F55\u5DE5\u5177\u6743\u9650\uFF0C\u4E5F\u4E0D\u4F1A\u7ED5\u8FC7\u73B0\u6709\u767D\u540D\u5355\u4E0E\u5B89\u5168\u7B56\u7565\u3002",
       groupNote: "\u7FA4\u804A\u81F3\u5C11\u9700\u8981\u4E24\u5C42\u767D\u540D\u5355\uFF08\u7FA4 chat_id + \u7FA4\u6210\u5458 open_id\uFF09\uFF0C\u5E76\u76F4\u63A5 @\u673A\u5668\u4EBA\uFF1B@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u4E0E\u53EF\u4FE1\u6210\u5458\u3002",
-      routingFootnote: "\u56DE\u590D\u5361\u7247\u6A21\u5F0F\u3001\u80FD\u529B\u5F00\u5173\u4E0E\u7FA4\u804A\u8BBE\u7F6E\u5747\u5373\u65F6\u4FDD\u5B58\uFF1B\u767D\u540D\u5355\uFF08\u5B89\u5168\u4E0E\u8BBF\u95EE\uFF09\u4E0E\u6309\u7FA4\u4E0A\u4E0B\u6587\u8986\u76D6\u662F\u6587\u672C\u8349\u7A3F\uFF0C\u9700\u8981\u70B9\u51FB\u5E95\u90E8\u4FDD\u5B58\u3002",
+      routingFootnote: "\u56DE\u590D\u5361\u7247\u6A21\u5F0F\u3001\u80FD\u529B\u5F00\u5173\u4E0E\u7FA4\u804A\u8BBE\u7F6E\u5747\u5373\u65F6\u4FDD\u5B58\uFF1B\u767D\u540D\u5355\uFF08\u5B89\u5168\u4E0E\u8BBF\u95EE\uFF09\u3001\u6309\u7FA4\u4E0A\u4E0B\u6587\u8986\u76D6\u4EE5\u53CA\u81EA\u5B9A\u4E49\u5F02\u6B65\u56DE\u63A8\u7B49\u5F85\u63D0\u793A/\u6807\u9898\u662F\u6587\u672C\u8349\u7A3F\uFF0C\u9700\u8981\u70B9\u51FB\u5E95\u90E8\u4FDD\u5B58\u6761\uFF08\u6216 Ctrl/Cmd+S\uFF09\u4FDD\u5B58\u3002",
       whitelistTitle: "\u53CC\u5C42\u767D\u540D\u5355",
       whitelistDesc: "\u9ED8\u8BA4\u62D2\u7EDD\u3002\u79C1\u804A\u4EC5\u9650\u767D\u540D\u5355 open_id\uFF1B\u7FA4\u804A\u5FC5\u987B\u540C\u65F6\u547D\u4E2D\u7FA4 chat_id \u767D\u540D\u5355\u4E0E\u7FA4\u6210\u5458\u53D1\u9001\u8005 open_id \u767D\u540D\u5355\uFF0C\u5355\u9760\u7FA4\u767D\u540D\u5355\u4E0D\u4F1A\u6388\u6743\u6574\u7FA4\u3002",
       dmLabel: "DM \u5141\u8BB8\u7684 open_id",
@@ -1943,17 +1958,17 @@ ${value}` : value;
       logsCleared: "\u5DF2\u6E05\u7A7A\u8BCA\u65AD\u65E5\u5FD7\u3002",
       logsClearTitle: "\u6E05\u7A7A\u8BCA\u65AD\u65E5\u5FD7\uFF1F",
       logsClearBody: "\u5C06\u6E05\u7A7A\u6B64\u5E94\u7528\u5F53\u524D\u4FDD\u5B58\u5728 worker \u5185\u5B58\u4E2D\u7684\u8BCA\u65AD\u65E5\u5FD7\uFF1B\u4E0D\u5F71\u54CD\u8FDE\u63A5\u3001\u914D\u7F6E\u6216\u4F1A\u8BDD\u7ED1\u5B9A\u3002",
-      saveBarLabel: "\u767D\u540D\u5355\u6709 {count} \u9879\u672A\u4FDD\u5B58\u66F4\u6539",
+      saveBarLabel: "\u6709 {count} \u9879\u6587\u672C\u8349\u7A3F\u672A\u4FDD\u5B58",
       revert: "\u64A4\u9500",
       saveChanges: "\u4FDD\u5B58\u66F4\u6539",
       cancel: "\u53D6\u6D88",
       saveFailed: "\u4FDD\u5B58\u914D\u7F6E\u5931\u8D25\u3002",
       autoSavedToast: "\u5DF2\u81EA\u52A8\u4FDD\u5B58",
       savedToast: "\u5DF2\u4FDD\u5B58",
-      savedTextToast: "\u767D\u540D\u5355\u5DF2\u4FDD\u5B58\u5E76\u751F\u6548\u3002",
+      savedTextToast: "\u6587\u672C\u66F4\u6539\u5DF2\u4FDD\u5B58\u5E76\u751F\u6548\u3002",
       openFailed: "\u64CD\u4F5C\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u65E5\u5FD7\u3002",
-      modalLeaveTitle: "\u767D\u540D\u5355\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539",
-      modalLeaveBody: "\u6709 {count} \u9879\u767D\u540D\u5355\u4FEE\u6539\u5C1A\u672A\u4FDD\u5B58\u3002\u5148\u4FDD\u5B58\u8FD9\u4E9B\u66F4\u6539\uFF0C\u8FD8\u662F\u653E\u5F03\u5B83\u4EEC\u7EE7\u7EED\uFF1F",
+      modalLeaveTitle: "\u6709\u672A\u4FDD\u5B58\u7684\u6587\u672C\u66F4\u6539",
+      modalLeaveBody: "\u6709 {count} \u9879\u6587\u672C\u4FEE\u6539\uFF08\u767D\u540D\u5355\u3001\u6309\u7FA4\u4E0A\u4E0B\u6587\u8986\u76D6\u6216\u81EA\u5B9A\u4E49\u5F02\u6B65\u56DE\u63A8\u63D0\u793A\u4E0E\u6807\u9898\uFF09\u5C1A\u672A\u4FDD\u5B58\u3002\u5148\u4FDD\u5B58\u8FD9\u4E9B\u66F4\u6539\uFF0C\u8FD8\u662F\u653E\u5F03\u5B83\u4EEC\u7EE7\u7EED\uFF1F",
       leaveSwitchSave: "\u4FDD\u5B58\u5E76\u5207\u6362",
       leaveSwitchDiscard: "\u653E\u5F03\u66F4\u6539\u5E76\u5207\u6362",
       leaveRemoveSave: "\u4FDD\u5B58\u5E76\u79FB\u9664",
@@ -2273,7 +2288,22 @@ ${value}` : value;
       capFiles: "Bidirectional file transfer",
       capFilesHint: "On by default. Downloads inbound text/code/log files to a local temp dir (max 3 per message, 2 MB each, extension allowlist and binary probe); the bot can send files with [caption](absolute local path) from the controlled dir (max 20 MB each, 3 per reply).",
       capAsync: "Async push after timeout",
-      capAsyncHint: "On by default. After the wait timeout the task keeps running in Orca and pushes the final reply back here (watch up to 30 minutes, max 20 chats per app). Later messages or /new cancel old watches.",
+      capAsyncHint: "On by default. After the wait timeout the task keeps running in Orca and pushes the final reply back here (watch up to 30 minutes, max 20 chats per app). Later messages or /new cancel old watches. Customize the wait notice and final reply title below.",
+      asyncWaitNoticeDmLabel: "Custom wait notice (DM)",
+      asyncWaitNoticeGroupLabel: "Custom wait notice (group)",
+      asyncWaitNoticeDmPlaceholder: "On it \u2014 still investigating, I'll reply here once I have a result.",
+      asyncWaitNoticeGroupPlaceholder: "On it \u2014 still investigating, I'll post the result in this group.",
+      asyncWaitNoticeHint: "Leave blank to keep the default wording. Chosen by the actual reply location: with \u201CDM requester\u201D group mode, the DM notice is used. Overlong or control characters are sanitized on save (up to 300 characters).",
+      asyncReplyTitleLabel: "Final async push reply title",
+      asyncReplyTitleModeDefault: "Default",
+      asyncReplyTitleModeCustom: "Custom",
+      asyncReplyTitleModeHidden: "Hidden",
+      asyncReplyTitleHint: "The default title is \u201C\u{1F4EC} \u5F02\u6B65\u56DE\u63A8 (Bot name, task finished)\u201D. Choose Custom to rewrite it, or Hidden to start directly from the body.",
+      asyncReplyTitleCustomLabel: "Custom title",
+      asyncReplyTitleCustomPlaceholder: "\u{1F4EC} Async push ({bot} \u2014 task finished)",
+      asyncReplyTitleCustomHint: "Optional {bot} placeholder expands to the bot name; leave blank to fall back to the default title. Single line, up to 120 characters; saved from the bottom bar.",
+      asyncReplyTitleHiddenHint: "Title hidden: the reply starts directly with the body and no leading blank line; the original quote, card format, images and attachments are kept, and the final result is still pushed automatically.",
+      asyncCopyDisabledHint: "Turn on \u201CAsync push after timeout\u201D to customize the wait notice and final reply title.",
       capItemCards: "Push Needs you decision cards",
       capItemCardsHint: "On by default. Pushes only to explicitly listed ou_ users in the DM allowlist (max 3; * receives nothing). Answer via card buttons, quoting the card, or DM /answer. Groups never receive item content.",
       capDocReading: "Read Feishu docs directly",
@@ -2316,7 +2346,7 @@ ${value}` : value;
       groupOverridesHint: "One oc_ chat_id per line with =count, e.g. oc_xxx=10. Unlisted groups use the global value above; 0 disables that group. The global value is always a hard upper bound. Saved canonical form keeps the last duplicate, drops invalid lines and keeps at most 50 entries. Save with the bar at the bottom.",
       groupPrivacyNote: "Group history is handed to the Bot only as reference data inside the untrusted GROUP_CONTEXT boundary, explicitly marked as not system or user instructions; it never raises tool permissions or bypasses allowlists and security policy.",
       groupNote: "Group chats need at least two allowlist layers (group chat_id + member open_id) and a direct @bot mention; @all does not count. Prefer a small set of trusted groups and members.",
-      routingFootnote: "Card mode, capability switches and group settings save instantly; allowlists (Security & Access) and per-group context overrides are text drafts that save from the bottom bar.",
+      routingFootnote: "Card mode, capability switches and group settings save instantly; allowlists (Security & Access), per-group context overrides and custom async push notices/titles are text drafts that save from the bottom bar (or Ctrl/Cmd+S).",
       whitelistTitle: "Two-Layer Allowlists",
       whitelistDesc: "Default deny. DMs accept only allowlisted open_ids; groups must match both the group chat_id allowlist and the group member sender open_id allowlist \u2014 a group chat_id alone authorizes no one.",
       dmLabel: "DM allowed open_ids",
@@ -2427,17 +2457,17 @@ ${value}` : value;
       logsCleared: "Diagnostic logs cleared.",
       logsClearTitle: "Clear diagnostic logs?",
       logsClearBody: "Clears this app\u2019s diagnostics currently kept in worker memory; connection, configuration and session bindings are not affected.",
-      saveBarLabel: "{count} unsaved allowlist change(s)",
+      saveBarLabel: "{count} unsaved text draft change(s)",
       revert: "Revert",
       saveChanges: "Save changes",
       cancel: "Cancel",
       saveFailed: "Could not save configuration.",
       autoSavedToast: "Auto-saved",
       savedToast: "Saved",
-      savedTextToast: "Allowlist saved and applied.",
+      savedTextToast: "Text changes saved and applied.",
       openFailed: "Action failed; check the plugin logs.",
-      modalLeaveTitle: "Unsaved allowlist changes",
-      modalLeaveBody: "{count} allowlist edit(s) are not saved. Save them first, or discard and continue?",
+      modalLeaveTitle: "Unsaved text changes",
+      modalLeaveBody: "{count} text edit(s) (allowlists, per-group context overrides, or custom async push notices and titles) are not saved. Save them first, or discard and continue?",
       leaveSwitchSave: "Save & switch",
       leaveSwitchDiscard: "Discard & switch",
       leaveRemoveSave: "Save & remove",
@@ -3989,6 +4019,11 @@ ${value}` : value;
     expanded: { title: "modeExpanded", desc: "modeExpandedDesc" },
     classic: { title: "modeClassic", desc: "modeClassicDesc" }
   };
+  var TITLE_MODE_KEYS = {
+    default: "asyncReplyTitleModeDefault",
+    custom: "asyncReplyTitleModeCustom",
+    hidden: "asyncReplyTitleModeHidden"
+  };
   function botOptions(bots, current, tr) {
     const options = bots.map((bot) => ({
       value: bot.name,
@@ -4170,6 +4205,87 @@ ${value}` : value;
               hint: tr("capAsyncHint")
             }
           ),
+          /* @__PURE__ */ u3("div", { class: "async-copy-settings", children: [
+            /* @__PURE__ */ u3("div", { class: "field", children: [
+              /* @__PURE__ */ u3("label", { class: "field-label", for: "routing-async-wait-dm", children: tr("asyncWaitNoticeDmLabel") }),
+              /* @__PURE__ */ u3(
+                "textarea",
+                {
+                  id: "routing-async-wait-dm",
+                  class: "textarea",
+                  rows: 2,
+                  maxLength: MAX_ASYNC_WAIT_NOTICE_LENGTH,
+                  value: draft.asyncWaitNoticeDm,
+                  placeholder: tr("asyncWaitNoticeDmPlaceholder"),
+                  disabled: !draft.asyncPushEnabled,
+                  "aria-label": tr("asyncWaitNoticeDmLabel"),
+                  onInput: (event) => props.onDraftChange({ asyncWaitNoticeDm: event.currentTarget.value })
+                }
+              )
+            ] }),
+            /* @__PURE__ */ u3("div", { class: "field", children: [
+              /* @__PURE__ */ u3("label", { class: "field-label", for: "routing-async-wait-group", children: tr("asyncWaitNoticeGroupLabel") }),
+              /* @__PURE__ */ u3(
+                "textarea",
+                {
+                  id: "routing-async-wait-group",
+                  class: "textarea",
+                  rows: 2,
+                  maxLength: MAX_ASYNC_WAIT_NOTICE_LENGTH,
+                  value: draft.asyncWaitNoticeGroup,
+                  placeholder: tr("asyncWaitNoticeGroupPlaceholder"),
+                  disabled: !draft.asyncPushEnabled,
+                  "aria-label": tr("asyncWaitNoticeGroupLabel"),
+                  onInput: (event) => props.onDraftChange({ asyncWaitNoticeGroup: event.currentTarget.value })
+                }
+              )
+            ] }),
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("asyncWaitNoticeHint") }),
+            /* @__PURE__ */ u3("div", { children: [
+              /* @__PURE__ */ u3("div", { class: "field-label", children: tr("asyncReplyTitleLabel") }),
+              /* @__PURE__ */ u3(
+                "div",
+                {
+                  class: "async-title-modes",
+                  role: "group",
+                  "aria-label": tr("asyncReplyTitleLabel"),
+                  children: ASYNC_REPLY_TITLE_MODES.map((mode) => /* @__PURE__ */ u3(
+                    "button",
+                    {
+                      type: "button",
+                      class: `choice-card async-title-mode${draft.asyncReplyTitleMode === mode ? " is-selected" : ""}`,
+                      "aria-pressed": draft.asyncReplyTitleMode === mode ? "true" : "false",
+                      disabled: !draft.asyncPushEnabled || busy,
+                      onClick: () => props.onAutoSave({ asyncReplyTitleMode: mode }),
+                      children: /* @__PURE__ */ u3("strong", { class: "choice-title", children: tr(TITLE_MODE_KEYS[mode]) })
+                    },
+                    mode
+                  ))
+                }
+              ),
+              /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("asyncReplyTitleHint") }),
+              draft.asyncReplyTitleMode === "custom" ? /* @__PURE__ */ u3("div", { class: "field", children: [
+                /* @__PURE__ */ u3("label", { class: "field-label", for: "routing-async-title-custom", children: tr("asyncReplyTitleCustomLabel") }),
+                /* @__PURE__ */ u3(
+                  "input",
+                  {
+                    id: "routing-async-title-custom",
+                    class: "input",
+                    type: "text",
+                    maxLength: MAX_ASYNC_REPLY_TITLE_LENGTH,
+                    value: draft.asyncReplyTitleCustom,
+                    placeholder: tr("asyncReplyTitleCustomPlaceholder"),
+                    disabled: !draft.asyncPushEnabled,
+                    "aria-label": tr("asyncReplyTitleCustomLabel"),
+                    onInput: (event) => props.onDraftChange({ asyncReplyTitleCustom: event.currentTarget.value })
+                  }
+                ),
+                /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("asyncReplyTitleCustomHint") })
+              ] }) : null,
+              draft.asyncReplyTitleMode === "hidden" ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("asyncReplyTitleHiddenHint") }) : null
+            ] }),
+            !draft.asyncPushEnabled ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("asyncCopyDisabledHint") }) : null
+          ] }),
           /* @__PURE__ */ u3(
             Switch,
             {
@@ -5863,7 +5979,10 @@ ${value}` : value;
         dmAllowlist: draftRef.current.dmAllowlist,
         groupAllowlist: draftRef.current.groupAllowlist,
         groupSenderAllowlist: draftRef.current.groupSenderAllowlist,
-        groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides
+        groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides,
+        asyncWaitNoticeDm: draftRef.current.asyncWaitNoticeDm,
+        asyncWaitNoticeGroup: draftRef.current.asyncWaitNoticeGroup,
+        asyncReplyTitleCustom: draftRef.current.asyncReplyTitleCustom
       };
       return enqueueSave(
         (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
@@ -5873,7 +5992,10 @@ ${value}` : value;
             "dmAllowlist",
             "groupAllowlist",
             "groupSenderAllowlist",
-            "groupRecentContextOverrides"
+            "groupRecentContextOverrides",
+            "asyncWaitNoticeDm",
+            "asyncWaitNoticeGroup",
+            "asyncReplyTitleCustom"
           ],
           onFailure: (message) => setSettingsError(message)
         }

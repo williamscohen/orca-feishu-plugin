@@ -1541,6 +1541,30 @@ html.dark .app.theme-auto {
   font-size: 12.5px;
   font-weight: 650;
 }
+.async-copy-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 14px;
+  border-top: 1px solid var(--fb-border);
+}
+.async-copy-settings .textarea {
+  min-height: 0;
+}
+.async-copy-settings + .switch-row {
+  border-top: 1px solid var(--fb-border);
+}
+.async-title-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.async-title-mode {
+  text-align: center;
+  align-items: center;
+  padding: 8px 10px;
+}
 .pair-hero {
   display: flex;
   flex-direction: column;
