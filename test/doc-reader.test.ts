@@ -121,6 +121,26 @@ test('neutralizeDocBoundary neutralizes forged boundary markers case-insensitive
   assert.ok(neutralized.includes('[FEISHU_DOC_CLOSE]'))
 })
 
+test('neutralizeDocBoundary neutralizes zero-width-obfuscated markers and keeps emoji', () => {
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'
+  const neutralized = neutralizeDocBoundary(
+    [
+      'a <<<\u200dFEISHU_DOC source="x"',
+      'b FEISHU_DOC\u200d>>> c',
+      'c <\u200b<\u200c<F\u200dEISHU_DOC',
+      'd FEISHU\u200c_DOC>>> e',
+      `family ${family} stays`
+    ].join('\n')
+  )
+  assert.equal(neutralized.includes('<<<FEISHU_DOC'), false)
+  assert.equal(neutralized.includes('FEISHU_DOC>>>'), false)
+  assert.equal(/<<<(?:\s|\u200b|\u200c|\u200d|\ufeff)*FEISHU_DOC/i.test(neutralized), false)
+  assert.equal(/FEISHU_DOC(?:\s|\u200b|\u200c|\u200d|\ufeff)*>>>/i.test(neutralized), false)
+  assert.equal(neutralized.split('[FEISHU_DOC_OPEN]').length - 1, 2)
+  assert.equal(neutralized.split('[FEISHU_DOC_CLOSE]').length - 1, 2)
+  assert.ok(neutralized.includes(`family ${family} stays`))
+})
+
 test('normalizeDocContent unifies newlines, strips controls and trims lines', () => {
   assert.equal(
     normalizeDocContent('\u0000第一行  \r\n第二行\t \r\n\r\n第三行\u0007'),
@@ -264,6 +284,75 @@ test('DocReader degrades a non-docx wiki node without calling docx', async () =>
   assert.ok(
     result.text.includes('该知识库节点为 sheet 类型，暂不支持直读，仅支持 docx 云文档')
   )
+})
+
+test('DocReader wiki getNode failures never add the legacy /docs hint', async () => {
+  const business = fakeClient({
+    async getWikiNode() {
+      return { code: 99991672, msg: 'raw-error-body' }
+    }
+  })
+  const businessLogs: string[] = []
+  const businessResult = await new DocReader(business.client, {
+    log: (message) => businessLogs.push(message)
+  }).read({ text: 'https://acme.feishu.cn/wiki/WikiBiz' })
+  assert.ok(businessResult.text.includes(DOC_ERROR_MESSAGES.missingPermission))
+  assert.equal(businessResult.text.includes('仅支持新版 docx 云文档'), false)
+  assert.equal(businessResult.text.includes('raw-error-body'), false)
+  assert.equal(businessResult.failed, true)
+  assert.ok(businessLogs.includes('直读失败 code=99991672'))
+
+  const thrown = fakeClient({
+    async getWikiNode() {
+      throw Object.assign(new Error('raw thrown detail'), { code: 99991672 })
+    }
+  })
+  const thrownResult = await new DocReader(thrown.client).read({
+    text: 'https://acme.feishu.cn/wiki/WikiThrow'
+  })
+  assert.ok(thrownResult.text.includes(DOC_ERROR_MESSAGES.missingPermission))
+  assert.equal(thrownResult.text.includes('仅支持新版 docx 云文档'), false)
+  assert.equal(thrownResult.text.includes('raw thrown detail'), false)
+
+  const network = fakeClient({
+    async getWikiNode() {
+      throw new Error('ECONNRESET raw wiki detail')
+    }
+  })
+  const networkLogs: string[] = []
+  const networkResult = await new DocReader(network.client, {
+    log: (message) => networkLogs.push(message)
+  }).read({ text: 'https://acme.feishu.cn/wiki/WikiNet' })
+  assert.ok(networkResult.text.includes(DOC_ERROR_MESSAGES.failed))
+  assert.equal(networkResult.text.includes('仅支持新版 docx 云文档'), false)
+  assert.equal(networkResult.text.includes('ECONNRESET'), false)
+  assert.ok(networkLogs.includes('直读失败：网络或调用异常。'))
+
+  const timers: Array<{ handler: () => void; ms: number }> = []
+  const hung = fakeClient({
+    async getWikiNode() {
+      return new Promise(() => {})
+    }
+  })
+  const timeoutLogs: string[] = []
+  const timeoutReader = new DocReader(hung.client, {
+    now: () => 1000,
+    setTimer: (handler, ms) => {
+      timers.push({ handler, ms })
+      return timers.length as unknown as ReturnType<typeof setTimeout>
+    },
+    clearTimer: () => {},
+    log: (message) => timeoutLogs.push(message)
+  })
+  const pending = timeoutReader.read({ text: 'https://acme.feishu.cn/wiki/WikiSlow' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(timers.length, 1)
+  timers[0]!.handler()
+  const timeoutResult = await pending
+  assert.equal(timeoutResult.timedOut, true)
+  assert.ok(timeoutResult.text.includes(DOC_ERROR_MESSAGES.failed))
+  assert.equal(timeoutResult.text.includes('仅支持新版 docx 云文档'), false)
+  assert.ok(timeoutLogs.includes('直读失败：超时。'))
 })
 
 test('DocReader attempts legacy /docs/ links as docx and explains failures', async () => {

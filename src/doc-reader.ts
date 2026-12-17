@@ -160,18 +160,36 @@ export function extractDocLinks(
 }
 
 /**
+ * Gap allowed between boundary marker characters: whitespace plus zero-width
+ * characters (`U+200B`..`U+200D`, `U+FEFF`). `sanitizeHandoffText` keeps
+ * ZWJ/ZWNJ for legitimate compound emoji, so a forged marker may hide them
+ * between letters; matching them here neutralizes the marker without stripping
+ * them globally from the document body.
+ */
+const DOC_BOUNDARY_GAP = '[\\s\\u200b\\u200c\\u200d\\ufeff]*'
+
+function spacedDocBoundary(marker: string): string {
+  return [...marker]
+    .map((char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join(DOC_BOUNDARY_GAP)
+}
+
+const DOC_OPEN_BOUNDARY = new RegExp(spacedDocBoundary('<<<FEISHU_DOC'), 'gi')
+const DOC_CLOSE_BOUNDARY = new RegExp(spacedDocBoundary('FEISHU_DOC>>>'), 'gi')
+
+/**
  * Neutralizes a forged `FEISHU_DOC` boundary inside document text. Each line
- * is treated separately so `<<<FEISHU_DOC`, `FEISHU_DOC>>>` and whitespace /
- * case variants all become harmless placeholders; the rendered block therefore
- * keeps exactly one real opening and one real closing marker.
+ * is treated separately so `<<<FEISHU_DOC`, `FEISHU_DOC>>>`, whitespace,
+ * zero-width and case variants all become harmless placeholders; the rendered
+ * block therefore keeps exactly one real opening and one real closing marker.
  */
 export function neutralizeDocBoundary(text: string): string {
   return text
     .split('\n')
     .map((line) =>
       line
-        .replace(/<\s*<\s*<\s*FEISHU_DOC/gi, '[FEISHU_DOC_OPEN]')
-        .replace(/FEISHU_DOC\s*>\s*>\s*>/gi, '[FEISHU_DOC_CLOSE]')
+        .replace(DOC_OPEN_BOUNDARY, '[FEISHU_DOC_OPEN]')
+        .replace(DOC_CLOSE_BOUNDARY, '[FEISHU_DOC_CLOSE]')
     )
     .join('\n')
 }
@@ -488,7 +506,7 @@ export class DocReader implements DocReaderPort {
         () => this.client.getWikiNode({ token: link.token }),
         this.timeoutFor(budget)
       )
-      if (!nodeOutcome.ok) return this.failureFromCall(link, nodeOutcome, true)
+      if (!nodeOutcome.ok) return this.failureFromCall(link, nodeOutcome, false)
       const response = this.responseStatus(nodeOutcome.value)
       if (!response.ok) return this.failureFromCode(link, response.code, false)
       const node = this.wikiNodeOf(nodeOutcome.value)

@@ -747,28 +747,43 @@ export class Bridge {
 
     let cancelledTurn = false
     const control = this.controls.get(id)
+    let reaction: ReactionHandle | null = null
     if (control) {
       cancelledTurn = !control.cancelled
       control.cancelled = true
       const progress = control.progress
       control.progress = null
       progress?.dispose()
-      const reaction = control.reaction
+      reaction = control.reaction
       control.reaction = null
-      if (reaction) await this.endReaction({ messageId: id }, reaction)
     }
 
+    // Cancel the background watch synchronously before any awaited reaction
+    // removal: a hung or slow `removeReaction` must never delay watch
+    // cancellation or release of the session-busy marker.
     const cancelledWatch = this.asyncWatches.cancelMessage(id)
-    if (!this.active()) return
-    if (removedQueued || cancelledTurn || cancelledWatch) {
-      // One generic line only: never raw external ids (a non-allowlisted
-      // group/chat id could leak into the log ring), message text or sender.
-      this.log('收到消息撤回事件，已取消对应处理。')
+    try {
+      // Re-check after the synchronous cancellation: a stop/retire committed
+      // before this point must not issue a reaction request.
+      if (reaction && this.active()) {
+        await this.endReaction({ messageId: id }, reaction)
+      }
+    } finally {
+      // Stop/retire during the reaction await must not write a log line or
+      // wake idle waiters on a retired Bridge.
+      if (this.active()) {
+        if (removedQueued || cancelledTurn || cancelledWatch) {
+          // One generic line only: never raw external ids (a non-allowlisted
+          // group/chat id could leak into the log ring), message text or
+          // sender.
+          this.log('收到消息撤回事件，已取消对应处理。')
+        }
+        // Recalls for messages this bridge never queued, tracked or watched
+        // are silent: any group member recalling ordinary messages must not
+        // flood the bounded diagnostic log ring.
+        this.settleIdle()
+      }
     }
-    // Recalls for messages this bridge never queued, tracked or watched are
-    // silent: any group member recalling ordinary messages must not flood the
-    // bounded diagnostic log ring.
-    this.settleIdle()
   }
 
   /** True once the turn's message was recalled, or its control is cancelled. */
@@ -1159,6 +1174,9 @@ export class Bridge {
           await this.notify(item, NOTIFY.noBot, false)
           return
         }
+        // A recall (or stop) committed before the reset runs must skip the
+        // MappingStore mutation entirely, leaving any existing binding intact.
+        if (this.turnCancelled(item, control)) return
         await this.resetMappingByKey(item, actualKey as string)
         // Release the reset gate before a following turn re-checks it; the
         // active key marker keeps the binding busy for the rest of process().

@@ -5937,3 +5937,115 @@ test('doc reading never scans group history context for links', async () => {
     ctx.stateFile.cleanup()
   }
 })
+
+test('recall cancels the async watch before a hung reaction removal resolves', async () => {
+  const readStarted = deferred()
+  const releaseRead = deferred()
+  let removeCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      readStarted.resolve()
+      await releaseRead.promise
+      return emptyRead('working')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      progress: true,
+      reactions: true,
+      channelOverrides: {
+        removeReaction: () => {
+          removeCalls += 1
+          return new Promise<void>(() => {})
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await readStarted.promise
+    ctx.bridge.asyncWatcher.register({
+      key: 'oc_watch_busy',
+      bot: 'TestBot',
+      orcaChatId: 'chat-1',
+      item: dm('m1'),
+      body: 'body',
+      baseline: { count: 0, newestAssistant: null, newestEntry: '' }
+    })
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(ctx.bridge.isSessionBusy('oc_watch_busy'), true)
+
+    const recall = ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(removeCalls, 1)
+    // The watch and its busy marker are released even though removeReaction
+    // has not resolved yet.
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_watch_busy'), false)
+    assert.equal(ctx.bridge.isSessionBusy('oc_watch_busy'), false)
+
+    releaseRead.resolve()
+    await settle(ctx.bridge)
+    // The recall Promise intentionally stays pending until the channel
+    // reaction call settles; never await it here.
+    void recall.catch(() => {})
+  } finally {
+    releaseRead.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall before /new reset keeps the existing MappingStore binding', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-old', updatedAt: 1 } } }
+  )
+  try {
+    const mutable = ctx.bridge as unknown as { getConfig: () => BridgeConfig }
+    const original = mutable.getConfig.bind(ctx.bridge)
+    let calls = 0
+    mutable.getConfig = () => {
+      calls += 1
+      // Call 1 is policy evaluation, call 2 admission, call 3 is process()
+      // after its top-level turnCancelled check and right before `/new`
+      // reaches resetMappingByKey. Record the recall synchronously there.
+      if (calls === 3) void ctx.bridge.handleRecall('m-new', 'oc_dm_1')
+      return original()
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-new', '/new')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.ok(calls >= 3)
+    const mapping = await ctx.mappings.get('oc_dm_1')
+    assert.equal(mapping?.orcaChatId, 'chat-old')
+    assert.equal(ctx.sent.length, 0)
+    assert.ok(ctx.logs.includes('收到消息撤回事件，已取消对应处理。'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall before message arrival drops a /new reset and preserves the mapping', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-old', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleRecall('m-new-early', 'oc_dm_1')
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-new-early', '/new')), {
+      allowed: false,
+      reason: 'recalled'
+    })
+    await settle(ctx.bridge)
+    assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-old')
+    assert.equal(ctx.sent.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})

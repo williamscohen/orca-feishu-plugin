@@ -142486,9 +142486,15 @@ function extractDocLinks(text2, maxLinks = DOC_READ_LIMITS.maxLinks) {
   if (limit === 0) return [];
   return findAllDocLinks(text2).slice(0, limit);
 }
+var DOC_BOUNDARY_GAP = "[\\s\\u200b\\u200c\\u200d\\ufeff]*";
+function spacedDocBoundary(marker) {
+  return [...marker].map((char) => char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(DOC_BOUNDARY_GAP);
+}
+var DOC_OPEN_BOUNDARY = new RegExp(spacedDocBoundary("<<<FEISHU_DOC"), "gi");
+var DOC_CLOSE_BOUNDARY = new RegExp(spacedDocBoundary("FEISHU_DOC>>>"), "gi");
 function neutralizeDocBoundary(text2) {
   return text2.split("\n").map(
-    (line) => line.replace(/<\s*<\s*<\s*FEISHU_DOC/gi, "[FEISHU_DOC_OPEN]").replace(/FEISHU_DOC\s*>\s*>\s*>/gi, "[FEISHU_DOC_CLOSE]")
+    (line) => line.replace(DOC_OPEN_BOUNDARY, "[FEISHU_DOC_OPEN]").replace(DOC_CLOSE_BOUNDARY, "[FEISHU_DOC_CLOSE]")
   ).join("\n");
 }
 function escapeDocAttribute(value) {
@@ -142699,7 +142705,7 @@ ${DOC_BUDGET_TRUNCATED_MARKER}`;
         () => this.client.getWikiNode({ token: link.token }),
         this.timeoutFor(budget)
       );
-      if (!nodeOutcome.ok) return this.failureFromCall(link, nodeOutcome, true);
+      if (!nodeOutcome.ok) return this.failureFromCall(link, nodeOutcome, false);
       const response = this.responseStatus(nodeOutcome.value);
       if (!response.ok) return this.failureFromCode(link, response.code, false);
       const node = this.wikiNodeOf(nodeOutcome.value);
@@ -143205,22 +143211,29 @@ var Bridge = class {
     }
     let cancelledTurn = false;
     const control = this.controls.get(id);
+    let reaction = null;
     if (control) {
       cancelledTurn = !control.cancelled;
       control.cancelled = true;
       const progress = control.progress;
       control.progress = null;
       progress?.dispose();
-      const reaction = control.reaction;
+      reaction = control.reaction;
       control.reaction = null;
-      if (reaction) await this.endReaction({ messageId: id }, reaction);
     }
     const cancelledWatch = this.asyncWatches.cancelMessage(id);
-    if (!this.active()) return;
-    if (removedQueued || cancelledTurn || cancelledWatch) {
-      this.log("\u6536\u5230\u6D88\u606F\u64A4\u56DE\u4E8B\u4EF6\uFF0C\u5DF2\u53D6\u6D88\u5BF9\u5E94\u5904\u7406\u3002");
+    try {
+      if (reaction && this.active()) {
+        await this.endReaction({ messageId: id }, reaction);
+      }
+    } finally {
+      if (this.active()) {
+        if (removedQueued || cancelledTurn || cancelledWatch) {
+          this.log("\u6536\u5230\u6D88\u606F\u64A4\u56DE\u4E8B\u4EF6\uFF0C\u5DF2\u53D6\u6D88\u5BF9\u5E94\u5904\u7406\u3002");
+        }
+        this.settleIdle();
+      }
     }
-    this.settleIdle();
   }
   /** True once the turn's message was recalled, or its control is cancelled. */
   turnCancelled(item, control) {
@@ -143533,6 +143546,7 @@ var Bridge = class {
           await this.notify(item, NOTIFY.noBot, false);
           return;
         }
+        if (this.turnCancelled(item, control)) return;
         await this.resetMappingByKey(item, actualKey);
         resetLease?.release();
         resetLease = null;
@@ -146644,7 +146658,7 @@ var TENANT_SCOPES = [
   "im:chat.members:read",
   "im:resource"
 ];
-var TENANT_EVENTS = ["im.message.receive_v1"];
+var TENANT_EVENTS = ["im.message.receive_v1", "im.message.recalled_v1"];
 var CANCELLED_MESSAGE = "\u6388\u6743\u5DF2\u53D6\u6D88\u3002";
 var TIMEOUT_MESSAGE = "\u751F\u6210\u6388\u6743\u4E8C\u7EF4\u7801\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5\u3002";
 var FALLBACK_MESSAGE = "\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002";
