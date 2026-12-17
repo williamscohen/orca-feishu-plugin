@@ -1,6 +1,59 @@
 /** @jsxImportSource preact */
+import { useEffect, useState } from 'preact/hooks'
 import type { ComponentChildren, JSX } from 'preact'
+import { monogramFor, safeAvatarDataUri } from './format'
 import type { Tone } from './state'
+
+
+/**
+ * Bot avatar: validates worker-supplied inline data URIs and falls back to a
+ * two-character monogram. Never accepts remote URLs, so it cannot trigger an
+ * external resource request from the panel webview.
+ */
+export function Avatar({
+  name,
+  dataUri,
+  size = 'md',
+  status,
+  alt
+}: {
+  name: string
+  dataUri?: string
+  size?: 'sm' | 'md' | 'lg'
+  status?: 'connected' | 'idle'
+  alt?: string
+}): JSX.Element {
+  const safe = safeAvatarDataUri(dataUri)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    setFailed(false)
+  }, [safe])
+  const sizeClass = size === 'lg' ? ' avatar-lg' : size === 'sm' ? ' avatar-sm' : ''
+  return (
+    <span
+      class={`avatar-box${sizeClass}`}
+      role="img"
+      aria-label={alt ?? name}
+    >
+      {safe && !failed ? (
+        <img
+          class="avatar-img"
+          src={safe}
+          alt=""
+          draggable={false}
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <span class="avatar-monogram" aria-hidden="true">
+          {monogramFor(name)}
+        </span>
+      )}
+      {status ? (
+        <span class={`status-dot${status === 'connected' ? ' is-connected' : ''}`} />
+      ) : null}
+    </span>
+  )
+}
 
 export function BrandMark(): JSX.Element {
   return (
@@ -142,6 +195,37 @@ export function Switch({
   )
 }
 
+
+/** Bare pill switch used by the desktop rail, narrow top bar and grouped rows. */
+export function SwitchButton({
+  checked,
+  onChange,
+  disabled,
+  label,
+  title
+}: {
+  checked: boolean
+  onChange: (checked: boolean) => void
+  disabled?: boolean
+  label?: string
+  title?: string
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      class="switch"
+      role="switch"
+      aria-checked={checked ? 'true' : 'false'}
+      aria-label={label}
+      title={title}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+    >
+      <span class="switch-thumb" />
+    </button>
+  )
+}
+
 export function Alert({
   tone = 'danger',
   children
@@ -178,6 +262,7 @@ export function Modal({
   children,
   confirmLabel,
   secondaryLabel,
+  cancelLabel,
   danger,
   busy,
   onConfirm,
@@ -189,6 +274,7 @@ export function Modal({
   confirmLabel: ComponentChildren
   /** An optional middle choice, such as discarding a draft. */
   secondaryLabel?: ComponentChildren
+  cancelLabel?: ComponentChildren
   danger?: boolean
   busy?: boolean
   onConfirm: () => void
@@ -202,7 +288,7 @@ export function Modal({
         <div class="modal-body">{children}</div>
         <div class="modal-actions">
           <button type="button" class="btn" onClick={onCancel} disabled={busy}>
-            取消
+            {cancelLabel ?? '取消'}
           </button>
           {secondaryLabel !== undefined ? (
             <button type="button" class="btn" onClick={onSecondary} disabled={busy}>

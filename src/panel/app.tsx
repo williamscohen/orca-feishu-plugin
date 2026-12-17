@@ -15,10 +15,20 @@ import type {
 } from '../protocol'
 import { describeError, frameApi, openExternal, request } from './api'
 import { Alert, BrandMark, Modal, Skeleton, StatusPill, Toast } from './components'
-import { Settings, type SettingsTab } from './settings'
+import type { AuthMethod, AutosaveStatus, ConsoleTab, ThemeChoice } from './console-props'
+import { safeAvatarDataUri } from './format'
+import {
+  THEME_STORAGE_KEY,
+  loadLanguage,
+  makeT,
+  readStoredChoice,
+  saveLanguage,
+  type Lang,
+  type Translate
+} from './i18n'
+import { Console } from './settings'
 import { Setup, type SetupTab } from './setup'
 import {
-  CONNECTION_LABEL,
   CONNECTION_TONE,
   SaveQueue,
   appendRefusedToDraft,
@@ -89,6 +99,13 @@ const EMPTY_PROFILE: AppProfileView = {
   revision: 0
 }
 
+const CONNECTION_KEYS: Record<string, string> = {
+  connected: 'connConnected',
+  connecting: 'connConnecting',
+  disconnected: 'connDisconnected',
+  error: 'connError'
+}
+
 type ToastTone = 'success' | 'danger' | 'info'
 interface ToastState {
   id: number
@@ -153,11 +170,19 @@ export function App(): JSX.Element {
   const [setupError, setSetupError] = useState<string | null>(null)
   const [secretBusy, setSecretBusy] = useState(false)
 
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('connect')
+  const [settingsTab, setSettingsTab] = useState<ConsoleTab>('overview')
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [savingText, setSavingText] = useState(false)
-  const [authMethod, setAuthMethod] = useState('未配置')
+  const [authMethod, setAuthMethod] = useState<AuthMethod>('unset')
+  const [lang, setLang] = useState<Lang>(() => loadLanguage())
+  const tr: Translate = useMemo(() => makeT(lang), [lang])
+  const [theme, setTheme] = useState<ThemeChoice>(() =>
+    readStoredChoice<ThemeChoice>(THEME_STORAGE_KEY, ['auto', 'light', 'dark'], 'auto')
+  )
+  const [avatarBusy, setAvatarBusy] = useState(false)
+  const [autosaveStatus, setAutosaveStatus] = useState<AutosaveStatus>('ready')
+  const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [bots, setBots] = useState<BotView[]>([])
   const [botsError, setBotsError] = useState<string | null>(null)
@@ -227,6 +252,28 @@ export function App(): JSX.Element {
   useEffect(() => {
     return () => {
       if (toastTimer.current) clearTimeout(toastTimer.current)
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    saveLanguage(lang)
+  }, [lang])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme)
+    } catch {
+      // Cosmetic preference only.
+    }
+    document.documentElement.dataset.fbTheme = theme
+  }, [theme])
+
+  const flashAutosave = useCallback((status: AutosaveStatus): void => {
+    setAutosaveStatus(status)
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current)
+    if (status === 'saved') {
+      autosaveTimer.current = setTimeout(() => setAutosaveStatus('ready'), 1700)
     }
   }, [])
 
@@ -238,18 +285,18 @@ export function App(): JSX.Element {
         setBots(result.bots)
         setBotsError(result.error ?? null)
         if (announce) {
-          if (result.error) showToast(`读取 Bot 列表失败：${result.error}`, 'danger')
-          else showToast(`已刷新，共 ${result.bots.length} 个 Bot。`, 'success')
+          if (result.error) showToast(tr('botsLoadFailed', { error: result.error }), 'danger')
+          else showToast(tr('botsRefreshDone', { count: result.bots.length }), 'success')
         }
       } catch (error) {
-        const message = describeError(error)
+        const message = describeError(error, tr('openFailed'))
         setBotsError(message)
         if (announce) showToast(message, 'danger')
       } finally {
         setBotsLoading(false)
       }
     },
-    [showToast]
+    [showToast, tr]
   )
 
   const commitConfig = useCallback((next: ConfigView): void => {
@@ -321,7 +368,7 @@ export function App(): JSX.Element {
         const chosen = resetFromServer(configView)
         setStatus(statusView)
         setView(chosen ? decideView(chosen) : 'setup')
-        setAuthMethod(chosen?.appId.trim() ? '已配置' : '未配置')
+        setAuthMethod(chosen?.appId.trim() ? 'configured' : 'unset')
         setLoading(false)
         await refreshBots(false)
       } catch (error) {
@@ -366,16 +413,16 @@ export function App(): JSX.Element {
       frame.plugin.on('qr.update', (event) => {
         dispatchQr({ type: 'update', event })
         if (event.status !== 'success') return
-        setAuthMethod('一键授权')
+        setAuthMethod('qr')
         setSetupError(null)
-        showToast('授权成功，App Secret 已保存到系统密钥库', 'success')
+        showToast(tr('qrAuthorizedToast'), 'success')
         void applyQrSuccess(event.profileId, event.appId)
       })
     ]
     return () => {
       for (const subscription of subscriptions) subscription.dispose()
     }
-  }, [applyQrSuccess, mergeFromServer, showToast])
+  }, [applyQrSuccess, mergeFromServer, showToast, tr])
 
   // Closing the panel mid-scan stops the SDK session; fire-and-forget.
   useEffect(() => {
@@ -458,9 +505,11 @@ export function App(): JSX.Element {
         pendingKeys?: readonly DiscreteDraftKey[]
         /** Config fields whose values this queued write actually owns. */
         changedFields?: readonly string[]
+        /** Save a specific app (rail switch) instead of the selected one. */
+        targetProfileId?: string
       } = {}
     ): Promise<boolean> => {
-      const profileId = activeIdRef.current
+      const profileId = options.targetProfileId ?? activeIdRef.current
       // Assigned when the write is queued, not when it finally runs: two saves
       // started before the first commit share a base revision but have strict
       // consecutive sequence numbers.
@@ -478,7 +527,7 @@ export function App(): JSX.Element {
           const savedProfile = saveTargetProfile(configRef.current, profileId)
           if (!savedProfile) {
             release()
-            options.onFailure?.('目标应用已不存在。')
+            options.onFailure?.(tr('targetMissing'))
             return false
           }
           const built = build(savedProfile)
@@ -486,6 +535,7 @@ export function App(): JSX.Element {
             release()
             return false
           }
+          setAutosaveStatus('saving')
           const saved = await request('config.save', {
             ...built,
             ...(profileId ? { profileId } : {}),
@@ -498,23 +548,26 @@ export function App(): JSX.Element {
           // value, so the optimistic hold is dropped before the refresh.
           release()
           if (!saved.ok) {
-            const message = saved.error ?? '保存配置失败。'
+            const message = saved.error ?? tr('saveFailed')
+            flashAutosave('error')
             options.onFailure?.(message)
             return false
           }
           await refreshConfig()
           await refreshStatus()
+          flashAutosave('saved')
           if (options.successToast) showToast(options.successToast, 'success')
           options.onSuccess?.()
           return true
         } catch (error) {
           release()
-          options.onFailure?.(describeError(error))
+          flashAutosave('error')
+          options.onFailure?.(describeError(error, tr('saveFailed')))
           return false
         }
       })
     },
-    [refreshConfig, refreshStatus, releasePending, runExclusive, showToast]
+    [flashAutosave, refreshConfig, refreshStatus, releasePending, runExclusive, showToast, tr]
   )
 
   /** Optimistically applies a discrete control, then saves it in the queue. */
@@ -529,7 +582,7 @@ export function App(): JSX.Element {
       // profile when the queued request runs, so neither an earlier failed
       // field nor another app's draft is ever re-sent with it.
       void enqueueSave((saved) => buildDiscreteSaveInput(saved, patch), {
-        successToast: '已自动保存',
+        successToast: tr('autoSavedToast'),
         pendingKeys: keys,
         changedFields: keys,
         onFailure: (message) => {
@@ -546,7 +599,7 @@ export function App(): JSX.Element {
         }
       })
     },
-    [commitDraft, enqueueSave, showToast]
+    [commitDraft, enqueueSave, showToast, tr]
   )
 
   /** Saves the three allowlist textareas; ignores re-entry while in flight. */
@@ -566,7 +619,7 @@ export function App(): JSX.Element {
     return enqueueSave(
       (saved) => buildTextSaveInput(saved, { ...draftFromConfig(saved), ...text }),
       {
-        successToast: '已保存',
+        successToast: tr('savedToast'),
         changedFields: [
           'dmAllowlist',
           'groupAllowlist',
@@ -579,7 +632,7 @@ export function App(): JSX.Element {
       savingTextRef.current = false
       setSavingText(false)
     })
-  }, [enqueueSave])
+  }, [enqueueSave, tr])
 
   const revertText = useCallback((): void => {
     commitDraft(revertTextDraft(draftRef.current, profileRef.current))
@@ -600,7 +653,7 @@ export function App(): JSX.Element {
       commitDraft(nextDraft)
       setSettingsError(null)
       return enqueueSave((saved) => buildRefusedSaveInput(saved, refused.kind, refused.id), {
-        successToast: '已加入白名单并立即生效',
+        successToast: tr('auditAllowToast'),
         changedFields: [field],
         onFailure: (message) => {
           if (activeIdRef.current === profileId && draftRef.current[field] === appended) {
@@ -611,7 +664,7 @@ export function App(): JSX.Element {
         }
       })
     },
-    [commitDraft, enqueueSave, showToast]
+    [commitDraft, enqueueSave, showToast, tr]
   )
 
   const dismissRefused = useCallback(
@@ -623,16 +676,16 @@ export function App(): JSX.Element {
           id: entry.id
         })
         if (!result.ok) {
-          showToast(result.error ?? '忽略失败。', 'danger')
+          showToast(result.error ?? tr('auditIgnoreFailed'), 'danger')
           return
         }
         await refreshStatus()
-        showToast('已忽略该来源。', 'success')
+        showToast(tr('auditIgnoreToast'), 'success')
       } catch (error) {
         showToast(describeError(error), 'danger')
       }
     },
-    [refreshStatus, showToast]
+    [refreshStatus, showToast, tr]
   )
 
   const clearRefused = useCallback(async (): Promise<void> => {
@@ -642,15 +695,15 @@ export function App(): JSX.Element {
         activeIdRef.current ? { profileId: activeIdRef.current } : {}
       )
       if (!result.ok) {
-        showToast(result.error ?? '清空失败。', 'danger')
+        showToast(result.error ?? tr('auditClearFailed'), 'danger')
         return
       }
       await refreshStatus()
-      showToast('已清空拒绝记录。', 'success')
+      showToast(tr('auditClearToast'), 'success')
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('auditClearFailed')), 'danger')
     }
-  }, [refreshStatus, showToast])
+  }, [refreshStatus, showToast, tr])
 
   const startQr = useCallback(async (): Promise<void> => {
     dispatchQr({ type: 'start' })
@@ -672,12 +725,12 @@ export function App(): JSX.Element {
           }
         })
       } else {
-        dispatchQr({ type: 'failed', error: result.error ?? '生成授权链接失败。' })
+        dispatchQr({ type: 'failed', error: result.error ?? tr('qrStartFailed') })
       }
     } catch (error) {
-      dispatchQr({ type: 'failed', error: describeError(error) })
+      dispatchQr({ type: 'failed', error: describeError(error, tr('qrStartFailed')) })
     }
-  }, [qrDomain])
+  }, [qrDomain, tr])
 
   const cancelQr = useCallback(async (): Promise<void> => {
     const session = qrRef.current.session
@@ -695,25 +748,25 @@ export function App(): JSX.Element {
       // The QR flow hands us a Feishu URL. Refuse anything that is not HTTPS
       // before it reaches the OS browser (no javascript:/file:/http:).
       if (!isSafeExternalUrl(url)) {
-        showToast('授权链接不是 HTTPS，已拒绝打开。', 'danger')
+        showToast(tr('authUrlRejected'), 'danger')
         return
       }
       void (async () => {
         try {
           const opened = await openExternal(url)
-          if (!opened) showToast('未打开浏览器（可能已取消）。', 'info')
+          if (!opened) showToast(tr('browserNotOpened'), 'info')
         } catch (error) {
-          showToast(describeError(error), 'danger')
+          showToast(describeError(error, tr('openFailed')), 'danger')
         }
       })()
     },
-    [showToast]
+    [showToast, tr]
   )
 
   const saveSecret = useCallback(async (): Promise<void> => {
     const value = secretInput.trim()
     if (!value) {
-      setSetupError('请先输入 App Secret。')
+      setSetupError(tr('secretNeedValue'))
       return
     }
     setSecretBusy(true)
@@ -724,20 +777,20 @@ export function App(): JSX.Element {
         ...(activeIdRef.current ? { profileId: activeIdRef.current } : {})
       })
       if (!result.ok) {
-        setSetupError(result.error ?? '保存密钥失败。')
+        setSetupError(result.error ?? tr('secretSaveFailed'))
         return
       }
       profileRef.current = { ...profileRef.current, hasSecret: true }
       await refreshConfig()
       setSecretInput('')
-      showToast('App Secret 已保存到系统密钥库。', 'success')
+      showToast(tr('secretSavedToast'), 'success')
       await refreshStatus()
     } catch (error) {
-      setSetupError(describeError(error))
+      setSetupError(describeError(error, tr('secretSaveFailed')))
     } finally {
       setSecretBusy(false)
     }
-  }, [refreshConfig, refreshStatus, secretInput, showToast])
+  }, [refreshConfig, refreshStatus, secretInput, showToast, tr])
 
   const clearSecret = useCallback(async (): Promise<void> => {
     setBusy(true)
@@ -749,7 +802,7 @@ export function App(): JSX.Element {
         activeIdRef.current ? { profileId: activeIdRef.current } : {}
       )
       if (!result.ok) {
-        const message = result.error ?? '清除密钥失败。'
+        const message = result.error ?? tr('secretClearFailed')
         if (view === 'setup') setSetupError(message)
         else setSettingsError(message)
         return
@@ -757,16 +810,16 @@ export function App(): JSX.Element {
       profileRef.current = { ...profileRef.current, hasSecret: false }
       await refreshConfig()
       setConfirmClear(false)
-      showToast('App Secret 已清除。', 'success')
+      showToast(tr('secretClearedToast'), 'success')
       await refreshStatus()
     } catch (error) {
-      const message = describeError(error)
+      const message = describeError(error, tr('secretClearFailed'))
       if (view === 'setup') setSetupError(message)
       else setSettingsError(message)
     } finally {
       setBusy(false)
     }
-  }, [refreshConfig, refreshStatus, showToast, view])
+  }, [refreshConfig, refreshStatus, showToast, tr, view])
 
   const saveAndEnter = useCallback(async (): Promise<void> => {
     if (!draftRef.current.appId.trim()) return
@@ -779,21 +832,21 @@ export function App(): JSX.Element {
         skipReconnect: true
       })
       if (!saved.ok) {
-        setSetupError(saved.error ?? '保存配置失败。')
+        setSetupError(saved.error ?? tr('saveFailed'))
         return
       }
       await refreshConfig()
       setAddingApp(false)
-      setAuthMethod('手动填写')
+      setAuthMethod('manual')
       setView('settings')
-      setSettingsTab('connect')
-      showToast('配置已保存。', 'success')
+      setSettingsTab('overview')
+      showToast(tr('setupSavedToast'), 'success')
     } catch (error) {
-      setSetupError(describeError(error))
+      setSetupError(describeError(error, tr('saveFailed')))
     } finally {
       setBusy(false)
     }
-  }, [refreshConfig, showToast])
+  }, [refreshConfig, showToast, tr])
 
   const connect = useCallback(async (): Promise<boolean> => {
     if (connectBusyRef.current) return false
@@ -815,22 +868,22 @@ export function App(): JSX.Element {
           skipReconnect: true
         })
         if (!saved.ok) {
-          setSettingsError(saved.error ?? '保存配置失败。')
+          setSettingsError(saved.error ?? tr('saveFailed'))
           return false
         }
         await refreshConfig()
         const result = await request('bridge.connect', profileId ? { profileId } : undefined)
         if (!result.ok) {
-          setSettingsError(result.error ?? '连接失败。')
-          showToast(result.error ?? '连接失败。', 'danger')
+          setSettingsError(result.error ?? tr('connectFailed'))
+          showToast(result.error ?? tr('connectFailed'), 'danger')
           return false
         }
-        showToast('已发起连接。', 'success')
+        showToast(tr('connectStarted'), 'success')
         await refreshStatus()
         return true
       })
     } catch (error) {
-      const message = describeError(error)
+      const message = describeError(error, tr('connectFailed'))
       setSettingsError(message)
       showToast(message, 'danger')
       return false
@@ -838,7 +891,7 @@ export function App(): JSX.Element {
       connectBusyRef.current = false
       setBusy(false)
     }
-  }, [refreshConfig, refreshStatus, runExclusive, showToast])
+  }, [refreshConfig, refreshStatus, runExclusive, showToast, tr])
 
   const disconnect = useCallback(async (): Promise<void> => {
     setBusy(true)
@@ -850,20 +903,20 @@ export function App(): JSX.Element {
         profileId ? { profileId } : undefined
       )
       if (!result.ok) {
-        setSettingsError(result.error ?? '断开失败。')
-        showToast(result.error ?? '断开失败。', 'danger')
+        setSettingsError(result.error ?? tr('disconnectFailed'))
+        showToast(result.error ?? tr('disconnectFailed'), 'danger')
       } else {
-        showToast('已断开连接。', 'success')
+        showToast(tr('disconnectSuccess'), 'success')
       }
       await refreshStatus()
     } catch (error) {
-      const message = describeError(error)
+      const message = describeError(error, tr('disconnectFailed'))
       setSettingsError(message)
       showToast(message, 'danger')
     } finally {
       setBusy(false)
     }
-  }, [refreshStatus, showToast])
+  }, [refreshStatus, showToast, tr])
 
   /**
    * Selects another app from anywhere, including the "add app" wizard. It
@@ -944,7 +997,7 @@ export function App(): JSX.Element {
           ? { ok: true, profile: existing, config: configRef.current }
           : await request('profile.create', { domain: 'feishu' })
         if (!result.ok || !result.profile) {
-          showToast(result.error ?? '添加应用失败。', 'danger')
+          showToast(result.error ?? tr('addAppFailed'), 'danger')
           return
         }
         const next = result.config ?? (await request('config.get'))
@@ -959,11 +1012,11 @@ export function App(): JSX.Element {
         setView('setup')
       })
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('addAppFailed')), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [resetFromServer, runExclusive, showToast])
+  }, [resetFromServer, runExclusive, showToast, tr])
 
   /**
    * Leaves the "add app" wizard safely. A profile created by `+ 添加机器人`
@@ -1107,7 +1160,7 @@ export function App(): JSX.Element {
             setPendingForceDelete(target)
             return
           }
-          showToast(result.error ?? '删除应用失败。', 'danger')
+          showToast(result.error ?? tr('deleteFailed'), 'danger')
           return
         }
         setPendingDelete(null)
@@ -1117,14 +1170,14 @@ export function App(): JSX.Element {
         await refreshStatus()
         // Never claim a complete cleanup when teardown reported a warning.
         if (result.warning) showToast(result.warning, 'danger')
-        else showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+        else showToast(tr('deleteDone'), 'success')
       })
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('deleteFailed')), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, view])
+  }, [pendingDelete, refreshStatus, resetFromServer, runExclusive, showToast, tr, view])
 
   const confirmForceDelete = useCallback(async (): Promise<void> => {
     const target = pendingForceDelete
@@ -1134,7 +1187,7 @@ export function App(): JSX.Element {
       await runExclusive(async () => {
         const result = await request('profile.delete', { profileId: target.id })
         if (!result.ok) {
-          showToast(result.error ?? '删除应用失败。', 'danger')
+          showToast(result.error ?? tr('deleteFailed'), 'danger')
           return
         }
         setPendingForceDelete(null)
@@ -1143,14 +1196,14 @@ export function App(): JSX.Element {
         if (chosen) setView(decideView(chosen))
         await refreshStatus()
         if (result.warning) showToast(result.warning, 'danger')
-        else showToast('应用已删除，相关密钥、映射与拒绝记录已清理。', 'success')
+        else showToast(tr('deleteDone'), 'success')
       })
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('deleteFailed')), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [pendingForceDelete, refreshStatus, resetFromServer, runExclusive, showToast])
+  }, [pendingForceDelete, refreshStatus, resetFromServer, runExclusive, showToast, tr])
 
   /**
    * Batched cleanup of leftover blank profiles. The selected profile and every
@@ -1199,49 +1252,49 @@ export function App(): JSX.Element {
       })
       showToast(notice.text, notice.tone)
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('cleanupFailed')), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [refreshStatus, resetFromServer, runExclusive, showToast])
+  }, [refreshStatus, resetFromServer, runExclusive, showToast, tr])
 
   const exportBackup = useCallback(async (): Promise<void> => {
     try {
       const result = await request('backup.export')
       if (!result.ok || !result.json) {
-        showToast(result.error ?? '导出配置失败。', 'danger')
+        showToast(result.error ?? tr('exportFailed'), 'danger')
         return
       }
       const filename = result.filename ?? 'feishu-bridge-backup.json'
       if (downloadText(result.json, filename)) {
-        showToast('已导出配置（不含密钥）。', 'success')
+        showToast(tr('exportDone'), 'success')
         return
       }
       if (await copyText(result.json)) {
-        showToast('当前环境不支持下载，已复制 JSON 到剪贴板。', 'success')
+        showToast(tr('exportCopied'), 'success')
         return
       }
       setBackupText(result.json)
-      showToast('当前环境不支持下载或剪贴板，请手动复制。', 'info')
+      showToast(tr('exportManual'), 'info')
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('exportFailed')), 'danger')
     }
-  }, [showToast])
+  }, [showToast, tr])
 
   const previewImport = useCallback(
     async (json: string): Promise<void> => {
       try {
         const result = await request('backup.import', { json, dryRun: true })
         if (!result.ok || !result.preview) {
-          showToast(result.error ?? '导入预览失败。', 'danger')
+          showToast(result.error ?? tr('importPreviewFailed'), 'danger')
           return
         }
         setPendingImport({ json, preview: result.preview })
       } catch (error) {
-        showToast(describeError(error), 'danger')
+        showToast(describeError(error, tr('importPreviewFailed')), 'danger')
       }
     },
-    [showToast]
+    [showToast, tr]
   )
 
   const confirmImport = useCallback(async (): Promise<void> => {
@@ -1254,7 +1307,7 @@ export function App(): JSX.Element {
       await runExclusive(async () => {
         const result = await request('backup.import', { json: pending.json })
         if (!result.ok) {
-          showToast(result.error ?? '导入配置失败。', 'danger')
+          showToast(result.error ?? tr('importFailed'), 'danger')
           return
         }
         setPendingImport(null)
@@ -1262,18 +1315,100 @@ export function App(): JSX.Element {
         resetFromServer(next, activeIdRef.current)
         await refreshStatus()
         showToast(
-          `导入完成：更新 ${result.preview?.updated ?? 0} 个，新增 ${
-            result.preview?.added ?? 0
-          } 个。新应用需要填写密钥或扫码后才能连接。`,
+          tr('importDone', {
+            updated: result.preview?.updated ?? 0,
+            added: result.preview?.added ?? 0
+          }),
           'success'
         )
       })
     } catch (error) {
-      showToast(describeError(error), 'danger')
+      showToast(describeError(error, tr('importFailed')), 'danger')
     } finally {
       setBusy(false)
     }
-  }, [pendingImport, refreshStatus, resetFromServer, runExclusive, showToast])
+  }, [pendingImport, refreshStatus, resetFromServer, runExclusive, showToast, tr])
+
+  const toggleProfileEnabled = useCallback(
+    (target: AppProfileView, enabled: boolean): void => {
+      if (target.enabled === enabled) return
+      if (target.id === activeIdRef.current) {
+        autoSave({ enabled })
+        return
+      }
+      // Non-selected app from the rail: save only its enable switch, targeting
+      // that profile explicitly. No other app's draft is touched.
+      const profileId = target.id
+      pendingDiscreteRef.current.retain(profileId, ['enabled'])
+      setSettingsError(null)
+      void enqueueSave((saved) => buildDiscreteSaveInput(saved, { enabled }), {
+        targetProfileId: profileId,
+        successToast: tr('autoSavedToast'),
+        pendingKeys: ['enabled'],
+        changedFields: ['enabled'],
+        onFailure: (message) => {
+          if (activeIdRef.current === profileId) {
+            const current = saveTargetProfile(configRef.current, profileId)
+            if (current) {
+              commitDraft(
+                rollbackDiscreteDraft(draftRef.current, { enabled }, current, ['enabled'])
+              )
+            }
+          }
+          showToast(message, 'danger')
+        }
+      })
+    },
+    [autoSave, commitDraft, enqueueSave, showToast, tr]
+  )
+
+  const refreshAvatar = useCallback(
+    async (profileId?: string): Promise<void> => {
+      if (avatarBusy) return
+      const targetId = profileId ?? activeIdRef.current
+      setAvatarBusy(true)
+      try {
+        const result = await request(
+          'avatar.refresh',
+          targetId ? { profileId: targetId } : undefined
+        )
+        if (!result.ok) {
+          showToast(result.error ?? tr('avatarRefreshFailed'), 'danger')
+          return
+        }
+        const safe = safeAvatarDataUri(result.avatarDataUri)
+        if (!safe && !result.botDisplayName) {
+          showToast(tr('avatarRefreshEmpty'), 'info')
+          return
+        }
+        await refreshStatus()
+        showToast(tr('avatarRefreshed'), 'success')
+      } catch (error) {
+        showToast(describeError(error, tr('avatarRefreshFailed')), 'danger')
+      } finally {
+        setAvatarBusy(false)
+      }
+    },
+    [avatarBusy, refreshStatus, showToast, tr]
+  )
+
+  const onSecretChanged = useCallback(async (): Promise<void> => {
+    await refreshConfig()
+    await refreshStatus()
+  }, [refreshConfig, refreshStatus])
+
+  const avatarFor = useCallback(
+    (app: AppProfileView): string | undefined => {
+      const row = statusForProfile(status, app.id)
+      return safeAvatarDataUri(row?.avatarDataUri)
+    },
+    [status]
+  )
+
+  const statusFor = useCallback(
+    (profileId: string) => statusForProfile(status, profileId),
+    [status]
+  )
 
   hotkeyState.current = { textDirty, busy: busyAny, saveText }
   useEffect(() => {
@@ -1293,187 +1428,210 @@ export function App(): JSX.Element {
   const connected = state === 'connected' || state === 'connecting'
   const topbarState = (
     <StatusPill tone={CONNECTION_TONE[state]} dot>
-      {CONNECTION_LABEL[state]}
+      {tr(CONNECTION_KEYS[state] ?? 'connDisconnected')}
     </StatusPill>
   )
-  const leaveLabels = leaveModalLabels(pendingLeave, connected, textDirtyGroups)
+  const leaveLabels = leaveModalLabels(pendingLeave, connected, textDirtyGroups, tr)
+  const autosaveForView: AutosaveStatus =
+    textDirty && autosaveStatus === 'ready' ? 'dirty' : autosaveStatus
+  const currentProfile = profile ?? EMPTY_PROFILE
+  const showConsole = view === 'settings' && !loading && !loadError
+  const listSep = lang === 'zh' ? '、' : ', '
 
   return (
-    <div class="app">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-icon">
-            <BrandMark />
-          </span>
-          <span class="brand-name">Feishu Bridge</span>
-        </div>
-        <div class="topbar-actions">
-          {view !== 'settings' && configured ? (
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyAny}
-              onClick={() => {
-                setAddingApp(false)
-                setView('settings')
-              }}
-            >
-              返回设置
-            </button>
-          ) : null}
-          {addingApp ? (
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyAny}
-              onClick={() => void cancelAddApp()}
-            >
-              取消添加
-            </button>
-          ) : (
-            <button type="button" class="btn btn-sm" disabled={busyAny} onClick={requestAdd}>
-              + 添加机器人
-            </button>
-          )}
-          {topbarState}
-        </div>
-      </header>
-
-      {profiles.length >= 2 && !loading && !loadError ? (
-        <nav class="app-switcher" aria-label="飞书应用">
-          <div class="app-switcher-list">
-            {profiles.map((app) => {
-              const appStatus = statusForProfile(status, app.id)
-              const appState = appStatus?.state ?? 'disconnected'
-              const blank = isBlankProfile(app)
-              return (
-                <button
-                  key={app.id}
-                  type="button"
-                  class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''} ${blank ? 'is-blank' : ''}`}
-                  disabled={busyAny}
-                  onClick={() => requestSwitch(app.id)}
-                >
-                  <span class={`app-dot app-dot-${appState}`} />
-                  <span class="app-chip-name">{profileLabel(app)}</span>
-                  <span class="app-chip-state">
-                    {blank ? '未配置' : CONNECTION_LABEL[appState]}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-          {removableBlankCount > 0 ? (
-            <button
-              type="button"
-              class="btn btn-sm app-cleanup"
-              disabled={busyAny}
-              onClick={() => setConfirmCleanup(true)}
-            >
-              清理未配置应用 ({removableBlankCount})
-            </button>
-          ) : null}
-        </nav>
-      ) : null}
-
-      <main class={`content ${view === 'settings' && textDirty ? 'has-save-bar' : ''}`}>
-        {loading ? (
-          <div class="stack">
-            <Skeleton width="46%" height="26px" />
-            <Skeleton width="100%" height="92px" />
-            <Skeleton width="100%" height="180px" />
-            <Skeleton width="82%" height="120px" />
-          </div>
-        ) : loadError ? (
-          <Alert>{loadError}</Alert>
-        ) : view === 'setup' ? (
-          <Setup
-            config={profile ?? EMPTY_PROFILE}
-            profiles={profiles}
-            profileStatus={profileStatus}
-            draft={draft}
-            onDraftChange={patchDraft}
-            adding={addingApp}
-            tab={setupTab}
-            onTab={(tab) => {
-              setSetupTab(tab)
-              setSetupError(null)
-            }}
-            qrDomain={qrDomain}
-            onQrDomain={setQrDomain}
-            qr={qr}
-            busy={busy || secretBusy}
-            secretBusy={secretBusy}
-            secretInput={secretInput}
-            onSecretInput={setSecretInput}
-            error={setupError}
-            canOpenExternal={canOpenExternal}
-            onStartQr={() => void startQr()}
-            onCancelQr={() => void cancelQr()}
-            onOpenAuthUrl={openAuthUrl}
-            onSaveSecret={() => void saveSecret()}
-            onClearSecret={() => setConfirmClear(true)}
-            onSaveAndEnter={() => void saveAndEnter()}
-            onDeleteProfile={requestRemove}
-          />
-        ) : (
-          <Settings
-            config={profile ?? EMPTY_PROFILE}
-            profileStatus={profileStatus}
-            profiles={profiles}
-            draft={draft}
-            onDraftChange={patchDraft}
-            onAutoSave={autoSave}
-            textDirty={textDirty}
-            bots={bots}
-            botsError={botsError}
-            botsLoading={botsLoading}
-            tab={settingsTab}
-            onTab={setSettingsTab}
-            busy={busy}
-            busyAny={busyAny}
-            authMethod={authMethod}
-            error={settingsError}
-            onConnect={() => guardLeave('connect')}
-            onDisconnect={() => guardLeave('disconnect')}
-            onRefreshBots={() => void refreshBots(true)}
-            onReauthorize={() => guardLeave('reauthorize')}
-            onManualSetup={() => guardLeave('manual')}
-            onClearSecret={() => setConfirmClear(true)}
-            onAllowRefused={allowRefused}
-            onDismissRefused={(entry) => void dismissRefused(entry)}
-            onClearRefused={() => void clearRefused()}
-            onDeleteProfile={requestRemove}
-            onExportBackup={() => void exportBackup()}
-            onPreviewImport={(json) => void previewImport(json)}
-          />
-        )}
-      </main>
-
-      {view === 'settings' && textDirty ? (
-        <div class="save-bar" role="region" aria-label="未保存的白名单更改">
-          <div class="save-bar-inner">
-            <span class="save-bar-text">白名单有 {textDirtyGroups} 项未保存更改</span>
-            <div class="save-bar-actions">
-              <button type="button" class="btn btn-sm" disabled={busyAny} onClick={revertText}>
-                撤销
-              </button>
+    <div class={`app theme-${theme} view-${view}`}>
+      {showConsole ? (
+        <Console
+          tr={tr}
+          lang={lang}
+          config={currentProfile}
+          profileStatus={profileStatus}
+          profiles={profiles}
+          status={status}
+          draft={draft}
+          onDraftChange={patchDraft}
+          onAutoSave={autoSave}
+          textDirty={textDirty}
+          textDirtyGroups={textDirtyGroups}
+          savingText={savingText}
+          onRevertText={revertText}
+          onSaveText={saveText}
+          bots={bots}
+          botsError={botsError}
+          botsLoading={botsLoading}
+          tab={settingsTab}
+          onTab={setSettingsTab}
+          busy={busy}
+          busyAny={busyAny}
+          authMethod={authMethod}
+          error={settingsError}
+          autosaveStatus={autosaveForView}
+          theme={theme}
+          onTheme={setTheme}
+          onToggleLanguage={() => setLang((current) => (current === 'zh' ? 'en' : 'zh'))}
+          onConnect={() => guardLeave('connect')}
+          onDisconnect={() => guardLeave('disconnect')}
+          onRefreshBots={() => void refreshBots(true)}
+          onReauthorize={() => guardLeave('reauthorize')}
+          onManualSetup={() => guardLeave('manual')}
+          onClearSecret={() => setConfirmClear(true)}
+          onAllowRefused={allowRefused}
+          onDismissRefused={(entry) => void dismissRefused(entry)}
+          onClearRefused={() => void clearRefused()}
+          onDeleteProfile={requestRemove}
+          onExportBackup={() => void exportBackup()}
+          onPreviewImport={(json) => void previewImport(json)}
+          onSwitchProfile={requestSwitch}
+          onAddApp={requestAdd}
+          onCleanupBlank={() => setConfirmCleanup(true)}
+          removableBlankCount={removableBlankCount}
+          onToggleProfileEnabled={toggleProfileEnabled}
+          onRefreshAvatar={(profileId) => void refreshAvatar(profileId)}
+          avatarBusy={avatarBusy}
+          avatarFor={avatarFor}
+          statusFor={statusFor}
+          onSecretChanged={onSecretChanged}
+          notify={showToast}
+        />
+      ) : (
+        <>
+          <header class="topbar">
+            <div class="brand">
+              <span class="brand-icon">
+                <BrandMark />
+              </span>
+              <span class="brand-name">{tr('brandTitle')}</span>
+            </div>
+            <div class="topbar-actions">
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
-                disabled={busyAny}
-                onClick={() => void saveText()}
+                class="tool-btn"
+                title={tr('langSwitchTitle')}
+                aria-label={tr('langSwitchTitle')}
+                onClick={() => setLang((current) => (current === 'zh' ? 'en' : 'zh'))}
               >
-                保存更改
+                {tr('langSwitch')}
               </button>
+              {view !== 'settings' && configured ? (
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busyAny}
+                  onClick={() => {
+                    setAddingApp(false)
+                    setView('settings')
+                  }}
+                >
+                  {tr('backToSettings')}
+                </button>
+              ) : null}
+              {addingApp ? (
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busyAny}
+                  onClick={() => void cancelAddApp()}
+                >
+                  {tr('cancelAdd')}
+                </button>
+              ) : (
+                <button type="button" class="btn btn-sm" disabled={busyAny} onClick={requestAdd}>
+                  {tr('topbarAdd')}
+                </button>
+              )}
+              {topbarState}
             </div>
-          </div>
-        </div>
-      ) : null}
+          </header>
+
+          {profiles.length >= 2 && !loading && !loadError ? (
+            <nav class="app-switcher" aria-label={tr('appSwitcherAria')}>
+              <div class="app-switcher-list">
+                {profiles.map((app) => {
+                  const appStatus = statusForProfile(status, app.id)
+                  const appState = appStatus?.state ?? 'disconnected'
+                  const blank = isBlankProfile(app)
+                  return (
+                    <button
+                      key={app.id}
+                      type="button"
+                      class={`app-chip ${app.id === activeProfileId ? 'is-active' : ''} ${blank ? 'is-blank' : ''}`}
+                      disabled={busyAny}
+                      onClick={() => requestSwitch(app.id)}
+                    >
+                      <span class={`app-dot app-dot-${appState}`} />
+                      <span class="app-chip-name">{profileLabel(app)}</span>
+                      <span class="app-chip-state">
+                        {blank
+                          ? tr('appUnconfigured')
+                          : tr(CONNECTION_KEYS[appState] ?? 'connDisconnected')}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+              {removableBlankCount > 0 ? (
+                <button
+                  type="button"
+                  class="btn btn-sm app-cleanup"
+                  disabled={busyAny}
+                  onClick={() => setConfirmCleanup(true)}
+                >
+                  {tr('cleanupBlank', { count: removableBlankCount })}
+                </button>
+              ) : null}
+            </nav>
+          ) : null}
+
+          <main class="content">
+            {loading ? (
+              <div class="stack">
+                <Skeleton width="46%" height="26px" />
+                <Skeleton width="100%" height="92px" />
+                <Skeleton width="100%" height="180px" />
+                <Skeleton width="82%" height="120px" />
+              </div>
+            ) : loadError ? (
+              <Alert>{loadError}</Alert>
+            ) : (
+              <Setup
+                tr={tr}
+                config={currentProfile}
+                profiles={profiles}
+                profileStatus={profileStatus}
+                draft={draft}
+                onDraftChange={patchDraft}
+                adding={addingApp}
+                tab={setupTab}
+                onTab={(tab) => {
+                  setSetupTab(tab)
+                  setSetupError(null)
+                }}
+                qrDomain={qrDomain}
+                onQrDomain={setQrDomain}
+                qr={qr}
+                busy={busy || secretBusy}
+                secretBusy={secretBusy}
+                secretInput={secretInput}
+                onSecretInput={setSecretInput}
+                error={setupError}
+                canOpenExternal={canOpenExternal}
+                onStartQr={() => void startQr()}
+                onCancelQr={() => void cancelQr()}
+                onOpenAuthUrl={openAuthUrl}
+                onSaveSecret={() => void saveSecret()}
+                onClearSecret={() => setConfirmClear(true)}
+                onSaveAndEnter={() => void saveAndEnter()}
+                onDeleteProfile={requestRemove}
+              />
+            )}
+          </main>
+        </>
+      )}
 
       {pendingLeave ? (
         <Modal
           title={leaveLabels.title}
+          cancelLabel={tr('cancel')}
           confirmLabel={leaveLabels.confirm}
           secondaryLabel={leaveLabels.secondary}
           busy={busyAny}
@@ -1487,88 +1645,93 @@ export function App(): JSX.Element {
 
       {pendingDelete ? (
         <Modal
-          title={`删除应用「${profileLabel(pendingDelete)}」？`}
-          confirmLabel={busy ? '正在删除…' : '删除'}
+          title={tr('deleteTitle', { name: profileLabel(pendingDelete) })}
+          cancelLabel={tr('cancel')}
+          confirmLabel={busy ? tr('deleting') : tr('deleteBtn')}
           danger
           busy={busy}
           onCancel={() => setPendingDelete(null)}
           onConfirm={() => void confirmDelete()}
         >
-          {view === 'setup'
-            ? '该应用尚未完成配置。删除前服务端会再次确认；如果它在此期间已被部分配置，会再出现一次明确确认，确认后才删除该应用及其密钥与映射。其它应用不受影响。'
-            : '会断开该应用的长连接，并从系统密钥库删除它的 App Secret，同时清理它的会话映射与拒绝记录。其它应用不受影响。'}
+          {view === 'setup' ? tr('deleteSetupBody') : tr('deleteSettingsBody')}
         </Modal>
       ) : null}
 
       {pendingForceDelete ? (
         <Modal
-          title={`该应用已部分配置，仍要删除「${profileLabel(pendingForceDelete)}」？`}
-          confirmLabel={busy ? '正在删除…' : '确认删除'}
+          title={tr('forceDeleteTitle', { name: profileLabel(pendingForceDelete) })}
+          cancelLabel={tr('cancel')}
+          confirmLabel={busy ? tr('deleting') : tr('forceDeleteConfirm')}
           danger
           busy={busy}
           onCancel={() => setPendingForceDelete(null)}
           onConfirm={() => void confirmForceDelete()}
         >
-          该应用已有 App ID 或密钥，不再属于空白应用。继续会删除它、断开可能存在的连接，并清理其 App
-          Secret、会话映射与拒绝记录；其它应用不受影响。
+          {tr('forceDeleteBody')}
         </Modal>
       ) : null}
 
       {pendingImport ? (
         <Modal
-          title="确认导入配置？"
-          confirmLabel={busy ? '正在导入…' : '导入'}
+          title={tr('importTitle')}
+          cancelLabel={tr('cancel')}
+          confirmLabel={busy ? tr('importing') : tr('importBtn')}
           busy={busy}
           onCancel={() => setPendingImport(null)}
           onConfirm={() => void confirmImport()}
         >
           <p class="body-text">
-            将更新 {pendingImport.preview.updated} 个、新增 {pendingImport.preview.added}{' '}
-            个应用。已有应用的 App Secret 会保留；新增应用需要填写密钥或扫码后才能连接。
+            {tr('importBody', {
+              updated: pendingImport.preview.updated,
+              added: pendingImport.preview.added
+            })}
           </p>
           {pendingImport.preview.updatedNames.length > 0 ? (
             <p class="field-hint">
-              更新：{pendingImport.preview.updatedNames.join('、')}
+              {tr('importUpdated', { names: pendingImport.preview.updatedNames.join(listSep) })}
             </p>
           ) : null}
           {pendingImport.preview.addedNames.length > 0 ? (
-            <p class="field-hint">新增：{pendingImport.preview.addedNames.join('、')}</p>
+            <p class="field-hint">
+              {tr('importAdded', { names: pendingImport.preview.addedNames.join(listSep) })}
+            </p>
           ) : null}
         </Modal>
       ) : null}
 
       {confirmCleanup ? (
         <Modal
-          title={`清理 ${removableBlankCount} 个未配置应用？`}
-          confirmLabel={busy ? '正在清理…' : '清理'}
+          title={tr('cleanupTitle', { count: removableBlankCount })}
+          cancelLabel={tr('cancel')}
+          confirmLabel={busy ? tr('cleaning') : tr('cleanupBtn')}
           danger
           busy={busy}
           onCancel={() => setConfirmCleanup(false)}
           onConfirm={() => void cleanupBlankProfiles()}
         >
-          只删除「未填写 App ID、未保存密钥、且没有任何白名单 / 群聊 / 路由 Bot
-          配置」的空白应用。当前选中的应用与所有已配置应用都会保留。
+          {tr('cleanupBody')}
         </Modal>
       ) : null}
 
       {confirmClear ? (
         <Modal
-          title="清除 App Secret？"
-          confirmLabel={busy ? '正在清除…' : '清除'}
+          title={tr('clearSecretTitle')}
+          cancelLabel={tr('cancel')}
+          confirmLabel={busy ? tr('clearing') : tr('clearBtn')}
           danger
           busy={busy}
           onCancel={() => setConfirmClear(false)}
           onConfirm={() => void clearSecret()}
         >
-          密钥会从系统密钥库删除，这个 Feishu 应用将无法继续连接。白名单、Bot
-          选择等其他配置会保留。
+          {tr('clearSecretBody')}
         </Modal>
       ) : null}
 
       {backupText ? (
         <Modal
-          title="复制配置 JSON"
-          confirmLabel="关闭"
+          title={tr('exportManualTitle')}
+          cancelLabel={tr('close')}
+          confirmLabel={tr('close')}
           busy={false}
           onCancel={() => setBackupText(null)}
           onConfirm={() => setBackupText(null)}
@@ -1578,7 +1741,7 @@ export function App(): JSX.Element {
       ) : null}
 
       {toast ? (
-        <Toast text={toast.text} tone={toast.tone} lifted={view === 'settings' && textDirty} />
+        <Toast text={toast.text} tone={toast.tone} lifted={showConsole && textDirty} />
       ) : null}
     </div>
   )
@@ -1591,27 +1754,42 @@ function nextProfile(config: ConfigView, id: string): AppProfileView {
 function leaveModalLabels(
   pending: PendingLeave | null,
   connected: boolean,
-  dirtyCount: number
+  dirtyCount: number,
+  tr: Translate
 ): { title: string; confirm: string; secondary: string; body: string } {
-  const body = `有 ${dirtyCount} 项白名单修改尚未保存。先保存这些更改，还是放弃它们继续？`
+  const body = tr('modalLeaveBody', { count: dirtyCount })
+  const title = tr('modalLeaveTitle')
   if (pending?.kind === 'switch') {
-    return { title: '白名单有未保存的更改', confirm: '保存并切换', secondary: '放弃更改并切换', body }
+    return {
+      title,
+      confirm: tr('leaveSwitchSave'),
+      secondary: tr('leaveSwitchDiscard'),
+      body
+    }
   }
   if (pending?.kind === 'remove') {
-    return { title: '白名单有未保存的更改', confirm: '保存并移除', secondary: '放弃更改并移除', body }
+    return {
+      title,
+      confirm: tr('leaveRemoveSave'),
+      secondary: tr('leaveRemoveDiscard'),
+      body
+    }
   }
   if (pending?.kind === 'add') {
     return {
-      title: '白名单有未保存的更改',
-      confirm: '保存并新建',
-      secondary: '放弃更改并新建',
+      title,
+      confirm: tr('leaveAddSave'),
+      secondary: tr('leaveAddDiscard'),
       body
     }
   }
   return {
-    title: '白名单有未保存的更改',
-    confirm: pending?.kind === 'action' && pending.intent === 'connect' && connected ? '保存并重连' : '保存并继续',
-    secondary: '放弃更改并继续',
+    title,
+    confirm:
+      pending?.kind === 'action' && pending.intent === 'connect' && connected
+        ? tr('leaveActionReconnectSave')
+        : tr('leaveActionSave'),
+    secondary: tr('leaveActionDiscard'),
     body
   }
 }

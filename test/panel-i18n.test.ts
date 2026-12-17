@@ -1,0 +1,119 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  I18N,
+  LANG_STORAGE_KEY,
+  LANGS,
+  loadLanguage,
+  makeT,
+  readStoredChoice,
+  saveLanguage,
+  t,
+  writeStoredChoice,
+  type KeyValueStorage
+} from '../src/panel/i18n'
+
+test('zh and en dictionaries have identical key sets', () => {
+  const zh = Object.keys(I18N.zh).sort()
+  const en = Object.keys(I18N.en).sort()
+  assert.deepEqual(zh, en)
+  assert.ok(zh.length > 0)
+})
+
+test('every translation is non-empty and placeholders match across locales', () => {
+  const placeholders = (value: string): string[] =>
+    Array.from(value.matchAll(/\{(\w+)\}/g), (match) => match[1]).sort()
+  for (const key of Object.keys(I18N.zh)) {
+    const zh = I18N.zh[key]
+    const en = I18N.en[key]
+    assert.equal(typeof zh, 'string', `zh.${key}`)
+    assert.equal(typeof en, 'string', `en.${key}`)
+    assert.ok(zh.trim().length > 0, `zh.${key} is empty`)
+    assert.ok(en.trim().length > 0, `en.${key} is empty`)
+    assert.deepEqual(placeholders(zh), placeholders(en), `placeholders differ for ${key}`)
+  }
+})
+
+test('required zh labels keep the mockup wording', () => {
+  assert.equal(t('zh', 'trustCaps'), '最小权限 · 2 项')
+  assert.equal(t('zh', 'trustTlsReady'), '企业 TLS · 根证书就绪')
+  assert.equal(t('zh', 'trustDeny'), '默认拒绝 · 双层白名单')
+  assert.equal(t('zh', 'trustPending', { count: 3 }), '待确认事项 · 3')
+  assert.ok(t('zh', 'groupSenderLabel').includes('群成员'))
+  assert.equal(t('zh', 'rebindOccupied'), '已被占用')
+})
+
+test('permission and setup copy covers recall events and v0.7 capabilities in both locales', () => {
+  for (const lang of LANGS) {
+    assert.ok(I18N[lang].permDesc.includes('im.message.receive_v1'), `${lang}.permDesc receive`)
+    assert.ok(I18N[lang].permDesc.includes('im.message.recalled_v1'), `${lang}.permDesc recalled`)
+    assert.ok(I18N[lang].permDesc.includes('im:message'), `${lang}.permDesc scope reuse`)
+    assert.ok(I18N[lang].setupFootnote.includes('Card 2.0'), `${lang}.setupFootnote cards`)
+  }
+  for (const lang of LANGS) {
+    assert.equal('protoLayoutLabel' in I18N[lang], false)
+    assert.equal('layoutDesktop' in I18N[lang], false)
+    assert.equal('layoutSidebar' in I18N[lang], false)
+  }
+})
+
+test('interpolation replaces known placeholders and leaves unknown ones intact', () => {
+  assert.equal(t('en', 'railApps', { count: 2 }), 'Feishu Apps (2)')
+  assert.equal(t('zh', 'railApps', { count: 2 }), '飞书应用（2）')
+  assert.equal(t('en', 'trustPendingTip', { count: 4 }), '4 item(s) await your decision.')
+  assert.equal(t('en', 'trustPendingTip', {}), '{count} item(s) await your decision.')
+})
+
+test('unknown keys fall back to zh and then to the key itself', () => {
+  assert.equal(t('en', 'brandTitle'), 'Feishu Bridge')
+  assert.equal(t('en', 'does.not.exist'), 'does.not.exist')
+  const tr = makeT('en')
+  assert.equal(tr('tabOverview'), I18N.en.tabOverview)
+})
+
+function memoryStorage(initial: Record<string, string> = {}): KeyValueStorage & {
+  data: Record<string, string>
+} {
+  const data = { ...initial }
+  return {
+    data,
+    getItem(key) {
+      return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null
+    },
+    setItem(key, value) {
+      data[key] = value
+    }
+  }
+}
+
+test('readStoredChoice only accepts allowed values', () => {
+  const storage = memoryStorage({ [LANG_STORAGE_KEY]: 'en' })
+  assert.equal(readStoredChoice(LANG_STORAGE_KEY, LANGS, 'zh', storage), 'en')
+  assert.equal(
+    readStoredChoice(LANG_STORAGE_KEY, LANGS, 'zh', memoryStorage({ [LANG_STORAGE_KEY]: 'fr' })),
+    'zh'
+  )
+  assert.equal(readStoredChoice(LANG_STORAGE_KEY, LANGS, 'zh', null), 'zh')
+})
+
+test('readStoredChoice and writeStoredChoice survive storage exceptions', () => {
+  const broken: KeyValueStorage = {
+    getItem() {
+      throw new Error('blocked')
+    },
+    setItem() {
+      throw new Error('quota')
+    }
+  }
+  assert.equal(readStoredChoice(LANG_STORAGE_KEY, LANGS, 'zh', broken), 'zh')
+  assert.doesNotThrow(() => writeStoredChoice(LANG_STORAGE_KEY, 'en', broken))
+})
+
+test('loadLanguage and saveLanguage persist the preference safely', () => {
+  const storage = memoryStorage()
+  assert.equal(loadLanguage(storage), 'zh')
+  saveLanguage('en', storage)
+  assert.equal(storage.data[LANG_STORAGE_KEY], 'en')
+  assert.equal(loadLanguage(storage), 'en')
+  assert.doesNotThrow(() => saveLanguage('zh', null))
+})

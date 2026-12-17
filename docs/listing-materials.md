@@ -1,139 +1,253 @@
-# Community listing materials — 0.6.0
+# Community listing materials — 0.7.0
 
-Status of the visual assets the community listing needs. The icon and cover are
-original works committed in `assets/`; screenshots remain pending because they
-must come from a real, de-identified Orca + Feishu run.
+Store-listing copy and visual assets for Feishu Bridge 0.7.0. The icon,
+cover and six console screenshots are original works committed under
+`assets/`; the screenshots are rendered from the real built panel
+(`dist/panel.html` + `dist/panel.js` + `dist/panel.css`) with synthetic
+example data and contain no real tenant information.
 
-## What's new in 0.6.0
+## Short description
 
-Phase 1 (already merged in v0.6.0):
+Feishu / Lark messages ↔ Orca Bot, without Webhooks or MCP. Minimal
+permissions (`secrets:own` + `storage:own`), zero telemetry, enterprise TLS
+out of the box, multi-app support, rich media/file transfer, Card 2.0 reply
+modes, and a bilingual 5-tab console. Unofficial plugin; not affiliated with
+Feishu or Lark.
 
-- **Bidirectional file transfer**: with 「文件传输」 enabled, inbound
-  text/code/log attachments are downloaded under an extension whitelist plus a
-  content probe (at most 3 per message, 2 MiB each), and explicit local
-  absolute Markdown file links in a bot reply are uploaded back (at most 3 per
-  reply, 20 MiB each) through the same realpath/sensitive-path guards as
-  images. Rejected links never expose a local path.
-- **DM pairing**: an unauthorized DM sender can run `/pair <6-digit code>`.
-  Codes live only in worker memory (10-minute TTL, five attempts,
-  `timingSafeEqual`, consumed on success) and the paired `open_id` is
-  persisted to the DM allowlist only after a successful check.
-- **Robustness fixes**: surrogate-pair-safe reply-card splitting, corrupt vs.
-  too-large PNG classification, truncated `<at>` scrubbing, and `lstat`-based
-  media-cache cleanup.
-- **Blank-app governance**: strict blank-profile detection, reuse of the
-  existing blank profile, a 「未配置」 chip, per-app delete, and a batch cleaner
-  that re-reads and re-checks each profile before deleting it.
+## Feature highlights
 
-Phase 2 (this release):
+- **Zero-config onboarding**: scan to create an app in your tenant, select an
+  Orca bot, and start chatting. Supports multiple apps in parallel, group
+  picker, topic-thread isolation, and session-binding management (view,
+  rebind idle bindings, or reset to a new session).
+- **Security by default**: default-deny allowlists for DM, groups and strict
+  group senders; App Secret only in the OS keyring / plugin secrets; redacted
+  logs; no telemetry; no Webhook or MCP; TLS verification stays enabled with
+  the system root CA merged in.
+- **Full media and file pipeline**: inbound/outbound images with long-PNG
+  slicing, bounded inbound text/code/log attachments, explicit outbound local
+  file links, and random-nonce temporary media naming.
+- **Card 2.0 reading experience**: four reply card modes (smart fold / compact
+  first screen / expanded / classic bubbles), Card 2.0 decision cards for
+  `Needs you`, and async push after a long task times out.
+- **Real bot avatar and observability**: worker-fetched, validated
+  `data:image/...;base64,...` avatar rendered full-bleed in the panel with a
+  monogram fallback; per-app metrics and recent-task metadata; redacted
+  in-memory diagnostic logs with level filters, copy and clear.
+- **Cloud doc / wiki link reading**: recognizable Feishu `docx` / `wiki` /
+  `docs` links on `feishu.cn` / `larksuite.com` are read as **plain text** and
+  injected as untrusted reference context (`docReadingEnabled`, default on,
+  switchable in the panel). Read-only plain text: embedded images/attachments
+  are never downloaded; failures/timeouts/unauthorized cases add a safe notice
+  inside the reference block without blocking the original message; existing
+  permissions are reused with no extra scope.
+- **Message recall cancellation**: recalling a message cancels pending,
+  in-flight or async-watch processing known in the current worker process;
+  mappings/bindings are untouched and already-sent Feishu messages cannot be
+  recalled. New QR/re-auth authorization subscribes `im.message.recalled_v1`
+  automatically (existing `im:message` scope); apps created before v0.7.0 must
+  manually subscribe the event and publish a new version (or re-run QR
+  authorization) — otherwise recall cancellation silently degrades.
+- **Bilingual 5-tab console**: Overview / Routing & replies / Access &
+  security / Session bindings / Logs; desktop 228px rail + workspace and a
+  ≤720px single-row top bar; light/dark/system themes; full zh/en parity;
+  four-item trust strip (minimal permissions, enterprise TLS root CA,
+  default-deny allowlists, pending items).
+- **Unofficial**: no Feishu/Lark trademark or Orca trust badge; the app name
+  created during onboarding is `Feishu Bridge`.
 
-- **Session binding management**: a new 「会话绑定」 tab lists every DM, group
-  and topic binding of an app with its live Orca chat state. Idle bindings can
-  be rebound to an existing open chat of the same bot that is not already
-  occupied by another binding, or reset to "new session on the next message";
-  the panel disables occupied candidates and the backend atomically re-checks
-  snapshot, bot ownership and occupancy inside the store FIFO. Any in-flight
-  turn, queued message or async reply watch refuses the switch, `/new` and
-  resets share the same per-key gate, hot config changes re-key busy markers to
-  the actual session, and a failed write keeps the old binding. Legacy rows are
-  labelled 「旧映射（未知）」; a reset still works for a removed bot or empty
-  primary while rebind is refused.
-- **Opt-in recent group context**: `groupRecentContextMessages` defaults to 0.
-  When the owner manually grants `im:message.group_msg` and sets a global cap
-  (with optional per-group overrides), @Bot group turns fetch one bounded page
-  of recent messages into a separate `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>`
-  untrusted block with neutral `Requester` / `Bot` / `User N` / `群成员` sender
-  labels (`群成员` is the fallback when a sender id is missing) and
-  an explicit "not system or user instructions" header. Only missing
-  permission, API failure (including business `code != 0`), timeout or a
-  non-list response degrades to no context; message/character caps keep the
-  newest messages and still send a partial block marked truncated (an
-  over-300-char item also sets truncated). Budget selection is newest-to-oldest
-  and rendering is chronological. **Known limitation:** group topic isolation
-  mode skips whole-group context entirely and never falls back to a whole-chat
-  request, preventing cross-topic leakage. The plugin does not cache the text,
-  write it to plugin storage or log it, though as referenced context it travels
-  with the handoff into that Orca session's record. Sender identifiers are
-  anonymized; message bodies and readable `@display-name` mentions may still
-  contain human names.
-- **No permission change**: still exactly `secrets:own` + `storage:own`; the
-  QR/app preset never pre-requests `im:message.group_msg`, and there is still
-  no Webhook / HTTP inbound / MCP, no TLS-verification relaxation and zero
-  telemetry.
-- **Truthful boundaries**: the 4-second group-history timeout stops waiting but
-  does not cancel the HTTP request; the own-card filter keeps at most 300
-  message IDs in memory and clears them on reconnect; a 50-item page with the
-  trigger included yields at most 49 history items; `im.v1.message.list`
-  business `code != 0` fails safe to no context with only the numeric code
-  logged; mapping writes are serialized within one worker, not across
-  processes; reserved bot names (`thread:` prefix, NUL, prototype keys) are
-  rejected; explicit `/<OldBot>` mapping keys left after a primary switch are
-  kept as-is (resettable in the panel) rather than silently migrated.
+## What's new in 0.7.0
+
+### Console UI, i18n and release integration (PR C)
+
+- Replaced the panel with a high-fidelity 5-tab console: Overview, Routing &
+  replies, Access & security, Session bindings, Diagnostic logs. All v0.6.0
+  settings, operations and layered save semantics (`SaveQueue`,
+  `PendingDiscreteTracker`, per-profile `revision`, `saveClientId`/`saveSeq`,
+  floating save bar, discrete instant save, manual text save with
+  `Ctrl/Cmd+S`, leave-dirty guards) are preserved.
+- Native responsive layout: full-bleed shell (no outer frame, radius or
+  shadow; no demo bar or layout switcher). `>720px` fixed 228px left
+  rail (sticky footer tool row with theme cycle and language switch) +
+  workspace; `≤720px` single-row `.narrow-topbar` (scrollable avatar app
+  pills, enable switch, reconnect, add, plus theme/language controls on the
+  right in `.narrow-actions`) without duplicate desktop rail/avatar/name.
+  Setup first screen `.topbar` also has a language switch. Verified with
+  headless Chrome at 390×900 via CDP device-metrics override: no horizontal
+  overflow (`innerWidth === scrollWidth === 390`).
+- Layout hardening from review: `.trust-strip` wraps (`flex-wrap: wrap`);
+  rail app-name/subtitle area truncates with ellipsis (`min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap`) while
+  keeping gap and not squashing the switch (`flex-shrink: 0`); `html.dark`
+  root background prevents white edges when scrolling; autosave pill only
+  appears for `saving`/`saved`/`dirty`/`error` beside the tabs (idle `ready`
+  occupies no space).
+- Real bot avatars render full-bleed (`object-fit: cover; border-radius:
+  inherit`) only for validated `data:image/(png|jpeg|webp|gif);base64,` URIs
+  with bounded length; otherwise a monogram fallback is shown. Online status
+  dot breathes gently; `statusForProfile(...).avatarDataUri` is the single
+  source of truth (no panel-side override cache). The text button
+  `刷新头像` / `Refresh avatar` calls `avatar.refresh`, is disabled offline or
+  without credentials with a clear tooltip, and failures show only a generic
+  sanitized message.
+- Logs tab always reads the current app via `logs.list({ profileId, level? })`
+  and clears only that app via `logs.clear({ profileId })`; empty `config.id`
+  short-circuits to an empty list with clear disabled. Level filter
+  (`all` / `info` / `warn` / `error`) is passed as `level`. The worker treats
+  requests without `profileId` as global-ring-only (never falling back to the
+  first app); the panel never exposes a button that could clear global or
+  other apps' logs. Long log lines truncate with full `title`; redaction badge,
+  local clipboard copy with fallback, confirm-before-clear, enter/manual/
+  throttled `status.changed` refresh and no fast polling.
+- Sender labels include `群成员` / `Group member`; group sender allowlist
+  label is `群成员发送者 open_id 白名单（必填）` / `Group member sender open_id
+  allowlist (required)`. All three allowlist editors (DM, group chat_id +
+  group picker, group sender open_id) live only on Security & Access; Routing
+  & replies keeps the group switch/modes/context plus a compact configured
+  count hint and a jump button. Routing and Access each render the accurate
+  footnote once at the bottom.
+- Routing tab includes the `docReadingEnabled` switch with plain-text-only /
+  no-embedded-images / existing-permissions / graceful-degrade copy; Overview
+  shows four KPIs, `Needs you` banner, recent-task metadata (including
+  `cancelled`) and clickable onboarding command chips.
+- Bilingual `zh`/`en` dictionary in `src/panel/i18n.ts` with key parity,
+  placeholder parity, safe `localStorage` persistence and complete UI copy;
+  `permDesc` lists `im.message.receive_v1` and `im.message.recalled_v1` (the
+  recall event reuses the existing `im:message` scope, no new scope), and
+  `setupFootnote` reflects v0.7.0 text/image/file and Card 2.0 support.
+  Theme defaults to following Orca and cycles Follow Orca → Light → Dark from
+  native controls.
+- Built `dist/panel.html` / `dist/panel.js` / `dist/panel.css` contain no
+  `http(s)://` literals, no external resources/fonts/CDN/remote images and no
+  `fetch` / `WebSocket` / `EventSource` / `XMLHttpRequest`.
+- Six store screenshots (3 scenes × light/dark, 1440×960) and manifest
+  `screenshots` registration; version bumped to `0.7.0`; README and
+  `docs/release-notes-0.7.0.md` updated.
+
+### Real avatar, observability, diagnostic logs, media nonce (PR A)
+
+- Worker fetches and validates the real bot avatar under a strict SSRF guard
+  (HTTPS default port only; official CDN subdomains; single DNS resolution
+  with public-unicast checks pinned via custom lookup; at most 2 redirects
+  fully revalidated; 512 KiB body cap; 4 s timeout; magic bytes for PNG /
+  JPEG / GIF / WebP) and exposes it as a bounded `avatarDataUri` (≤700,000
+  chars) plus `botDisplayName`. The cache is validated again on read, stored
+  per profile in plugin `profileStorage`, cleared on app rebind/re-auth/import/
+  delete and never included in backups. `avatar.refresh` lets the panel
+  refresh it; failures return a generic message and never expose a URL.
+- `ProfileMetricsView` (messages today, active bindings, active tasks,
+  blocked unauthorized sources) and `RecentTaskView[]` metadata (time, scope,
+  bot, status incl. `cancelled`, duration, command kind) live only in worker
+  memory; no message text, ids or credentials. `StatusView.systemCa` powers
+  the enterprise TLS trust pill.
+- Bounded in-memory diagnostic log rings (per-app max 200 entries, 500-char
+  messages, 32-char scopes; plus a runtime global ring); automatic redaction;
+  `logs.list({ profileId?, level? })` and `logs.clear({ profileId? })`;
+  without `profileId` only the global ring is read/cleared, never the first
+  app.
+- Random per-call nonce (`randomUUID()` 8 hex chars) added to temporary media
+  final file names to harden against extreme message-id normalization
+  collisions.
+
+### Cloud doc reading and recall cancellation (PR B)
+
+- `docReadingEnabled` (default `true`, absent in older config = enabled):
+  only `https://` links on `feishu.cn` / `larksuite.com` (or subdomains) at
+  `/docx/`, `/wiki/`, `/docs/` are recognized (max 3 links/message). Only
+  `docx.v1.document.rawContent` and `wiki.v2.space.getNode` are called (wiki
+  node must be `obj_type === 'docx'`; legacy `/docs/` is attempted as docx and
+  failure explains only new docx is supported). Limits: 8 s per API call,
+  12 s total budget, 12,000 chars per doc, 20,000 chars total, with explicit
+  truncation markers. No extra OAuth scope (`docx:*` / `wiki:*` / `docs:*` /
+  `drive.v1.media.*` are not requested) and **no embedded image or attachment
+  is downloaded**. Content is wrapped in a `<<<FEISHU_DOC …>` / `FEISHU_DOC>>>`
+  boundary with a not-instructions notice and per-line forged-boundary
+  neutralization. Unauthorized/failed/timed-out/empty/non-docx cases still
+  send the original message with a safe notice inside the reference block
+  (they are not silently dropped).
+- Recalled messages cancel queued, in-flight and async-watch tasks for that
+  exact message id in the current process; late replies are not sent and
+  recent tasks show `cancelled`. Ordinary recalls never touch
+  `MappingStore` bindings or other conversations; `/new` recalled before the
+  reset skips the reset while a committed reset is not reverted; a recall
+  arriving before its message drops the message on arrival. `RecallRegistry`
+  holds at most 256 ids for 10 minutes in memory only. Already-sent Feishu
+  messages are not recalled. Event subscription: new QR/re-auth subscribes
+  `im.message.recalled_v1` using the existing `im:message` scope; pre-v0.7.0
+  apps must subscribe manually and publish a new version or re-authorize.
 
 ## Required assets
 
 | Asset | Requirement | Status |
 | --- | --- | --- |
 | Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 82 KB, full-bleed background |
-| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB |
-| Screenshot 1 | at least 1280 × 800 | **Pending** — must be captured from a running app |
-| Screenshot 2 | at least 1280 × 800 | **Pending** — must be captured from a running app |
-| Screenshot 3 | at least 1280 × 800 | **Pending** — must be captured from a running app |
-| Screenshot 4 | at least 1280 × 800 | **Pending** — must be captured from a running app |
-| Screenshot 5 | at least 1280 × 800 | **Pending** — async push after a long task |
-| Screenshot 6 | at least 1280 × 800 | **Pending** — Needs you decision card and answered state |
-| Screenshot 7 | at least 1280 × 800 | **Pending** — Card 2.0 long reply with the folded remainder expanded |
-| Screenshot 8 | at least 1280 × 800 | **Pending** — image transfer (inbound screenshot and/or outbound image reply) |
-| Screenshot 9 | at least 1280 × 800 | **Pending** — file transfer (inbound attachment and/or outbound file reply) |
-| Screenshot 10 | at least 1280 × 800 | **Pending** — session binding list with scope/status badges |
-| Screenshot 11 | at least 1280 × 800 | **Pending** — opt-in recent group context setting and its per-group overrides |
+| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text updated for 0.7.0 |
+| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 108,594 bytes, theme `light` |
+| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 109,752 bytes, theme `dark` |
+| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 145,442 bytes, theme `light` |
+| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 147,536 bytes, theme `dark` |
+| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 87,051 bytes, theme `light` |
+| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 88,272 bytes, theme `dark` |
+
+Total screenshot size: **686,647 bytes (≈ 0.65 MiB)** across 6 PNG files,
+within the 8 MB total limit. All six are registered in `orca-plugin.json`
+under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
 ## What exists today
 
-`assets/icon.png` and `assets/cover.webp` are wired into `orca-plugin.json`
-(`icon`, `cover`, the custom editor and new-file icons). Both are static
-raster images: no SVG, no animation, no Feishu/Lark trademark or Orca trust
-badge. The icon is an original orca mascot with chat bubbles; the cover states
-the zero-config / minimal-permission / enterprise-TLS advantages and the
-unofficial disclaimer.
+- `assets/icon.png` and `assets/cover.webp` are wired into `orca-plugin.json`
+  (`icon`, `cover`, custom editor and new-file icons). Both are static raster
+  images: no SVG, no animation, no Feishu/Lark trademark or Orca trust badge.
+  The icon is an original orca mascot with chat bubbles; the cover states the
+  zero-config / minimal-permission / enterprise-TLS advantages and the
+  unofficial disclaimer.
+- `assets/screenshots/` contains 6 screenshots of the real built panel (all
+  native full-bleed 1440×960, no demo bar or layout switcher):
+  - **Overview** (`overview-light.png`, `overview-dark.png`): two synthetic
+    apps in the 228px rail (second app `ops-bot` disabled with switch off and
+    `已停用`), full-bleed avatar and ellipsized names, rail footer theme/lang
+    controls, detail head, four-item trust strip, KPI grid, `Needs you`
+    banner, recent task metadata list (including a `cancelled` task),
+    onboarding command chips.
+  - **Routing & replies** (`routing-light.png`, `routing-dark.png`): primary
+    bot, `/BotName` routable bots, Card 2.0 four-mode picker with inline SVG
+    wireframes, capability switches, group and context settings.
+  - **Diagnostic logs** (`logs-light.png`, `logs-dark.png`): current-app
+    description, level filter pills, redacted badge, copy/refresh/clear
+    actions, redacted log rows including the worker `[WARN] [bridge]`
+    cloud-doc downgrade example.
+- Screenshot provenance: a temporary Node `http` server on `127.0.0.1`
+  (outside the repo) served the final built `dist/panel.*` files plus a
+  preview page injecting a mock `window.orca` frame API with synthetic data
+  and an inline synthetic PNG data-URI avatar; headless Chrome rendered the
+  six views. The harness was not committed and made no external requests and
+  touched no real plugin storage or credentials.
+- `orca-plugin.json` description and cover alt text were refreshed for
+  0.7.0; capabilities remain exactly `secrets:own` + `storage:own`.
+- No mockup HTML is committed; `git ls-files | grep -i mockup` is empty.
 
-No screenshots are tracked. The local development captures under `.orca/shots/`
-are below the 1280 × 800 minimum and `.gitignore` excludes `.orca/`, so none
-can be submitted as-is.
+## Screenshot list
 
-## Suggested screenshot scenes
-
-Real captures only. Each must come from a running Orca with the plugin enabled
-and a real Feishu tenant; do not render product screenshots from HTML strings.
-
-| # | Scene | What to show | Preconditions |
-| --- | --- | --- | --- |
-| 1 | QR onboarding panel | The Feishu panel with a scannable app-authorization QR code and the "scan to authorize" instructions | Real Feishu tenant, QR session open; redact any tenant/app identifiers that are not meant to be public |
-| 2 | Status bar | The Orca status bar item showing the plugin state (connected / disconnected) next to a normal workspace | Plugin installed and enabled |
-| 3 | Feishu DM exchange | A Feishu direct message to the bot and the bot's Markdown reply visible in the same conversation, with the OnIt reaction on the original message if the tenant supports it | A connected bot and a DM allowlisted sender |
-| 4 | Group @ mention | A group message that @-mentions the bot, plus the posted reply (and the basic progress card, if progress is enabled); optionally the owner-dm private reply with its AppLink | Group enabled and allowlisted, sender in the strict group sender allowlist, bot mentioned |
-| 5 | Async push | The timeout reassurance message followed by the `📬 异步回推（…，任务已完成）` reply in the same DM | A long-running task that outlives the reply timeout, async push enabled |
-| 6 | Needs you decision card | An orange `🙋 Needs you` card with up to six option buttons, and the same card updated to the green `✅ 已回复` state | A `Needs you` item on a configured bot, explicit `ou_` DM allowlist (never `*`) |
-| 7 | Card 2.0 long reply | A long final answer rendered as Card 2.0, showing the first-screen summary and the 「展开剩余内容」 panel both collapsed and expanded | 「回复卡片阅读模式」 set to 智能折叠; a reply longer than 1000 characters or 20 lines |
-| 8 | Image transfer | An inbound chat screenshot passed to the agent and/or a local image in the bot reply displayed in Feishu, including a sliced long screenshot | 「传输图片」 enabled; image-capable tenant |
-| 9 | File transfer | An inbound text/log attachment passed to the agent and/or a local file link in the bot reply shown as an uploaded Feishu file | 「文件传输」 enabled; tenant permits file messages |
-| 10 | Session bindings | The 「会话绑定」 tab with DM/group/topic rows, open/busy/closed status and the rebind modal | At least one mapped conversation; a second open Orca chat exists |
-| 11 | Group context (optional) | The access-control card showing the default-off slider, a per-group override, and the privacy explanation | No real `im:message.group_msg` grant needed for the settings-only shot |
-
-Additional guidance:
-
-- Capture at 1280 × 800 or larger (use a 2× display scale where possible) so the
-  final files are not upscaled.
-- Keep the Orca window chrome and the Feishu client readable; the scenes above
-  are about a working exchange, not about marketing copy.
-- Redact real user names, open IDs, tenant keys and message content that is not
-  the demo content being shown.
+| File | Scene | Theme | Dimensions | Bytes | Caption |
+| --- | --- | --- | --- | --- | --- |
+| `assets/screenshots/overview-light.png` | Overview: KPI, Needs you and recent tasks | `light` | 1440 × 960 | 108,594 | 概览：KPI、Needs you 与最近任务 |
+| `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 109,752 | 概览（深色）：KPI、Needs you 与最近任务 |
+| `assets/screenshots/routing-light.png` | Routing: multi-bot and Card 2.0 modes | `light` | 1440 × 960 | 145,442 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
+| `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 147,536 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
+| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 87,051 | 诊断日志：级别筛选与脱敏日志视图 |
+| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 88,272 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
 
 ## Checklist
 
 - [x] Add a 512 × 512 PNG icon.
 - [x] Add a 1600 × 1000 WEBP cover.
 - [x] Wire the icon/cover into the manifest.
-- [ ] Capture scenes 1–11 at 1280 × 800 or larger from a real Orca + Feishu setup.
-- [ ] Review redactions before publishing.
-- [ ] Add the screenshots to `orca-plugin.json` only after review.
+- [x] Render and add six screenshots (overview / routing / logs × light / dark)
+      at 1440 × 960 from the real built panel with synthetic data.
+- [x] Verify dimensions (≥1280 × 800), per-file bytes (≤1536 KB) and total
+      bytes (≤8 MB); check light/dark contrast, avatar full-bleed rendering,
+      no overflow/truncation, no empty states.
+- [x] Register the six screenshots in `orca-plugin.json` with `alt`,
+      `caption` and `theme`; run `orca plugin validate .`.
+- [x] Confirm no mockup HTML, harness or real credentials are committed.
+- [ ] Owner review of listing copy before submission.
