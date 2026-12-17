@@ -102,7 +102,10 @@ test('a successful scan hands the secret to the caller but never to a panel even
     'im:chat.members:read',
     'im:resource'
   ])
-  assert.deepEqual(options?.addons?.events?.items?.tenant, ['im.message.receive_v1'])
+  assert.deepEqual(options?.addons?.events?.items?.tenant, [
+    'im.message.receive_v1',
+    'im.message.recalled_v1'
+  ])
 })
 
 test('tenant_brand lark selects the international domain', async () => {

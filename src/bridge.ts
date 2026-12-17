@@ -84,6 +84,13 @@ import {
   type ProgressCardBinding
 } from './progress'
 import { JournalProgressReader, type JournalProgress } from './journal'
+import {
+  DocReader,
+  createRawClientDocReaderClient,
+  extractDocLinks,
+  type DocReaderPort
+} from './doc-reader'
+import { RecallRegistry } from './recall'
 
 // Re-exported because callers/tests treat it as part of the handoff contract.
 export { HANDOFF_STATIC_PREFIX }
@@ -124,6 +131,12 @@ export interface ChannelPort {
   addReaction?(messageId: string, emojiType: string): Promise<string>
   /** Removes exactly the bot reaction we added, by its reaction id. */
   removeReaction?(messageId: string, reactionId: string): Promise<void>
+  /**
+   * Optional Lark SDK raw client. When present and no explicit `docReader` is
+   * injected, the bridge builds the read-only doc reader over it (two
+   * endpoints only: wiki node lookup and docx raw content).
+   */
+  rawClient?: unknown
 }
 
 export interface IncomingMessage extends PolicyMessage {
@@ -341,7 +354,8 @@ export function buildBody(
   requestText: string | undefined = message.content,
   reference: ReferenceContext | null = null,
   attachment: string = '',
-  groupContext: string = ''
+  groupContext: string = '',
+  docContext: string = ''
 ): string {
   const sender = sanitizeLabel(message.senderName, '用户')
   // Keep Markdown structure (`\n`, `\t`) but drop C1/bidi/format controls and
@@ -366,8 +380,11 @@ export function buildBody(
   const context = groupContext.trim()
     ? `\n\n${sanitizeHandoffText(groupContext).trim()}`
     : ''
+  // Linked cloud-document text is another untrusted reference block (its own
+  // notice and FEISHU_DOC boundary). Empty unless doc reading succeeded.
+  const docs = docContext.trim() ? `\n\n${sanitizeHandoffText(docContext).trim()}` : ''
   const references = reference && reference.text ? `\n\n${reference.text}` : ''
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${references}`
+  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${docs}${references}`
 }
 
 /**
@@ -404,6 +421,18 @@ interface QueuedTurn {
 interface QueueState {
   items: QueuedTurn[]
   running: boolean
+}
+
+/**
+ * Mutable cancellation state for one in-flight message turn. Kept only while
+ * `process()` runs; a recall flips `cancelled` and takes ownership of the
+ * reaction/progress handles so nothing else is sent for this message.
+ */
+interface TurnControl {
+  messageId: string
+  cancelled: boolean
+  reaction: ReactionHandle | null
+  progress: ProgressCards | null
 }
 
 export interface BridgeDeps {
@@ -456,6 +485,11 @@ export interface BridgeDeps {
    * omitted, the Bridge owns a private instance for its own admission rules.
    */
   switchGate?: SessionSwitchGate
+  /**
+   * Cloud-document reader seam. Absent, a default reader is built over
+   * `channel.rawClient` when one is provided; otherwise doc links are ignored.
+   */
+  docReader?: DocReaderPort
   /**
    * Optional memory-only observability port (counters, recent-task metadata).
    * Every callback is optional and invoked inside try/catch; a broken observer
@@ -522,6 +556,11 @@ export class Bridge {
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
+  private readonly docReader: DocReaderPort | null
+  /** Bounded in-memory recalled message ids (idempotency + out-of-order). */
+  private readonly recalls: RecallRegistry
+  /** In-flight turn controls keyed by Feishu message id. */
+  private readonly controls = new Map<string, TurnControl>()
   private journal: JournalProgressReader | null
   private journalResolved: boolean
 
@@ -575,6 +614,15 @@ export class Bridge {
     this.onPair = deps.onPair
     this.observer = deps.observer ?? {}
     this.ownerActive = deps.isActive ?? (() => true)
+    this.recalls = new RecallRegistry({ now: this.now })
+    this.docReader =
+      deps.docReader ??
+      (deps.channel.rawClient !== undefined
+        ? new DocReader(createRawClientDocReaderClient(deps.channel.rawClient), {
+            now: this.now,
+            log: (message, level) => this.logActive(message, level)
+          })
+        : null)
     this.delivery = new Delivery(deps.channel, {
       isStopped: () => !this.active(),
       ownMessages: deps.ownMessages,
@@ -684,6 +732,11 @@ export class Bridge {
    */
   async handleMessage(message: IncomingMessage): Promise<Decision> {
     if (!this.active()) return { allowed: false, reason: 'stale' }
+    // A recall may arrive before the message itself (events are not ordered).
+    // Never admit a message already known to be recalled.
+    if (typeof message.messageId === 'string' && this.recalls.has(message.messageId)) {
+      return { allowed: false, reason: 'recalled' }
+    }
     const decision = evaluatePolicy(message, this.getConfig(), {
       now: this.now(),
       staleMs: this.staleMs
@@ -761,6 +814,100 @@ export class Bridge {
   }
 
   /**
+   * Handles one `im.message.recalled_v1` event for a message id. Safe to call
+   * repeatedly and for unknown/already-finished messages:
+   * - a queued (not yet started) message is removed from its chat queue and
+   *   never handed to the agent;
+   * - an in-flight turn is flagged cancelled, its background watch removed,
+   *   its processing reaction removed and its progress card frozen;
+   * - the message id is remembered (bounded TTL) so a recall that arrives
+   *   before the message drops it on arrival.
+   * Mappings, session bindings, dedup and switch gates are never touched.
+   * Feishu messages already sent by the bot cannot be recalled here.
+   */
+  async handleRecall(messageId: string, chatId?: string): Promise<void> {
+    if (!this.active()) return
+    const id = typeof messageId === 'string' ? messageId.trim() : ''
+    if (!id) return
+    this.recalls.mark(id, typeof chatId === 'string' ? chatId.trim() || undefined : undefined)
+
+    let removedQueued = false
+    // eslint-disable-next-line unicorn/no-useless-spread
+    for (const [queueChatId, queue] of [...this.queues]) {
+      const index = queue.items.findIndex((queued) => queued.message.messageId === id)
+      if (index < 0) continue
+      const [removed] = queue.items.splice(index, 1)
+      if (removed) {
+        this.releasePending(removed.key)
+        removedQueued = true
+      }
+      if (!queue.running && queue.items.length === 0) this.queues.delete(queueChatId)
+    }
+
+    let cancelledTurn = false
+    const control = this.controls.get(id)
+    let reaction: ReactionHandle | null = null
+    if (control) {
+      cancelledTurn = !control.cancelled
+      control.cancelled = true
+      const progress = control.progress
+      control.progress = null
+      progress?.dispose()
+      reaction = control.reaction
+      control.reaction = null
+    }
+
+    // Cancel the background watch synchronously before any awaited reaction
+    // removal: a hung or slow `removeReaction` must never delay watch
+    // cancellation or release of the session-busy marker.
+    const cancelledWatch = this.asyncWatches.cancelMessage(id)
+    try {
+      // Re-check after the synchronous cancellation: a stop/retire committed
+      // before this point must not issue a reaction request.
+      if (reaction && this.active()) {
+        await this.endReaction({ messageId: id }, reaction)
+      }
+    } finally {
+      // Stop/retire during the reaction await must not write a log line or
+      // wake idle waiters on a retired Bridge.
+      if (this.active()) {
+        if (removedQueued || cancelledTurn || cancelledWatch) {
+          // One generic line only: never raw external ids (a non-allowlisted
+          // group/chat id could leak into the log ring), message text or
+          // sender.
+          this.log('收到消息撤回事件，已取消对应处理。')
+        }
+        // Recalls for messages this bridge never queued, tracked or watched
+        // are silent: any group member recalling ordinary messages must not
+        // flood the bounded diagnostic log ring.
+        this.settleIdle()
+      }
+    }
+  }
+
+  /** True once the turn's message was recalled, or its control is cancelled. */
+  private turnCancelled(item: { messageId: string }, control?: TurnControl | null): boolean {
+    if (!this.active()) return true
+    if (control?.cancelled) return true
+    return this.recalls.has(item.messageId)
+  }
+
+  /** Best-effort reaction removal by the exact reaction id (no reads). */
+  private async endReaction(
+    item: { messageId: string },
+    reaction: ReactionHandle | null
+  ): Promise<void> {
+    if (!reaction) return
+    const remove = this.channel.removeReaction
+    if (typeof remove !== 'function') return
+    try {
+      await remove.call(this.channel, item.messageId, reaction.reactionId)
+    } catch {
+      this.logActive('移除处理中表情失败，忽略。', 'warn')
+    }
+  }
+
+  /**
    * Redeems one `/pair` attempt through the worker port and replies with the
    * success or the one generic failure text. Neither the code nor the message
    * text ever enters a log line.
@@ -812,6 +959,13 @@ export class Bridge {
       // Older fakes have no invalidation hook.
     }
     this.asyncWatches.stop()
+    for (const control of this.controls.values()) {
+      control.cancelled = true
+      control.progress?.dispose()
+      control.progress = null
+    }
+    this.controls.clear()
+    this.recalls.clear()
     for (const queue of this.queues.values()) queue.items.length = 0
     this.queues.clear()
     this.pendingKeys.clear()
@@ -985,11 +1139,25 @@ export class Bridge {
       while (this.active() && queue.items.length > 0) {
         const queued = queue.items.shift()
         if (!queued) break
+        if (this.recalls.has(queued.message.messageId)) {
+          this.releasePending(queued.key)
+          continue
+        }
+        const control: TurnControl = {
+          messageId: queued.message.messageId,
+          cancelled: false,
+          reaction: null,
+          progress: null
+        }
+        this.controls.set(control.messageId, control)
         try {
-          await this.process(queued)
+          await this.process(queued, control)
         } catch (error) {
           this.logActive(`处理消息失败：${describeError(error)}`, 'error')
         } finally {
+          if (this.controls.get(control.messageId) === control) {
+            this.controls.delete(control.messageId)
+          }
           this.releasePending(queued.key)
         }
       }
@@ -1000,8 +1168,9 @@ export class Bridge {
     }
   }
 
-  private async process(queued: QueuedTurn): Promise<void> {
+  private async process(queued: QueuedTurn, control: TurnControl): Promise<void> {
     const item = queued.message
+    if (this.turnCancelled(item, control)) return
     const config = this.getConfig()
     const primaryBot = config.botName.trim()
     const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
@@ -1109,11 +1278,15 @@ export class Bridge {
           await this.notify(item, NOTIFY.noBot, false)
           return
         }
+        // A recall (or stop) committed before the reset runs must skip the
+        // MappingStore mutation entirely, leaving any existing binding intact.
+        if (this.turnCancelled(item, control)) return
         await this.resetMappingByKey(item, actualKey as string)
         // Release the reset gate before a following turn re-checks it; the
         // active key marker keeps the binding busy for the rest of process().
         resetLease?.release()
         resetLease = null
+        if (this.turnCancelled(item, control)) return
         if (!route.text) {
           await this.notify(item, NOTIFY.newChatStarted, false)
           return
@@ -1161,19 +1334,37 @@ export class Bridge {
 
       // The reaction marks only a real turn, not commands or refusals. It is
       // best-effort: a tenant that rejects the emoji never blocks the turn.
-      const reaction = await this.beginReaction(item, config)
+      const reaction = await this.beginReaction(item, config, () => control.cancelled)
+      if (this.turnCancelled(item, control)) {
+        if (reaction) await this.endReaction(item, reaction)
+        return
+      }
+      control.reaction = reaction
       try {
         // A real foreground turn is what `activeCount` counts.
         task.markForeground()
-        await this.runTurn(item, bot, primaryBot, turnText, config, actualKey as string, task)
+        await this.runTurn(
+          item,
+          bot,
+          primaryBot,
+          turnText,
+          config,
+          actualKey as string,
+          control,
+          task
+        )
       } finally {
-        await this.endReaction(item, reaction)
+        const remaining = control.reaction
+        control.reaction = null
+        await this.endReaction(item, remaining)
       }
     } catch (error) {
       task.finish('error')
       throw error
     } finally {
-      if (!task.isFinished()) task.finish(this.active() ? 'done' : 'cancelled')
+      if (!task.isFinished()) {
+        task.finish(this.turnCancelled(item, control) ? 'cancelled' : 'done')
+      }
       resetLease?.release()
       if (activeKey) this.activeKeys.delete(activeKey)
     }
@@ -1187,11 +1378,12 @@ export class Bridge {
     requestText: string,
     config: BridgeConfig,
     key: string,
+    control: TurnControl,
     task: ObservedTask
   ): Promise<void> {
     // `process()` registered this key as active before any await; the turn
     // uses that exact frozen key and never recomputes it from a newer config.
-    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key, task)
+    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key, control, task)
   }
 
   private async runTurnForSession(
@@ -1201,6 +1393,7 @@ export class Bridge {
     requestText: string,
     config: BridgeConfig,
     key: string,
+    control: TurnControl,
     task: ObservedTask
   ): Promise<void> {
     // A successful media prepare writes files into the cache and its text is
@@ -1211,7 +1404,17 @@ export class Bridge {
     // body that references them.
     const mediaState: TurnMediaState = { paths: [], handoffStarted: false }
     try {
-      await this.runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState, task)
+      await this.runTurnFlow(
+        item,
+        bot,
+        primaryBot,
+        requestText,
+        config,
+        key,
+        mediaState,
+        control,
+        task
+      )
     } finally {
       if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
         try {
@@ -1231,8 +1434,11 @@ export class Bridge {
     config: BridgeConfig,
     key: string,
     mediaState: TurnMediaState,
+    control: TurnControl,
     task: ObservedTask
   ): Promise<void> {
+    // A recalled turn stops before reading anything or sending anything.
+    if (this.turnCancelled(item, control)) return
     // The key must not be mid-switch. The active marker normally makes this
     // impossible, but a turn must never read or write a binding another
     // switch owns.
@@ -1247,7 +1453,7 @@ export class Bridge {
     const mapping = await this.mappings.get(key)
     // The mapping read may have waited behind a delete commit (or the owner was
     // retired meanwhile). Re-check before any notice or network side effect.
-    if (!this.active()) return
+    if (this.turnCancelled(item, control)) return
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
       task.finish('cancelled')
@@ -1261,7 +1467,7 @@ export class Bridge {
     try {
       chats = await this.listChats(bot)
     } catch (error) {
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       this.logActive(`读取 Bot 会话失败：${describeError(error)}`, 'error')
       // A burst of queued messages all fail here; one notice per chat/window is
       // enough. The next message still retries the read.
@@ -1271,7 +1477,7 @@ export class Bridge {
     }
     // `listChats` is a local CLI read, but a stop/delete that committed while
     // it waited must still end the turn before any handoff or card.
-    if (!this.active()) return
+    if (this.turnCancelled(item, control)) return
 
     let orcaChatId = mapping?.orcaChatId ?? null
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
@@ -1281,10 +1487,10 @@ export class Bridge {
         await this.mappings.remove(key)
         this.notifyMappingChanged()
       } catch (error) {
-        if (!this.active()) return
+        if (this.turnCancelled(item, control)) return
         this.logActive(`删除失效会话映射失败：${describeError(error)}`, 'error')
       }
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       orcaChatId = null
     }
 
@@ -1298,7 +1504,7 @@ export class Bridge {
     // reference data, with anonymized senders and hard budgets.
     let reference: ReferenceContext | null = null
     if (this.references) {
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       try {
         reference = await this.references.expand({
           messageId: item.messageId,
@@ -1307,13 +1513,13 @@ export class Bridge {
           senderId: item.senderId
         })
       } catch (error) {
-        // A stop/delete while expansion was in flight must not produce a new
-        // failure log, let alone proceed to media or a handoff.
-        if (!this.active()) return
+        // A stop/delete/recall while expansion was in flight must not produce a
+        // new failure log, let alone proceed to media or a handoff.
+        if (this.turnCancelled(item, control)) return
         this.logActive(`引用内容展开失败，已降级：${describeError(error)}`, 'warn')
       }
       // Check synchronously as soon as the expansion await settles.
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       if (reference?.timedOut) this.logActive('引用内容展开超时，已降级。', 'warn')
       if (reference?.failed) this.logActive('引用内容读取失败，已降级。', 'warn')
     }
@@ -1330,42 +1536,42 @@ export class Bridge {
       item.rawContentType !== 'merge_forward' &&
       imageResourcesOf(item).length > 0
     ) {
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       try {
         const prepared = await this.media.prepare(item.messageId, item.resources)
         // Record the returned paths before the stale check: a prepare that
-        // settled while stop committed may already have written files.
+        // settled while stop/recall committed may already have written files.
         if (prepared.paths?.length) mediaState.paths.push(...prepared.paths)
-        if (!this.active()) return
+        if (this.turnCancelled(item, control)) return
         if (prepared.text) attachmentParts.push(prepared.text)
       } catch (error) {
-        if (!this.active()) return
+        if (this.turnCancelled(item, control)) return
         this.logActive(`图片附件处理失败，已降级：${describeError(error)}`, 'warn')
       }
     }
     // Re-check before the file download starts, after the image await.
-    if (!this.active()) return
+    if (this.turnCancelled(item, control)) return
     if (
       config.fileTransferEnabled &&
       this.media?.prepareFiles &&
       item.rawContentType !== 'merge_forward' &&
       fileResourcesOf(item).length > 0
     ) {
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       try {
         const prepared = await this.media.prepareFiles(item.messageId, item.resources)
         if (prepared.paths?.length) mediaState.paths.push(...prepared.paths)
-        if (!this.active()) return
+        if (this.turnCancelled(item, control)) return
         if (prepared.text) attachmentParts.push(prepared.text)
       } catch (error) {
-        if (!this.active()) return
+        if (this.turnCancelled(item, control)) return
         this.logActive(`文件附件处理失败，已降级：${describeError(error)}`, 'warn')
       }
     }
     const attachment = attachmentParts.join('\n\n')
-    // A stop/delete committed while references or media were downloading must
-    // end the turn before any group history request or handoff begins.
-    if (!this.active()) return
+    // A stop/delete/recall committed while references or media were in flight
+    // must end the turn before any group history request or handoff begins.
+    if (this.turnCancelled(item, control)) return
     // Optional, opt-in recent group history. Never attempted for a DM, never
     // when the global/group limit is zero, and never allowed to block the
     // turn: `loadGroupContext` converts every failure into empty text.
@@ -1392,14 +1598,49 @@ export class Bridge {
           limit,
           isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
         })
-        // A stop/delete may have committed while the history read waited.
-        if (!this.active()) return
+        // A stop/delete/recall may have committed while the history read waited.
+        if (this.turnCancelled(item, control)) return
         if (result.failed) {
           this.logActive('群聊近期上下文读取失败，已降级为无上下文。', 'warn')
         } else {
           groupContext = result.text
         }
       }
+    }
+    // Linked Feishu/Lark cloud documents are read only when the feature is on
+    // and the message actually names a link. Off (or no link) issues zero API
+    // calls. The reader enforces per-call/total timeouts, per-doc/total char
+    // caps and its own untrusted boundary; any error degrades to a notice in
+    // the reference area and never blocks the handoff.
+    let docContext = ''
+    // Direct links come first, then links quoted or forward-merged into the
+    // reference block. `groupContext` is deliberately never scanned: other
+    // members' unrelated group messages must not trigger document reads.
+    const messageText = [item.content ?? '', reference?.text ?? '']
+      .filter(Boolean)
+      .join('\n')
+    if (
+      config.docReadingEnabled === true &&
+      this.docReader &&
+      extractDocLinks(messageText, 1).length > 0
+    ) {
+      if (this.turnCancelled(item, control)) return
+      try {
+        const docs = await this.docReader.read({
+          text: messageText,
+          isActive: () => !this.turnCancelled(item, control)
+        })
+        if (this.turnCancelled(item, control)) return
+        docContext = docs.text
+        if (docs.timedOut) this.logActive('云文档直读超时，已降级。', 'warn')
+        if (docs.failed) this.logActive('云文档直读失败，已降级。', 'warn')
+      } catch {
+        if (this.turnCancelled(item, control)) return
+        // Never log an arbitrary reader error body: it could echo document
+        // text, tokens or URLs. A generic degradation notice is enough.
+        this.logActive('云文档直读异常，已降级。', 'warn')
+      }
+      if (this.turnCancelled(item, control)) return
     }
     // An attachment-only message whose download failed has neither text nor an
     // attachment block; keep a readable placeholder instead of an empty turn.
@@ -1418,7 +1659,7 @@ export class Bridge {
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
     const body = appendHandoffRef(
-      buildBody(item, turnRequestText, reference, attachment, groupContext),
+      buildBody(item, turnRequestText, reference, attachment, groupContext, docContext),
       handoffRefFor(item)
     )
     // Snapshot the transcript before sending: a reply is only forwarded when
@@ -1431,8 +1672,8 @@ export class Bridge {
       // The successful read above is the pre-send baseline; never guess one.
       const beforeIds = new Set(chats.map((chat) => chat.id))
       // Everything before this point may have awaited a local read or an
-      // attachment download; a committed stop retires the handoff itself.
-      if (!this.active()) return
+      // attachment download; a committed stop or a recall retires the handoff.
+      if (this.turnCancelled(item, control)) return
       sentAt = this.now()
       // From here on the body may be visible to the platform: its attachment
       // paths must survive even if the turn later stops.
@@ -1440,7 +1681,7 @@ export class Bridge {
       await this.gateway.sendHandoff({ bot, chat: 'new', subject, body })
       // The handoff is now in flight; do not start discovery, write the
       // mapping, or send a failure notice for a turn that was stopped.
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -1450,7 +1691,7 @@ export class Bridge {
         now: this.now,
         sleep: this.sleep
       })
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       if (!discovered) {
         this.logActive('新建 Bot 会话后没有找到新的会话 id', 'error')
         await this.notify(item, NOTIFY.createFailed, false)
@@ -1472,7 +1713,7 @@ export class Bridge {
       if (thread) scope.threadKey = thread
       const written = await this.mappings.set(key, orcaChatId, this.now(), scope)
       if (written.ok) this.notifyMappingChanged()
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       if (!written.ok) {
         if (written.reason === 'conflict') {
           this.logActive('新建 Bot 会话已被其他飞书会话绑定，已放弃写入映射。', 'error')
@@ -1483,7 +1724,7 @@ export class Bridge {
       }
     } else {
       baseline = await this.readSnapshot(orcaChatId)
-      if (!this.active()) return
+      if (this.turnCancelled(item, control)) return
       sentAt = this.now()
       // The mapped-chat handoff is the same commit point: keep the paths the
       // body references from here on.
@@ -1493,9 +1734,13 @@ export class Bridge {
 
     // The handoff may have been the call that was already in flight; the card
     // and every later side effect stay behind the same synchronous gate.
-    if (!this.active()) return
-    const progress = await this.startProgressCard(item, bot, sentAt, config)
-    if (!this.active()) {
+    if (this.turnCancelled(item, control)) return
+    const progress = await this.startProgressCard(item, bot, sentAt, config, () =>
+      this.turnCancelled(item, control)
+    )
+    control.progress = progress
+    if (this.turnCancelled(item, control)) {
+      control.progress = null
       progress?.dispose()
       return
     }
@@ -1509,30 +1754,35 @@ export class Bridge {
       body,
       progress
         ? (basic, detail) => {
-            // The poll may have been in flight when the stop committed; a
-            // progress card update is still an outbound side effect.
-            if (!this.active()) return
+            // The poll may have been in flight when the stop/recall committed;
+            // a progress card update is still an outbound side effect.
+            if (this.turnCancelled(item, control)) return
             lastBasic = basic
             lastDetail = detail
             void progress.update(basic, detail, 'working')
           }
         : undefined,
-      progress ? progress.needsDetail : false
+      progress ? progress.needsDetail : false,
+      () => this.turnCancelled(item, control)
     )
 
-    // `waitForReply` exits as soon as `stopped` is set, but it can also return
-    // a reply found in the same poll. Neither a card finish nor a timeout queued
-    // notice may go out after the stop/delete commit.
-    if (!this.active()) {
+    // `waitForReply` exits as soon as `stopped`/recall is set, but it can also
+    // return a reply found in the same poll. Neither a card finish nor a
+    // timeout queued notice may go out after the stop/delete/recall commit.
+    if (this.turnCancelled(item, control)) {
+      control.progress = null
       progress?.dispose()
       return
     }
 
     if (reply) {
-      const forwarded = await this.forward(item, reply.text, config)
-      // The forward itself may have been stopped midway; never mark the card
-      // done/failed or send a fallback notice for a retired turn.
-      if (!this.active()) {
+      const forwarded = await this.forward(item, reply.text, config, () =>
+        this.turnCancelled(item, control)
+      )
+      // The forward itself may have been stopped/recalled midway; never mark
+      // the card done/failed or send a fallback notice for a retired turn.
+      if (this.turnCancelled(item, control)) {
+        control.progress = null
         progress?.dispose()
         return
       }
@@ -1542,6 +1792,7 @@ export class Bridge {
           reply.basic,
           reply.detail
         )
+        control.progress = null
         // The card already says it failed; a second Feishu message would be noise.
         if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
       } else if (!forwarded) {
@@ -1553,17 +1804,18 @@ export class Bridge {
 
     if (progress) {
       const finished = await progress.finish('timeout', lastBasic, lastDetail)
-      if (!finished) {
+      control.progress = null
+      if (!finished && !this.turnCancelled(item, control)) {
         await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
       }
-    } else {
+    } else if (!this.turnCancelled(item, control)) {
       await this.notify(item, config.asyncPushEnabled ? NOTIFY.asyncQueued : NOTIFY.timedOut, true)
     }
 
-    if (this.active() && config.asyncPushEnabled) {
+    if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
       // Keep watching in the background. Registration replaces any older watch
       // for this same (Feishu chat, bot) pair, so a later turn cannot cause two
-      // pushes, and `Bridge.stop()` drops every timer.
+      // pushes, and `Bridge.stop()`/a recall drops every timer.
       this.asyncWatches.register({
         key,
         bot,
@@ -1614,10 +1866,15 @@ export class Bridge {
   /** Pushes a late reply after re-checking the *current* access policy. */
   private async deliverAsyncReply(watch: AsyncWatch, reply: string): Promise<void> {
     const config = this.getConfig()
+    // A recall of the originating message cancels its late push too: nothing
+    // from a recalled message may reach the conversation. Checked repeatedly
+    // across the awaits below because a recall can arrive between sends.
+    const blocked = (): boolean =>
+      !this.active() || this.recalls.has(watch.item.messageId)
     // Re-check the live switch: a user who turns "auto async push" off (or a
     // bridge that is shutting down) must not receive a task result that was
     // still in flight when the setting changed.
-    if (!this.active() || !config.asyncPushEnabled) return
+    if (blocked() || !config.asyncPushEnabled) return
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
       this.logActive('异步回推已取消：访问策略已变更。', 'warn')
@@ -1631,9 +1888,11 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
+    if (blocked()) return
     const withFiles = config.fileTransferEnabled
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    if (blocked()) return
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return
     const prefix = `📬 异步回推（${sanitizeLabel(watch.bot, 'Bot', 60)}，任务已完成）\n\n`
@@ -1644,25 +1903,28 @@ export class Bridge {
       !(await this.sendReplyText(
         target,
         hasText ? `${prefix}${withFiles.text}` : prefix.trimEnd(),
-        mode
+        mode,
+        blocked
       ))
     ) {
-      this.logActive('异步回推发送失败。', 'error')
+      if (!blocked()) this.logActive('异步回推发送失败。', 'error')
       return
     }
+    if (blocked()) return
     // Message-level key: `watch.key` is conversation-level, so reusing it
     // would silently drop every later async image/file in the same chat.
-    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`)
-    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`)
-    // The sends above may have been the last work before a stop/delete. The
-    // entry check is not enough: the push can complete after the stop commits,
-    // and `completeProgress` writes the card directly through `updateCard`.
-    if (!this.active()) return
+    await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
+    if (blocked()) return
+    await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked)
+    // The sends above may have been the last work before a stop/delete/recall.
+    // The entry check is not enough: the push can complete after the stop
+    // commits, and `completeProgress` writes the card through `updateCard`.
+    if (blocked()) return
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
-    // stopped/asyncPushEnabled/policy re-checks above and a successful send.
-    // `ProgressCard.complete` also re-checks the same gate immediately before
-    // its `updateCard`, so a stop inside this window cannot force a write.
+    // stopped/asyncPushEnabled/policy/recall re-checks above and a successful
+    // send. `ProgressCard.complete` also re-checks the same gate immediately
+    // before its `updateCard`, so a stop inside this window cannot force a write.
     if (watch.completeProgress) {
       try {
         await watch.completeProgress()
@@ -1854,6 +2116,7 @@ export class Bridge {
         mapped = false
       }
     }
+    if (this.recalls.has(item.messageId)) return
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
@@ -1885,11 +2148,12 @@ export class Bridge {
    */
   private async beginReaction(
     item: IncomingMessage,
-    config: BridgeConfig
+    config: BridgeConfig,
+    isCancelled?: () => boolean
   ): Promise<ReactionHandle | null> {
     // Adding the reaction is an outbound platform call; after a stop it must
     // not start (removing an already-added reaction stays best-effort cleanup).
-    if (!this.active()) return null
+    if (!this.active() || isCancelled?.()) return null
     if (!config.onItReaction) return null
     // `owner-dm` promises the group sees no reaction; respect it.
     if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') return null
@@ -1898,7 +2162,7 @@ export class Bridge {
     for (const emoji of REACTION_FALLBACKS) {
       // The first add may reject (or wait) while a stop/delete commits. The
       // fallback is a new platform call, so it must pass the same gate again.
-      if (!this.active()) return null
+      if (!this.active() || isCancelled?.()) return null
       try {
         const added = await add.call(this.channel, item.messageId, emoji)
         const reactionId = typeof added === 'string' ? added.trim() : ''
@@ -1911,21 +2175,6 @@ export class Bridge {
     }
     this.logActive('添加处理中表情失败，继续处理消息。', 'warn')
     return null
-  }
-
-  /** Best-effort removal after the turn, whether it succeeded or timed out. */
-  private async endReaction(
-    item: IncomingMessage,
-    reaction: ReactionHandle | null
-  ): Promise<void> {
-    if (!reaction) return
-    const remove = this.channel.removeReaction
-    if (typeof remove !== 'function') return
-    try {
-      await remove.call(this.channel, item.messageId, reaction.reactionId)
-    } catch {
-      this.logActive('移除处理中表情失败，忽略。', 'warn')
-    }
   }
 
   /**
@@ -1942,10 +2191,11 @@ export class Bridge {
     item: IncomingMessage,
     bot: string,
     startedAt: number,
-    config: BridgeConfig
+    config: BridgeConfig,
+    isCancelled?: () => boolean
   ): Promise<ProgressCards | null> {
-    // A stop during the preceding handoff/discovery must not post a card.
-    if (!this.active()) return null
+    // A stop/recall during the preceding handoff/discovery must not post a card.
+    if (!this.active() || isCancelled?.()) return null
     if (!config.showProgress) return null
     // Without updateCard the card could never leave "processing"; don't post it.
     if (typeof this.channel.updateCard !== 'function') return null
@@ -1963,7 +2213,8 @@ export class Bridge {
         detail: true,
         context: detailContext(item),
         label: '私聊细节卡',
-        dedupeKey: `progress:${item.messageId}:private`
+        dedupeKey: `progress:${item.messageId}:private`,
+        isCancelled
       })
       if (detail) bindings.push({ card: detail, level: 'detail', primary: true })
       return bindings.length > 0 ? new ProgressCards(bindings) : null
@@ -1973,7 +2224,8 @@ export class Bridge {
       const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
         detail: true,
         replyTo: item.messageId,
-        dedupeKey: `progress:${item.messageId}:dm`
+        dedupeKey: `progress:${item.messageId}:dm`,
+        isCancelled
       })
       if (card) bindings.push({ card, level: 'detail', primary: true })
       return bindings.length > 0 ? new ProgressCards(bindings) : null
@@ -1984,18 +2236,20 @@ export class Bridge {
       detail: false,
       replyTo: item.messageId,
       replyInThread: config.groupThreadMode === true,
-      dedupeKey: `progress:${item.messageId}:group`
+      dedupeKey: `progress:${item.messageId}:group`,
+      isCancelled
     })
     if (base) bindings.push({ card: base, level: 'basic', primary: true })
 
-    if (isTrustedDetailSender(item, config)) {
+    if (isTrustedDetailSender(item, config) && !isCancelled?.()) {
       // Private detail card addressed by open_id; `channel.send` maps `ou_…` to
       // Feishu's open_id receive type with the existing send scope.
       const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
         detail: true,
         context: detailContext(item),
         label: '私聊细节卡',
-        dedupeKey: `progress:${item.messageId}:detail`
+        dedupeKey: `progress:${item.messageId}:detail`,
+        isCancelled
       })
       if (detail) bindings.push({ card: detail, level: 'detail' })
     }
@@ -2015,11 +2269,12 @@ export class Bridge {
       replyInThread?: boolean
       label?: string
       dedupeKey?: string
+      isCancelled?: () => boolean
     }
   ): Promise<ProgressCard | null> {
-    // Each card of a group turn is posted in sequence; the stop may land
+    // Each card of a group turn is posted in sequence; the stop/recall may land
     // between them. Check immediately before handing the card to the network.
-    if (!this.active()) return null
+    if (!this.active() || options.isCancelled?.()) return null
     try {
       const result = await this.delivery.send(
         chatId,
@@ -2063,7 +2318,7 @@ export class Bridge {
         context: options.context,
         // Queued updates and the late async `complete` reach `updateCard`
         // through this card, so it owns the same synchronous bridge gate.
-        isActive: () => this.active()
+        isActive: () => this.active() && !options.isCancelled?.()
       })
     } catch (error) {
       const label = options.label ?? '进度卡片'
@@ -2098,24 +2353,26 @@ export class Bridge {
       detail: ProgressView | null,
       state: string | null
     ) => void,
-    wantDetail = false
+    wantDetail = false,
+    isCancelled?: () => boolean
   ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
+    const stopped = (): boolean => !this.active() || isCancelled?.() === true
     const deadline = this.now() + this.resolveReplyTimeoutMs()
     let warned = false
-    while (this.active() && this.now() < deadline) {
+    while (!stopped() && this.now() < deadline) {
       // `listChats` only confirms the chat is still open; a failure here must
       // not stop us from reading the transcript.
       let chatClosed = false
       try {
         const chats = await this.gateway.listChats(bot)
-        // A stop/delete may have committed while the chat list was in flight.
-        // The read below is a local transcript read with no outbound effect,
-        // but it still belongs to a turn that no longer exists.
-        if (!this.active()) return null
+        // A stop/delete/recall may have committed while the chat list was in
+        // flight. The read below is a local transcript read with no outbound
+        // effect, but it still belongs to a turn that no longer exists.
+        if (stopped()) return null
         chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed)
       } catch {
         // Unknown is not closed: the agent transcript is the stronger signal.
-        if (!this.active()) return null
+        if (stopped()) return null
       }
 
       let reply: ReadReplyResult | null = null
@@ -2123,14 +2380,14 @@ export class Bridge {
         // Read every poll so the card tracks tools as they run.
         reply = await this.gateway.readReply(orcaChatId)
       } catch (error) {
-        if (!warned) {
+        if (!stopped() && !warned) {
           this.logActive(`轮询 Bot 回复失败：${describeError(error)}`, 'error')
           warned = true
         }
       }
       // Re-check after the transcript read before any progress card, log or
       // return path can use the late answer.
-      if (!this.active()) return null
+      if (stopped()) return null
 
       if (reply) {
         // The basic view never reads the journal: it is safe for a group card.
@@ -2158,6 +2415,7 @@ export class Bridge {
         }
       }
       await this.sleep(this.pollIntervalMs)
+      if (stopped()) return null
     }
     return null
   }
@@ -2226,10 +2484,12 @@ export class Bridge {
   private async forward(
     item: IncomingMessage,
     reply: string,
-    config: BridgeConfig
+    config: BridgeConfig,
+    isCancelled?: () => boolean
   ): Promise<boolean> {
-    // A reply found in the last poll can be returned after the stop commit.
-    if (!this.active()) return false
+    const blocked = (): boolean => !this.active() || isCancelled?.() === true
+    // A reply found in the last poll can be returned after a stop/recall.
+    if (blocked()) return false
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
@@ -2241,30 +2501,38 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
+    if (blocked()) return false
     const withFiles = config.fileTransferEnabled
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    if (blocked()) return false
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return false
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    const textOk = hasText ? await this.sendReplyText(target, withFiles.text, mode) : true
+    const textOk =
+      hasText ? await this.sendReplyText(target, withFiles.text, mode, blocked) : true
+    if (blocked()) return false
     const imagesOk = await this.sendImages(
       target,
       prepared.images,
-      `forward:${item.messageId}`
+      `forward:${item.messageId}`,
+      blocked
     )
+    if (blocked()) return false
     const filesOk = await this.sendFiles(
       target,
       withFiles.files,
-      `forward:${item.messageId}`
+      `forward:${item.messageId}`,
+      blocked
     )
+    if (blocked()) return false
     // A pure-attachment reply has no text to carry the owner-dm AppLink, so
     // send it as its own short message after the uploads.
     if (
       !hasText &&
       (prepared.images.length > 0 || withFiles.files.length > 0) &&
       target.appendLink &&
-      this.active()
+      !blocked()
     ) {
       await this.sendWithFallback(
         target.chatId,
@@ -2288,8 +2556,10 @@ export class Bridge {
   private async sendReplyText(
     target: ReplyTarget,
     text: string,
-    mode: ReplyCardMode
+    mode: ReplyCardMode,
+    isCancelled?: () => boolean
   ): Promise<boolean> {
+    if (isCancelled?.()) return false
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
       return false
@@ -2306,6 +2576,7 @@ export class Bridge {
     }
     const chunks = chunkText(text, this.chunkLimit)
     for (let index = 0; index < chunks.length; index += 1) {
+      if (isCancelled?.()) return false
       const suffix =
         target.appendLink && index === chunks.length - 1
           ? `\n\n回到原群：${target.appendLink}`
@@ -2359,11 +2630,13 @@ export class Bridge {
   private async sendImages(
     target: ReplyTarget,
     images: readonly Buffer[],
-    dedupeBase: string
+    dedupeBase: string,
+    isCancelled?: () => boolean
   ): Promise<boolean> {
     let allSent = true
     let permissionDenied = false
     for (let index = 0; index < images.length; index += 1) {
+      if (isCancelled?.()) break
       const result = await this.delivery.send(
         target.chatId,
         { image: { source: images[index]! } },
@@ -2379,7 +2652,7 @@ export class Bridge {
         this.logActive('图片上传失败，已保留文字回复。', 'warn')
       }
     }
-    if (!allSent && this.active()) {
+    if (!allSent && this.active() && !isCancelled?.()) {
       // The image marker was already removed from the text, so without this
       // the Feishu user would see neither the picture nor any explanation.
       const hint = permissionDenied
@@ -2398,11 +2671,13 @@ export class Bridge {
   private async sendFiles(
     target: ReplyTarget,
     files: ReadonlyArray<{ source: Buffer; fileName: string }>,
-    dedupeBase: string
+    dedupeBase: string,
+    isCancelled?: () => boolean
   ): Promise<boolean> {
     let allSent = true
     let permissionDenied = false
     for (let index = 0; index < files.length; index += 1) {
+      if (isCancelled?.()) break
       const result = await this.delivery.send(
         target.chatId,
         { file: { source: files[index]!.source, fileName: files[index]!.fileName } },
@@ -2418,7 +2693,7 @@ export class Bridge {
         this.logActive('文件上传失败，已保留文字回复。', 'warn')
       }
     }
-    if (!allSent && this.active()) {
+    if (!allSent && this.active() && !isCancelled?.()) {
       // The link marker was already removed from the text, so without this the
       // Feishu user would see neither the file nor any explanation.
       const hint = permissionDenied
@@ -2464,8 +2739,9 @@ export class Bridge {
 
   private async notify(item: IncomingMessage, text: string, replyTo: boolean): Promise<void> {
     // The single entry point for every plain-text notice; a notice started from
-    // an already-resolved await must not outlive the stop/delete commit.
+    // an already-resolved await must not outlive the stop/delete/recall commit.
     if (!this.active()) return
+    if (typeof item.messageId === 'string' && this.recalls.has(item.messageId)) return
     const target = this.replyTarget(item, this.getConfig())
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')

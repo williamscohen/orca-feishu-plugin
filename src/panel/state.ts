@@ -106,6 +106,8 @@ export interface DraftConfig {
   imageTransferEnabled: boolean
   /** Inbound text/file download and outbound local-file upload. */
   fileTransferEnabled: boolean
+  /** Try reading linked Feishu cloud documents into the handoff. */
+  docReadingEnabled: boolean
   /** Card 2.0 reply reading mode; saved as soon as it changes. */
   replyCardMode: ReplyCardMode
   /** Global cap for optional recent group context; 0 keeps it off. */
@@ -140,6 +142,7 @@ export type DiscreteDraftKey =
   | 'itemCardsEnabled'
   | 'imageTransferEnabled'
   | 'fileTransferEnabled'
+  | 'docReadingEnabled'
   | 'replyCardMode'
   | 'groupRecentContextMessages'
 
@@ -165,6 +168,7 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'itemCardsEnabled',
   'imageTransferEnabled',
   'fileTransferEnabled',
+  'docReadingEnabled',
   'replyCardMode',
   'groupRecentContextMessages'
 ]
@@ -194,6 +198,7 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     itemCardsEnabled: config.itemCardsEnabled,
     imageTransferEnabled: config.imageTransferEnabled,
     fileTransferEnabled: config.fileTransferEnabled,
+    docReadingEnabled: config.docReadingEnabled,
     replyCardMode: config.replyCardMode,
     groupRecentContextMessages: config.groupRecentContextMessages,
     groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
@@ -349,6 +354,7 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     itemCardsEnabled: draft.itemCardsEnabled,
     imageTransferEnabled: draft.imageTransferEnabled,
     fileTransferEnabled: draft.fileTransferEnabled,
+    docReadingEnabled: draft.docReadingEnabled,
     replyCardMode: draft.replyCardMode,
     groupRecentContextMessages: draft.groupRecentContextMessages,
     groupRecentContextOverrides: parseGroupRecentContextOverrideText(
@@ -379,6 +385,7 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.itemCardsEnabled !== saved.itemCardsEnabled ||
     draft.imageTransferEnabled !== saved.imageTransferEnabled ||
     draft.fileTransferEnabled !== saved.fileTransferEnabled ||
+    draft.docReadingEnabled !== saved.docReadingEnabled ||
     draft.replyCardMode !== saved.replyCardMode ||
     draft.groupRecentContextMessages !== saved.groupRecentContextMessages ||
     !sameList(
@@ -460,6 +467,9 @@ export function buildDiscreteSaveInput(
   }
   if (patch.fileTransferEnabled !== undefined) {
     merged.fileTransferEnabled = patch.fileTransferEnabled
+  }
+  if (patch.docReadingEnabled !== undefined) {
+    merged.docReadingEnabled = patch.docReadingEnabled
   }
   if (patch.replyCardMode !== undefined) merged.replyCardMode = patch.replyCardMode
   if (patch.groupRecentContextMessages !== undefined) {
@@ -576,6 +586,9 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('fileTransferEnabled')) {
     merged.fileTransferEnabled = draft.fileTransferEnabled
   }
+  if (pendingDiscreteKeys.has('docReadingEnabled')) {
+    merged.docReadingEnabled = draft.docReadingEnabled
+  }
   if (pendingDiscreteKeys.has('replyCardMode')) merged.replyCardMode = draft.replyCardMode
   if (pendingDiscreteKeys.has('groupRecentContextMessages')) {
     merged.groupRecentContextMessages = draft.groupRecentContextMessages
@@ -617,6 +630,8 @@ function discreteValueMatches(
       return draft.imageTransferEnabled === values.imageTransferEnabled
     case 'fileTransferEnabled':
       return draft.fileTransferEnabled === values.fileTransferEnabled
+    case 'docReadingEnabled':
+      return draft.docReadingEnabled === values.docReadingEnabled
     case 'replyCardMode':
       return draft.replyCardMode === values.replyCardMode
     case 'groupRecentContextMessages':
@@ -679,6 +694,9 @@ export function rollbackDiscreteDraft(
         break
       case 'fileTransferEnabled':
         next = { ...next, fileTransferEnabled: saved.fileTransferEnabled }
+        break
+      case 'docReadingEnabled':
+        next = { ...next, docReadingEnabled: saved.docReadingEnabled }
         break
       case 'replyCardMode':
         next = { ...next, replyCardMode: saved.replyCardMode }

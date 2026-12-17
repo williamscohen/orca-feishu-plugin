@@ -67,6 +67,7 @@ test('a valid config is normalised, including string textareas', () => {
       itemCardsEnabled: true,
       imageTransferEnabled: true,
       fileTransferEnabled: true,
+      docReadingEnabled: true,
       replyCardMode: 'smart',
       groupRecentContextMessages: 0,
       groupRecentContextOverrides: []
@@ -403,6 +404,16 @@ test('file transfer defaults on and only an explicit false disables it', () => {
   assert.equal(normalizeConfig({ fileTransferEnabled: 0 }).fileTransferEnabled, true)
 })
 
+test('doc reading defaults on; only an explicit false disables it', () => {
+  assert.equal(DEFAULT_CONFIG.docReadingEnabled, true)
+  assert.equal(normalizeConfig({}).docReadingEnabled, true)
+  assert.equal(normalizeConfig({ docReadingEnabled: false }).docReadingEnabled, false)
+  assert.equal(normalizeConfig({ docReadingEnabled: true }).docReadingEnabled, true)
+  assert.equal(normalizeConfig({ docReadingEnabled: 'no' }).docReadingEnabled, true)
+  assert.equal(normalizeConfig({ docReadingEnabled: 0 }).docReadingEnabled, true)
+  assert.equal(emptyAppProfile('app_1').docReadingEnabled, true)
+})
+
 test('a profile is blank only when every field is at its default', () => {
   const blank = emptyAppProfile('app_1')
   assert.equal(blank.name, DEFAULT_APP_NAME)
@@ -430,6 +441,7 @@ test('a profile is blank only when every field is at its default', () => {
     ['itemCardsEnabled', (app) => { app.itemCardsEnabled = false }],
     ['imageTransferEnabled', (app) => { app.imageTransferEnabled = false }],
     ['fileTransferEnabled', (app) => { app.fileTransferEnabled = false }],
+    ['docReadingEnabled', (app) => { app.docReadingEnabled = false }],
     ['replyCardMode', (app) => { app.replyCardMode = 'classic' }]
   ]
   for (const [field, mutate] of edits) {

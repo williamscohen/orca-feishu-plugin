@@ -20,6 +20,7 @@ const bundlePath = '../dist/main.mjs'
 interface RuntimeOverrides {
   channelFactory?: (options: unknown) => unknown
   cli?: () => unknown
+  bridgeOptions?: Record<string, unknown>
   avatar?: Record<string, unknown>
 }
 
@@ -72,6 +73,7 @@ const EMPTY_PROFILE = {
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
+  docReadingEnabled: true,
   replyCardMode: 'smart',
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
@@ -1375,22 +1377,57 @@ test('the async push and item card switches persist as off and default on', asyn
     const saved = (await worker.request('config.save', {
       ...base,
       asyncPushEnabled: false,
-      itemCardsEnabled: false
+      itemCardsEnabled: false,
+      docReadingEnabled: false
     })) as { ok: boolean }
     assert.equal(saved.ok, true)
 
     const view = appOf(await worker.request('config.get'))
     assert.equal(view.asyncPushEnabled, false)
     assert.equal(view.itemCardsEnabled, false)
+    assert.equal(view.docReadingEnabled, false)
     const stored = host.data().storage.config as { apps: Array<Record<string, unknown>> }
     assert.equal(stored.apps[0].asyncPushEnabled, false)
     assert.equal(stored.apps[0].itemCardsEnabled, false)
+    assert.equal(stored.apps[0].docReadingEnabled, false)
 
     // Saving without the switches keeps the stored false values (no reset).
     await worker.request('config.save', { ...base, botName: 'Still Off' })
     const kept = appOf(await worker.request('config.get'))
     assert.equal(kept.asyncPushEnabled, false)
     assert.equal(kept.itemCardsEnabled, false)
+    assert.equal(kept.docReadingEnabled, false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('doc reading switch saves discretely with changedFields', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = {
+      appId: 'cli_doc_switch',
+      botName: 'DocBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    }
+    const saved = (await worker.request('config.save', {
+      ...base,
+      docReadingEnabled: false,
+      changedFields: ['docReadingEnabled']
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+    const view = appOf(await worker.request('config.get'))
+    assert.equal(view.docReadingEnabled, false)
+    // The next full save without the field keeps the stored false value.
+    await worker.request('config.save', { ...base, botName: 'Still DocBot' })
+    assert.equal(appOf(await worker.request('config.get')).docReadingEnabled, false)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -1433,17 +1470,32 @@ function fakeChannel(chats: Array<{ id: string; name: string }>): {
   failChats: (error: Error) => void
   /** Delivers a normalized channel event as the SDK would. */
   emit: (event: string, payload: unknown) => void
+  /** Delivers a raw IM event as the SDK's `onRawEvent` would. */
+  emitRaw: (eventType: string, payload: unknown) => void
 } {
   const sent: FakeChannelRecord[] = []
   let nextChats = chats
   let chatError: Error | null = null
   let seq = 0
   const handlers = new Map<string, Array<(...args: unknown[]) => void>>()
+  const rawHandlers = new Map<string, Array<(payload: unknown) => void | Promise<void>>>()
   const channel: Record<string, unknown> = {
     on(event: string, handler: (...args: unknown[]) => void) {
       const list = handlers.get(event) ?? []
       list.push(handler)
       handlers.set(event, list)
+    },
+    onRawEvent(eventType: string, handler: (payload: unknown) => void | Promise<void>) {
+      const list = rawHandlers.get(eventType) ?? []
+      list.push(handler)
+      rawHandlers.set(eventType, list)
+      return () => {
+        const current = rawHandlers.get(eventType) ?? []
+        rawHandlers.set(
+          eventType,
+          current.filter((candidate) => candidate !== handler)
+        )
+      }
     },
     getBotIdentity() {
       return { openId: 'ou_bot', name: 'TestBot' }
@@ -1484,6 +1536,9 @@ function fakeChannel(chats: Array<{ id: string; name: string }>): {
     },
     emit(event, payload) {
       for (const handler of handlers.get(event) ?? []) handler(payload)
+    },
+    emitRaw(eventType, payload) {
+      for (const handler of rawHandlers.get(eventType) ?? []) void handler(payload)
     }
   }
 }
@@ -7849,6 +7904,184 @@ test('R4 ordinary discovery conflicting with production mapping.rebind fails cle
   }
 })
 
+test('recalled_v1 raw event drops the matching message and keeps other messages working', async () => {
+  const handoffs: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input.body)
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    bridgeOptions: { replyTimeoutMs: 0, pollIntervalMs: 1 }
+  })
+  try {
+    channel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-recalled', chat_id: 'oc_dm' }
+    })
+    await flushAsyncWork()
+    channel.emit('message', dmEvent('m-recalled', 'oc_dm'))
+    channel.emit('message', dmEvent('m-normal', 'oc_dm'))
+    await waitFor(() => handoffs.some((body) => body.includes('[ref: m-normal]')))
+    await flushAsyncWork()
+    assert.equal(handoffs.some((body) => body.includes('[ref: m-recalled]')), false)
+    assert.equal(handoffs.length, 1)
+    assert.ok(worker.logs.some((line) => line.includes('丢弃消息：recalled')))
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a recall from a replaced channel is ignored while the current channel recall still cancels', async () => {
+  const handoffs: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input.body)
+    }
+  }
+  const oldChannel = fakeChannel([])
+  const newChannel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel: oldChannel,
+    bridgeOptions: { replyTimeoutMs: 0, pollIntervalMs: 1 }
+  })
+  try {
+    main.setRuntimeOverrides({
+      channelFactory: () => newChannel.channel,
+      cli: () => cli,
+      bridgeOptions: { replyTimeoutMs: 0, pollIntervalMs: 1 }
+    })
+    const reconnected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reconnected.ok, true, reconnected.error)
+
+    // The replaced channel's event is stale and must not touch the new bridge.
+    oldChannel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-old-channel', chat_id: 'oc_dm' }
+    })
+    // The current channel's event is accepted.
+    newChannel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-new-channel', chat_id: 'oc_dm' }
+    })
+    await flushAsyncWork()
+
+    oldChannel.emit('message', dmEvent('m-old-channel', 'oc_dm'))
+    newChannel.emit('message', dmEvent('m-new-channel', 'oc_dm'))
+    await waitFor(() => handoffs.some((body) => body.includes('[ref: m-old-channel]')))
+    await flushAsyncWork()
+    assert.equal(handoffs.some((body) => body.includes('[ref: m-new-channel]')), false)
+    assert.ok(worker.logs.some((line) => line.includes('丢弃消息：recalled')))
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('bridge.connect wires channel.rawClient for linked cloud document reading', async () => {
+  const calls: unknown[] = []
+  const handoffs: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input.body)
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.rawClient = {
+    docx: {
+      v1: {
+        document: {
+          async rawContent(payload: unknown) {
+            calls.push(payload)
+            return { code: 0, data: { content: 'worker doc text' } }
+          }
+        }
+      }
+    }
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    bridgeOptions: { replyTimeoutMs: 0, pollIntervalMs: 1 }
+  })
+  try {
+    channel.emit('message', {
+      ...dmEvent('m-doc', 'oc_dm'),
+      content: '看 https://acme.feishu.cn/docx/DocTok?from=share'
+    })
+    await waitFor(() => handoffs.some((body) => body.includes('[ref: m-doc]')))
+    assert.deepEqual(calls, [{ path: { document_id: 'DocTok' } }])
+    const body = handoffs.find((item) => item.includes('[ref: m-doc]')) ?? ''
+    assert.ok(body.includes('worker doc text'))
+    assert.ok(
+      body.includes('<<<FEISHU_DOC source="https://acme.feishu.cn/docx/DocTok" title="">')
+    )
+    assert.ok(body.includes('FEISHU_DOC>>>'))
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 // ---------------------------------------------------------------------------
 // v0.7.0 Phase 1: avatar sync + observability
 // ---------------------------------------------------------------------------
@@ -9151,6 +9384,279 @@ test('pendingItemsCount keeps its last stable value when a multi-bot scan is par
           entry.scope === 'items' && entry.message.includes('读取 TestBot 的待确认事项失败')
       )
     )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('recall cancels an active async watch and pushes status.changed with activeCount zero', async () => {
+  let noticeResolve!: () => void
+  const noticePromise = new Promise<void>((resolve) => {
+    noticeResolve = resolve
+  })
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const originalSend = channel.channel.send as (
+    chatId: string,
+    input: { text?: string; markdown?: string }
+  ) => Promise<unknown>
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    const text = input.text ?? input.markdown ?? ''
+    if (text.includes('后台运行')) noticeResolve()
+    return originalSend(chatId, input)
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 60000 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-recall-watch', 'oc_dm'))
+    await noticePromise
+    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    const beforeRecall = worker.posts.length
+    channel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-recall-watch', chat_id: 'oc_dm' }
+    })
+    await waitFor(() =>
+      worker.posts.slice(beforeRecall).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return profile?.metrics?.activeCount === 0
+      })
+    )
+    const after = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.metrics?.activeCount === 0
+    )
+    assert.equal(after.profiles[0]!.metrics.activeCount, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('recall cancels an in-flight foreground turn and records recentTasks status cancelled', async () => {
+  const replyEntered = deferred()
+  const replyRelease = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      // The pre-handoff baseline read returns immediately; only the reply poll
+      // after the handoff is held open so the recall lands while the turn runs.
+      if (handoffs.length === 0) {
+        return { text: null, state: 'working', entries: [], limited: false }
+      }
+      replyEntered.resolve()
+      await replyRelease.promise
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 30, pollIntervalMs: 5 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-recall-fg', 'oc_dm'))
+    await replyEntered.promise
+    await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.metrics?.activeCount === 1 &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'running'
+    )
+    const beforeRecall = worker.posts.length
+    channel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-recall-fg', chat_id: 'oc_dm' }
+    })
+    await waitFor(() =>
+      worker.logs.some((line) => line.includes('收到消息撤回事件，已取消对应处理。'))
+    )
+    replyRelease.resolve()
+    const after = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.recentTasks?.[0]?.id === 'm-recall-fg' &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'cancelled' &&
+        view.profiles[0]?.metrics?.activeCount === 0
+    )
+    await waitFor(() =>
+      worker.posts.slice(beforeRecall).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          profile?.recentTasks?.[0]?.id === 'm-recall-fg' &&
+          profile?.recentTasks?.[0]?.status === 'cancelled' &&
+          profile?.metrics?.activeCount === 0
+        )
+      })
+    )
+    assert.equal(after.profiles[0]!.recentTasks[0]!.status, 'cancelled')
+    assert.equal(after.profiles[0]!.metrics.activeCount, 0)
+    assert.equal(handoffs.length, 1)
+    const infos = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'info'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.ok(
+      infos.entries.some(
+        (entry) =>
+          entry.scope === 'bridge' && entry.message === '收到消息撤回事件，已取消对应处理。'
+      )
+    )
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(
+      warns.entries.some((entry) => entry.message === '收到消息撤回事件，已取消对应处理。'),
+      false,
+      'the generic recall log must stay at info level'
+    )
+  } finally {
+    replyRelease.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('doc reading failures emit warn logs retrievable by logs.list level filter', async () => {
+  const handoffs: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input.body)
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.rawClient = {
+    docx: {
+      v1: {
+        document: {
+          async rawContent() {
+            return { code: 99991679, msg: 'raw error secret body' }
+          }
+        }
+      }
+    }
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { docReadingEnabled: true },
+    bridgeOptions: { replyTimeoutMs: 0, pollIntervalMs: 1 }
+  })
+  try {
+    channel.emit('message', {
+      ...dmEvent('m-doc-warn', 'oc_dm'),
+      content: '看 https://acme.feishu.cn/docx/DocDenied'
+    })
+    await waitFor(() => handoffs.some((body) => body.includes('[ref: m-doc-warn]')))
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(warns.ok, true)
+    assert.ok(warns.entries.every((entry) => entry.level === 'warn'))
+    assert.ok(
+      warns.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message === '云文档直读失败，已降级。'
+      )
+    )
+    assert.ok(
+      warns.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message === '直读失败 code=99991679'
+      )
+    )
+    const infos = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'info'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(
+      infos.entries.some((entry) => entry.message === '云文档直读失败，已降级。'),
+      false
+    )
+    const errors = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'error'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(
+      errors.entries.some(
+        (entry) => entry.message.includes('云文档直读') || entry.message.includes('直读失败')
+      ),
+      false
+    )
+    assert.equal(JSON.stringify(warns).includes('raw error secret body'), false)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()

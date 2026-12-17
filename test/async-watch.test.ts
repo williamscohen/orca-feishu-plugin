@@ -754,3 +754,33 @@ test('Bridge reports async watch changes to the observer', async () => {
     ctx.bridge.stop()
   }
 })
+
+test('cancelMessage notifies onChange when it removes watches and ignores unknown ids', () => {
+  let changes = 0
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries: [] }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000_000,
+    log: () => {},
+    onChange: () => {
+      changes += 1
+    },
+    onReply: async () => {},
+    autoStart: false
+  })
+  registry.register(watchRegistration('k1'))
+  registry.register(watchRegistration('k2'))
+  assert.equal(changes, 2)
+  assert.equal(registry.cancelMessage('missing'), false)
+  assert.equal(changes, 2)
+  assert.equal(registry.cancelMessage('m1'), true)
+  assert.equal(changes, 3, 'removing the recalled watch must notify exactly once')
+  assert.equal(registry.size, 0)
+  registry.register(watchRegistration('k3'))
+  assert.equal(changes, 4)
+  assert.equal(registry.cancelMessage('other'), false)
+  assert.equal(changes, 4)
+  assert.equal(registry.cancelMessage('m1'), true)
+  assert.equal(changes, 5)
+  assert.equal(registry.size, 0)
+})

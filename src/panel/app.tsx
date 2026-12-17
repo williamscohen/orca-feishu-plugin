@@ -77,6 +77,7 @@ const EMPTY_PROFILE: AppProfileView = {
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
+  docReadingEnabled: true,
   replyCardMode: 'smart',
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],

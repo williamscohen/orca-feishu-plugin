@@ -324,6 +324,34 @@ test('async push and item card switches are exported, imported and default on', 
   assert.equal(legacy.apps[0].itemCardsEnabled, true)
 })
 
+test('doc reading survives an export/import round-trip and defaults on', () => {
+  const exported = exportBackup(
+    [profile('default', 'cli_1', { docReadingEnabled: false })],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].docReadingEnabled, false)
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].docReadingEnabled, false)
+
+  const merged = mergeBackupIntoProfiles(
+    [profile('default', 'cli_1', { docReadingEnabled: true })],
+    parsed.apps,
+    () => 'app_generated'
+  )
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].docReadingEnabled, false)
+
+  // An older backup without the field imports with document reading on.
+  const legacy = parseBackup(payload([{ appId: 'cli_2' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].docReadingEnabled, true)
+})
+
 test('group thread mode and image transfer survive an export/import round-trip', () => {
   const exported = exportBackup(
     [profile('default', 'cli_1', { groupThreadMode: true, imageTransferEnabled: false })],

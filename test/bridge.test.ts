@@ -37,6 +37,7 @@ import {
 } from '../src/reference'
 import type { GroupHistorySource } from '../src/group-context'
 import type { LastRefused } from '../src/protocol'
+import { DOC_ERROR_MESSAGES, DOC_UNTRUSTED_NOTICE, type DocReaderPort } from '../src/doc-reader'
 import type { BotChatView, TranscriptEntry } from '../src/replies'
 import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
 import { makePng } from './png-fixture'
@@ -123,6 +124,8 @@ interface SetupOverrides {
   onPair?: (message: IncomingMessage) => Promise<boolean>
   /** Owner-validity gate; returning false simulates a committed delete. */
   isActive?: () => boolean
+  /** Optional cloud-document reader seam; absent disables doc reading. */
+  docReader?: import('../src/doc-reader').DocReaderPort
   /** Shared session switch gate for switch-race tests. */
   switchGate?: SessionSwitchGate
   /** Observability observer capturing task outcomes. */
@@ -261,6 +264,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     groupHistory: overrides.groupHistory,
     onPair: overrides.onPair,
     isActive: overrides.isActive,
+    docReader: overrides.docReader,
     switchGate: overrides.switchGate,
     observer: overrides.observer,
     now,
@@ -5434,6 +5438,628 @@ test('normal turns still expand references and download image and file attachmen
     assert.match(body, /\/tmp\/note\.txt/)
     assert.ok(body.indexOf('/tmp/pic.png') < body.indexOf('/tmp/note.txt'))
     assert.ok(body.indexOf('/tmp/note.txt') < body.indexOf('<<<REFERENCE_CONTEXT'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading injects linked document text with untrusted boundary and notice', async () => {
+  const rawContentCalls: unknown[] = []
+  const rawClient = {
+    docx: {
+      v1: {
+        document: {
+          async rawContent(payload: unknown) {
+            rawContentCalls.push(payload)
+            return { code: 0, data: { content: '第一行\n第二行' } }
+          }
+        }
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { channelOverrides: { rawClient } }
+  )
+  try {
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(
+        dm('m-doc', '请看 https://acme.feishu.cn/docx/DocToken_9?from=share#x')
+      ),
+      { allowed: true }
+    )
+    await settle(ctx.bridge)
+    assert.deepEqual(rawContentCalls, [{ path: { document_id: 'DocToken_9' } }])
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    const body = after.sent[0]!.body
+    assert.ok(body.startsWith(HANDOFF_STATIC_PREFIX))
+    assert.ok(body.includes(DOC_UNTRUSTED_NOTICE))
+    assert.ok(
+      body.includes('<<<FEISHU_DOC source="https://acme.feishu.cn/docx/DocToken_9" title="">')
+    )
+    assert.ok(body.includes('第一行\n第二行'))
+    assert.ok(body.includes('FEISHU_DOC>>>'))
+    const opening = body.split('\n').find((line) => line.startsWith('<<<FEISHU_DOC')) ?? ''
+    assert.ok(opening.includes('source="https://acme.feishu.cn/docx/DocToken_9"'))
+    assert.equal(opening.includes('from=share'), false)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('docReadingEnabled false issues zero document API calls', async () => {
+  const calls: unknown[] = []
+  const rawClient = {
+    docx: {
+      v1: {
+        document: {
+          async rawContent(payload: unknown) {
+            calls.push(payload)
+            return { code: 0, data: { content: '不应读取' } }
+          }
+        }
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { channelOverrides: { rawClient }, config: { docReadingEnabled: false } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m-doc-off', 'https://acme.feishu.cn/docx/DocOff'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 0)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0]!.body.includes('FEISHU_DOC'), false)
+    assert.equal(after.sent[0]!.body.includes('不应读取'), false)
+    assert.equal(ctx.sent.length, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a missing doc permission degrades to a notice and the turn still replies', async () => {
+  const rawClient = {
+    docx: {
+      v1: {
+        document: {
+          async rawContent() {
+            return { code: 99991679, msg: 'raw error body token=secret' }
+          }
+        }
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { channelOverrides: { rawClient } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m-doc-denied', 'https://acme.larksuite.com/docx/DocDenied'))
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    const body = after.sent[0]!.body
+    assert.ok(body.includes(DOC_UNTRUSTED_NOTICE))
+    assert.ok(body.includes(DOC_ERROR_MESSAGES.missingPermission))
+    assert.equal(body.includes('raw error body'), false)
+    assert.equal(body.includes('token=secret'), false)
+    assert.ok(ctx.logs.some((line) => line.includes('直读失败 code=99991679')))
+    assert.ok(ctx.logs.some((line) => line.includes('云文档直读失败，已降级。')))
+    assert.equal(ctx.logs.some((line) => line.includes('token=secret')), false)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a throwing doc reader never breaks the turn or logs raw error detail', async () => {
+  const docReader: DocReaderPort = {
+    async read() {
+      throw new Error('boom secret document body')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { docReader }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m-doc-throw', 'https://acme.feishu.cn/docx/DocThrow'))
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0]!.body.includes('FEISHU_DOC'), false)
+    assert.ok(ctx.logs.some((line) => line.includes('云文档直读异常，已降级。')))
+    assert.equal(ctx.logs.some((line) => line.includes('boom secret')), false)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a recall during doc reading drops the injection and the handoff', async () => {
+  const readStarted = deferred()
+  const releaseRead = deferred<undefined>()
+  let sawInactive = false
+  const docReader: DocReaderPort = {
+    async read(input) {
+      readStarted.resolve()
+      await releaseRead.promise
+      if (input.isActive && !input.isActive()) sawInactive = true
+      return {
+        text: `${DOC_UNTRUSTED_NOTICE}\n\n<<<FEISHU_DOC source="https://acme.feishu.cn/docx/DocMid" title="">\nsecret\nFEISHU_DOC>>>`,
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { docReader })
+  try {
+    await ctx.bridge.handleMessage(dm('m-doc-mid', 'https://acme.feishu.cn/docx/DocMid'))
+    await readStarted.promise
+    await ctx.bridge.handleRecall('m-doc-mid', 'oc_dm_1')
+    releaseRead.resolve(undefined)
+    await settle(ctx.bridge)
+    assert.equal(sawInactive, true)
+    assert.equal((ctx.stateFile.read<{ sent?: unknown[] }>().sent ?? []).length, 0)
+    assert.equal(ctx.sent.length, 0)
+  } finally {
+    releaseRead.resolve(undefined)
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall removes a queued message before it is processed', async () => {
+  const firstStarted = deferred()
+  const releaseFirst = deferred()
+  const handoffs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead('working')
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+      firstStarted.resolve()
+      await releaseFirst.promise
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'first')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'second')), { allowed: true })
+    await firstStarted.promise
+    await ctx.bridge.handleRecall('m2', 'oc_dm_1')
+    releaseFirst.resolve()
+    await settle(ctx.bridge)
+    assert.equal(handoffs.length, 1)
+    assert.ok(handoffs[0]!.includes('[ref: m1]'))
+    assert.equal(handoffs.some((body) => body.includes('[ref: m2]')), false)
+  } finally {
+    releaseFirst.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall cancels an in-flight turn, removes reaction, freezes progress and preserves mapping', async () => {
+  const readStarted = deferred()
+  const releaseRead = deferred()
+  const handoffs: string[] = []
+  const entries: TranscriptEntry[] = []
+  let allowReply = false
+  let handoffSent = false
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffSent = true
+      handoffs.push(body)
+      if (allowReply) {
+        entries.push({ kind: 'message', role: 'user', text: body })
+        entries.push({ kind: 'message', role: 'assistant', text: 'later reply' })
+      }
+    },
+    async readReply() {
+      if (allowReply) return { text: null, state: 'done', entries: [...entries], limited: false }
+      if (!handoffSent) return emptyRead('done')
+      readStarted.resolve()
+      await releaseRead.promise
+      return emptyRead('working')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      progress: true,
+      reactions: true
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello secret body')), {
+      allowed: true
+    })
+    await readStarted.promise
+    const updatesBefore = ctx.updates.length
+    await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    assert.equal(ctx.reactionRemoves.length, 1)
+    assert.equal(ctx.reactionRemoves[0]?.messageId, 'm1')
+    releaseRead.resolve()
+    await settle(ctx.bridge)
+
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, [], 'no reply or timeout notice may be sent')
+    assert.equal(ctx.updates.length, updatesBefore, 'no terminal progress card update')
+    assert.equal(ctx.sent.length, 1, 'only the already-sent progress card remains')
+    const card = (ctx.sent[0]!.input as { card: object }).card
+    assert.equal(cardHeader(card).title.content, 'Orca Bot 处理中…')
+    const mapping = await ctx.mappings.get('oc_dm_1')
+    assert.equal(mapping?.orcaChatId, 'chat-1')
+    assert.ok(ctx.logs.includes('收到消息撤回事件，已取消对应处理。'))
+    assert.equal(ctx.logs.some((line) => line.includes('消息已撤回')), false)
+    assert.equal(ctx.logs.some((line) => line.includes('hello secret body')), false)
+    assert.equal(ctx.logs.some((line) => line.includes('oc_dm_1')), false)
+
+    // Duplicate and unknown recalls are harmless no-ops and write no log.
+    const logsAfterRecall = ctx.logs.length
+    await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    await ctx.bridge.handleRecall('m-unknown', 'oc_dm_1')
+    assert.equal(ctx.logs.length, logsAfterRecall)
+    assert.equal(ctx.reactionRemoves.length, 1)
+
+    // The same conversation keeps working for later normal messages.
+    allowReply = true
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'follow up')), { allowed: true })
+    await settle(ctx.bridge)
+    const markdowns = ctx.sent
+      .filter((record) => 'markdown' in record.input)
+      .map((record) => (record.input as { markdown: string }).markdown)
+    assert.ok(markdowns.some((markdown) => markdown.includes('later reply')))
+    assert.equal(handoffs.length, 2)
+    assert.ok(handoffs[1]!.includes('[ref: m2]'))
+  } finally {
+    releaseRead.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall cancels an in-flight async watch so a late reply is never pushed', async () => {
+  let handoffBody = ''
+  let released = false
+  let entries: TranscriptEntry[] = []
+  let state = 'working'
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return released
+        ? [{ ...openChat('chat-1'), title: orcaTitle('Feishu: user-1') }]
+        : []
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+      released = true
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, progress: true, options: { replyTimeoutMs: 30 } }
+  )
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    const sentBefore = ctx.sent.length
+    const updatesBefore = ctx.updates.length
+    await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+
+    const dynamic = handoffBody
+      .replace(HANDOFF_STATIC_PREFIX, '')
+      .replace(/\n\[ref: m1\]$/, '')
+    entries = [
+      handoffEntry(dynamic, 'user-1', 'm1'),
+      { kind: 'message', role: 'assistant', text: 'late answer' }
+    ]
+    state = 'done'
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.sent.length, sentBefore)
+    assert.equal(ctx.updates.length, updatesBefore)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall before message arrival drops that message and later messages still work', async () => {
+  const ctx = setup({ bots: [], chats: [], autoReply: 'ok' })
+  try {
+    await ctx.bridge.handleRecall('m-early', 'oc_dm_1')
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-early', 'hello')), {
+      allowed: false,
+      reason: 'recalled'
+    })
+    await settle(ctx.bridge)
+    assert.equal((ctx.stateFile.read<{ sent?: unknown[] }>().sent ?? []).length, 0)
+    assert.equal(ctx.sent.length, 0)
+
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-later', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.stateFile.read<{ sent?: unknown[] }>().sent?.length, 1)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading scans links quoted in a reference block', async () => {
+  const seen: string[] = []
+  const docReader: DocReaderPort = {
+    async read(input) {
+      seen.push(input.text)
+      return {
+        text: `${DOC_UNTRUSTED_NOTICE}\n\n<<<FEISHU_DOC source="https://acme.feishu.cn/docx/RefDoc" title="引用文档">\nref body\nFEISHU_DOC>>>`,
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const references: ReferencePort = {
+    expand: async () => ({
+      text: '<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/RefDoc\nREFERENCE_CONTEXT>>>',
+      itemCount: 1,
+      truncated: false,
+      timedOut: false,
+      failed: false
+    })
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { docReader, references }
+  )
+  try {
+    await ctx.bridge.handleMessage({
+      ...dm('m-ref-doc', '看看引用的文档'),
+      parentId: 'om_parent'
+    })
+    await settle(ctx.bridge)
+    assert.equal(seen.length, 1)
+    assert.equal(
+      seen[0],
+      '看看引用的文档\n<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/RefDoc\nREFERENCE_CONTEXT>>>'
+    )
+    const body = ctx.stateFile.read<{ sent: Array<{ body: string }> }>().sent[0]!.body
+    assert.ok(body.includes('<<<FEISHU_DOC source="https://acme.feishu.cn/docx/RefDoc"'))
+    assert.ok(body.includes('ref body'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading scans links inside a merged forward record', async () => {
+  const seen: string[] = []
+  const docReader: DocReaderPort = {
+    async read(input) {
+      seen.push(input.text)
+      return {
+        text: `${DOC_UNTRUSTED_NOTICE}\n\n<<<FEISHU_DOC source="https://acme.feishu.cn/docx/FwdDoc" title="">\nfwd body\nFEISHU_DOC>>>`,
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const references: ReferencePort = {
+    expand: async () => ({
+      text: '<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/FwdDoc\nREFERENCE_CONTEXT>>>',
+      itemCount: 1,
+      truncated: false,
+      timedOut: false,
+      failed: false
+    })
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { docReader, references }
+  )
+  try {
+    const mergeMessage: IncomingMessage = {
+      ...dm('m-fwd-doc', ''),
+      content: '',
+      rawContentType: 'merge_forward'
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(seen.length, 1)
+    assert.equal(
+      seen[0],
+      '<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/FwdDoc\nREFERENCE_CONTEXT>>>'
+    )
+    const body = ctx.stateFile.read<{ sent: Array<{ body: string }> }>().sent[0]!.body
+    assert.ok(body.includes('fwd body'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading never scans group history context for links', async () => {
+  let reads = 0
+  const docReader: DocReaderPort = {
+    async read() {
+      reads += 1
+      return {
+        text: 'unexpected',
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const groupHistory: GroupHistorySource = {
+    async fetchRecent() {
+      return [
+        {
+          message_id: 'g0',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: 'https://acme.feishu.cn/docx/GroupDoc' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: '1'
+        }
+      ]
+    }
+  }
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      docReader,
+      groupHistory,
+      config: { groupRecentContextMessages: 2 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    assert.equal(reads, 0)
+    assert.equal(scripted.handoffs.length, 1)
+    assert.ok(scripted.handoffs[0]!.includes('GROUP_CONTEXT'))
+    assert.equal(scripted.handoffs[0]!.includes('FEISHU_DOC'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall cancels the async watch before a hung reaction removal resolves', async () => {
+  const readStarted = deferred()
+  const releaseRead = deferred()
+  let removeCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      readStarted.resolve()
+      await releaseRead.promise
+      return emptyRead('working')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      progress: true,
+      reactions: true,
+      channelOverrides: {
+        removeReaction: () => {
+          removeCalls += 1
+          return new Promise<void>(() => {})
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await readStarted.promise
+    ctx.bridge.asyncWatcher.register({
+      key: 'oc_watch_busy',
+      bot: 'TestBot',
+      orcaChatId: 'chat-1',
+      item: dm('m1'),
+      body: 'body',
+      baseline: { count: 0, newestAssistant: null, newestEntry: '' }
+    })
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(ctx.bridge.isSessionBusy('oc_watch_busy'), true)
+
+    const recall = ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(removeCalls, 1)
+    // The watch and its busy marker are released even though removeReaction
+    // has not resolved yet.
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_watch_busy'), false)
+    assert.equal(ctx.bridge.isSessionBusy('oc_watch_busy'), false)
+
+    releaseRead.resolve()
+    await settle(ctx.bridge)
+    // The recall Promise intentionally stays pending until the channel
+    // reaction call settles; never await it here.
+    void recall.catch(() => {})
+  } finally {
+    releaseRead.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall before /new reset keeps the existing MappingStore binding', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-old', updatedAt: 1 } } }
+  )
+  try {
+    const mutable = ctx.bridge as unknown as { getConfig: () => BridgeConfig }
+    const original = mutable.getConfig.bind(ctx.bridge)
+    let calls = 0
+    mutable.getConfig = () => {
+      calls += 1
+      // Call 1 is policy evaluation, call 2 admission, call 3 is process()
+      // after its top-level turnCancelled check and right before `/new`
+      // reaches resetMappingByKey. Record the recall synchronously there.
+      if (calls === 3) void ctx.bridge.handleRecall('m-new', 'oc_dm_1')
+      return original()
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-new', '/new')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.ok(calls >= 3)
+    const mapping = await ctx.mappings.get('oc_dm_1')
+    assert.equal(mapping?.orcaChatId, 'chat-old')
+    assert.equal(ctx.sent.length, 0)
+    assert.ok(ctx.logs.includes('收到消息撤回事件，已取消对应处理。'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall before message arrival drops a /new reset and preserves the mapping', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { mappings: { oc_dm_1: { orcaChatId: 'chat-old', updatedAt: 1 } } }
+  )
+  try {
+    await ctx.bridge.handleRecall('m-new-early', 'oc_dm_1')
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-new-early', '/new')), {
+      allowed: false,
+      reason: 'recalled'
+    })
+    await settle(ctx.bridge)
+    assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-old')
+    assert.equal(ctx.sent.length, 0)
   } finally {
     ctx.stateFile.cleanup()
   }

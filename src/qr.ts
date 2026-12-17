@@ -116,7 +116,11 @@ const TENANT_SCOPES = [
   'im:chat.members:read',
   'im:resource'
 ] as const
-const TENANT_EVENTS = ['im.message.receive_v1'] as const
+// `im.message.recalled_v1` relies on the existing `im:message` scope only;
+// no additional permission scope is requested. Apps authorized before this
+// event was added must subscribe to it (or re-run QR authorization) in the
+// Feishu developer console for recall cancellation to take effect.
+const TENANT_EVENTS = ['im.message.receive_v1', 'im.message.recalled_v1'] as const
 
 const CANCELLED_MESSAGE = '授权已取消。'
 const TIMEOUT_MESSAGE = '生成授权二维码超时，请重试。'
