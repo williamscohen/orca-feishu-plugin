@@ -68,6 +68,7 @@ import {
 import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
+import { parseRecallPayload } from './recall'
 import { createRedactingLogger } from './logger'
 import {
   findMapping,
@@ -1138,6 +1139,7 @@ class FeishuBridgeRuntime {
           itemCardsEnabled: payload.itemCardsEnabled ?? target?.itemCardsEnabled,
           imageTransferEnabled: payload.imageTransferEnabled ?? target?.imageTransferEnabled,
           fileTransferEnabled: payload.fileTransferEnabled ?? target?.fileTransferEnabled,
+          docReadingEnabled: payload.docReadingEnabled ?? target?.docReadingEnabled,
           replyCardMode: payload.replyCardMode ?? target?.replyCardMode,
           groupRecentContextMessages:
             payload.groupRecentContextMessages ?? target?.groupRecentContextMessages,
@@ -2209,7 +2211,10 @@ class FeishuBridgeRuntime {
         // read scope the QR flow deliberately does not request.
         removeReaction: async (messageId, reactionId) => {
           await channel!.removeReaction(messageId, reactionId)
-        }
+        },
+        // Read-only doc reading uses the two existing tenant-authorized
+        // endpoints through this raw client; no extra scope is requested.
+        rawClient: channel!.rawClient
       }
       // Capture this connection generation for the tools created below. The
       // same instance is reused across reconnects, so checking only
@@ -2423,6 +2428,44 @@ class FeishuBridgeRuntime {
       if (this.disposed || !this.isCurrentInstance(instance)) return
       this.setInstanceState(instance, 'connected')
     })
+    // Message recall arrives as a raw IM event, not a normalized message.
+    // The handler is defensive and never lets a malformed/foreign event throw
+    // into the SDK dispatcher; the bridge logs only sanitized metadata.
+    if (typeof channel.onRawEvent === 'function') {
+      channel.onRawEvent('im.message.recalled_v1', (payload: unknown) => {
+        this.onRecallEvent(instance, channel, payload)
+      })
+    }
+  }
+
+  /**
+   * Handles one `im.message.recalled_v1` raw payload for the exact current
+   * instance and channel generation. A late event from a retired instance,
+   * a replaced channel or before connect commits is ignored; every exception
+   * is swallowed and logged without the payload or message body.
+   */
+  private onRecallEvent(
+    instance: AppInstance,
+    channel: LarkChannel,
+    payload: unknown
+  ): void {
+    try {
+      if (this.disposed || instance.retired) return
+      if (!this.isCurrentInstance(instance)) return
+      // Connection-generation gate: only the channel installed on this
+      // instance may deliver events. An old channel closed by a reconnect or
+      // a pre-commit channel fails this check.
+      if (instance.channel !== channel) return
+      const bridge = instance.bridge
+      if (!bridge) return
+      const recall = parseRecallPayload(payload)
+      if (!recall) return
+      void bridge.handleRecall(recall.messageId, recall.chatId).catch((error) => {
+        this.log(`处理消息撤回失败：${describeError(error)}`)
+      })
+    } catch (error) {
+      this.log(`处理消息撤回异常：${describeError(error)}`)
+    }
   }
 
   private onMessage(

@@ -35,6 +35,9 @@ export type RefusalReason =
   // A panel mapping switch currently owns this session key; the message is
   // refused with a temporary busy notice instead of racing the write.
   | 'switching'
+  // The message was recalled (an `im.message.recalled_v1` event arrived
+  // before the message itself); it is dropped without any processing.
+  | 'recalled'
 
 /**
  * Only these refusals are worth showing in the panel's allowlist helper.

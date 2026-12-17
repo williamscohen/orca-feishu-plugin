@@ -66,6 +66,7 @@ const CONFIG: AppProfileView = {
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
+  docReadingEnabled: true,
   replyCardMode: 'smart',
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
@@ -156,6 +157,7 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,
+    docReadingEnabled: true,
     replyCardMode: 'smart',
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: []
@@ -747,6 +749,56 @@ test('the async push and item card switches are dirty and save discretely', () =
   assert.equal(text.itemCardsEnabled, CONFIG.itemCardsEnabled)
 })
 
+test('doc reading is dirty, saves discretely and rolls back like other switches', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(draft.docReadingEnabled, true)
+  assert.equal(isConfigDirty(draft, CONFIG), false)
+  assert.equal(isConfigDirty({ ...draft, docReadingEnabled: false }, CONFIG), true)
+
+  const input = buildDiscreteSaveInput(CONFIG, {
+    docReadingEnabled: false,
+    // A stray textarea field must never ride a switch save.
+    dmAllowlist: 'ou_half'
+  })
+  assert.equal(input.docReadingEnabled, false)
+  assert.deepEqual(input.dmAllowlist, CONFIG.dmAllowlist)
+
+  const text = buildTextSaveInput(CONFIG, {
+    ...draft,
+    docReadingEnabled: false,
+    dmAllowlist: 'ou_half'
+  })
+  assert.equal(text.docReadingEnabled, false)
+  assert.equal(text.appId, CONFIG.appId)
+
+  // An in-flight discrete save keeps the optimistic value over a server push.
+  const pending = mergeConfigIntoDraft(
+    CONFIG,
+    { ...draft, docReadingEnabled: false },
+    CONFIG,
+    new Set(['docReadingEnabled'])
+  )
+  assert.equal(pending.docReadingEnabled, false)
+  // Once landed, a server value wins over an old draft.
+  const merged = mergeConfigIntoDraft(
+    { ...CONFIG, docReadingEnabled: false },
+    { ...draft, docReadingEnabled: false },
+    CONFIG
+  )
+  assert.equal(merged.docReadingEnabled, false)
+
+  // A failed save rolls back only the matching attempted value.
+  const failed = { ...draft, docReadingEnabled: false, showProgress: true }
+  const rolledBack = rollbackDiscreteDraft(
+    failed,
+    { docReadingEnabled: false },
+    CONFIG,
+    ['docReadingEnabled']
+  )
+  assert.equal(rolledBack.docReadingEnabled, true)
+  assert.equal(rolledBack.showProgress, true)
+})
+
 test('the reply reading mode is dirty, saves discretely and rolls back', () => {
   const draft = draftFromConfig(CONFIG)
   assert.equal(isConfigDirty({ ...draft, replyCardMode: 'expanded' }, CONFIG), true)
@@ -940,6 +992,7 @@ test('a profile is blank only when untouched and secret-free', () => {
     ['itemCardsEnabled', { itemCardsEnabled: false }],
     ['imageTransferEnabled', { imageTransferEnabled: false }],
     ['fileTransferEnabled', { fileTransferEnabled: false }],
+    ['docReadingEnabled', { docReadingEnabled: false }],
     ['replyCardMode', { replyCardMode: 'classic' }],
     ['groupRecentContextMessages', { groupRecentContextMessages: 5 }],
     ['groupRecentContextOverrides', { groupRecentContextOverrides: ['oc_x=5'] }]

@@ -113,6 +113,8 @@ export interface AppProfileView {
   itemCardsEnabled: boolean
   imageTransferEnabled: boolean
   fileTransferEnabled: boolean
+  /** Try reading linked Feishu cloud documents into the handoff. */
+  docReadingEnabled: boolean
   replyCardMode: ReplyCardMode
   groupRecentContextMessages: number
   /** Canonical `"<chat_id>=<count>"` entries; see `groupRecentContextLimit`. */
@@ -157,6 +159,7 @@ export interface ConfigInput {
   itemCardsEnabled?: boolean
   imageTransferEnabled?: boolean
   fileTransferEnabled?: boolean
+  docReadingEnabled?: boolean
   replyCardMode?: ReplyCardMode
   /** Absent keeps the stored value, matching the other optional switches. */
   groupRecentContextMessages?: number

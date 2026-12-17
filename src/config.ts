@@ -92,6 +92,14 @@ export interface BridgeConfig {
    */
   fileTransferEnabled: boolean
   /**
+   * When a message links a Feishu/Lark cloud document (`/docx/`, `/wiki/`,
+   * `/docs/`), try to read its plain-text body with the app's tenant token and
+   * append it to the handoff as untrusted reference material. Off means zero
+   * document API calls. Uses only scopes the app already has; any missing
+   * permission degrades to a short notice and never blocks the turn.
+   */
+  docReadingEnabled: boolean
+  /**
    * How a forwarded bot reply is rendered. `smart` folds long replies into a
    * Card 2.0 panel, `compact` keeps a tighter first screen, `expanded` shows
    * the whole body without folding, and `classic` sends chunked markdown/plain
@@ -309,6 +317,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
+  docReadingEnabled: true,
   replyCardMode: 'smart',
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: []
@@ -393,6 +402,9 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // On by default for the same reason as images: an older config keeps the
     // new capability without a migration, and only an explicit `false` opts out.
     fileTransferEnabled: value.fileTransferEnabled !== false,
+    // On by default: only an explicit `false` opts out, so an older config
+    // keeps the new cloud-document reading capability without a migration.
+    docReadingEnabled: value.docReadingEnabled !== false,
     // An older config (field absent) or a damaged value reads as the
     // recommended `smart` mode; a plain setting change never reconnects.
     replyCardMode: normalizeReplyCardMode(value.replyCardMode),
@@ -462,6 +474,7 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
     app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled &&
     app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled &&
     app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled &&
+    app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled &&
     app.replyCardMode === DEFAULT_CONFIG.replyCardMode &&
     app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages &&
     app.groupRecentContextOverrides.length === 0

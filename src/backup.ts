@@ -65,6 +65,7 @@ const APP_FIELDS = [
   'itemCardsEnabled',
   'imageTransferEnabled',
   'fileTransferEnabled',
+  'docReadingEnabled',
   'replyCardMode',
   'groupRecentContextMessages',
   'groupRecentContextOverrides'
@@ -118,6 +119,7 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     itemCardsEnabled: app.itemCardsEnabled,
     imageTransferEnabled: app.imageTransferEnabled,
     fileTransferEnabled: app.fileTransferEnabled,
+    docReadingEnabled: app.docReadingEnabled,
     replyCardMode: app.replyCardMode,
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides]

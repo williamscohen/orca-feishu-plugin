@@ -157,6 +157,22 @@ export class AsyncWatchRegistry {
     if (this.watches.size === 0) this.clearTimer()
   }
 
+  /**
+   * Cancels every watch started by one Feishu message id (normally at most
+   * one). Used by message recall so a late background push can never deliver.
+   */
+  cancelMessage(messageId: string): boolean {
+    let cancelled = false
+    // eslint-disable-next-line unicorn/no-useless-spread
+    for (const [key, watch] of [...this.watches]) {
+      if (watch.item.messageId !== messageId) continue
+      this.watches.delete(key)
+      cancelled = true
+    }
+    if (this.watches.size === 0) this.clearTimer()
+    return cancelled
+  }
+
   /** Drops every watch and destroys the timer. */
   stop(): void {
     this.stopped = true
