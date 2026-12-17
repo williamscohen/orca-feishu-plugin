@@ -1,6 +1,6 @@
-# Community listing materials — 0.7.0
+# Community listing materials — 0.7.1
 
-Store-listing copy and visual assets for Feishu Bridge 0.7.0. The icon,
+Store-listing copy and visual assets for Feishu Bridge 0.7.1. The icon,
 cover and six console screenshots are original works committed under
 `assets/`; the screenshots are rendered from the real built panel
 (`dist/panel.html` + `dist/panel.js` + `dist/panel.css`) with synthetic
@@ -55,6 +55,20 @@ Feishu or Lark.
   default-deny allowlists, pending items).
 - **Unofficial**: no Feishu/Lark trademark or Orca trust badge; the app name
   created during onboarding is `Feishu Bridge`.
+
+## What's new in 0.7.1
+
+- Custom async wait notice per actual reply location (DM vs in-place group;
+  `owner-dm` uses the DM notice; blank falls back to the built-in default).
+- Async push reply title modes: `default` / `custom` (optional `{bot}`
+  placeholder) / `hidden` (starts directly with the body, no leading blank
+  line; quote, Card 2.0 format, images and attachments kept; still
+  auto-sent).
+- Wired into the bilingual 5-tab v0.7 console (Routing & replies tab) with
+  layered save (title mode auto-saves, custom copy saves from the bottom bar
+  / `Ctrl/Cmd+S`); sanitized backup roundtrip; version `0.7.1`.
+- Zero new permissions (`secrets:own` + `storage:own` unchanged), zero new
+  dependencies, fully backward compatible.
 
 ## What's new in 0.7.0
 
