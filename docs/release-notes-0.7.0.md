@@ -74,7 +74,7 @@
 
 ### 6. 商店截图与发版（PR C）
 
-- 新增 6 张真实构建面板截图（`assets/screenshots/`，1440×960 PNG，每张 99,404–131,719 字节，总计 670,637 字节 / ≈0.64 MiB）：`overview-light.png` / `overview-dark.png`、`routing-light.png` / `routing-dark.png`、`logs-light.png` / `logs-dark.png`，并在 `orca-plugin.json` 的 `screenshots` 数组中登记 `{ path, alt, caption, theme }`。
+- 新增 6 张真实构建面板截图（`assets/screenshots/`，1440×960 PNG，每张 98,741–131,719 字节，总计 669,179 字节 / ≈0.64 MiB）：`overview-light.png` / `overview-dark.png`、`routing-light.png` / `routing-dark.png`、`logs-light.png` / `logs-dark.png`，并在 `orca-plugin.json` 的 `screenshots` 数组中登记 `{ path, alt, caption, theme }`。
 - 截图由仓库外的临时本地预览 harness（`127.0.0.1` only，无外部网络、无真实 Orca/storage/凭据）以合成数据驱动真实构建的 `dist/panel.html` / `dist/panel.js` / `dist/panel.css` 渲染，harness 不提交；不含真实租户、真实 open_id/chat_id、真实凭据或真实消息正文。
 - 版本统一升至 `0.7.0`：`package.json`、`package-lock.json`（仅顶层与 `packages[""].version`）、`orca-plugin.json`；更新 `README.md`、`docs/listing-materials.md` 与本发布说明。
 

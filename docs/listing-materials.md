@@ -167,10 +167,10 @@ Feishu or Lark.
 | Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 105,314 bytes, theme `dark` |
 | Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 129,849 bytes, theme `light` |
 | Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 131,719 bytes, theme `dark` |
-| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 99,404 bytes, theme `light` |
-| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 100,284 bytes, theme `dark` |
+| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 98,741 bytes, theme `light` |
+| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 99,489 bytes, theme `dark` |
 
-Total screenshot size: **670,637 bytes (≈ 0.64 MiB)** across 6 PNG files,
+Total screenshot size: **669,179 bytes (≈ 0.64 MiB)** across 6 PNG files,
 within the 8 MB total limit. All six are registered in `orca-plugin.json`
 under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
@@ -211,8 +211,8 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
 | `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 105,314 | 概览（深色）：KPI、Needs you 与最近任务 |
 | `assets/screenshots/routing-light.png` | Routing: multi-bot and Card 2.0 modes | `light` | 1440 × 960 | 129,849 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
 | `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 131,719 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 99,404 | 诊断日志：级别筛选与脱敏日志视图 |
-| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 100,284 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
+| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 98,741 | 诊断日志：级别筛选与脱敏日志视图 |
+| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 99,489 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
 
 ## Checklist
 
