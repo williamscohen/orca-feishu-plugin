@@ -67,7 +67,7 @@ Feishu or Lark.
   floating save bar, discrete instant save, manual text save with
   `Ctrl/Cmd+S`, leave-dirty guards) are preserved.
 - Native responsive layout: full-bleed shell (no outer frame, radius or
-  shadow; no prototype toolbar or layout switcher). `>720px` fixed 228px left
+  shadow; no demo bar or layout switcher). `>720px` fixed 228px left
   rail (sticky footer tool row with theme cycle and language switch) +
   workspace; `≤720px` single-row `.narrow-topbar` (scrollable avatar app
   pills, enable switch, reconnect, add, plus theme/language controls on the
@@ -202,7 +202,7 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
   zero-config / minimal-permission / enterprise-TLS advantages and the
   unofficial disclaimer.
 - `assets/screenshots/` contains 6 screenshots of the real built panel (all
-  native full-bleed 1440×960, no prototype bar or layout switcher):
+  native full-bleed 1440×960, no demo bar or layout switcher):
   - **Overview** (`overview-light.png`, `overview-dark.png`): two synthetic
     apps in the 228px rail (second app `ops-bot` disabled with switch off and
     `已停用`), full-bleed avatar and ellipsized names, rail footer theme/lang

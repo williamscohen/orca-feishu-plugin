@@ -8,7 +8,7 @@
 
 - 面板整体替换为控制台：**概览 / 路由与回复 / 安全与访问 / 会话绑定 / 诊断日志** 五个页签，保留 v0.6.0 的全部设置项、操作与保存语义，不丢功能。
 - **原生响应式布局**：
-  - 面板以原生全幅布局填满宿主视口（`.console-window` 无外边框、圆角或阴影，`.console-shell` 无外层间隙），不使用任何原型工具栏或布局切换器；响应式仅由 `@media (max-width: 720px)` 驱动。
+  - 面板以原生全幅布局填满宿主视口（`.console-window` 无外边框、圆角或阴影，`.console-shell` 无外层间隙），不使用演示顶栏或布局切换控件；响应式仅由 `@media (max-width: 720px)` 驱动。
   - `>720px`：228px 固定左侧栏（品牌行、应用列表、头像/名称/启用开关、添加应用、吸底工具行）+ 工作区（大 Avatar、应用名称、连接状态、Bot 显示名、App ID 复制、刷新头像、重连、信任条、页签栏、页签内容、浮动保存条）。侧栏工具行放置轻量主题循环按钮与语言切换按钮（`EN` / `中文`）。
   - `≤720px`（含 390px Orca 侧栏宽度）：单行 `.narrow-topbar`，包含可横向滚动的头像应用胶囊、启用开关、重连按钮、`+` 添加按钮，以及右侧 `.narrow-actions` 内的主题/语言控件；不渲染桌面侧栏，头区仅保留精简状态信息，内容单列可滚动。已用 headless Chrome（CDP 设备指标覆盖）在 390×900 下实际渲染 3 个场景 × 浅/深主题自查：`document.documentElement.scrollWidth === 390`，无横向溢出或裁切，主题/语言控件可见可用。
   - 首次接入/Setup 首屏的 `.topbar` 同样提供语言切换按钮；`html.dark` / `html[data-fb-theme="dark"]` 同步深色根背景，滚动时不露白边。
@@ -78,7 +78,7 @@
 
 ### 6. 商店截图与发版（PR C）
 
-- 新增 6 张真实构建面板截图（`assets/screenshots/`，1440×960 PNG，每张 87,051–147,536 字节，总计 686,647 字节 / ≈0.65 MiB）：`overview-light.png`（108,594 字节）/ `overview-dark.png`（109,752 字节）、`routing-light.png`（145,442 字节）/ `routing-dark.png`（147,536 字节）、`logs-light.png`（87,051 字节）/ `logs-dark.png`（88,272 字节），并在 `orca-plugin.json` 的 `screenshots` 数组中登记 `{ path, alt, caption, theme }`。全部截图以原生全幅布局重拍，无 `.proto-bar` 或布局切换器；日志截图中的云文档降级示例为真实 worker 的 `[WARN] [bridge] 云文档直读失败，已降级。`，左侧第二个示例应用 `ops-bot` 为停用状态（开关关闭 + 「已停用」）。
+- 新增 6 张真实构建面板截图（`assets/screenshots/`，1440×960 PNG，每张 87,051–147,536 字节，总计 686,647 字节 / ≈0.65 MiB）：`overview-light.png`（108,594 字节）/ `overview-dark.png`（109,752 字节）、`routing-light.png`（145,442 字节）/ `routing-dark.png`（147,536 字节）、`logs-light.png`（87,051 字节）/ `logs-dark.png`（88,272 字节），并在 `orca-plugin.json` 的 `screenshots` 数组中登记 `{ path, alt, caption, theme }`。全部截图以原生全幅布局重拍，无演示顶栏或布局切换控件；日志截图中的云文档降级示例为真实 worker 的 `[WARN] [bridge] 云文档直读失败，已降级。`，左侧第二个示例应用 `ops-bot` 为停用状态（开关关闭 + 「已停用」）。
 - 截图由仓库外的临时本地预览 harness（`127.0.0.1` only，无外部网络、无真实 Orca/storage/凭据）以合成数据驱动真实构建的 `dist/panel.html` / `dist/panel.js` / `dist/panel.css` 渲染，harness 不提交；不含真实租户、真实 open_id/chat_id、真实凭据或真实消息正文。
 - 版本统一升至 `0.7.0`：`package.json`、`package-lock.json`（仅顶层与 `packages[""].version`）、`orca-plugin.json`；更新 `README.md`、`docs/listing-materials.md` 与本发布说明。
 
@@ -121,4 +121,4 @@
 - 完整测试：`npm test` 共 `944` 个测试（`941` 通过、`0` 失败、`3` 跳过），包含 `test/worker.test.ts` 的 worker 面板请求与运行期集成测试；`npm run test:ci` 共 `800` 个测试（`797` 通过、`0` 失败、`3` 跳过），覆盖全部不依赖 Orca 测试宿主的单元/集成测试（含 PR A/B 的 worker 测试）。
 - 本地门禁：`npm run build`、提交后重建并 `git diff --exit-code -- dist/`、`orca plugin types .`、`npx tsc --noEmit`、`npm run lint`、`npm test`、`npm run test:ci`、`orca plugin validate .`（校验 manifest 与 6 张截图尺寸/体积）、`orca plugin check .`、`npm audit --omit=dev --audit-level=high`。
 - 零外链验证：`dist/panel.html`、`dist/panel.js`、`dist/panel.css` 中 `grep` 无任何 `http(s)://` 字面量，无 `fetch|WebSocket|EventSource|XMLHttpRequest`。
-- 视觉验证：6 张截图逐张检查浅色/深色对比、无溢出截断、无空态、头像满幅圆角、原生全幅无 `.proto-bar`/布局切换器、深浅色滚动无白边；`logs-*` 中云文档降级为 `[WARN] [bridge] 云文档直读失败，已降级。`，`ops-bot` 为开关关闭 +「已停用」。窄屏 390×900（CDP 设备指标覆盖，`innerWidth === scrollWidth === 390`）验证单行顶栏（胶囊、开关、重连、添加、主题、语言均可见且可用）、无重复桌面侧栏、信任条换行、内容单列；宽屏 1440×960 验证侧栏底部主题/语言按钮可见可用、自动保存胶囊空闲不占位、Setup 首屏 `.topbar` 语言按钮可见并可切换中英文。
+- 视觉验证：6 张截图逐张检查浅色/深色对比、无溢出截断、无空态、头像满幅圆角、原生全幅无演示顶栏或布局切换控件、深浅色滚动无白边；`logs-*` 中云文档降级为 `[WARN] [bridge] 云文档直读失败，已降级。`，`ops-bot` 为开关关闭 +「已停用」。窄屏 390×900（CDP 设备指标覆盖，`innerWidth === scrollWidth === 390`）验证单行顶栏（胶囊、开关、重连、添加、主题、语言均可见且可用）、无重复桌面侧栏、信任条换行、内容单列；宽屏 1440×960 验证侧栏底部主题/语言按钮可见可用、自动保存胶囊空闲不占位、Setup 首屏 `.topbar` 语言按钮可见并可切换中英文。
