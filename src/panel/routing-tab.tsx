@@ -1,13 +1,12 @@
 /** @jsxImportSource preact */
-import { useState } from 'preact/hooks'
 import type { JSX } from 'preact'
 import { GROUP_RECENT_CONTEXT_MAX, REPLY_TIMEOUT_MINUTES } from '../config'
 import { normalizeReplyCardMode, REPLY_CARD_MODES } from '../reply-card'
 import type { BotView } from '../protocol'
 import { Alert, Chevron, Switch } from './components'
 import type { ConsoleProps } from './console-props'
+import { countAllowlistIds } from './format'
 import { Icon, ModeWireframe } from './icons'
-import { GroupPickerModal } from './tabs-shared'
 
 const MODE_KEYS: Record<string, { title: string; desc: string; tag?: string }> = {
   smart: { title: 'modeSmart', desc: 'modeSmartDesc', tag: 'modeSmartTag' },
@@ -32,10 +31,11 @@ function botOptions(
 }
 
 export function RoutingTab(props: ConsoleProps): JSX.Element {
-  const { tr, draft, bots, botsError, botsLoading, busy, busyAny } = props
-  const [pickerOpen, setPickerOpen] = useState(false)
+  const { tr, draft, bots, botsError, botsLoading, busy } = props
   const options = botOptions(bots, draft.botName, tr)
   const botList = bots.length > 0 ? bots : draft.botName ? [{ id: 'current', name: draft.botName, agent: '', paused: false }] : []
+  const groupCount = countAllowlistIds(draft.groupAllowlist)
+  const groupMemberCount = countAllowlistIds(draft.groupSenderAllowlist)
 
   return (
     <>
@@ -273,52 +273,20 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
           />
         </div>
 
-        {!draft.groupsEnabled ? (
-          <Alert tone="info">{tr('groupsDisabledHint')}</Alert>
-        ) : null}
-
-        <div class="field">
-          <label class="field-label" for="routing-group-allowlist">
-            {tr('groupAllowlistLabel')}
-          </label>
-          <textarea
-            id="routing-group-allowlist"
-            class="textarea"
-            rows={3}
-            value={draft.groupAllowlist}
-            placeholder="oc_xxxxxxxxxxxxxxxx"
-            disabled={!draft.groupsEnabled}
-            onInput={(event) => props.onDraftChange({ groupAllowlist: event.currentTarget.value })}
-          />
-          <div class="actions">
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={!draft.groupsEnabled || busyAny}
-              onClick={() => setPickerOpen(true)}
-            >
-              {tr('pickGroups')}
-            </button>
-            <span class="field-hint">{tr('groupAllowlistHint')}</span>
-          </div>
-        </div>
-
-        <div class="field">
-          <label class="field-label" for="routing-group-sender-allowlist">
-            {tr('groupSenderLabel')}
-          </label>
-          <textarea
-            id="routing-group-sender-allowlist"
-            class="textarea"
-            rows={3}
-            value={draft.groupSenderAllowlist}
-            placeholder="ou_xxxxxxxxxxxxxxxx"
-            disabled={!draft.groupsEnabled}
-            onInput={(event) =>
-              props.onDraftChange({ groupSenderAllowlist: event.currentTarget.value })
-            }
-          />
-          <p class="field-hint">{tr('groupSenderHint')}</p>
+        <div class="hint-bar">
+          <span class="hint-bar-text">
+            {tr('groupWhitelistSummary', {
+              groups: groupCount,
+              members: groupMemberCount
+            })}
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => props.onTab('access')}
+          >
+            {tr('goEditWhitelists')}
+          </button>
         </div>
 
         <div>
@@ -420,17 +388,9 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
         </details>
 
         <Alert tone="info">{tr('groupPrivacyNote')}</Alert>
-        <p class="field-hint">{tr('routingFootnote')}</p>
       </section>
 
-      <GroupPickerModal
-        open={pickerOpen}
-        configId={props.config.id}
-        draft={draft}
-        onDraftChange={props.onDraftChange}
-        onClose={() => setPickerOpen(false)}
-        tr={tr}
-      />
+      <p class="footnote">{tr('routingFootnote')}</p>
     </>
   )
 }

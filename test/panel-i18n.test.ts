@@ -43,6 +43,20 @@ test('required zh labels keep the mockup wording', () => {
   assert.equal(t('zh', 'rebindOccupied'), '已被占用')
 })
 
+test('permission and setup copy covers recall events and v0.7 capabilities in both locales', () => {
+  for (const lang of LANGS) {
+    assert.ok(I18N[lang].permDesc.includes('im.message.receive_v1'), `${lang}.permDesc receive`)
+    assert.ok(I18N[lang].permDesc.includes('im.message.recalled_v1'), `${lang}.permDesc recalled`)
+    assert.ok(I18N[lang].permDesc.includes('im:message'), `${lang}.permDesc scope reuse`)
+    assert.ok(I18N[lang].setupFootnote.includes('Card 2.0'), `${lang}.setupFootnote cards`)
+  }
+  for (const lang of LANGS) {
+    assert.equal('protoLayoutLabel' in I18N[lang], false)
+    assert.equal('layoutDesktop' in I18N[lang], false)
+    assert.equal('layoutSidebar' in I18N[lang], false)
+  }
+})
+
 test('interpolation replaces known placeholders and leaves unknown ones intact', () => {
   assert.equal(t('en', 'railApps', { count: 2 }), 'Feishu Apps (2)')
   assert.equal(t('zh', 'railApps', { count: 2 }), '飞书应用（2）')

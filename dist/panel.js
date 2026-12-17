@@ -1489,7 +1489,6 @@ ${value}` : value;
   var LANGS = ["zh", "en"];
   var LANG_STORAGE_KEY = "feishu-bridge.panel.lang";
   var THEME_STORAGE_KEY = "feishu-bridge.panel.theme";
-  var LAYOUT_STORAGE_KEY = "feishu-bridge.panel.layout";
   var I18N = {
     zh: {
       brandTitle: "Feishu Bridge",
@@ -1498,10 +1497,8 @@ ${value}` : value;
       railAppsEmpty: "\u6682\u65E0\u5E94\u7528",
       addApp: "\u63A5\u5165\u98DE\u4E66\u5E94\u7528",
       cleanupBlank: "\u6E05\u7406\u672A\u914D\u7F6E\u5E94\u7528\uFF08{count}\uFF09",
-      protoLayoutLabel: "\u5E03\u5C40",
-      layoutDesktop: "\u5BBD\u5C4F\u684C\u9762",
-      layoutSidebar: "\u7A84\u5C4F\u9884\u89C8",
       protoThemeLabel: "\u4E3B\u9898",
+      themeToggleTitle: "\u5207\u6362\u4E3B\u9898\uFF1A\u8DDF\u968F Orca \u2192 \u6D45\u8272 \u2192 \u6DF1\u8272",
       themeAuto: "\u8DDF\u968F Orca",
       themeLight: "\u6D45\u8272",
       themeDark: "\u6DF1\u8272",
@@ -1529,6 +1526,7 @@ ${value}` : value;
       clipboardUnavailable: "\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u8BBF\u95EE\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u3002",
       refreshAvatar: "\u5237\u65B0\u5934\u50CF",
       refreshAvatarTitle: "\u4ECE\u98DE\u4E66\u540C\u6B65\u673A\u5668\u4EBA\u5934\u50CF\u4E0E\u540D\u79F0",
+      refreshAvatarOfflineHint: "\u8FDE\u63A5\u6210\u529F\u540E\u624D\u80FD\u540C\u6B65\u673A\u5668\u4EBA\u5934\u50CF\u3002",
       avatarRefreshFailed: "\u5237\u65B0\u5934\u50CF\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
       avatarRefreshEmpty: "\u98DE\u4E66\u672A\u8FD4\u56DE\u53EF\u7528\u7684\u5934\u50CF\u6216\u540D\u79F0\u3002",
       avatarRefreshed: "\u5DF2\u5237\u65B0\u673A\u5668\u4EBA\u5934\u50CF\u4E0E\u540D\u79F0\u3002",
@@ -1632,7 +1630,7 @@ ${value}` : value;
       exportManualTitle: "\u590D\u5236\u914D\u7F6E JSON",
       close: "\u5173\u95ED",
       permTitle: "\u6743\u9650\u8BF4\u660E",
-      permDesc: "\u4E00\u952E\u6388\u6743\u4F7F\u7528 preset: false \u7684\u6700\u5C0F\u6743\u9650\u6A21\u677F\uFF0C\u53EA\u58F0\u660E\uFF1Aim:message\u3001im:message:send_as_bot\u3001im:message.p2p_msg:readonly\u3001im:message.group_at_msg:readonly\u3001im:message.reactions:write_only\u3001im:chat:readonly\u3001im:chat.members:read\u3001im:resource\uFF1B\u4E8B\u4EF6 im.message.receive_v1\u3002\u4EC5\u5728\u5F00\u542F\u56FE\u7247\u4F20\u8F93\u65F6\u901A\u8FC7 im:resource \u4E0B\u8F7D\u76F4\u53D1/\u5BCC\u6587\u672C\u5165\u7AD9\u56FE\u7247\uFF1B\u5F15\u7528\u4E0E\u5408\u5E76\u8F6C\u53D1\u4E2D\u7684\u975E\u6587\u672C\u6761\u76EE\u4ECD\u4E0D\u4E0B\u8F7D\u3002",
+      permDesc: "\u4E00\u952E\u6388\u6743\u4F7F\u7528 preset: false \u7684\u6700\u5C0F\u6743\u9650\u6A21\u677F\uFF0C\u53EA\u58F0\u660E\uFF1Aim:message\u3001im:message:send_as_bot\u3001im:message.p2p_msg:readonly\u3001im:message.group_at_msg:readonly\u3001im:message.reactions:write_only\u3001im:chat:readonly\u3001im:chat.members:read\u3001im:resource\uFF1B\u4E8B\u4EF6 im.message.receive_v1 \u4E0E im.message.recalled_v1\uFF08\u6D88\u606F\u64A4\u56DE\u53D6\u6D88\u590D\u7528\u65E2\u6709 im:message \u6743\u9650\uFF0C\u65E0\u9700\u65B0\u589E scope\uFF09\u3002\u4EC5\u5728\u5F00\u542F\u56FE\u7247\u4F20\u8F93\u65F6\u901A\u8FC7 im:resource \u4E0B\u8F7D\u76F4\u53D1/\u5BCC\u6587\u672C\u5165\u7AD9\u56FE\u7247\uFF1B\u5F15\u7528\u4E0E\u5408\u5E76\u8F6C\u53D1\u4E2D\u7684\u975E\u6587\u672C\u6761\u76EE\u4ECD\u4E0D\u4E0B\u8F7D\u3002",
       permWarning: "\u9884\u586B\u7684 addons \u4F9D\u8D56\u5E73\u53F0\u7070\u5EA6\uFF1B\u672A\u5F00\u542F\u65F6\u4F1A\u88AB\u9759\u9ED8\u5FFD\u7565\u3002\u521B\u5EFA\u540E\u8BF7\u5728\u5F00\u653E\u5E73\u53F0\u6838\u5BF9\u6743\u9650\u3001\u4E8B\u4EF6\u8BA2\u9605\u65B9\u5F0F\uFF08\u9009\u62E9\u300C\u4F7F\u7528\u957F\u8FDE\u63A5\u63A5\u6536\u4E8B\u4EF6\u300D\uFF09\u7B49\u914D\u7F6E\u3002",
       credentialsTitleAccess: "\u51ED\u636E\u4E0E\u63A5\u5165",
       secretInputPlaceholder: "\u8F93\u5165\u65B0\u7684 App Secret",
@@ -1736,12 +1734,15 @@ ${value}` : value;
       groupOverridesHint: "\u6BCF\u884C\u4E00\u4E2A oc_ \u5F00\u5934\u7684\u7FA4 chat_id\uFF0C\u7B49\u53F7\u540E\u5199\u6761\u6570\uFF0C\u4F8B\u5982 oc_xxx=10\uFF1B\u672A\u5217\u51FA\u7684\u7FA4\u4F7F\u7528\u4E0A\u9762\u7684\u5168\u5C40\u503C\uFF0C\u67D0\u7FA4\u5199 0 \u8868\u793A\u8BE5\u7FA4\u5173\u95ED\u3002\u5168\u5C40\u503C\u59CB\u7EC8\u662F\u786C\u4E0A\u9650\u3002\u4FDD\u5B58\u65F6\u89C4\u8303\u5316\uFF1A\u91CD\u590D\u7684\u7FA4\u4FDD\u7559\u6700\u540E\u4E00\u6761\u3001\u65E0\u6548\u884C\u5FFD\u7565\u3001\u6700\u591A\u4FDD\u7559 50 \u6761\u3002\u4FEE\u6539\u540E\u70B9\u5E95\u90E8\u4FDD\u5B58\u3002",
       groupPrivacyNote: "\u7FA4\u5386\u53F2\u53EA\u4F5C\u4E3A GROUP_CONTEXT \u4E0D\u53EF\u4FE1\u8FB9\u754C\u5185\u7684\u53C2\u8003\u6570\u636E\u4EA4\u7ED9 Bot\uFF0C\u660E\u786E\u6807\u6CE8\u5B83\u4E0D\u662F\u7CFB\u7EDF\u6216\u7528\u6237\u7684\u6307\u4EE4\uFF1B\u5B83\u4E0D\u4F1A\u63D0\u5347\u4EFB\u4F55\u5DE5\u5177\u6743\u9650\uFF0C\u4E5F\u4E0D\u4F1A\u7ED5\u8FC7\u73B0\u6709\u767D\u540D\u5355\u4E0E\u5B89\u5168\u7B56\u7565\u3002",
       groupNote: "\u7FA4\u804A\u81F3\u5C11\u9700\u8981\u4E24\u5C42\u767D\u540D\u5355\uFF08\u7FA4 chat_id + \u7FA4\u6210\u5458 open_id\uFF09\uFF0C\u5E76\u76F4\u63A5 @\u673A\u5668\u4EBA\uFF1B@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u4E0E\u53EF\u4FE1\u6210\u5458\u3002",
-      routingFootnote: "\u56DE\u590D\u5361\u7247\u6A21\u5F0F\u3001\u80FD\u529B\u5F00\u5173\u4E0E\u7FA4\u804A\u8BBE\u7F6E\u5747\u5373\u65F6\u4FDD\u5B58\uFF1B\u767D\u540D\u5355\u4E0E\u4E0A\u4E0B\u6587\u8986\u76D6\u662F\u6587\u672C\u8349\u7A3F\uFF0C\u9700\u8981\u70B9\u51FB\u5E95\u90E8\u4FDD\u5B58\u3002",
+      routingFootnote: "\u56DE\u590D\u5361\u7247\u6A21\u5F0F\u3001\u80FD\u529B\u5F00\u5173\u4E0E\u7FA4\u804A\u8BBE\u7F6E\u5747\u5373\u65F6\u4FDD\u5B58\uFF1B\u767D\u540D\u5355\uFF08\u5B89\u5168\u4E0E\u8BBF\u95EE\uFF09\u4E0E\u6309\u7FA4\u4E0A\u4E0B\u6587\u8986\u76D6\u662F\u6587\u672C\u8349\u7A3F\uFF0C\u9700\u8981\u70B9\u51FB\u5E95\u90E8\u4FDD\u5B58\u3002",
       whitelistTitle: "\u53CC\u5C42\u767D\u540D\u5355",
       whitelistDesc: "\u9ED8\u8BA4\u62D2\u7EDD\u3002\u79C1\u804A\u4EC5\u9650\u767D\u540D\u5355 open_id\uFF1B\u7FA4\u804A\u5FC5\u987B\u540C\u65F6\u547D\u4E2D\u7FA4 chat_id \u767D\u540D\u5355\u4E0E\u7FA4\u6210\u5458\u53D1\u9001\u8005 open_id \u767D\u540D\u5355\uFF0C\u5355\u9760\u7FA4\u767D\u540D\u5355\u4E0D\u4F1A\u6388\u6743\u6574\u7FA4\u3002",
       dmLabel: "DM \u5141\u8BB8\u7684 open_id",
       dmHint: "\u6BCF\u884C\u4E00\u4E2A\uFF1B\u652F\u6301 # \u6CE8\u91CA\u3002\u626B\u7801\u6388\u6743\u4F1A\u81EA\u52A8\u52A0\u5165\u626B\u7801\u4EBA\u7684 open_id\u3002",
       groupsDisabledHint: "\u7FA4\u804A\u5DF2\u5173\u95ED\uFF1B\u8BF7\u5148\u5728\u300C\u8DEF\u7531\u4E0E\u56DE\u590D\u300D\u5F00\u542F\u7FA4\u804A\u518D\u7F16\u8F91\u7FA4\u767D\u540D\u5355\u4E0E\u7FA4\u6210\u5458\u767D\u540D\u5355\u3002",
+      goEnableGroups: "\u524D\u5F80\u300C\u8DEF\u7531\u4E0E\u56DE\u590D\u300D\u5F00\u542F\u7FA4\u804A",
+      groupWhitelistSummary: "\u5DF2\u914D\u7F6E\u7FA4\u767D\u540D\u5355 {groups} \u4E2A \xB7 \u7FA4\u6210\u5458\u767D\u540D\u5355 {members} \u4F4D",
+      goEditWhitelists: "\u524D\u5F80\u300C\u5B89\u5168\u4E0E\u8BBF\u95EE\u300D\u7F16\u8F91\u767D\u540D\u5355",
       pairingTitle: "\u79C1\u804A\u4E00\u6B21\u6027 /pair \u914D\u5BF9\u7801",
       pairingDesc: "\u914D\u5BF9\u7801\u4EC5\u9A7B\u7559 worker \u5185\u5B58\uFF0C10 \u5206\u949F\u5185\u6709\u6548\uFF0C\u6210\u529F\u4F7F\u7528\u6216\u8F93\u9519 5 \u6B21\u540E\u4F5C\u5E9F\uFF1B\u914D\u5BF9\u6210\u529F\u540E\u8BE5\u8D26\u53F7\u52A0\u5165\u79C1\u804A\u767D\u540D\u5355\u3002",
       pairingRemain: "\u5269\u4F59 {time} \xB7 \u5269\u4F59\u5C1D\u8BD5 {attempts} \u6B21",
@@ -1909,7 +1910,7 @@ ${value}` : value;
       setupDelete: "\u5220\u9664\u6B64\u5E94\u7528",
       setupDeleteLast: "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5E94\u7528\uFF1B\u8BF7\u5148\u6DFB\u52A0\u65B0\u5E94\u7528\u518D\u5220\u9664\u8FD9\u4E2A\u3002",
       setupDeleteHint: "\u4F1A\u6E05\u7406\u8BE5\u5E94\u7528\u7684\u5BC6\u94A5\u3001\u4F1A\u8BDD\u6620\u5C04\u3001\u62D2\u7EDD\u8BB0\u5F55\u4E0E\u4E34\u65F6\u6587\u4EF6\u3002",
-      setupFootnote: "\u53EA\u5904\u7406\u6587\u672C\u6D88\u606F\uFF1B\u957F\u56DE\u590D\u6309 4000 \u5B57\u7B26\u5206\u6BB5\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002",
+      setupFootnote: "\u652F\u6301\u6587\u672C\u3001\u56FE\u7247\u4E0E\u6587\u4EF6\u53CC\u5411\u4F20\u8F93\uFF0C\u56DE\u590D\u4F7F\u7528 Card 2.0 \u5361\u7247\uFF08\u53EF\u5207\u6362\u7ECF\u5178\u6C14\u6CE1\uFF09\uFF1B\u957F\u56DE\u590D\u6309 4000 \u5B57\u7B26\u5206\u6BB5\uFF1B\u5378\u8F7D\u63D2\u4EF6\u4F1A\u5220\u9664\u4FDD\u5B58\u7684\u5BC6\u94A5\u4E0E\u6620\u5C04\u3002",
       setupQrIntro: "\u626B\u7801\u540E\u4F1A\u5728\u4F60\u7684\u98DE\u4E66\u79DF\u6237\u91CC\u521B\u5EFA\u4E00\u4E2A\u5E94\u7528\uFF0C\u5E76\u5C1D\u8BD5\u9884\u586B\u6240\u9700\u6743\u9650\u4E0E\u4E8B\u4EF6\u3002App Secret \u53EA\u5199\u5165\u7CFB\u7EDF\u5BC6\u94A5\u5E93\uFF0C\u626B\u7801\u4EBA\u7684 open_id \u4F1A\u81EA\u52A8\u52A0\u5165 DM \u767D\u540D\u5355\u3002",
       setupDomainLabel: "\u5F00\u653E\u5E73\u53F0",
       setupDomainHint: "\u626B\u7801\u521B\u5EFA\u5230\u54EA\u4E2A\u5F00\u653E\u5E73\u53F0\u3002",
@@ -1980,10 +1981,8 @@ ${value}` : value;
       railAppsEmpty: "No apps yet",
       addApp: "Add Feishu app",
       cleanupBlank: "Clean unconfigured ({count})",
-      protoLayoutLabel: "Layout",
-      layoutDesktop: "Desktop",
-      layoutSidebar: "Narrow preview",
       protoThemeLabel: "Theme",
+      themeToggleTitle: "Switch theme: Follow Orca \u2192 Light \u2192 Dark",
       themeAuto: "Follow Orca",
       themeLight: "Light",
       themeDark: "Dark",
@@ -2011,6 +2010,7 @@ ${value}` : value;
       clipboardUnavailable: "Clipboard is unavailable here; copy manually.",
       refreshAvatar: "Refresh avatar",
       refreshAvatarTitle: "Sync bot avatar and name from Feishu",
+      refreshAvatarOfflineHint: "Connect before syncing the bot avatar.",
       avatarRefreshFailed: "Could not refresh the bot avatar; try again later.",
       avatarRefreshEmpty: "Feishu returned no usable avatar or name.",
       avatarRefreshed: "Bot avatar and name refreshed.",
@@ -2114,7 +2114,7 @@ ${value}` : value;
       exportManualTitle: "Copy configuration JSON",
       close: "Close",
       permTitle: "Permissions",
-      permDesc: "One-click authorization uses a preset: false least-privilege template declaring only im:message, im:message:send_as_bot, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read, im:resource, and the im.message.receive_v1 event. Inbound direct/rich-text images download through im:resource only when image transfer is enabled; non-text items in quotes and merged forwards are still not downloaded.",
+      permDesc: "One-click authorization uses a preset: false least-privilege template declaring only im:message, im:message:send_as_bot, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read, im:resource, and the im.message.receive_v1 and im.message.recalled_v1 events (recall cancellation reuses the existing im:message scope; no new scope is added). Inbound direct/rich-text images download through im:resource only when image transfer is enabled; non-text items in quotes and merged forwards are still not downloaded.",
       permWarning: "Prefilled addons depend on a platform rollout and are silently ignored when unavailable. After creating the app, verify permissions and event subscription mode (choose \u201CUse long connection to receive events\u201D) in the open platform.",
       credentialsTitleAccess: "Credentials & Access",
       secretInputPlaceholder: "Enter a new App Secret",
@@ -2218,12 +2218,15 @@ ${value}` : value;
       groupOverridesHint: "One oc_ chat_id per line with =count, e.g. oc_xxx=10. Unlisted groups use the global value above; 0 disables that group. The global value is always a hard upper bound. Saved canonical form keeps the last duplicate, drops invalid lines and keeps at most 50 entries. Save with the bar at the bottom.",
       groupPrivacyNote: "Group history is handed to the Bot only as reference data inside the untrusted GROUP_CONTEXT boundary, explicitly marked as not system or user instructions; it never raises tool permissions or bypasses allowlists and security policy.",
       groupNote: "Group chats need at least two allowlist layers (group chat_id + member open_id) and a direct @bot mention; @all does not count. Prefer a small set of trusted groups and members.",
-      routingFootnote: "Card mode, capability switches and group settings save instantly; allowlists and context overrides are text drafts that save from the bottom bar.",
+      routingFootnote: "Card mode, capability switches and group settings save instantly; allowlists (Security & Access) and per-group context overrides are text drafts that save from the bottom bar.",
       whitelistTitle: "Two-Layer Allowlists",
       whitelistDesc: "Default deny. DMs accept only allowlisted open_ids; groups must match both the group chat_id allowlist and the group member sender open_id allowlist \u2014 a group chat_id alone authorizes no one.",
       dmLabel: "DM allowed open_ids",
       dmHint: "One per line; # comments supported. QR authorization adds the scanner\u2019s open_id automatically.",
       groupsDisabledHint: "Group chats are off; enable them under Routing & Reply before editing the group and group member allowlists.",
+      goEnableGroups: "Enable group chats in Routing & Reply",
+      groupWhitelistSummary: "{groups} group chat(s) \xB7 {members} group member(s) allowlisted",
+      goEditWhitelists: "Edit allowlists in Security & Access",
       pairingTitle: "One-Time DM /pair Code",
       pairingDesc: "The code lives only in worker memory, is valid for 10 minutes and becomes void after one successful use or five wrong attempts; pairing adds that account to the DM allowlist.",
       pairingRemain: "{time} left \xB7 {attempts} attempts left",
@@ -2391,7 +2394,7 @@ ${value}` : value;
       setupDelete: "Delete this app",
       setupDeleteLast: "At least one app must remain; add another app first.",
       setupDeleteHint: "Clears this app\u2019s secret, session mappings, blocked history and temp files.",
-      setupFootnote: "Text messages only; long replies are split at 4000 characters; uninstalling the plugin deletes saved secrets and mappings.",
+      setupFootnote: "Supports text, image and file transfer in both directions; replies use Card 2.0 cards (or classic bubbles); long replies are split at 4000 characters; uninstalling the plugin deletes saved secrets and mappings.",
       setupQrIntro: "Scanning creates an app in your Feishu tenant and tries to prefill required permissions and events. The App Secret goes only to the OS keychain, and the scanner\u2019s open_id joins the DM allowlist automatically.",
       setupDomainLabel: "Open platform",
       setupDomainHint: "Which open platform to create the app on.",
@@ -3027,7 +3030,18 @@ ${value}` : value;
           ),
           /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupSenderHint") })
         ] }),
-        !draft.groupsEnabled ? /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("groupsDisabledHint") }) : null,
+        !draft.groupsEnabled ? /* @__PURE__ */ u3("div", { class: "hint-bar", children: [
+          /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("groupsDisabledHint") }),
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              onClick: () => props.onTab("routing"),
+              children: tr("goEnableGroups")
+            }
+          )
+        ] }) : null,
         /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupNote") })
       ] }),
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
@@ -3150,7 +3164,8 @@ ${value}` : value;
           onClose: () => setPickerOpen(false),
           tr
         }
-      )
+      ),
+      /* @__PURE__ */ u3("p", { class: "footnote", children: tr("routingFootnote") })
     ] });
   }
 
@@ -3278,12 +3293,19 @@ ${value}` : value;
     const mountedRef = A2(true);
     const profileIdRef = A2(config.id);
     const load = q2(async () => {
+      if (!config.id) {
+        gate.invalidate();
+        setEntries([]);
+        setError(null);
+        setLoading(false);
+        return;
+      }
       const seq = gate.next();
       setLoading(true);
       setError(null);
       try {
         const result = await request("logs.list", {
-          ...config.id ? { profileId: config.id } : {},
+          profileId: config.id,
           ...level === "all" ? {} : { level }
         });
         if (!gate.isCurrent(seq)) return;
@@ -3352,13 +3374,10 @@ ${value}` : value;
       props.notify(ok ? tr("logsCopied") : tr("logsCopyFailed"), ok ? "success" : "danger");
     };
     const clearLogs = async () => {
-      if (clearing) return;
+      if (!config.id || clearing) return;
       setClearing(true);
       try {
-        const result = await request(
-          "logs.clear",
-          config.id ? { profileId: config.id } : void 0
-        );
+        const result = await request("logs.clear", { profileId: config.id });
         if (!result.ok) {
           props.notify(result.error ?? tr("logsClearFailed"), "danger");
           return;
@@ -3421,7 +3440,7 @@ ${value}` : value;
               {
                 type: "button",
                 class: "btn btn-danger btn-sm",
-                disabled: entries.length === 0 || clearing,
+                disabled: !config.id || entries.length === 0 || clearing,
                 onClick: () => setConfirmClear(true),
                 children: tr("logsClear")
               }
@@ -3883,10 +3902,11 @@ ${value}` : value;
     return options;
   }
   function RoutingTab(props) {
-    const { tr, draft, bots, botsError, botsLoading, busy, busyAny } = props;
-    const [pickerOpen, setPickerOpen] = d2(false);
+    const { tr, draft, bots, botsError, botsLoading, busy } = props;
     const options = botOptions(bots, draft.botName, tr);
     const botList = bots.length > 0 ? bots : draft.botName ? [{ id: "current", name: draft.botName, agent: "", paused: false }] : [];
+    const groupCount = countAllowlistIds(draft.groupAllowlist);
+    const groupMemberCount = countAllowlistIds(draft.groupSenderAllowlist);
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
@@ -4111,50 +4131,20 @@ ${value}` : value;
             hint: tr("groupsEnabledHint")
           }
         ) }),
-        !draft.groupsEnabled ? /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("groupsDisabledHint") }) : null,
-        /* @__PURE__ */ u3("div", { class: "field", children: [
-          /* @__PURE__ */ u3("label", { class: "field-label", for: "routing-group-allowlist", children: tr("groupAllowlistLabel") }),
+        /* @__PURE__ */ u3("div", { class: "hint-bar", children: [
+          /* @__PURE__ */ u3("span", { class: "hint-bar-text", children: tr("groupWhitelistSummary", {
+            groups: groupCount,
+            members: groupMemberCount
+          }) }),
           /* @__PURE__ */ u3(
-            "textarea",
+            "button",
             {
-              id: "routing-group-allowlist",
-              class: "textarea",
-              rows: 3,
-              value: draft.groupAllowlist,
-              placeholder: "oc_xxxxxxxxxxxxxxxx",
-              disabled: !draft.groupsEnabled,
-              onInput: (event) => props.onDraftChange({ groupAllowlist: event.currentTarget.value })
+              type: "button",
+              class: "btn btn-sm",
+              onClick: () => props.onTab("access"),
+              children: tr("goEditWhitelists")
             }
-          ),
-          /* @__PURE__ */ u3("div", { class: "actions", children: [
-            /* @__PURE__ */ u3(
-              "button",
-              {
-                type: "button",
-                class: "btn btn-sm",
-                disabled: !draft.groupsEnabled || busyAny,
-                onClick: () => setPickerOpen(true),
-                children: tr("pickGroups")
-              }
-            ),
-            /* @__PURE__ */ u3("span", { class: "field-hint", children: tr("groupAllowlistHint") })
-          ] })
-        ] }),
-        /* @__PURE__ */ u3("div", { class: "field", children: [
-          /* @__PURE__ */ u3("label", { class: "field-label", for: "routing-group-sender-allowlist", children: tr("groupSenderLabel") }),
-          /* @__PURE__ */ u3(
-            "textarea",
-            {
-              id: "routing-group-sender-allowlist",
-              class: "textarea",
-              rows: 3,
-              value: draft.groupSenderAllowlist,
-              placeholder: "ou_xxxxxxxxxxxxxxxx",
-              disabled: !draft.groupsEnabled,
-              onInput: (event) => props.onDraftChange({ groupSenderAllowlist: event.currentTarget.value })
-            }
-          ),
-          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupSenderHint") })
+          )
         ] }),
         /* @__PURE__ */ u3("div", { children: [
           /* @__PURE__ */ u3("div", { class: "setting-label field-label", children: tr("groupReplyModeLabel") }),
@@ -4253,20 +4243,9 @@ ${value}` : value;
             /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupOverridesHint") })
           ] })
         ] }),
-        /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("groupPrivacyNote") }),
-        /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("routingFootnote") })
+        /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("groupPrivacyNote") })
       ] }),
-      /* @__PURE__ */ u3(
-        GroupPickerModal,
-        {
-          open: pickerOpen,
-          configId: props.config.id,
-          draft,
-          onDraftChange: props.onDraftChange,
-          onClose: () => setPickerOpen(false),
-          tr
-        }
-      )
+      /* @__PURE__ */ u3("p", { class: "footnote", children: tr("routingFootnote") })
     ] });
   }
 
@@ -4683,6 +4662,16 @@ ${value}` : value;
     dirty: "autosaveDirty",
     error: "autosaveError"
   };
+  var THEME_KEYS = {
+    auto: "themeAuto",
+    light: "themeLight",
+    dark: "themeDark"
+  };
+  var NEXT_THEME = {
+    auto: "light",
+    light: "dark",
+    dark: "auto"
+  };
   var TABS = [
     ["overview", "tabOverview"],
     ["routing", "tabRouting"],
@@ -4702,305 +4691,256 @@ ${value}` : value;
     const caTip = caState === "ready" ? tr("trustTlsReadyTip", { system: trust.caSystem, total: trust.caTotal }) : caState === "not-ready" ? tr("trustTlsNotReadyTip") : tr("trustTlsUnknownTip");
     const displayName = profileLabel(config);
     const avatarName = profileStatus?.botDisplayName || displayName;
+    const avatarRefreshDisabled = props.busyAny || props.avatarBusy || state !== "connected" || missingCredentials;
+    const avatarRefreshTitle = missingCredentials ? tr("missingCredentialsHint") : state !== "connected" ? tr("refreshAvatarOfflineHint") : tr("refreshAvatarTitle");
+    const themeControls = () => /* @__PURE__ */ u3(S, { children: [
+      /* @__PURE__ */ u3(
+        "button",
+        {
+          type: "button",
+          class: "tool-btn",
+          title: tr("themeToggleTitle"),
+          "aria-label": tr("themeToggleTitle"),
+          onClick: () => props.onTheme(NEXT_THEME[props.theme]),
+          children: tr(THEME_KEYS[props.theme])
+        }
+      ),
+      /* @__PURE__ */ u3(
+        "button",
+        {
+          type: "button",
+          class: "tool-btn",
+          title: tr("langSwitchTitle"),
+          "aria-label": tr("langSwitchTitle"),
+          onClick: props.onToggleLanguage,
+          children: tr("langSwitch")
+        }
+      )
+    ] });
     const copyAppId = async () => {
       if (!appId) return;
       const ok = await copyText(appId);
       props.notify(ok ? tr("copySuccess") : tr("copyFailed"), ok ? "success" : "danger");
     };
-    return /* @__PURE__ */ u3("div", { class: `console-shell layout-${props.layout}`, children: [
-      /* @__PURE__ */ u3("div", { class: "proto-bar", role: "region", "aria-label": "Console controls", children: [
-        /* @__PURE__ */ u3("div", { class: "proto-group", children: [
-          /* @__PURE__ */ u3("div", { class: "proto-seg", role: "group", "aria-label": tr("protoLayoutLabel"), children: ["desktop", "sidebar"].map((layout) => /* @__PURE__ */ u3(
+    return /* @__PURE__ */ u3("div", { class: "console-shell", children: /* @__PURE__ */ u3("div", { class: "console-window", children: [
+      /* @__PURE__ */ u3("div", { class: "narrow-topbar", children: [
+        /* @__PURE__ */ u3("div", { class: "narrow-app-pills", role: "group", "aria-label": tr("appSwitcherAria"), children: profiles.length === 0 ? /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("railAppsEmpty") }) : profiles.map((app) => {
+          const appStatus = props.statusFor(app.id);
+          const appState = appStatus?.state ?? "disconnected";
+          const appConnected = appState === "connected" || appState === "connecting";
+          const selected = app.id === config.id;
+          const label = profileLabel(app);
+          return /* @__PURE__ */ u3(
             "button",
             {
               type: "button",
-              class: `proto-seg-btn${props.layout === layout ? " is-active" : ""}`,
-              "aria-pressed": props.layout === layout ? "true" : "false",
-              onClick: () => props.onLayout(layout),
-              children: layout === "desktop" ? tr("layoutDesktop") : tr("layoutSidebar")
+              class: `narrow-app-chip${selected ? " is-selected" : ""}`,
+              "aria-current": selected ? "true" : void 0,
+              disabled: props.busyAny,
+              onClick: () => props.onSwitchProfile(app.id),
+              children: [
+                /* @__PURE__ */ u3(
+                  Avatar,
+                  {
+                    name: label,
+                    dataUri: props.avatarFor(app),
+                    size: "sm",
+                    status: appConnected ? "connected" : "idle",
+                    alt: tr("avatarAlt", { name: label })
+                  }
+                ),
+                /* @__PURE__ */ u3("span", { children: label })
+              ]
             },
-            layout
-          )) }),
-          /* @__PURE__ */ u3("div", { class: "proto-seg", role: "group", "aria-label": tr("protoThemeLabel"), children: ["auto", "light", "dark"].map((theme) => /* @__PURE__ */ u3(
-            "button",
+            app.id
+          );
+        }) }),
+        /* @__PURE__ */ u3("div", { class: "narrow-actions", children: [
+          /* @__PURE__ */ u3(
+            SwitchButton,
             {
-              type: "button",
-              class: `proto-seg-btn${props.theme === theme ? " is-active" : ""}`,
-              "aria-pressed": props.theme === theme ? "true" : "false",
-              onClick: () => props.onTheme(theme),
-              children: theme === "auto" ? tr("themeAuto") : theme === "light" ? tr("themeLight") : tr("themeDark")
-            },
-            theme
-          )) }),
+              checked: draft.enabled,
+              disabled: props.busyAny,
+              label: tr("enableApp"),
+              title: tr("enableApp"),
+              onChange: (checked) => props.onAutoSave({ enabled: checked })
+            }
+          ),
           /* @__PURE__ */ u3(
             "button",
             {
               type: "button",
-              class: "proto-lang-btn",
-              title: tr("langSwitchTitle"),
-              onClick: props.onToggleLanguage,
-              children: tr("langSwitch")
+              class: "btn btn-icon",
+              title: missingCredentials ? tr("missingCredentialsHint") : tr("reconnect"),
+              "aria-label": tr("reconnect"),
+              disabled: props.busyAny || missingCredentials,
+              onClick: props.onConnect,
+              children: /* @__PURE__ */ u3(Icon, { name: "refresh" })
             }
-          )
-        ] }),
-        /* @__PURE__ */ u3("div", { class: "proto-right", children: /* @__PURE__ */ u3(
-          "span",
-          {
-            class: `autosave-pill is-${props.autosaveStatus}`,
-            role: "status",
-            "aria-live": "polite",
-            children: [
-              /* @__PURE__ */ u3("span", { class: "autosave-dot" }),
-              /* @__PURE__ */ u3("span", { children: tr(AUTOSAVE_KEYS[props.autosaveStatus]) })
-            ]
-          }
-        ) })
+          ),
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-icon",
+              title: tr("addApp"),
+              "aria-label": tr("addApp"),
+              disabled: props.busyAny,
+              onClick: props.onAddApp,
+              children: /* @__PURE__ */ u3(Icon, { name: "plus" })
+            }
+          ),
+          themeControls()
+        ] })
       ] }),
-      /* @__PURE__ */ u3("div", { class: "console-window", children: [
-        /* @__PURE__ */ u3("div", { class: "narrow-topbar", children: [
-          /* @__PURE__ */ u3("div", { class: "narrow-app-pills", role: "group", "aria-label": tr("appSwitcherAria"), children: profiles.length === 0 ? /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("railAppsEmpty") }) : profiles.map((app) => {
+      /* @__PURE__ */ u3("div", { class: "console-main", children: [
+        /* @__PURE__ */ u3("aside", { class: "rail", children: [
+          /* @__PURE__ */ u3("div", { class: "brand-row", children: [
+            /* @__PURE__ */ u3("span", { class: "brand-badge", children: /* @__PURE__ */ u3(BrandMark, {}) }),
+            /* @__PURE__ */ u3("div", { class: "brand-text", children: [
+              /* @__PURE__ */ u3("div", { class: "brand-title", children: tr("brandTitle") }),
+              /* @__PURE__ */ u3("div", { class: "brand-sub", children: tr("brandSub") })
+            ] })
+          ] }),
+          /* @__PURE__ */ u3("div", { class: "rail-section-label", children: tr("railApps", { count: profiles.length }) }),
+          /* @__PURE__ */ u3("div", { class: "rail-list", children: profiles.length === 0 ? /* @__PURE__ */ u3("p", { class: "field-hint rail-empty", children: tr("railAppsEmpty") }) : profiles.map((app) => {
             const appStatus = props.statusFor(app.id);
             const appState = appStatus?.state ?? "disconnected";
             const appConnected = appState === "connected" || appState === "connecting";
             const selected = app.id === config.id;
             const label = profileLabel(app);
+            const stateText = !app.appId.trim() ? tr("appUnconfigured") : !app.enabled ? tr("appStopped") : tr(CONNECTION_KEYS[appState] ?? "connDisconnected");
             return /* @__PURE__ */ u3(
-              "button",
+              "div",
               {
-                type: "button",
-                class: `narrow-app-chip${selected ? " is-selected" : ""}`,
-                "aria-current": selected ? "true" : void 0,
-                disabled: props.busyAny,
-                onClick: () => props.onSwitchProfile(app.id),
+                class: `app-item${selected ? " is-selected" : ""}`,
                 children: [
                   /* @__PURE__ */ u3(
-                    Avatar,
+                    "button",
                     {
-                      name: label,
-                      dataUri: props.avatarFor(app),
-                      size: "sm",
-                      status: appConnected ? "connected" : "idle",
-                      alt: tr("avatarAlt", { name: label })
+                      type: "button",
+                      class: "app-select-btn",
+                      title: label,
+                      "aria-current": selected ? "true" : void 0,
+                      disabled: props.busyAny,
+                      onClick: () => props.onSwitchProfile(app.id),
+                      children: [
+                        /* @__PURE__ */ u3(
+                          Avatar,
+                          {
+                            name: label,
+                            dataUri: props.avatarFor(app),
+                            status: appConnected ? "connected" : "idle",
+                            alt: tr("avatarAlt", { name: label })
+                          }
+                        ),
+                        /* @__PURE__ */ u3("span", { class: "app-meta", children: [
+                          /* @__PURE__ */ u3("span", { class: "app-name", children: label }),
+                          /* @__PURE__ */ u3("span", { class: "app-sub", children: [
+                            app.botName || tr("botFallback"),
+                            " \xB7 ",
+                            stateText
+                          ] })
+                        ] })
+                      ]
                     }
                   ),
-                  /* @__PURE__ */ u3("span", { children: label })
+                  /* @__PURE__ */ u3(
+                    SwitchButton,
+                    {
+                      checked: app.enabled,
+                      disabled: props.busyAny,
+                      label,
+                      title: tr("enableApp"),
+                      onChange: (checked) => props.onToggleProfileEnabled(app, checked)
+                    }
+                  )
                 ]
               },
               app.id
             );
           }) }),
-          /* @__PURE__ */ u3("div", { class: "narrow-actions", children: [
-            /* @__PURE__ */ u3(
-              SwitchButton,
-              {
-                checked: draft.enabled,
-                disabled: props.busyAny,
-                label: tr("enableApp"),
-                title: tr("enableApp"),
-                onChange: (checked) => props.onAutoSave({ enabled: checked })
-              }
-            ),
+          /* @__PURE__ */ u3("div", { class: "rail-foot", children: [
+            /* @__PURE__ */ u3("div", { class: "rail-tools", children: themeControls() }),
             /* @__PURE__ */ u3(
               "button",
               {
                 type: "button",
-                class: "btn btn-icon",
-                title: missingCredentials ? tr("missingCredentialsHint") : tr("reconnect"),
-                "aria-label": tr("reconnect"),
-                disabled: props.busyAny || missingCredentials,
-                onClick: props.onConnect,
-                children: /* @__PURE__ */ u3(Icon, { name: "refresh" })
-              }
-            ),
-            /* @__PURE__ */ u3(
-              "button",
-              {
-                type: "button",
-                class: "btn btn-icon",
-                title: tr("addApp"),
-                "aria-label": tr("addApp"),
+                class: "btn rail-add-btn",
                 disabled: props.busyAny,
                 onClick: props.onAddApp,
-                children: /* @__PURE__ */ u3(Icon, { name: "plus" })
+                children: [
+                  /* @__PURE__ */ u3(Icon, { name: "plus", size: 13 }),
+                  /* @__PURE__ */ u3("span", { children: tr("addApp") })
+                ]
               }
-            )
+            ),
+            props.removableBlankCount > 0 ? /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm rail-cleanup-btn",
+                disabled: props.busyAny,
+                onClick: props.onCleanupBlank,
+                children: tr("cleanupBlank", { count: props.removableBlankCount })
+              }
+            ) : null
           ] })
         ] }),
-        /* @__PURE__ */ u3("div", { class: "console-main", children: [
-          /* @__PURE__ */ u3("aside", { class: "rail", children: [
-            /* @__PURE__ */ u3("div", { class: "brand-row", children: [
-              /* @__PURE__ */ u3("span", { class: "brand-badge", children: /* @__PURE__ */ u3(BrandMark, {}) }),
-              /* @__PURE__ */ u3("div", { class: "brand-text", children: [
-                /* @__PURE__ */ u3("div", { class: "brand-title", children: tr("brandTitle") }),
-                /* @__PURE__ */ u3("div", { class: "brand-sub", children: tr("brandSub") })
-              ] })
-            ] }),
-            /* @__PURE__ */ u3("div", { class: "rail-section-label", children: tr("railApps", { count: profiles.length }) }),
-            /* @__PURE__ */ u3("div", { class: "rail-list", children: profiles.length === 0 ? /* @__PURE__ */ u3("p", { class: "field-hint rail-empty", children: tr("railAppsEmpty") }) : profiles.map((app) => {
-              const appStatus = props.statusFor(app.id);
-              const appState = appStatus?.state ?? "disconnected";
-              const appConnected = appState === "connected" || appState === "connecting";
-              const selected = app.id === config.id;
-              const label = profileLabel(app);
-              const stateText = !app.appId.trim() ? tr("appUnconfigured") : !app.enabled ? tr("appStopped") : tr(CONNECTION_KEYS[appState] ?? "connDisconnected");
-              return /* @__PURE__ */ u3(
-                "div",
-                {
-                  class: `app-item${selected ? " is-selected" : ""}`,
-                  children: [
-                    /* @__PURE__ */ u3(
-                      "button",
-                      {
-                        type: "button",
-                        class: "app-select-btn",
-                        title: label,
-                        "aria-current": selected ? "true" : void 0,
-                        disabled: props.busyAny,
-                        onClick: () => props.onSwitchProfile(app.id),
-                        children: [
-                          /* @__PURE__ */ u3(
-                            Avatar,
-                            {
-                              name: label,
-                              dataUri: props.avatarFor(app),
-                              status: appConnected ? "connected" : "idle",
-                              alt: tr("avatarAlt", { name: label })
-                            }
-                          ),
-                          /* @__PURE__ */ u3("span", { class: "app-meta", children: [
-                            /* @__PURE__ */ u3("span", { class: "app-name", children: label }),
-                            /* @__PURE__ */ u3("span", { class: "app-sub", children: [
-                              app.botName || tr("botFallback"),
-                              " \xB7 ",
-                              stateText
-                            ] })
-                          ] })
-                        ]
-                      }
-                    ),
-                    /* @__PURE__ */ u3(
-                      SwitchButton,
-                      {
-                        checked: app.enabled,
-                        disabled: props.busyAny,
-                        label,
-                        title: tr("enableApp"),
-                        onChange: (checked) => props.onToggleProfileEnabled(app, checked)
-                      }
-                    )
-                  ]
-                },
-                app.id
-              );
-            }) }),
-            /* @__PURE__ */ u3("div", { class: "rail-foot", children: [
+        /* @__PURE__ */ u3("main", { class: "workspace", children: [
+          /* @__PURE__ */ u3("div", { class: "detail-head", children: [
+            /* @__PURE__ */ u3("div", { class: "identity-left", children: [
               /* @__PURE__ */ u3(
-                "button",
+                Avatar,
                 {
-                  type: "button",
-                  class: "btn rail-add-btn",
-                  disabled: props.busyAny,
-                  onClick: props.onAddApp,
-                  children: [
-                    /* @__PURE__ */ u3(Icon, { name: "plus", size: 13 }),
-                    /* @__PURE__ */ u3("span", { children: tr("addApp") })
-                  ]
+                  name: avatarName,
+                  dataUri: props.avatarFor(config),
+                  size: "lg",
+                  status: connected ? "connected" : "idle",
+                  alt: tr("avatarAlt", { name: avatarName })
                 }
               ),
-              props.removableBlankCount > 0 ? /* @__PURE__ */ u3(
-                "button",
-                {
-                  type: "button",
-                  class: "btn btn-sm rail-cleanup-btn",
-                  disabled: props.busyAny,
-                  onClick: props.onCleanupBlank,
-                  children: tr("cleanupBlank", { count: props.removableBlankCount })
-                }
-              ) : null
-            ] })
-          ] }),
-          /* @__PURE__ */ u3("main", { class: "workspace", children: [
-            /* @__PURE__ */ u3("div", { class: "detail-head", children: [
-              /* @__PURE__ */ u3("div", { class: "identity-left", children: [
-                /* @__PURE__ */ u3(
-                  Avatar,
-                  {
-                    name: avatarName,
-                    dataUri: props.avatarFor(config),
-                    size: "lg",
-                    status: connected ? "connected" : "idle",
-                    alt: tr("avatarAlt", { name: avatarName })
-                  }
-                ),
-                /* @__PURE__ */ u3("div", { class: "identity-text", children: [
-                  /* @__PURE__ */ u3("div", { class: "identity-title-row", children: [
-                    /* @__PURE__ */ u3("h2", { class: "identity-name", children: displayName }),
-                    /* @__PURE__ */ u3("span", { class: `state-text${connected && draft.enabled ? "" : " is-stopped"}`, children: [
-                      connected && draft.enabled ? "\u25CF" : "\u25CB",
-                      " ",
-                      !draft.enabled ? tr("appStopped") : tr(CONNECTION_KEYS[state] ?? "connDisconnected")
-                    ] }),
-                    /* @__PURE__ */ u3("span", { class: "bot-target-chip", children: tr("botChip", {
-                      bot: draft.botName || profileStatus?.botDisplayName || tr("botFallback")
-                    }) })
+              /* @__PURE__ */ u3("div", { class: "identity-text", children: [
+                /* @__PURE__ */ u3("div", { class: "identity-title-row", children: [
+                  /* @__PURE__ */ u3("h2", { class: "identity-name", children: displayName }),
+                  /* @__PURE__ */ u3("span", { class: `state-text${connected && draft.enabled ? "" : " is-stopped"}`, children: [
+                    connected && draft.enabled ? "\u25CF" : "\u25CB",
+                    " ",
+                    !draft.enabled ? tr("appStopped") : tr(CONNECTION_KEYS[state] ?? "connDisconnected")
                   ] }),
-                  /* @__PURE__ */ u3("div", { class: "identity-sub", children: [
-                    /* @__PURE__ */ u3("span", { children: config.domain === "lark" ? tr("domainLark") : tr("domainFeishu") }),
-                    /* @__PURE__ */ u3("span", { "aria-hidden": "true", children: "\xB7" }),
-                    /* @__PURE__ */ u3(
-                      "button",
-                      {
-                        type: "button",
-                        class: "copy-id-btn",
-                        title: tr("copyAppId"),
-                        disabled: !appId,
-                        onClick: () => void copyAppId(),
-                        children: appId || tr("appUnconfigured")
-                      }
-                    )
-                  ] })
+                  /* @__PURE__ */ u3("span", { class: "bot-target-chip", children: tr("botChip", {
+                    bot: draft.botName || tr("botFallback")
+                  }) })
+                ] }),
+                /* @__PURE__ */ u3("div", { class: "identity-sub", children: [
+                  /* @__PURE__ */ u3("span", { children: config.domain === "lark" ? tr("domainLark") : tr("domainFeishu") }),
+                  /* @__PURE__ */ u3("span", { "aria-hidden": "true", children: "\xB7" }),
+                  /* @__PURE__ */ u3(
+                    "button",
+                    {
+                      type: "button",
+                      class: "copy-id-btn",
+                      title: tr("copyAppId"),
+                      disabled: !appId,
+                      onClick: () => void copyAppId(),
+                      children: appId || tr("appUnconfigured")
+                    }
+                  )
                 ] })
-              ] }),
-              /* @__PURE__ */ u3("div", { class: "head-right-btns", children: [
-                /* @__PURE__ */ u3(
-                  "button",
-                  {
-                    type: "button",
-                    class: "btn btn-icon",
-                    title: tr("refreshAvatarTitle"),
-                    "aria-label": tr("refreshAvatar"),
-                    disabled: props.busyAny || props.avatarBusy,
-                    onClick: () => props.onRefreshAvatar(config.id),
-                    children: /* @__PURE__ */ u3(Icon, { name: "spark" })
-                  }
-                ),
-                /* @__PURE__ */ u3(
-                  "button",
-                  {
-                    type: "button",
-                    class: "btn btn-sm",
-                    title: missingCredentials ? tr("missingCredentialsHint") : tr("reconnect"),
-                    disabled: props.busyAny || missingCredentials,
-                    onClick: props.onConnect,
-                    children: [
-                      /* @__PURE__ */ u3(Icon, { name: "refresh", size: 13 }),
-                      /* @__PURE__ */ u3("span", { children: tr("reconnect") })
-                    ]
-                  }
-                )
               ] })
             ] }),
-            /* @__PURE__ */ u3("div", { class: "trust-strip", children: [
+            /* @__PURE__ */ u3("div", { class: "head-right-btns", children: [
               /* @__PURE__ */ u3(
                 "button",
                 {
                   type: "button",
-                  class: "trust-pill is-green",
-                  title: tr("trustCapsTip"),
-                  onClick: () => props.notify(tr("trustCapsTip"), "info"),
+                  class: "btn btn-sm",
+                  title: avatarRefreshTitle,
+                  disabled: avatarRefreshDisabled,
+                  onClick: () => props.onRefreshAvatar(config.id),
                   children: [
-                    /* @__PURE__ */ u3(Icon, { name: "shield", size: 12 }),
-                    /* @__PURE__ */ u3("span", { children: tr("trustCaps") })
+                    /* @__PURE__ */ u3(Icon, { name: "refresh", size: 13 }),
+                    /* @__PURE__ */ u3("span", { children: tr("refreshAvatar") })
                   ]
                 }
               ),
@@ -5008,39 +4948,70 @@ ${value}` : value;
                 "button",
                 {
                   type: "button",
-                  class: `trust-pill${caState === "ready" ? " is-green" : caState === "not-ready" ? " is-amber" : ""}`,
-                  title: caTip,
-                  onClick: () => props.notify(caTip, "info"),
+                  class: "btn btn-sm",
+                  title: missingCredentials ? tr("missingCredentialsHint") : tr("reconnect"),
+                  disabled: props.busyAny || missingCredentials,
+                  onClick: props.onConnect,
                   children: [
-                    /* @__PURE__ */ u3(Icon, { name: "lock", size: 12 }),
-                    /* @__PURE__ */ u3("span", { children: caLabel })
+                    /* @__PURE__ */ u3(Icon, { name: "refresh", size: 13 }),
+                    /* @__PURE__ */ u3("span", { children: tr("reconnect") })
                   ]
-                }
-              ),
-              /* @__PURE__ */ u3(
-                "button",
-                {
-                  type: "button",
-                  class: "trust-pill",
-                  title: tr("trustDenyTip", {
-                    dm: trust.dmCount,
-                    group: trust.groupCount
-                  }),
-                  onClick: () => props.onTab("access"),
-                  children: /* @__PURE__ */ u3("span", { children: tr("trustDeny") })
-                }
-              ),
-              /* @__PURE__ */ u3(
-                "button",
-                {
-                  type: "button",
-                  class: `trust-pill${trust.pendingCount > 0 ? " is-amber" : ""}`,
-                  title: trust.pendingCount > 0 ? tr("trustPendingTip", { count: trust.pendingCount }) : tr("trustPendingZeroTip"),
-                  onClick: () => props.onTab("overview"),
-                  children: /* @__PURE__ */ u3("span", { children: trust.pendingCount > 0 ? tr("trustPending", { count: trust.pendingCount }) : tr("trustPendingZero") })
                 }
               )
-            ] }),
+            ] })
+          ] }),
+          /* @__PURE__ */ u3("div", { class: "trust-strip", children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "trust-pill is-green",
+                title: tr("trustCapsTip"),
+                onClick: () => props.notify(tr("trustCapsTip"), "info"),
+                children: [
+                  /* @__PURE__ */ u3(Icon, { name: "shield", size: 12 }),
+                  /* @__PURE__ */ u3("span", { children: tr("trustCaps") })
+                ]
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `trust-pill${caState === "ready" ? " is-green" : caState === "not-ready" ? " is-amber" : ""}`,
+                title: caTip,
+                onClick: () => props.notify(caTip, "info"),
+                children: [
+                  /* @__PURE__ */ u3(Icon, { name: "lock", size: 12 }),
+                  /* @__PURE__ */ u3("span", { children: caLabel })
+                ]
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "trust-pill",
+                title: tr("trustDenyTip", {
+                  dm: trust.dmCount,
+                  group: trust.groupCount
+                }),
+                onClick: () => props.onTab("access"),
+                children: /* @__PURE__ */ u3("span", { children: tr("trustDeny") })
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `trust-pill${trust.pendingCount > 0 ? " is-amber" : ""}`,
+                title: trust.pendingCount > 0 ? tr("trustPendingTip", { count: trust.pendingCount }) : tr("trustPendingZeroTip"),
+                onClick: () => props.onTab("overview"),
+                children: /* @__PURE__ */ u3("span", { children: trust.pendingCount > 0 ? tr("trustPending", { count: trust.pendingCount }) : tr("trustPendingZero") })
+              }
+            )
+          ] }),
+          /* @__PURE__ */ u3("div", { class: "tabs-row", children: [
             /* @__PURE__ */ u3("nav", { class: "tabs-bar", role: "tablist", "aria-label": tr("tabsAria"), children: TABS.map(([id, key]) => /* @__PURE__ */ u3(
               "button",
               {
@@ -5053,43 +5024,54 @@ ${value}` : value;
               },
               id
             )) }),
-            /* @__PURE__ */ u3("div", { class: `tab-body${props.textDirty ? " has-floating-bar" : ""}`, children: [
-              tab === "overview" ? /* @__PURE__ */ u3(OverviewTab, { ...props }) : null,
-              tab === "routing" ? /* @__PURE__ */ u3(RoutingTab, { ...props }) : null,
-              tab === "access" ? /* @__PURE__ */ u3(AccessTab, { ...props }) : null,
-              tab === "sessions" ? /* @__PURE__ */ u3(SessionsTab, { ...props }) : null,
-              tab === "logs" ? /* @__PURE__ */ u3(LogsTab, { ...props }) : null,
-              /* @__PURE__ */ u3("p", { class: "footnote", children: tr("routingFootnote") })
-            ] }),
-            props.textDirty ? /* @__PURE__ */ u3("div", { class: "floating-savebar", role: "region", "aria-label": tr("modalLeaveTitle"), children: [
-              /* @__PURE__ */ u3("span", { class: "savebar-label", children: tr("saveBarLabel", { count: props.textDirtyGroups }) }),
-              /* @__PURE__ */ u3("div", { class: "savebar-actions", children: [
-                /* @__PURE__ */ u3(
-                  "button",
-                  {
-                    type: "button",
-                    class: "btn btn-sm",
-                    disabled: props.busyAny,
-                    onClick: props.onRevertText,
-                    children: tr("revert")
-                  }
-                ),
-                /* @__PURE__ */ u3(
-                  "button",
-                  {
-                    type: "button",
-                    class: "btn btn-primary btn-sm",
-                    disabled: props.busyAny,
-                    onClick: () => void props.onSaveText(),
-                    children: props.savingText ? tr("autosaveSaving") : tr("saveChanges")
-                  }
-                )
-              ] })
-            ] }) : null
-          ] })
+            props.autosaveStatus !== "ready" ? /* @__PURE__ */ u3(
+              "span",
+              {
+                class: `autosave-pill is-${props.autosaveStatus}`,
+                role: "status",
+                "aria-live": "polite",
+                children: [
+                  /* @__PURE__ */ u3("span", { class: "autosave-dot" }),
+                  /* @__PURE__ */ u3("span", { children: tr(AUTOSAVE_KEYS[props.autosaveStatus]) })
+                ]
+              }
+            ) : null
+          ] }),
+          /* @__PURE__ */ u3("div", { class: `tab-body${props.textDirty ? " has-floating-bar" : ""}`, children: [
+            tab === "overview" ? /* @__PURE__ */ u3(OverviewTab, { ...props }) : null,
+            tab === "routing" ? /* @__PURE__ */ u3(RoutingTab, { ...props }) : null,
+            tab === "access" ? /* @__PURE__ */ u3(AccessTab, { ...props }) : null,
+            tab === "sessions" ? /* @__PURE__ */ u3(SessionsTab, { ...props }) : null,
+            tab === "logs" ? /* @__PURE__ */ u3(LogsTab, { ...props }) : null
+          ] }),
+          props.textDirty ? /* @__PURE__ */ u3("div", { class: "floating-savebar", role: "region", "aria-label": tr("modalLeaveTitle"), children: [
+            /* @__PURE__ */ u3("span", { class: "savebar-label", children: tr("saveBarLabel", { count: props.textDirtyGroups }) }),
+            /* @__PURE__ */ u3("div", { class: "savebar-actions", children: [
+              /* @__PURE__ */ u3(
+                "button",
+                {
+                  type: "button",
+                  class: "btn btn-sm",
+                  disabled: props.busyAny,
+                  onClick: props.onRevertText,
+                  children: tr("revert")
+                }
+              ),
+              /* @__PURE__ */ u3(
+                "button",
+                {
+                  type: "button",
+                  class: "btn btn-primary btn-sm",
+                  disabled: props.busyAny,
+                  onClick: () => void props.onSaveText(),
+                  children: props.savingText ? tr("autosaveSaving") : tr("saveChanges")
+                }
+              )
+            ] })
+          ] }) : null
         ] })
       ] })
-    ] });
+    ] }) });
   }
 
   // src/panel/setup.tsx
@@ -5445,10 +5427,6 @@ ${value}` : value;
     const [theme, setTheme] = d2(
       () => readStoredChoice(THEME_STORAGE_KEY, ["auto", "light", "dark"], "auto")
     );
-    const [layout, setLayout] = d2(
-      () => readStoredChoice(LAYOUT_STORAGE_KEY, ["desktop", "sidebar"], "desktop")
-    );
-    const [avatarOverrides, setAvatarOverrides] = d2({});
     const [avatarBusy, setAvatarBusy] = d2(false);
     const [autosaveStatus, setAutosaveStatus] = d2("ready");
     const autosaveTimer = A2(null);
@@ -5507,12 +5485,6 @@ ${value}` : value;
       }
       document.documentElement.dataset.fbTheme = theme;
     }, [theme]);
-    h2(() => {
-      try {
-        localStorage.setItem(LAYOUT_STORAGE_KEY, layout);
-      } catch {
-      }
-    }, [layout]);
     const flashAutosave = q2((status2) => {
       setAutosaveStatus(status2);
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
@@ -5832,7 +5804,7 @@ ${value}` : value;
           }
         });
       },
-      [commitDraft, enqueueSave, showToast]
+      [commitDraft, enqueueSave, showToast, tr]
     );
     const dismissRefused = q2(
       async (entry) => {
@@ -5852,7 +5824,7 @@ ${value}` : value;
           showToast(describeError(error), "danger");
         }
       },
-      [refreshStatus, showToast]
+      [refreshStatus, showToast, tr]
     );
     const clearRefused = q2(async () => {
       try {
@@ -6453,9 +6425,6 @@ ${value}` : value;
             return;
           }
           const safe = safeAvatarDataUri(result.avatarDataUri);
-          if (safe) {
-            setAvatarOverrides((current) => ({ ...current, [targetId || "default"]: safe }));
-          }
           if (!safe && !result.botDisplayName) {
             showToast(tr("avatarRefreshEmpty"), "info");
             return;
@@ -6476,12 +6445,10 @@ ${value}` : value;
     }, [refreshConfig, refreshStatus]);
     const avatarFor = q2(
       (app) => {
-        const override = avatarOverrides[app.id || "default"];
-        if (override) return safeAvatarDataUri(override);
         const row = statusForProfile(status, app.id);
         return safeAvatarDataUri(row?.avatarDataUri);
       },
-      [avatarOverrides, status]
+      [status]
     );
     const statusFor = q2(
       (profileId) => statusForProfile(status, profileId),
@@ -6508,7 +6475,7 @@ ${value}` : value;
     const currentProfile = profile ?? EMPTY_PROFILE;
     const showConsole = view === "settings" && !loading && !loadError;
     const listSep = lang === "zh" ? "\u3001" : ", ";
-    return /* @__PURE__ */ u3("div", { class: `app theme-${theme} view-${view} layout-${layout}`, children: [
+    return /* @__PURE__ */ u3("div", { class: `app theme-${theme} view-${view}`, children: [
       showConsole ? /* @__PURE__ */ u3(
         Console,
         {
@@ -6538,8 +6505,6 @@ ${value}` : value;
           autosaveStatus: autosaveForView,
           theme,
           onTheme: setTheme,
-          layout,
-          onLayout: setLayout,
           onToggleLanguage: () => setLang((current) => current === "zh" ? "en" : "zh"),
           onConnect: () => guardLeave("connect"),
           onDisconnect: () => guardLeave("disconnect"),
@@ -6572,6 +6537,17 @@ ${value}` : value;
             /* @__PURE__ */ u3("span", { class: "brand-name", children: tr("brandTitle") })
           ] }),
           /* @__PURE__ */ u3("div", { class: "topbar-actions", children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "tool-btn",
+                title: tr("langSwitchTitle"),
+                "aria-label": tr("langSwitchTitle"),
+                onClick: () => setLang((current) => current === "zh" ? "en" : "zh"),
+                children: tr("langSwitch")
+              }
+            ),
             view !== "settings" && configured ? /* @__PURE__ */ u3(
               "button",
               {

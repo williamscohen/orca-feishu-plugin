@@ -11,7 +11,6 @@ import type { DraftConfig } from './state'
 
 export type ConsoleTab = 'overview' | 'routing' | 'access' | 'sessions' | 'logs'
 export type ThemeChoice = 'auto' | 'light' | 'dark'
-export type LayoutChoice = 'desktop' | 'sidebar'
 export type AuthMethod = 'unset' | 'configured' | 'qr' | 'manual'
 export type NotifyTone = 'success' | 'danger' | 'info'
 export type Notify = (text: string, tone?: NotifyTone) => void
@@ -47,8 +46,6 @@ export interface ConsoleProps {
   autosaveStatus: AutosaveStatus
   theme: ThemeChoice
   onTheme: (theme: ThemeChoice) => void
-  layout: LayoutChoice
-  onLayout: (layout: LayoutChoice) => void
   onToggleLanguage: () => void
   onConnect: () => void
   onDisconnect: () => void

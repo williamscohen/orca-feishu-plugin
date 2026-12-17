@@ -66,22 +66,33 @@ Feishu or Lark.
   `PendingDiscreteTracker`, per-profile `revision`, `saveClientId`/`saveSeq`,
   floating save bar, discrete instant save, manual text save with
   `Ctrl/Cmd+S`, leave-dirty guards) are preserved.
-- Dual layout: `>720px` fixed 228px left rail + workspace; `≤720px`
-  single-row `.narrow-topbar` (scrollable avatar app pills, enable switch,
-  reconnect, add) without duplicate desktop rail/avatar/name. Verified with
+- Native responsive layout: full-bleed shell (no outer frame, radius or
+  shadow; no prototype toolbar or layout switcher). `>720px` fixed 228px left
+  rail (sticky footer tool row with theme cycle and language switch) +
+  workspace; `≤720px` single-row `.narrow-topbar` (scrollable avatar app
+  pills, enable switch, reconnect, add, plus theme/language controls on the
+  right in `.narrow-actions`) without duplicate desktop rail/avatar/name.
+  Setup first screen `.topbar` also has a language switch. Verified with
   headless Chrome at 390×900 via CDP device-metrics override: no horizontal
-  overflow (`scrollWidth === 390`).
-- Fixed two mockup defects: `.trust-strip` wraps (`flex-wrap: wrap`); rail
-  app-name/subtitle area truncates with ellipsis (`min-width: 0; overflow:
-  hidden; text-overflow: ellipsis; white-space: nowrap`) while keeping gap
-  and not squashing the switch (`flex-shrink: 0`).
+  overflow (`innerWidth === scrollWidth === 390`).
+- Layout hardening from review: `.trust-strip` wraps (`flex-wrap: wrap`);
+  rail app-name/subtitle area truncates with ellipsis (`min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap`) while
+  keeping gap and not squashing the switch (`flex-shrink: 0`); `html.dark`
+  root background prevents white edges when scrolling; autosave pill only
+  appears for `saving`/`saved`/`dirty`/`error` beside the tabs (idle `ready`
+  occupies no space).
 - Real bot avatars render full-bleed (`object-fit: cover; border-radius:
   inherit`) only for validated `data:image/(png|jpeg|webp|gif);base64,` URIs
   with bounded length; otherwise a monogram fallback is shown. Online status
-  dot breathes gently; `avatar.refresh` updates the display and failures show
-  only a generic sanitized message.
+  dot breathes gently; `statusForProfile(...).avatarDataUri` is the single
+  source of truth (no panel-side override cache). The text button
+  `刷新头像` / `Refresh avatar` calls `avatar.refresh`, is disabled offline or
+  without credentials with a clear tooltip, and failures show only a generic
+  sanitized message.
 - Logs tab always reads the current app via `logs.list({ profileId, level? })`
-  and clears only that app via `logs.clear({ profileId })`; level filter
+  and clears only that app via `logs.clear({ profileId })`; empty `config.id`
+  short-circuits to an empty list with clear disabled. Level filter
   (`all` / `info` / `warn` / `error`) is passed as `level`. The worker treats
   requests without `profileId` as global-ring-only (never falling back to the
   first app); the panel never exposes a button that could clear global or
@@ -90,14 +101,22 @@ Feishu or Lark.
   throttled `status.changed` refresh and no fast polling.
 - Sender labels include `群成员` / `Group member`; group sender allowlist
   label is `群成员发送者 open_id 白名单（必填）` / `Group member sender open_id
-  allowlist (required)`.
+  allowlist (required)`. All three allowlist editors (DM, group chat_id +
+  group picker, group sender open_id) live only on Security & Access; Routing
+  & replies keeps the group switch/modes/context plus a compact configured
+  count hint and a jump button. Routing and Access each render the accurate
+  footnote once at the bottom.
 - Routing tab includes the `docReadingEnabled` switch with plain-text-only /
   no-embedded-images / existing-permissions / graceful-degrade copy; Overview
   shows four KPIs, `Needs you` banner, recent-task metadata (including
   `cancelled`) and clickable onboarding command chips.
 - Bilingual `zh`/`en` dictionary in `src/panel/i18n.ts` with key parity,
   placeholder parity, safe `localStorage` persistence and complete UI copy;
-  theme switch (light/dark/system) and top toolbar autosave pill.
+  `permDesc` lists `im.message.receive_v1` and `im.message.recalled_v1` (the
+  recall event reuses the existing `im:message` scope, no new scope), and
+  `setupFootnote` reflects v0.7.0 text/image/file and Card 2.0 support.
+  Theme defaults to following Orca and cycles Follow Orca → Light → Dark from
+  native controls.
 - Built `dist/panel.html` / `dist/panel.js` / `dist/panel.css` contain no
   `http(s)://` literals, no external resources/fonts/CDN/remote images and no
   `fetch` / `WebSocket` / `EventSource` / `XMLHttpRequest`.
@@ -163,14 +182,14 @@ Feishu or Lark.
 | --- | --- | --- |
 | Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 82 KB, full-bleed background |
 | Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text updated for 0.7.0 |
-| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 104,067 bytes, theme `light` |
-| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 105,314 bytes, theme `dark` |
-| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 129,849 bytes, theme `light` |
-| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 131,719 bytes, theme `dark` |
-| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 98,741 bytes, theme `light` |
-| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 99,489 bytes, theme `dark` |
+| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 108,594 bytes, theme `light` |
+| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 109,752 bytes, theme `dark` |
+| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 145,442 bytes, theme `light` |
+| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 147,536 bytes, theme `dark` |
+| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 87,051 bytes, theme `light` |
+| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 88,272 bytes, theme `dark` |
 
-Total screenshot size: **669,179 bytes (≈ 0.64 MiB)** across 6 PNG files,
+Total screenshot size: **686,647 bytes (≈ 0.65 MiB)** across 6 PNG files,
 within the 8 MB total limit. All six are registered in `orca-plugin.json`
 under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
@@ -182,17 +201,21 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
   The icon is an original orca mascot with chat bubbles; the cover states the
   zero-config / minimal-permission / enterprise-TLS advantages and the
   unofficial disclaimer.
-- `assets/screenshots/` contains 6 screenshots of the real built panel:
+- `assets/screenshots/` contains 6 screenshots of the real built panel (all
+  native full-bleed 1440×960, no prototype bar or layout switcher):
   - **Overview** (`overview-light.png`, `overview-dark.png`): two synthetic
-    apps in the 228px rail with full-bleed avatar and ellipsized names, detail
-    head, four-item trust strip, KPI grid, `Needs you` banner, recent task
-    metadata list (including a `cancelled` task), onboarding command chips.
+    apps in the 228px rail (second app `ops-bot` disabled with switch off and
+    `已停用`), full-bleed avatar and ellipsized names, rail footer theme/lang
+    controls, detail head, four-item trust strip, KPI grid, `Needs you`
+    banner, recent task metadata list (including a `cancelled` task),
+    onboarding command chips.
   - **Routing & replies** (`routing-light.png`, `routing-dark.png`): primary
     bot, `/BotName` routable bots, Card 2.0 four-mode picker with inline SVG
     wireframes, capability switches, group and context settings.
   - **Diagnostic logs** (`logs-light.png`, `logs-dark.png`): current-app
     description, level filter pills, redacted badge, copy/refresh/clear
-    actions, redacted log rows.
+    actions, redacted log rows including the worker `[WARN] [bridge]`
+    cloud-doc downgrade example.
 - Screenshot provenance: a temporary Node `http` server on `127.0.0.1`
   (outside the repo) served the final built `dist/panel.*` files plus a
   preview page injecting a mock `window.orca` frame API with synthetic data
@@ -207,12 +230,12 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
 | File | Scene | Theme | Dimensions | Bytes | Caption |
 | --- | --- | --- | --- | --- | --- |
-| `assets/screenshots/overview-light.png` | Overview: KPI, Needs you and recent tasks | `light` | 1440 × 960 | 104,067 | 概览：KPI、Needs you 与最近任务 |
-| `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 105,314 | 概览（深色）：KPI、Needs you 与最近任务 |
-| `assets/screenshots/routing-light.png` | Routing: multi-bot and Card 2.0 modes | `light` | 1440 × 960 | 129,849 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 131,719 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 98,741 | 诊断日志：级别筛选与脱敏日志视图 |
-| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 99,489 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
+| `assets/screenshots/overview-light.png` | Overview: KPI, Needs you and recent tasks | `light` | 1440 × 960 | 108,594 | 概览：KPI、Needs you 与最近任务 |
+| `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 109,752 | 概览（深色）：KPI、Needs you 与最近任务 |
+| `assets/screenshots/routing-light.png` | Routing: multi-bot and Card 2.0 modes | `light` | 1440 × 960 | 145,442 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
+| `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 147,536 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
+| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 87,051 | 诊断日志：级别筛选与脱敏日志视图 |
+| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 88,272 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
 
 ## Checklist
 

@@ -7,27 +7,31 @@
 ### 1. 5 页签双语控制台 UI（PR C）
 
 - 面板整体替换为控制台：**概览 / 路由与回复 / 安全与访问 / 会话绑定 / 诊断日志** 五个页签，保留 v0.6.0 的全部设置项、操作与保存语义，不丢功能。
-- **双布局与响应式**：
-  - `>720px`：228px 固定左侧栏（品牌行、应用列表、头像/名称/启用开关、添加应用）+ 工作区（大 Avatar、应用名称、连接状态、Bot 显示名、App ID 复制、重连、刷新头像、信任条、页签栏、页签内容、浮动保存条）。
-  - `≤720px`（含 390px Orca 侧栏宽度）：单行 `.narrow-topbar`，包含可横向滚动的头像应用胶囊、启用开关、重连按钮与 `+` 添加按钮；不渲染桌面侧栏，头区仅保留精简状态信息，内容单列可滚动。已用 headless Chrome（CDP 设备指标覆盖）在 390×900 下实际渲染 3 个场景 × 浅/深主题自查：`document.documentElement.scrollWidth === 390`，无横向溢出或裁切。
-- **真实头像与在线状态**：详情头与侧栏应用头像在存在经校验的 `avatarDataUri` 时以 `<img>` 满幅圆角渲染（`object-fit: cover; border-radius: inherit;`，无内边距露白），仅接受 `data:image/(png|jpeg|webp|gif);base64,` 且长度有界的 URI；非 data URI、超长或缺失时回退首字 monogram。连接状态圆点带轻微呼吸动画（`prefers-reduced-motion` 下随全局规则关闭）。刷新头像调用 `avatar.refresh`，结果成功后更新显示；失败只显示脱敏通用提示，不暴露 URL 或原始错误体。
+- **原生响应式布局**：
+  - 面板以原生全幅布局填满宿主视口（`.console-window` 无外边框、圆角或阴影，`.console-shell` 无外层间隙），不使用任何原型工具栏或布局切换器；响应式仅由 `@media (max-width: 720px)` 驱动。
+  - `>720px`：228px 固定左侧栏（品牌行、应用列表、头像/名称/启用开关、添加应用、吸底工具行）+ 工作区（大 Avatar、应用名称、连接状态、Bot 显示名、App ID 复制、刷新头像、重连、信任条、页签栏、页签内容、浮动保存条）。侧栏工具行放置轻量主题循环按钮与语言切换按钮（`EN` / `中文`）。
+  - `≤720px`（含 390px Orca 侧栏宽度）：单行 `.narrow-topbar`，包含可横向滚动的头像应用胶囊、启用开关、重连按钮、`+` 添加按钮，以及右侧 `.narrow-actions` 内的主题/语言控件；不渲染桌面侧栏，头区仅保留精简状态信息，内容单列可滚动。已用 headless Chrome（CDP 设备指标覆盖）在 390×900 下实际渲染 3 个场景 × 浅/深主题自查：`document.documentElement.scrollWidth === 390`，无横向溢出或裁切，主题/语言控件可见可用。
+  - 首次接入/Setup 首屏的 `.topbar` 同样提供语言切换按钮；`html.dark` / `html[data-fb-theme="dark"]` 同步深色根背景，滚动时不露白边。
+  - 主题循环为跟随 Orca → 浅色 → 深色（默认跟随 Orca `theme` 事件）；偏好仍写入 `localStorage` 的 `THEME_STORAGE_KEY` / `LANG_STORAGE_KEY` 并同步 `data-fb-theme`。
+  - 自动保存胶囊仅在 `saving` / `saved` / `dirty` / `error` 时紧凑显示在页签行右侧（`.tabs-row`），空闲 `ready` 状态不占位。
+- **真实头像与在线状态**：详情头与侧栏应用头像在存在经校验的 `avatarDataUri` 时以 `<img>` 满幅圆角渲染（`object-fit: cover; border-radius: inherit;`，无内边距露白），仅接受 `data:image/(png|jpeg|webp|gif);base64,` 且长度有界的 URI；非 data URI、超长或缺失时回退首字 monogram。连接状态圆点带轻微呼吸动画（`prefers-reduced-motion` 下随全局规则关闭）。头像只以 `statusForProfile(status, app.id)?.avatarDataUri` 为单一数据源，不再维护面板侧的 `avatarOverrides` 缓存；刷新头像调用 `avatar.refresh`，成功后刷新状态并更新显示；刷新按钮为带「刷新头像 / Refresh avatar」文字的紧凑按钮，离线、缺少凭据或忙碌时禁用并给出明确 `title` 提示；失败只显示脱敏通用提示，不暴露 URL 或原始错误体。
 - **信任条 4 项**：最小权限 · 2 项（固定文案 `secrets:own` + `storage:own`）、企业 TLS · 根证书就绪/未就绪（来自 `StatusView.systemCa`，`installed && total > 0` 视为就绪）、默认拒绝 · 双层白名单、待确认事项（来自 `ProfileStatusView.pendingItemsCount`）。
 - **设计稿两处缺陷修正**：
   - 信任条设置 `flex-wrap: wrap`，窄宽度自动换行，不横向溢出、不压扁。
   - 左侧栏应用行名称/副标题区域设置 `min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap`，长名称省略号截断，并与右侧启用开关保持间距（开关 `flex-shrink: 0`），不挤压开关。
 - **概览**：四项 KPI（今日处理消息 `messagesToday`、活跃会话 `activeBindings`、进行中任务 `activeCount`、已拦截未授权 `refusedCount`）、`Needs you` 待确认事项卡片（`pendingItemsCount`）、最近任务列表（本地时间、私聊/群聊/话题范围、Bot 名、命令类型或「消息」、状态徽标含 `cancelled` 与耗时；**只显示元数据**，不显示消息正文）、空态可点击引导指令芯片（如复制 `/status`、`/items`、`/help`）。新增可选字段缺失时显示 0 或占位，不崩溃。
-- **路由与回复**：主 Bot 选择与刷新、`/<BotName>` 多 Bot 路由白名单、Card 2.0 四种阅读模式选择器（智能折叠 / 精简首屏 / 正文展开 / 经典气泡，各带内联 SVG 线框示意图，键盘可达，离散即存）、能力开关（`onItReaction`、`showProgress`、`imageTransferEnabled`、`fileTransferEnabled`、`asyncPushEnabled`、`itemCardsEnabled`、**`docReadingEnabled` 云文档直读**）、回复等待滑动条、群聊设置（群会话开关、群白名单与群选择器、**群成员发送者 open_id 白名单（必填）** 标签、群回复模式、群话题隔离、群聊近期上下文条数与按群覆盖折叠区）及隐私说明。
+- **路由与回复**：主 Bot 选择与刷新、`/<BotName>` 多 Bot 路由白名单、Card 2.0 四种阅读模式选择器（智能折叠 / 精简首屏 / 正文展开 / 经典气泡，各带内联 SVG 线框示意图，键盘可达，离散即存）、能力开关（`onItReaction`、`showProgress`、`imageTransferEnabled`、`fileTransferEnabled`、`asyncPushEnabled`、`itemCardsEnabled`、**`docReadingEnabled` 云文档直读**）、回复等待滑动条、群聊设置（群会话开关、群回复模式、群话题隔离、群聊近期上下文条数与按群覆盖折叠区）及隐私说明。群白名单与群成员白名单编辑已统一移至「安全与访问」，路由页仅保留紧凑提示条，显示已配置群数/群成员数，并提供「前往「安全与访问」编辑白名单」按钮跳转；三个白名单编辑器（私聊、群 chat_id + 群选择器、群成员 open_id）只在安全与访问页出现一次，不再重复渲染。
   - 云文档直读开关文案明确：消息中出现飞书云文档/知识库链接时机器人直接读取**纯文本**内容作为参考；**纯文本只读、不下载内嵌图片/附件**；复用既有权限、未授权时优雅降级并提示；默认开启。
   - 发送者类型标签在中英文中分别显示为 `Requester` / `Bot` / `User N` / `群成员`（en：`Group member`），群成员白名单标签包含「群成员」。
-- **安全与访问**：`/pair` 私聊配对英雄卡片（生成/撤销、6 位配对码分组展示、倒计时与进度条、复制；配对码不落盘、不记日志）、DM/群/群成员发送者白名单多行编辑、最近被拒绝来源审计（立即加入/忽略/清空）、凭据区（App ID 展示，App Secret 只写输入框，保存/清除经 `secret.set`/`secret.clear`，永不回显）、危险区（`profile.delete` 二次确认）。
+- **安全与访问**：`/pair` 私聊配对英雄卡片（生成/撤销、6 位配对码分组展示、倒计时与进度条、复制；配对码不落盘、不记日志）、**双层白名单唯一编辑入口**（DM、群 chat_id + 群选择器、群成员发送者 open_id 多行编辑）、最近被拒绝来源审计（立即加入/忽略/清空）、凭据区（App ID 展示，App Secret 只写输入框，保存/清除经 `secret.set`/`secret.clear`，永不回显）、危险区（`profile.delete` 二次确认）。群聊关闭时保留 `groupsDisabledHint` 并可一键「前往「路由与回复」开启群聊」。
 - **会话绑定**：按应用列出每条私聊/群聊/话题绑定（`mappings.list`、`mapping.sessions`、`mapping.rebind`、`mapping.reset`），支持搜索与范围过滤，按「飞书来源 ──→ Orca Bot · 会话」卡片展示；空闲绑定可改绑到同 Bot 下未被占用的打开会话（占用候选禁用并提示「已被占用」，提交中禁用重复提交）或重置为下条新建；忙碌时禁用并拒绝；重置有二次确认；旧映射显示「旧映射（未知）」；长文本省略并保留 `title`；请求带 profileId/挂载/请求代次门控，迟到响应丢弃；有明确空态与无结果态。
 - **诊断日志**：
   - 默认以**当前应用**调用 `logs.list({ profileId, level? })`，级别筛选（全部 / info / warn / error）作为 `level` 传给 worker；`logs.clear({ profileId })` 只清空当前应用日志。
-  - **全局日志语义**：worker 的 `logs.list` / `logs.clear` 在不传 `profileId` 时只读取/清空全局日志 ring，绝不回退到第一个应用；面板始终传入当前应用 `profileId`，且不提供会误清全局或其他应用日志的按钮（若需要区分，必须明确标注「全局日志（不传 profileId）」与「当前应用日志」）。
+  - **全局日志语义**：worker 的 `logs.list` / `logs.clear` 在不传 `profileId` 时只读取/清空全局日志 ring，绝不回退到第一个应用；面板始终传入非空当前应用 `profileId`，且不提供会误清全局或其他应用日志的按钮（若需要区分，必须明确标注「全局日志（不传 profileId）」与「当前应用日志」）。当 `config.id` 为空时 `LogsTab` 直接短路为空列表，不发起 `logs.list` / `logs.clear`，清空按钮保持禁用。
   - 展示时间、级别徽标、scope 与等宽消息（长文本换行、截断并保留完整 `title`）；显示「已自动脱敏」徽标；可复制当前可见日志到剪贴板（本地 `navigator.clipboard`，不可用时回退 `execCommand`）；二次确认清空后刷新；进入页签时拉取、可手动刷新，`status.changed` 时按 1.5 秒节流合并刷新，不做高频轮询。
-- **中英双语**：`src/panel/i18n.ts` 零依赖自包含，zh / en 键集合完全一致、无空值、占位符一致；`t(lang, key, params?)` 支持 `{name}` 插值，未知键回退中文再回退键名；语言偏好写入 webview 本地 `localStorage`，存储不可用时静默回退内存。
-- **主题**：浅色 / 深色 / 跟随系统（`prefers-color-scheme` 与 Orca `theme` 事件），可在顶部工具栏手动切换；设计令牌集中定义在 `styles.css`（`--fb-*`）。
-- **保存状态机保持**：继续沿用 v0.6.0 的 `SaveQueue`、`PendingDiscreteTracker`、每应用 `revision`、`saveClientId`/`saveSeq` 分层保存、`draftFromConfig`/`isConfigDirty`/`buildDiscreteSaveInput`/`buildTextSaveInput`/`mergeConfigIntoDraft`/回滚与离开确认逻辑；离散控件即时保存，文本域通过底部浮动保存条（保存 / 放弃）或 `Ctrl/Cmd+S` 保存；工具栏自动保存胶囊展示「已自动保存 / 保存中… / 有未保存更改」。
+- **中英双语**：`src/panel/i18n.ts` 零依赖自包含，zh / en 键集合完全一致、无空值、占位符一致；`t(lang, key, params?)` 支持 `{name}` 插值，未知键回退中文再回退键名；语言偏好写入 webview 本地 `localStorage`，存储不可用时静默回退内存。`permDesc` 同步列出 `im.message.receive_v1` 与 `im.message.recalled_v1`（撤回取消复用既有 `im:message` scope，不新增 scope）；`setupFootnote` 更新为 v0.7.0 实际能力（文本/图片/文件双向传输、Card 2.0 可切换经典气泡、长回复 4000 字符分段、卸载清理密钥与映射），并由 `test/panel-i18n.test.ts` 断言。
+- **主题**：默认跟随 Orca `theme` 事件（自动），可在原生控件中循环切换 跟随 Orca → 浅色 → 深色；设计令牌集中定义在 `styles.css`（`--fb-*`），并同步 `html`/`data-fb-theme` 背景避免深色滚动露白。桌面工具位于左侧栏底部 `.rail-tools`，窄屏位于 `.narrow-actions` 右侧，Setup 首屏位于 `.topbar-actions`。
+- **保存状态机保持**：继续沿用 v0.6.0 的 `SaveQueue`、`PendingDiscreteTracker`、每应用 `revision`、`saveClientId`/`saveSeq` 分层保存、`draftFromConfig`/`isConfigDirty`/`buildDiscreteSaveInput`/`buildTextSaveInput`/`mergeConfigIntoDraft`/回滚与离开确认逻辑；离散控件即时保存，文本域通过底部浮动保存条（保存 / 放弃）或 `Ctrl/Cmd+S` 保存。页签行右侧仅在保存中/已保存/有未保存更改/保存失败时显示紧凑自动保存胶囊，空闲 `ready` 状态不占位；路由与安全与访问页底部各显示一次准确脚注，不再全局重复渲染。Bot 目标徽标与侧栏一致使用 `draft.botName || tr('botFallback')`。
 - **面板零外链**：构建后的 `dist/panel.html` / `dist/panel.js` / `dist/panel.css` 中无任何 `http(s)://` 字面量（包括 SVG/MathML/XHTML 命名空间 URI，构建时以等价字符串拼接保留运行时命名空间值），无外部资源/字体/CDN/远程图片，无 `fetch` / `WebSocket` / `EventSource` / `XMLHttpRequest` 引用；图标全部内联 SVG，字体使用系统字体栈，头像仅接受 worker 下发的 data URI。
 
 ### 2. 机器人真实头像同步、可观测指标与诊断日志（PR A）
@@ -74,7 +78,7 @@
 
 ### 6. 商店截图与发版（PR C）
 
-- 新增 6 张真实构建面板截图（`assets/screenshots/`，1440×960 PNG，每张 98,741–131,719 字节，总计 669,179 字节 / ≈0.64 MiB）：`overview-light.png` / `overview-dark.png`、`routing-light.png` / `routing-dark.png`、`logs-light.png` / `logs-dark.png`，并在 `orca-plugin.json` 的 `screenshots` 数组中登记 `{ path, alt, caption, theme }`。
+- 新增 6 张真实构建面板截图（`assets/screenshots/`，1440×960 PNG，每张 87,051–147,536 字节，总计 686,647 字节 / ≈0.65 MiB）：`overview-light.png`（108,594 字节）/ `overview-dark.png`（109,752 字节）、`routing-light.png`（145,442 字节）/ `routing-dark.png`（147,536 字节）、`logs-light.png`（87,051 字节）/ `logs-dark.png`（88,272 字节），并在 `orca-plugin.json` 的 `screenshots` 数组中登记 `{ path, alt, caption, theme }`。全部截图以原生全幅布局重拍，无 `.proto-bar` 或布局切换器；日志截图中的云文档降级示例为真实 worker 的 `[WARN] [bridge] 云文档直读失败，已降级。`，左侧第二个示例应用 `ops-bot` 为停用状态（开关关闭 + 「已停用」）。
 - 截图由仓库外的临时本地预览 harness（`127.0.0.1` only，无外部网络、无真实 Orca/storage/凭据）以合成数据驱动真实构建的 `dist/panel.html` / `dist/panel.js` / `dist/panel.css` 渲染，harness 不提交；不含真实租户、真实 open_id/chat_id、真实凭据或真实消息正文。
 - 版本统一升至 `0.7.0`：`package.json`、`package-lock.json`（仅顶层与 `packages[""].version`）、`orca-plugin.json`；更新 `README.md`、`docs/listing-materials.md` 与本发布说明。
 
@@ -86,7 +90,7 @@
 - **权限不变**：`orca-plugin.json` 的 `capabilities` 仍精确为 `secrets:own` + `storage:own`；未新增任何 capability 或 scope 预申请。本 PR 对 `src/qr.ts` 零改动，与 `main` 字节一致；`main` 中 `TENANT_EVENTS = ['im.message.receive_v1', 'im.message.recalled_v1']`，`TENANT_SCOPES` 未变。
 - **依赖不变**：零新增 npm 依赖（既有依赖 `@larksuite/channel@0.7.1`、`@larksuiteoapi/node-sdk@1.77.0`、`preact`、`qrcode`）；面板仍由 esbuild 打成自包含 IIFE，`dist/` 产物与源码一并提交。
 - **保存语义兼容**：离散控件即时保存、文本域手动/显式保存与 `Ctrl/Cmd+S`、离开未保存确认、应用切换与删除清理等语义与 v0.6.0 一致；仅在界面上重新组织与呈现。
-- **界面偏好**：主题 / 语言 / 布局偏好只保存在 webview 本地 `localStorage`（键前缀 `feishu-bridge.panel.`），不写入插件 storage，也不参与备份；存储不可用时静默回退内存。
+- **界面偏好**：主题 / 语言偏好只保存在 webview 本地 `localStorage`（键前缀 `feishu-bridge.panel.`），不写入插件 storage，也不参与备份；存储不可用时静默回退内存。布局不再提供手动偏好，完全由宿主宽度响应。
 
 ## 隐私与安全
 
@@ -106,15 +110,15 @@
 - **消息撤回取消**：只取消当前 worker 进程内存中已知的排队/在途/异步回推任务；已发出的飞书消息、卡片与表情不会被回收；撤回登记有界 256 条 / 10 分钟 TTL，纯内存不落盘、重启清空；乱序先到的撤回会在消息到达时丢弃；`/new` 在重置前被撤回会跳过重置，重置已提交后的撤回不回滚已提交变更；普通撤回不触碰既有绑定；需要应用订阅 `im.message.recalled_v1`（新授权自动订阅，旧应用需手动订阅并发布新版本或重新扫码授权），未订阅时静默降级。
 - **可观测指标与诊断日志**：指标与最近任务保存在 worker 内存，重启后归零；最近任务只含元数据，不含消息正文；诊断日志为有界内存缓冲（每应用最多 200 条、单条 500 字符），不持久化、不跨 worker 重启保留；`logs.list`/`logs.clear` 不传 `profileId` 只作用于全局 ring，绝不回退到首个应用；脱敏为兜底，不能替代谨慎授权。
 - **机器人头像**：仅在 worker 成功拉取并校验后展示；离线、未连接、租户无权限或响应非法时回退首字 monogram；头像缓存为有界持久化派生数据，应用重绑/重新授权/导入/删除时清除；面板只接受 data URI，不加载任意外部 URL。
-- **面板布局**：桌面双栏在 `>720px` 生效，窄屏（`≤720px`）为单行顶栏 + 单列内容；极小宽度下信任条按 `flex-wrap` 换行，应用胶囊在顶栏内横向滚动而开关/重连/添加保持可见。
-- **本地偏好**：语言/主题/布局仅保存在当前 webview 的 `localStorage`，不同窗口或清除站点数据后会回到默认值。
+- **面板布局**：原生全幅布局无外层边框/圆角/阴影；桌面双栏在 `>720px` 生效，侧栏底部固定工具行常驻（内容滚动时主题/语言控件保持可见），窄屏（`≤720px`）为单行顶栏 + 单列内容；极小宽度下信任条按 `flex-wrap` 换行，应用胶囊在顶栏内横向滚动而开关/重连/添加/主题/语言保持可见。
+- **本地偏好**：语言/主题仅保存在当前 webview 的 `localStorage`，不同窗口或清除站点数据后会回到默认值。
 - **截图**：6 张商店截图使用合成数据与仓库外临时 harness 渲染，不代表真实租户中的具体数据；harness 不随仓库提交。
 - 其余 v0.6.0 已有限制（群聊近期上下文、群话题模式、改绑约束、回复等待不取消 Orca 回合、一轮一条回复等）保持不变，详见 `README.md`「已知限制」。
 
 ## 验证
 
-- 面板纯函数测试：`test/panel-i18n.test.ts` 覆盖 zh/en 键集合一致、无空值、占位符一致、插值、未知键回退、本地存储容错；`test/panel-format.test.ts` 覆盖头像 data URI 校验（接受 png/jpeg/webp/gif，拒绝远程/SVG/畸形/超长）、monogram、时长/本地时间/相对时间、日志与绑定过滤、信任条状态、指标计数与按群覆盖规范化；`test/panel-state.test.ts` 使用 `main` 自带的 `docReadingEnabled` 默认开启与离散保存用例（与 `main` 字节一致）。
-- 完整测试：`npm test` 共 `943` 个测试（`940` 通过、`0` 失败、`3` 跳过），包含 `test/worker.test.ts` 的 worker 面板请求与运行期集成测试；`npm run test:ci` 共 `799` 个测试（`796` 通过、`0` 失败、`3` 跳过），覆盖全部不依赖 Orca 测试宿主的单元/集成测试（含 PR A/B 的 worker 测试）。
+- 面板纯函数测试：`test/panel-i18n.test.ts` 覆盖 zh/en 键集合一致、无空值、占位符一致、插值、未知键回退、本地存储容错，并断言 `permDesc` 同时包含 `im.message.receive_v1` 与 `im.message.recalled_v1`、`setupFootnote` 含 Card 2.0 且已移除布局切换键；`test/panel-format.test.ts` 覆盖头像 data URI 校验（接受 png/jpeg/webp/gif，拒绝远程/SVG/畸形/超长）、monogram、时长/本地时间/相对时间、日志与绑定过滤、信任条状态、指标计数与按群覆盖规范化；`test/panel-state.test.ts` 使用 `main` 自带的 `docReadingEnabled` 默认开启与离散保存用例（与 `main` 字节一致）。
+- 完整测试：`npm test` 共 `944` 个测试（`941` 通过、`0` 失败、`3` 跳过），包含 `test/worker.test.ts` 的 worker 面板请求与运行期集成测试；`npm run test:ci` 共 `800` 个测试（`797` 通过、`0` 失败、`3` 跳过），覆盖全部不依赖 Orca 测试宿主的单元/集成测试（含 PR A/B 的 worker 测试）。
 - 本地门禁：`npm run build`、提交后重建并 `git diff --exit-code -- dist/`、`orca plugin types .`、`npx tsc --noEmit`、`npm run lint`、`npm test`、`npm run test:ci`、`orca plugin validate .`（校验 manifest 与 6 张截图尺寸/体积）、`orca plugin check .`、`npm audit --omit=dev --audit-level=high`。
 - 零外链验证：`dist/panel.html`、`dist/panel.js`、`dist/panel.css` 中 `grep` 无任何 `http(s)://` 字面量，无 `fetch|WebSocket|EventSource|XMLHttpRequest`。
-- 视觉验证：6 张截图逐张检查浅色/深色对比、无溢出截断、无空态、头像满幅圆角；窄屏 390×900（CDP 设备指标覆盖）验证单行顶栏（胶囊、开关、重连、添加均可见）、无重复桌面侧栏、信任条换行、内容单列且 `scrollWidth === 390`。
+- 视觉验证：6 张截图逐张检查浅色/深色对比、无溢出截断、无空态、头像满幅圆角、原生全幅无 `.proto-bar`/布局切换器、深浅色滚动无白边；`logs-*` 中云文档降级为 `[WARN] [bridge] 云文档直读失败，已降级。`，`ops-bot` 为开关关闭 +「已停用」。窄屏 390×900（CDP 设备指标覆盖，`innerWidth === scrollWidth === 390`）验证单行顶栏（胶囊、开关、重连、添加、主题、语言均可见且可用）、无重复桌面侧栏、信任条换行、内容单列；宽屏 1440×960 验证侧栏底部主题/语言按钮可见可用、自动保存胶囊空闲不占位、Setup 首屏 `.topbar` 语言按钮可见并可切换中英文。

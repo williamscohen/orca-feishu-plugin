@@ -3,7 +3,7 @@ import type { JSX } from 'preact'
 import { AccessTab } from './access-tab'
 import { copyText } from './clipboard'
 import { Avatar, BrandMark, SwitchButton } from './components'
-import type { AutosaveStatus, ConsoleProps, ConsoleTab } from './console-props'
+import type { AutosaveStatus, ConsoleProps, ConsoleTab, ThemeChoice } from './console-props'
 import { systemCaState, trustSummary } from './format'
 import { Icon } from './icons'
 import { LogsTab } from './logs-tab'
@@ -27,6 +27,18 @@ const AUTOSAVE_KEYS: Record<AutosaveStatus, string> = {
   saved: 'autosaveSaved',
   dirty: 'autosaveDirty',
   error: 'autosaveError'
+}
+
+const THEME_KEYS: Record<ThemeChoice, string> = {
+  auto: 'themeAuto',
+  light: 'themeLight',
+  dark: 'themeDark'
+}
+
+const NEXT_THEME: Record<ThemeChoice, ThemeChoice> = {
+  auto: 'light',
+  light: 'dark',
+  dark: 'auto'
 }
 
 const TABS: readonly [ConsoleTab, string][] = [
@@ -59,6 +71,35 @@ export function Console(props: ConsoleProps): JSX.Element {
         : tr('trustTlsUnknownTip')
   const displayName = profileLabel(config)
   const avatarName = profileStatus?.botDisplayName || displayName
+  const avatarRefreshDisabled =
+    props.busyAny || props.avatarBusy || state !== 'connected' || missingCredentials
+  const avatarRefreshTitle = missingCredentials
+    ? tr('missingCredentialsHint')
+    : state !== 'connected'
+      ? tr('refreshAvatarOfflineHint')
+      : tr('refreshAvatarTitle')
+  const themeControls = (): JSX.Element => (
+    <>
+      <button
+        type="button"
+        class="tool-btn"
+        title={tr('themeToggleTitle')}
+        aria-label={tr('themeToggleTitle')}
+        onClick={() => props.onTheme(NEXT_THEME[props.theme])}
+      >
+        {tr(THEME_KEYS[props.theme])}
+      </button>
+      <button
+        type="button"
+        class="tool-btn"
+        title={tr('langSwitchTitle')}
+        aria-label={tr('langSwitchTitle')}
+        onClick={props.onToggleLanguage}
+      >
+        {tr('langSwitch')}
+      </button>
+    </>
+  )
 
   const copyAppId = async (): Promise<void> => {
     if (!appId) return
@@ -67,60 +108,7 @@ export function Console(props: ConsoleProps): JSX.Element {
   }
 
   return (
-    <div class={`console-shell layout-${props.layout}`}>
-      <div class="proto-bar" role="region" aria-label="Console controls">
-        <div class="proto-group">
-          <div class="proto-seg" role="group" aria-label={tr('protoLayoutLabel')}>
-            {(['desktop', 'sidebar'] as const).map((layout) => (
-              <button
-                key={layout}
-                type="button"
-                class={`proto-seg-btn${props.layout === layout ? ' is-active' : ''}`}
-                aria-pressed={props.layout === layout ? 'true' : 'false'}
-                onClick={() => props.onLayout(layout)}
-              >
-                {layout === 'desktop' ? tr('layoutDesktop') : tr('layoutSidebar')}
-              </button>
-            ))}
-          </div>
-          <div class="proto-seg" role="group" aria-label={tr('protoThemeLabel')}>
-            {(['auto', 'light', 'dark'] as const).map((theme) => (
-              <button
-                key={theme}
-                type="button"
-                class={`proto-seg-btn${props.theme === theme ? ' is-active' : ''}`}
-                aria-pressed={props.theme === theme ? 'true' : 'false'}
-                onClick={() => props.onTheme(theme)}
-              >
-                {theme === 'auto'
-                  ? tr('themeAuto')
-                  : theme === 'light'
-                    ? tr('themeLight')
-                    : tr('themeDark')}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            class="proto-lang-btn"
-            title={tr('langSwitchTitle')}
-            onClick={props.onToggleLanguage}
-          >
-            {tr('langSwitch')}
-          </button>
-        </div>
-        <div class="proto-right">
-          <span
-            class={`autosave-pill is-${props.autosaveStatus}`}
-            role="status"
-            aria-live="polite"
-          >
-            <span class="autosave-dot" />
-            <span>{tr(AUTOSAVE_KEYS[props.autosaveStatus])}</span>
-          </span>
-        </div>
-      </div>
-
+    <div class="console-shell">
       <div class="console-window">
         <div class="narrow-topbar">
           <div class="narrow-app-pills" role="group" aria-label={tr('appSwitcherAria')}>
@@ -183,6 +171,7 @@ export function Console(props: ConsoleProps): JSX.Element {
             >
               <Icon name="plus" />
             </button>
+            {themeControls()}
           </div>
         </div>
 
@@ -254,6 +243,7 @@ export function Console(props: ConsoleProps): JSX.Element {
               )}
             </div>
             <div class="rail-foot">
+              <div class="rail-tools">{themeControls()}</div>
               <button
                 type="button"
                 class="btn rail-add-btn"
@@ -297,7 +287,7 @@ export function Console(props: ConsoleProps): JSX.Element {
                     </span>
                     <span class="bot-target-chip">
                       {tr('botChip', {
-                        bot: draft.botName || profileStatus?.botDisplayName || tr('botFallback')
+                        bot: draft.botName || tr('botFallback')
                       })}
                     </span>
                   </div>
@@ -321,13 +311,13 @@ export function Console(props: ConsoleProps): JSX.Element {
               <div class="head-right-btns">
                 <button
                   type="button"
-                  class="btn btn-icon"
-                  title={tr('refreshAvatarTitle')}
-                  aria-label={tr('refreshAvatar')}
-                  disabled={props.busyAny || props.avatarBusy}
+                  class="btn btn-sm"
+                  title={avatarRefreshTitle}
+                  disabled={avatarRefreshDisabled}
                   onClick={() => props.onRefreshAvatar(config.id)}
                 >
-                  <Icon name="spark" />
+                  <Icon name="refresh" size={13} />
+                  <span>{tr('refreshAvatar')}</span>
                 </button>
                 <button
                   type="button"
@@ -392,20 +382,32 @@ export function Console(props: ConsoleProps): JSX.Element {
               </button>
             </div>
 
-            <nav class="tabs-bar" role="tablist" aria-label={tr('tabsAria')}>
-              {TABS.map(([id, key]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === id ? 'true' : 'false'}
-                  class={`tab-btn${tab === id ? ' is-active' : ''}`}
-                  onClick={() => props.onTab(id)}
+            <div class="tabs-row">
+              <nav class="tabs-bar" role="tablist" aria-label={tr('tabsAria')}>
+                {TABS.map(([id, key]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === id ? 'true' : 'false'}
+                    class={`tab-btn${tab === id ? ' is-active' : ''}`}
+                    onClick={() => props.onTab(id)}
+                  >
+                    {tr(key)}
+                  </button>
+                ))}
+              </nav>
+              {props.autosaveStatus !== 'ready' ? (
+                <span
+                  class={`autosave-pill is-${props.autosaveStatus}`}
+                  role="status"
+                  aria-live="polite"
                 >
-                  {tr(key)}
-                </button>
-              ))}
-            </nav>
+                  <span class="autosave-dot" />
+                  <span>{tr(AUTOSAVE_KEYS[props.autosaveStatus])}</span>
+                </span>
+              ) : null}
+            </div>
 
             <div class={`tab-body${props.textDirty ? ' has-floating-bar' : ''}`}>
               {tab === 'overview' ? <OverviewTab {...props} /> : null}
@@ -413,7 +415,6 @@ export function Console(props: ConsoleProps): JSX.Element {
               {tab === 'access' ? <AccessTab {...props} /> : null}
               {tab === 'sessions' ? <SessionsTab {...props} /> : null}
               {tab === 'logs' ? <LogsTab {...props} /> : null}
-              <p class="footnote">{tr('routingFootnote')}</p>
             </div>
 
             {props.textDirty ? (

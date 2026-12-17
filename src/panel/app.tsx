@@ -15,16 +15,9 @@ import type {
 } from '../protocol'
 import { describeError, frameApi, openExternal, request } from './api'
 import { Alert, BrandMark, Modal, Skeleton, StatusPill, Toast } from './components'
-import type {
-  AuthMethod,
-  AutosaveStatus,
-  ConsoleTab,
-  LayoutChoice,
-  ThemeChoice
-} from './console-props'
+import type { AuthMethod, AutosaveStatus, ConsoleTab, ThemeChoice } from './console-props'
 import { safeAvatarDataUri } from './format'
 import {
-  LAYOUT_STORAGE_KEY,
   THEME_STORAGE_KEY,
   loadLanguage,
   makeT,
@@ -183,10 +176,6 @@ export function App(): JSX.Element {
   const [theme, setTheme] = useState<ThemeChoice>(() =>
     readStoredChoice<ThemeChoice>(THEME_STORAGE_KEY, ['auto', 'light', 'dark'], 'auto')
   )
-  const [layout, setLayout] = useState<LayoutChoice>(() =>
-    readStoredChoice<LayoutChoice>(LAYOUT_STORAGE_KEY, ['desktop', 'sidebar'], 'desktop')
-  )
-  const [avatarOverrides, setAvatarOverrides] = useState<Record<string, string>>({})
   const [avatarBusy, setAvatarBusy] = useState(false)
   const [autosaveStatus, setAutosaveStatus] = useState<AutosaveStatus>('ready')
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -275,14 +264,6 @@ export function App(): JSX.Element {
     }
     document.documentElement.dataset.fbTheme = theme
   }, [theme])
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LAYOUT_STORAGE_KEY, layout)
-    } catch {
-      // Cosmetic preference only.
-    }
-  }, [layout])
 
   const flashAutosave = useCallback((status: AutosaveStatus): void => {
     setAutosaveStatus(status)
@@ -679,7 +660,7 @@ export function App(): JSX.Element {
         }
       })
     },
-    [commitDraft, enqueueSave, showToast]
+    [commitDraft, enqueueSave, showToast, tr]
   )
 
   const dismissRefused = useCallback(
@@ -700,7 +681,7 @@ export function App(): JSX.Element {
         showToast(describeError(error), 'danger')
       }
     },
-    [refreshStatus, showToast]
+    [refreshStatus, showToast, tr]
   )
 
   const clearRefused = useCallback(async (): Promise<void> => {
@@ -1392,9 +1373,6 @@ export function App(): JSX.Element {
           return
         }
         const safe = safeAvatarDataUri(result.avatarDataUri)
-        if (safe) {
-          setAvatarOverrides((current) => ({ ...current, [targetId || 'default']: safe }))
-        }
         if (!safe && !result.botDisplayName) {
           showToast(tr('avatarRefreshEmpty'), 'info')
           return
@@ -1417,12 +1395,10 @@ export function App(): JSX.Element {
 
   const avatarFor = useCallback(
     (app: AppProfileView): string | undefined => {
-      const override = avatarOverrides[app.id || 'default']
-      if (override) return safeAvatarDataUri(override)
       const row = statusForProfile(status, app.id)
       return safeAvatarDataUri(row?.avatarDataUri)
     },
-    [avatarOverrides, status]
+    [status]
   )
 
   const statusFor = useCallback(
@@ -1459,7 +1435,7 @@ export function App(): JSX.Element {
   const listSep = lang === 'zh' ? '、' : ', '
 
   return (
-    <div class={`app theme-${theme} view-${view} layout-${layout}`}>
+    <div class={`app theme-${theme} view-${view}`}>
       {showConsole ? (
         <Console
           tr={tr}
@@ -1488,8 +1464,6 @@ export function App(): JSX.Element {
           autosaveStatus={autosaveForView}
           theme={theme}
           onTheme={setTheme}
-          layout={layout}
-          onLayout={setLayout}
           onToggleLanguage={() => setLang((current) => (current === 'zh' ? 'en' : 'zh'))}
           onConnect={() => guardLeave('connect')}
           onDisconnect={() => guardLeave('disconnect')}
@@ -1525,6 +1499,15 @@ export function App(): JSX.Element {
               <span class="brand-name">{tr('brandTitle')}</span>
             </div>
             <div class="topbar-actions">
+              <button
+                type="button"
+                class="tool-btn"
+                title={tr('langSwitchTitle')}
+                aria-label={tr('langSwitchTitle')}
+                onClick={() => setLang((current) => (current === 'zh' ? 'en' : 'zh'))}
+              >
+                {tr('langSwitch')}
+              </button>
               {view !== 'settings' && configured ? (
                 <button
                   type="button"

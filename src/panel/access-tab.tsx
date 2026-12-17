@@ -130,7 +130,18 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
           <p class="field-hint">{tr('groupSenderHint')}</p>
         </div>
 
-        {!draft.groupsEnabled ? <Alert tone="info">{tr('groupsDisabledHint')}</Alert> : null}
+        {!draft.groupsEnabled ? (
+          <div class="hint-bar">
+            <Alert tone="info">{tr('groupsDisabledHint')}</Alert>
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => props.onTab('routing')}
+            >
+              {tr('goEnableGroups')}
+            </button>
+          </div>
+        ) : null}
         <p class="field-hint">{tr('groupNote')}</p>
       </section>
 
@@ -260,6 +271,8 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
         onClose={() => setPickerOpen(false)}
         tr={tr}
       />
+
+      <p class="footnote">{tr('routingFootnote')}</p>
     </>
   )
 }

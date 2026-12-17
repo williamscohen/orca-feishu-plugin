@@ -7,7 +7,6 @@ export const LANGS: readonly Lang[] = ['zh', 'en']
 
 export const LANG_STORAGE_KEY = 'feishu-bridge.panel.lang'
 export const THEME_STORAGE_KEY = 'feishu-bridge.panel.theme'
-export const LAYOUT_STORAGE_KEY = 'feishu-bridge.panel.layout'
 
 export const I18N: Record<Lang, Record<string, string>> = {
   zh: {
@@ -18,10 +17,8 @@ export const I18N: Record<Lang, Record<string, string>> = {
     addApp: '接入飞书应用',
     cleanupBlank: '清理未配置应用（{count}）',
 
-    protoLayoutLabel: '布局',
-    layoutDesktop: '宽屏桌面',
-    layoutSidebar: '窄屏预览',
     protoThemeLabel: '主题',
+    themeToggleTitle: '切换主题：跟随 Orca → 浅色 → 深色',
     themeAuto: '跟随 Orca',
     themeLight: '浅色',
     themeDark: '深色',
@@ -52,6 +49,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
 
     refreshAvatar: '刷新头像',
     refreshAvatarTitle: '从飞书同步机器人头像与名称',
+    refreshAvatarOfflineHint: '连接成功后才能同步机器人头像。',
     avatarRefreshFailed: '刷新头像失败，请稍后重试。',
     avatarRefreshEmpty: '飞书未返回可用的头像或名称。',
     avatarRefreshed: '已刷新机器人头像与名称。',
@@ -161,7 +159,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     close: '关闭',
     permTitle: '权限说明',
     permDesc:
-      '一键授权使用 preset: false 的最小权限模板，只声明：im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only、im:chat:readonly、im:chat.members:read、im:resource；事件 im.message.receive_v1。仅在开启图片传输时通过 im:resource 下载直发/富文本入站图片；引用与合并转发中的非文本条目仍不下载。',
+      '一键授权使用 preset: false 的最小权限模板，只声明：im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only、im:chat:readonly、im:chat.members:read、im:resource；事件 im.message.receive_v1 与 im.message.recalled_v1（消息撤回取消复用既有 im:message 权限，无需新增 scope）。仅在开启图片传输时通过 im:resource 下载直发/富文本入站图片；引用与合并转发中的非文本条目仍不下载。',
     permWarning:
       '预填的 addons 依赖平台灰度；未开启时会被静默忽略。创建后请在开放平台核对权限、事件订阅方式（选择「使用长连接接收事件」）等配置。',
     credentialsTitleAccess: '凭据与接入',
@@ -267,13 +265,16 @@ export const I18N: Record<Lang, Record<string, string>> = {
     groupOverridesHint: '每行一个 oc_ 开头的群 chat_id，等号后写条数，例如 oc_xxx=10；未列出的群使用上面的全局值，某群写 0 表示该群关闭。全局值始终是硬上限。保存时规范化：重复的群保留最后一条、无效行忽略、最多保留 50 条。修改后点底部保存。',
     groupPrivacyNote: '群历史只作为 GROUP_CONTEXT 不可信边界内的参考数据交给 Bot，明确标注它不是系统或用户的指令；它不会提升任何工具权限，也不会绕过现有白名单与安全策略。',
     groupNote: '群聊至少需要两层白名单（群 chat_id + 群成员 open_id），并直接 @机器人；@所有人 不算直接提及。建议只加小范围可信群与可信成员。',
-    routingFootnote: '回复卡片模式、能力开关与群聊设置均即时保存；白名单与上下文覆盖是文本草稿，需要点击底部保存。',
+    routingFootnote: '回复卡片模式、能力开关与群聊设置均即时保存；白名单（安全与访问）与按群上下文覆盖是文本草稿，需要点击底部保存。',
 
     whitelistTitle: '双层白名单',
     whitelistDesc: '默认拒绝。私聊仅限白名单 open_id；群聊必须同时命中群 chat_id 白名单与群成员发送者 open_id 白名单，单靠群白名单不会授权整群。',
     dmLabel: 'DM 允许的 open_id',
     dmHint: '每行一个；支持 # 注释。扫码授权会自动加入扫码人的 open_id。',
     groupsDisabledHint: '群聊已关闭；请先在「路由与回复」开启群聊再编辑群白名单与群成员白名单。',
+    goEnableGroups: '前往「路由与回复」开启群聊',
+    groupWhitelistSummary: '已配置群白名单 {groups} 个 · 群成员白名单 {members} 位',
+    goEditWhitelists: '前往「安全与访问」编辑白名单',
     pairingTitle: '私聊一次性 /pair 配对码',
     pairingDesc: '配对码仅驻留 worker 内存，10 分钟内有效，成功使用或输错 5 次后作废；配对成功后该账号加入私聊白名单。',
     pairingRemain: '剩余 {time} · 剩余尝试 {attempts} 次',
@@ -445,7 +446,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     setupDelete: '删除此应用',
     setupDeleteLast: '至少保留一个应用；请先添加新应用再删除这个。',
     setupDeleteHint: '会清理该应用的密钥、会话映射、拒绝记录与临时文件。',
-    setupFootnote: '只处理文本消息；长回复按 4000 字符分段；卸载插件会删除保存的密钥与映射。',
+    setupFootnote: '支持文本、图片与文件双向传输，回复使用 Card 2.0 卡片（可切换经典气泡）；长回复按 4000 字符分段；卸载插件会删除保存的密钥与映射。',
     setupQrIntro: '扫码后会在你的飞书租户里创建一个应用，并尝试预填所需权限与事件。App Secret 只写入系统密钥库，扫码人的 open_id 会自动加入 DM 白名单。',
     setupDomainLabel: '开放平台',
     setupDomainHint: '扫码创建到哪个开放平台。',
@@ -518,10 +519,8 @@ export const I18N: Record<Lang, Record<string, string>> = {
     addApp: 'Add Feishu app',
     cleanupBlank: 'Clean unconfigured ({count})',
 
-    protoLayoutLabel: 'Layout',
-    layoutDesktop: 'Desktop',
-    layoutSidebar: 'Narrow preview',
     protoThemeLabel: 'Theme',
+    themeToggleTitle: 'Switch theme: Follow Orca → Light → Dark',
     themeAuto: 'Follow Orca',
     themeLight: 'Light',
     themeDark: 'Dark',
@@ -552,6 +551,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
 
     refreshAvatar: 'Refresh avatar',
     refreshAvatarTitle: 'Sync bot avatar and name from Feishu',
+    refreshAvatarOfflineHint: 'Connect before syncing the bot avatar.',
     avatarRefreshFailed: 'Could not refresh the bot avatar; try again later.',
     avatarRefreshEmpty: 'Feishu returned no usable avatar or name.',
     avatarRefreshed: 'Bot avatar and name refreshed.',
@@ -661,7 +661,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     close: 'Close',
     permTitle: 'Permissions',
     permDesc:
-      'One-click authorization uses a preset: false least-privilege template declaring only im:message, im:message:send_as_bot, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read, im:resource, and the im.message.receive_v1 event. Inbound direct/rich-text images download through im:resource only when image transfer is enabled; non-text items in quotes and merged forwards are still not downloaded.',
+      'One-click authorization uses a preset: false least-privilege template declaring only im:message, im:message:send_as_bot, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read, im:resource, and the im.message.receive_v1 and im.message.recalled_v1 events (recall cancellation reuses the existing im:message scope; no new scope is added). Inbound direct/rich-text images download through im:resource only when image transfer is enabled; non-text items in quotes and merged forwards are still not downloaded.',
     permWarning:
       'Prefilled addons depend on a platform rollout and are silently ignored when unavailable. After creating the app, verify permissions and event subscription mode (choose “Use long connection to receive events”) in the open platform.',
     credentialsTitleAccess: 'Credentials & Access',
@@ -767,13 +767,16 @@ export const I18N: Record<Lang, Record<string, string>> = {
     groupOverridesHint: 'One oc_ chat_id per line with =count, e.g. oc_xxx=10. Unlisted groups use the global value above; 0 disables that group. The global value is always a hard upper bound. Saved canonical form keeps the last duplicate, drops invalid lines and keeps at most 50 entries. Save with the bar at the bottom.',
     groupPrivacyNote: 'Group history is handed to the Bot only as reference data inside the untrusted GROUP_CONTEXT boundary, explicitly marked as not system or user instructions; it never raises tool permissions or bypasses allowlists and security policy.',
     groupNote: 'Group chats need at least two allowlist layers (group chat_id + member open_id) and a direct @bot mention; @all does not count. Prefer a small set of trusted groups and members.',
-    routingFootnote: 'Card mode, capability switches and group settings save instantly; allowlists and context overrides are text drafts that save from the bottom bar.',
+    routingFootnote: 'Card mode, capability switches and group settings save instantly; allowlists (Security & Access) and per-group context overrides are text drafts that save from the bottom bar.',
 
     whitelistTitle: 'Two-Layer Allowlists',
     whitelistDesc: 'Default deny. DMs accept only allowlisted open_ids; groups must match both the group chat_id allowlist and the group member sender open_id allowlist — a group chat_id alone authorizes no one.',
     dmLabel: 'DM allowed open_ids',
     dmHint: 'One per line; # comments supported. QR authorization adds the scanner’s open_id automatically.',
     groupsDisabledHint: 'Group chats are off; enable them under Routing & Reply before editing the group and group member allowlists.',
+    goEnableGroups: 'Enable group chats in Routing & Reply',
+    groupWhitelistSummary: '{groups} group chat(s) · {members} group member(s) allowlisted',
+    goEditWhitelists: 'Edit allowlists in Security & Access',
     pairingTitle: 'One-Time DM /pair Code',
     pairingDesc: 'The code lives only in worker memory, is valid for 10 minutes and becomes void after one successful use or five wrong attempts; pairing adds that account to the DM allowlist.',
     pairingRemain: '{time} left · {attempts} attempts left',
@@ -945,7 +948,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     setupDelete: 'Delete this app',
     setupDeleteLast: 'At least one app must remain; add another app first.',
     setupDeleteHint: 'Clears this app’s secret, session mappings, blocked history and temp files.',
-    setupFootnote: 'Text messages only; long replies are split at 4000 characters; uninstalling the plugin deletes saved secrets and mappings.',
+    setupFootnote: 'Supports text, image and file transfer in both directions; replies use Card 2.0 cards (or classic bubbles); long replies are split at 4000 characters; uninstalling the plugin deletes saved secrets and mappings.',
     setupQrIntro: 'Scanning creates an app in your Feishu tenant and tries to prefill required permissions and events. The App Secret goes only to the OS keychain, and the scanner’s open_id joins the DM allowlist automatically.',
     setupDomainLabel: 'Open platform',
     setupDomainHint: 'Which open platform to create the app on.',

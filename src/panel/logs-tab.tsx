@@ -35,6 +35,13 @@ export function LogsTab(props: ConsoleProps): JSX.Element {
   const profileIdRef = useRef(config.id)
 
   const load = useCallback(async (): Promise<void> => {
+    if (!config.id) {
+      gate.invalidate()
+      setEntries([])
+      setError(null)
+      setLoading(false)
+      return
+    }
     const seq = gate.next()
     setLoading(true)
     setError(null)
@@ -43,7 +50,7 @@ export function LogsTab(props: ConsoleProps): JSX.Element {
       // asks for the currently selected app's ring. A concrete level is passed
       // through so the worker filters the ring server-side as well.
       const result = await request('logs.list', {
-        ...(config.id ? { profileId: config.id } : {}),
+        profileId: config.id,
         ...(level === 'all' ? {} : { level })
       })
       if (!gate.isCurrent(seq)) return
@@ -123,13 +130,10 @@ export function LogsTab(props: ConsoleProps): JSX.Element {
   }
 
   const clearLogs = async (): Promise<void> => {
-    if (clearing) return
+    if (!config.id || clearing) return
     setClearing(true)
     try {
-      const result = await request(
-        'logs.clear',
-        config.id ? { profileId: config.id } : undefined
-      )
+      const result = await request('logs.clear', { profileId: config.id })
       if (!result.ok) {
         props.notify(result.error ?? tr('logsClearFailed'), 'danger')
         return
@@ -191,7 +195,7 @@ export function LogsTab(props: ConsoleProps): JSX.Element {
             <button
               type="button"
               class="btn btn-danger btn-sm"
-              disabled={entries.length === 0 || clearing}
+              disabled={!config.id || entries.length === 0 || clearing}
               onClick={() => setConfirmClear(true)}
             >
               {tr('logsClear')}
