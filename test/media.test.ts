@@ -1023,3 +1023,22 @@ test('a parked prepare and a fresh prepare of the same message never collide on 
     }
   })
 })
+
+
+test('media failure logs carry warn level and the connection generation', async () => {
+  await withRoot(async (root) => {
+    const logs: Array<{ message: string; level?: string; connection?: number }> = []
+    const store = new MediaStore({
+      profileId: 'levels',
+      rootDir: root,
+      connection: () => 7,
+      log: (message, level, connection) => logs.push({ message, level, connection }),
+      download: downloader({ img: new Error('image down') })
+    })
+    await store.prepare('om_levels', [imageResource('img')])
+    const failed = logs.find((entry) => entry.message.includes('下载图片失败'))
+    assert.ok(failed)
+    assert.equal(failed!.level, 'warn')
+    assert.equal(failed!.connection, 7)
+  })
+})

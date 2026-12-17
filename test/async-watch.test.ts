@@ -11,6 +11,8 @@ import {
 import { Bridge, HANDOFF_STATIC_PREFIX, type BridgeGateway, type ChannelPort } from '../src/bridge'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { MappingStore } from '../src/mapping'
+import type { BridgeObserver } from '../src/panel-metrics'
+import type { LogLevel } from '../src/protocol'
 import type { TranscriptEntry } from '../src/replies'
 import { memoryStorage } from './helpers'
 
@@ -208,7 +210,12 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 function setupBridge(
-  overrides: { config?: Partial<BridgeConfig>; channelOverrides?: Partial<ChannelPort> } = {}
+  overrides: {
+    config?: Partial<BridgeConfig>
+    channelOverrides?: Partial<ChannelPort>
+    observer?: BridgeObserver
+    onLog?: (message: string, level?: LogLevel) => void
+  } = {}
 ) {
   const config: BridgeConfig = {
     ...DEFAULT_CONFIG,
@@ -258,7 +265,11 @@ function setupBridge(
       })
     ),
     getConfig: () => config,
-    log: (message) => logs.push(message),
+    log: (message, level) => {
+      logs.push(message)
+      overrides.onLog?.(message, level)
+    },
+    observer: overrides.observer,
     options: {
       pollIntervalMs: 100,
       replyTimeoutMs: 100,
@@ -581,6 +592,165 @@ test('Bridge.isSessionBusy is true while the async push send is pending', async 
     assert.equal(ctx.bridge.isSessionBusy('oc_dm_1'), false)
   } finally {
     release.resolve()
+    ctx.bridge.stop()
+  }
+})
+
+
+test('onChange fires on register, cancel, stop, TTL expiry and delivery but not on no-op cancel', () => {
+  let now = 1_000_000
+  let changes = 0
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => now,
+    log: () => {},
+    onChange: () => {
+      changes += 1
+    },
+    onReply: async () => {},
+    autoStart: false,
+    ttlMs: 60_000
+  })
+  // Cancelling a key that was never registered is a no-op and must not notify.
+  registry.cancel('missing')
+  assert.equal(changes, 0)
+  registry.register(watchRegistration('k1'))
+  assert.equal(changes, 1)
+  registry.cancel('missing')
+  assert.equal(changes, 1)
+  registry.cancel('k1')
+  assert.equal(changes, 2)
+  // TTL expiry deletes the watch and notifies.
+  registry.register(watchRegistration('k2'))
+  now += 60_000
+  return registry
+    .pollOnce()
+    .then(() => {
+      assert.equal(registry.has('k2'), false)
+      assert.equal(changes, 4)
+      // A successful delivery deletes the watch and notifies before onReply.
+      registry.register(watchRegistration('k3'))
+      assert.equal(changes, 5)
+      return registry.pollOnce()
+    })
+    .then(() => {
+      assert.equal(registry.has('k3'), false)
+      assert.equal(changes, 6)
+      // stop() only notifies when it actually dropped watches.
+      const empty = new AsyncWatchRegistry({
+        readReply: async () => ({ state: 'done', entries: [] }),
+        getConfig: () => DEFAULT_CONFIG,
+        now: () => now,
+        log: () => {},
+        onChange: () => {
+          changes += 1
+        },
+        onReply: async () => {},
+        autoStart: false
+      })
+      empty.stop()
+      assert.equal(changes, 6, 'stopping an empty registry must not notify')
+      const populated = new AsyncWatchRegistry({
+        readReply: async () => ({ state: 'done', entries: [] }),
+        getConfig: () => DEFAULT_CONFIG,
+        now: () => now,
+        log: () => {},
+        onChange: () => {
+          changes += 1
+        },
+        onReply: async () => {},
+        autoStart: false
+      })
+      populated.register(watchRegistration('k4'))
+      assert.equal(changes, 7)
+      populated.stop()
+      assert.equal(changes, 8)
+    })
+})
+
+test('a throwing onChange observer never disrupts the watch path', async () => {
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  let deliveries = 0
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000_000,
+    log: () => {},
+    onChange: () => {
+      throw new Error('observer exploded')
+    },
+    onReply: async () => {
+      deliveries += 1
+    },
+    autoStart: false
+  })
+  assert.doesNotThrow(() => registry.register(watchRegistration('k1')))
+  await registry.pollOnce()
+  assert.equal(deliveries, 1)
+  assert.equal(registry.size, 0)
+})
+
+test('async watch logs classify TTL stop as warn and delivery failure as error', async () => {
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  const logs: Array<{ message: string; level?: LogLevel }> = []
+  let now = 1_000_000
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => now,
+    log: (message, level) => logs.push({ message, level }),
+    onReply: async () => {
+      throw new Error('push failed')
+    },
+    autoStart: false,
+    ttlMs: 10_000
+  })
+  registry.register(watchRegistration('k-expire'))
+  now += 10_000
+  await registry.pollOnce()
+  registry.register(watchRegistration('k-fail'))
+  await registry.pollOnce()
+  const ttl = logs.find((entry) => entry.message.includes('异步回推已停止'))
+  const failed = logs.find((entry) => entry.message.includes('异步回推失败'))
+  assert.ok(ttl)
+  assert.equal(ttl!.level, 'warn')
+  assert.ok(failed)
+  assert.equal(failed!.level, 'error')
+})
+
+test('Bridge reports async watch changes to the observer', async () => {
+  let changes = 0
+  const ctx = setupBridge({
+    observer: {
+      asyncWatchChanged: () => {
+        changes += 1
+      }
+    }
+  })
+  try {
+    await ctx.bridge.handleMessage(dm('m1'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_dm_1'), true)
+    assert.ok(changes >= 1)
+    const beforeDelivery = changes
+    ctx.setReply({
+      entries: [...OLD, handoffEntry(), { kind: 'message', role: 'assistant', text: 'late answer' }]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_dm_1'), false)
+    assert.ok(changes > beforeDelivery)
+  } finally {
     ctx.bridge.stop()
   }
 })

@@ -8831,3 +8831,328 @@ test('diagnostic logs stay isolated per profile and global logs never land in th
     await worker.deactivate()
   }
 })
+
+test('async watch delivery and TTL expiry push status.changed with activeCount zero', async () => {
+  let noticeResolve!: () => void
+  let noticePromise = new Promise<void>((resolve) => {
+    noticeResolve = resolve
+  })
+  let handoffBody = ''
+  let entries: Array<Record<string, unknown>> = []
+  const state: string | null = 'done'
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffBody = input.body
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const originalSend = channel.channel.send as (
+    chatId: string,
+    input: { text?: string; markdown?: string }
+  ) => Promise<unknown>
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    const text = input.text ?? input.markdown ?? ''
+    if (text.includes('后台运行')) noticeResolve()
+    return originalSend(chatId, input)
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 50 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-async-watch-1', 'oc_dm_1'))
+    await noticePromise
+    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    const beforeDelivery = worker.posts.length
+    entries = [
+      { kind: 'message', role: 'user', text: handoffBody },
+      { kind: 'message', role: 'assistant', text: 'async late answer' }
+    ]
+    await main.pollAsyncOnceForTest()
+    await waitFor(() =>
+      worker.posts.slice(beforeDelivery).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (post.payload as { profiles?: Array<Record<string, any>> } | undefined)
+          ?.profiles?.[0]
+        return profile?.metrics?.activeCount === 0
+      })
+    )
+    assert.ok(channel.sent.some((record) => JSON.stringify(record.input).includes('async late answer')))
+
+    // A watch that never receives a reply expires by TTL and still refreshes
+    // status so the panel does not stay stuck at activeCount 1.
+    noticePromise = new Promise<void>((resolve) => {
+      noticeResolve = resolve
+    })
+    channel.emit('message', dmEvent('m-async-watch-2', 'oc_dm_1'))
+    await noticePromise
+    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const beforeTtl = worker.posts.length
+    await main.pollAsyncOnceForTest()
+    await waitFor(() =>
+      worker.posts.slice(beforeTtl).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (post.payload as { profiles?: Array<Record<string, any>> } | undefined)
+          ?.profiles?.[0]
+        return profile?.metrics?.activeCount === 0
+      })
+    )
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    const stopped = warns.entries.find(
+      (entry) => entry.scope === 'bridge' && entry.message.includes('异步回推已停止')
+    )
+    assert.ok(stopped, 'TTL expiry must log a bridge warning')
+    assert.equal(stopped!.level, 'warn')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('logs.list level filters bridge, media and item failure logs accurately', async () => {
+  let failChats = false
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      if (failChats) throw new Error('chat list unavailable')
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async showItem() {
+      throw new Error('item lookup unavailable')
+    },
+    async listItems() {
+      return []
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.downloadResourceToFile = async () => {
+    throw new Error('media download unavailable')
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      imageTransferEnabled: true,
+      fileTransferEnabled: false,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    // Media download degradation is a warning.
+    channel.emit('message', {
+      ...dmEvent('m-level-media', 'oc_dm_1'),
+      rawContentType: 'image',
+      content: '',
+      resources: [{ type: 'image', fileKey: 'img_level' }]
+    })
+    await waitFor(() => worker.logs.join('\n').includes('下载图片失败'))
+
+    // ItemAnswerService hard failure is an error.
+    channel.emit('message', {
+      ...dmEvent('m-level-items', 'oc_dm_1'),
+      content: '/answer 1 yes'
+    })
+    await waitFor(() => worker.logs.join('\n').includes('读取事项 #1 失败'))
+
+    // Bridge hard failure is an error.
+    failChats = true
+    channel.emit('message', dmEvent('m-level-bridge', 'oc_dm_1'))
+    await waitFor(() => worker.logs.join('\n').includes('读取 Bot 会话失败'))
+
+    const errors = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'error'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(errors.ok, true)
+    assert.equal(warns.ok, true)
+    assert.ok(errors.entries.every((entry) => entry.level === 'error'))
+    assert.ok(warns.entries.every((entry) => entry.level === 'warn'))
+    assert.ok(
+      errors.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message.includes('读取 Bot 会话失败')
+      )
+    )
+    assert.ok(
+      errors.entries.some(
+        (entry) => entry.scope === 'items' && entry.message.includes('读取事项 #1 失败')
+      )
+    )
+    assert.equal(
+      errors.entries.some((entry) => entry.scope === 'media'),
+      false,
+      'media degradation must not be classified as an error'
+    )
+    assert.ok(
+      warns.entries.some(
+        (entry) => entry.scope === 'media' && entry.message.includes('下载图片失败')
+      )
+    )
+    assert.equal(
+      warns.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message.includes('读取 Bot 会话失败')
+      ),
+      false
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('pendingItemsCount keeps its last stable value when a multi-bot scan is partial', async () => {
+  const row = {
+    uid: 'u1',
+    number: 9,
+    owner: { name: 'TestBot' },
+    title: 'Ship?',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-9',
+    updatedAt: 1
+  }
+  let failPrimary = false
+  const listCalls: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return []
+    },
+    async listItems(bot: string) {
+      listCalls.push(bot)
+      if (failPrimary && bot === 'TestBot') throw new Error('bot A down')
+      if (bot === 'BotB') return []
+      return [row]
+    },
+    async showItem() {
+      return {
+        item: row,
+        ask: {
+          askEventId: 'evt-1',
+          context: 'A release decision',
+          prompt: 'Ship it?',
+          options: [{ label: 'Yes' }],
+          recommended: 0
+        }
+      }
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: { mappings: {} },
+    cli,
+    channel,
+    config: {
+      botName: 'TestBot',
+      routableBots: ['BotB'],
+      itemCardsEnabled: true,
+      dmAllowlist: ['ou_user']
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const first = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(first.profiles[0]!.pendingItemsCount, 1)
+    assert.deepEqual(listCalls, ['TestBot', 'BotB'])
+
+    // The primary bot's list now fails while BotB succeeds with zero rows: a
+    // partial scan must not overwrite the last stable count with an undercount.
+    failPrimary = true
+    const postsBefore = worker.posts.length
+    await main.pollItemsOnceForTest()
+    const second = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(second.profiles[0]!.pendingItemsCount, 1)
+    assert.equal(listCalls.at(-1), 'BotB')
+    const newPosts = worker.posts.slice(postsBefore) as Array<{
+      event?: string
+      payload?: { profiles?: Array<Record<string, any>> }
+    }>
+    assert.equal(
+      newPosts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          post.payload?.profiles?.[0]?.pendingItemsCount === 0
+      ),
+      false,
+      'a partial multi-bot scan must not publish a zero count'
+    )
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.ok(
+      warns.entries.some(
+        (entry) =>
+          entry.scope === 'items' && entry.message.includes('读取 TestBot 的待确认事项失败')
+      )
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})

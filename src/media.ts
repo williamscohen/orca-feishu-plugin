@@ -29,6 +29,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { truncateUtf16 } from './chunk'
 import type { MessageResource } from './policy'
+import type { LogLevel } from './protocol'
 import { PNG_SLICE_OVERLAP, slicePng } from './png-slice'
 
 /** At most this many images are downloaded per message. */
@@ -95,7 +96,8 @@ export interface MediaStoreOptions {
    * connection even when the shared instance still exists.
    */
   connection?: () => number
-  log?: (message: string, connection?: number) => void
+  /** Failure/degradation logs; `level` defaults to `'info'` when omitted. */
+  log?: (message: string, level?: LogLevel, connection?: number) => void
   maxImages?: number
   maxImageBytes?: number
   /** Per-message inbound file cap (defaults to MEDIA_MAX_INBOUND_FILES). */
@@ -425,7 +427,7 @@ export class MediaStore {
   private readonly dir: string
   private readonly now: () => number
   private readonly connection: (() => number) | undefined
-  private readonly log: (message: string, connection?: number) => void
+  private readonly log: (message: string, level?: LogLevel, connection?: number) => void
   private readonly io: MediaIoSeam | undefined
   private readonly maxImages: number
   private readonly maxImageBytes: number
@@ -553,7 +555,7 @@ export class MediaStore {
       await ensurePrivateDirectory(this.dir)
     } catch (error) {
       if (!active()) return { ...EMPTY_ATTACHMENT }
-      this.log(`创建图片临时目录失败：${describeFailure(error)}`, connection)
+      this.log(`创建图片临时目录失败：${describeFailure(error)}`, 'warn', connection)
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] }
     }
 
@@ -667,7 +669,7 @@ export class MediaStore {
         }
         if (isPermissionFailure(error)) notes.push(MISSING_SCOPE_NOTE)
         else notes.push(DOWNLOAD_FAILED_NOTE)
-        this.log(`下载图片失败：${describeFailure(error)}`, connection)
+        this.log(`下载图片失败：${describeFailure(error)}`, 'warn', connection)
       }
     }
 
@@ -727,7 +729,7 @@ export class MediaStore {
       await ensurePrivateDirectory(this.dir)
     } catch (error) {
       if (!active()) return { ...EMPTY_ATTACHMENT }
-      this.log(`创建文件临时目录失败：${describeFailure(error)}`, connection)
+      this.log(`创建文件临时目录失败：${describeFailure(error)}`, 'warn', connection)
       return {
         text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], new Map(), FILE_BLOCK_HEADER),
         paths: [],
@@ -825,7 +827,7 @@ export class MediaStore {
         }
         if (isPermissionFailure(error)) notes.push(FILE_MISSING_SCOPE_NOTE)
         else notes.push(FILE_DOWNLOAD_FAILED_NOTE)
-        this.log(`下载文件失败：${describeFailure(error)}`, connection)
+        this.log(`下载文件失败：${describeFailure(error)}`, 'warn', connection)
       }
     }
 
@@ -881,7 +883,7 @@ export class MediaStore {
         )
       }
     } catch (error) {
-      if (active()) this.log(`写入图片切片失败：${describeFailure(error)}`, connection)
+      if (active()) this.log(`写入图片切片失败：${describeFailure(error)}`, 'warn', connection)
       for (const slicePath of paths) await removeQuiet(slicePath)
       return null
     }
@@ -928,7 +930,7 @@ export class MediaStore {
     try {
       await rm(this.dir, { recursive: true, force: true })
     } catch (error) {
-      this.log(`清理图片临时目录失败：${describeFailure(error)}`)
+      this.log(`清理图片临时目录失败：${describeFailure(error)}`, 'warn')
     }
   }
 

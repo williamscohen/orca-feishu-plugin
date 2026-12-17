@@ -373,4 +373,6 @@ export interface BridgeObserver {
   taskStarted?(input: BridgeTaskStart): TaskHandle | null | undefined
   /** A session mapping was created or removed during a turn. */
   mappingChanged?(): void
+  /** An async-reply watch was registered, cancelled, stopped or expired. */
+  asyncWatchChanged?(): void
 }

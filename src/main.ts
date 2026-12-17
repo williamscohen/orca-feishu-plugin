@@ -296,6 +296,8 @@ interface AppInstance {
   botDisplayName?: string
   /** Bumped on each avatar refresh so a superseded refresh cannot overwrite a newer one. */
   avatarSyncSeq: number
+  /** Bumped on each binding-count read so a stale concurrent load cannot overwrite a newer count. */
+  activeBindingsSeq: number
   /** Owned `needs-you` rows counted by the most recent completed item scan. */
   pendingItemsCount?: number
 }
@@ -660,7 +662,7 @@ class FeishuBridgeRuntime {
       // connection after a reconnect on the same instance, not just "the
       // instance still exists".
       connection: () => instance.connectionEpoch,
-      log: (message, connection) => {
+      log: (message, level = 'info', connection) => {
         // MediaStore already suppresses prepare-scoped logs once its activity
         // token is invalidated. This is the second gate: the instance must
         // still exist, a prepare-scoped log must belong to the current
@@ -675,7 +677,7 @@ class FeishuBridgeRuntime {
         ) {
           return
         }
-        this.logEvent('info', 'media', message, profile.id)
+        this.logEvent(level, 'media', message, profile.id)
       }
     })
     instance = {
@@ -729,7 +731,8 @@ class FeishuBridgeRuntime {
         registry: decisionCards,
         profileId: profile.id,
         allowedBots: () => configuredBots(instance.profile),
-        log: (message) => this.logEvent('info', 'items', message, instance.profile.id)
+        log: (message, level = 'info') =>
+          this.logEvent(level, 'items', message, instance.profile.id)
       }),
       pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
       ownMessages: new OwnMessageIds(),
@@ -737,7 +740,8 @@ class FeishuBridgeRuntime {
       observability: new ProfileObservability(),
       ...(cachedAvatar ? { avatarDataUri: cachedAvatar.dataUri } : {}),
       ...(cachedAvatar?.botDisplayName ? { botDisplayName: cachedAvatar.botDisplayName } : {}),
-      avatarSyncSeq: 0
+      avatarSyncSeq: 0,
+      activeBindingsSeq: 0
     }
     this.instances.set(profile.id, instance)
     // Seed the cached active-binding count without blocking materialization on
@@ -833,10 +837,13 @@ class FeishuBridgeRuntime {
 
   /** Cached active-binding count from the profile's MappingStore; never throws. */
   private async syncActiveBindings(instance: AppInstance): Promise<void> {
+    const seq = (instance.activeBindingsSeq += 1)
     try {
       if (!this.isCurrentInstance(instance)) return
       const all = await instance.mappings.load()
-      if (!this.isCurrentInstance(instance)) return
+      // A newer sync started while this load was in flight: its snapshot is
+      // the authority, so a stale read must never overwrite the count.
+      if (!this.isCurrentInstance(instance) || instance.activeBindingsSeq !== seq) return
       const nextCount = Object.keys(all).length
       const previous = instance.observability.metrics.activeBindingsCount
       instance.observability.metrics.setActiveBindings(nextCount)
@@ -1190,12 +1197,16 @@ class FeishuBridgeRuntime {
     // Owned `needs-you` rows seen in this scan; published only once every
     // configured bot has been listed so a partial scan never undercounts.
     let pendingCount = 0
+    let scanIncomplete = false
     for (const bot of bots) {
       if (this.disposed || !this.isCurrentChannel(instance, channel)) return
       let items: OrcaItem[]
       try {
         items = await this.cli.listItems(bot, { status: 'needs-you', limit: 20 })
       } catch (error) {
+        // One failed bot makes the whole scan partial: keep the last stable
+        // count instead of publishing an undercount.
+        scanIncomplete = true
         this.logEvent('warn', 'items', `读取 ${bot} 的待确认事项失败：${describeError(error)}`, instance.profile.id)
         continue
       }
@@ -1265,7 +1276,8 @@ class FeishuBridgeRuntime {
             instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
             instance.ownMessages.add(messageId)
           },
-          (message) => this.logEvent('warn', 'items', `发送决策卡失败：${describeError(message)}`, instance.profile.id),
+          (message, level = 'error') =>
+            this.logEvent(level, 'items', `发送决策卡失败：${describeError(message)}`, instance.profile.id),
           () => !stillCurrent()
         )
         // A delete during one target's send cancels every later target. Even
@@ -1287,7 +1299,7 @@ class FeishuBridgeRuntime {
         }
       }
     }
-    this.setPendingItemsCount(instance, pendingCount)
+    if (!scanIncomplete) this.setPendingItemsCount(instance, pendingCount)
   }
 
   /** Records one item's list fingerprint; bounded so a long run cannot grow. */
@@ -2572,7 +2584,8 @@ class FeishuBridgeRuntime {
         switchGate: instance.sessionGate,
         options: runtimeOverrides.bridgeOptions,
         getConfig: () => instance.profile,
-        log: (message) => this.logEvent('info', 'bridge', message, instance.profile.id),
+        log: (message, level = 'info') =>
+          this.logEvent(level, 'bridge', message, instance.profile.id),
         observer: {
           admitted: () => {
             instance.observability.metrics.recordMessage()
@@ -2603,7 +2616,8 @@ class FeishuBridgeRuntime {
           },
           mappingChanged: () => {
             void this.syncActiveBindings(instance)
-          }
+          },
+          asyncWatchChanged: () => this.postStatus()
         },
         onRefused: (refused) => this.recordRefused(instance, refused),
         // Second gate next to `bridge.stop()`: a delete/retire that commits

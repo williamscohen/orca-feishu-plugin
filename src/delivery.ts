@@ -13,6 +13,7 @@
 // When host-authenticated reply routing (stablyai/orca#65543) lands, only this
 // class needs a new transport; bridge and panel callers stay unchanged.
 import { chunkText } from './chunk'
+import type { LogLevel } from './protocol'
 import type { OwnMessageIds } from './own-message'
 import {
   normalizeReplyCardMode,
@@ -82,7 +83,7 @@ export interface DeliveryOptions {
   isStopped?: () => boolean
   /** Bounded set of card ids this app sent, fed to reference expansion. */
   ownMessages?: OwnMessageIds
-  log?: (message: string) => void
+  log?: (message: string, level?: LogLevel) => void
   /** Dedupe keys retained for the process lifetime. */
   maxDedupeKeys?: number
 }
@@ -160,7 +161,7 @@ export class Delivery {
   private readonly channel: DeliveryChannel
   private readonly isStopped: () => boolean
   private readonly ownMessages: OwnMessageIds | undefined
-  private readonly log: (message: string) => void
+  private readonly log: (message: string, level?: LogLevel) => void
   private readonly maxDedupeKeys: number
   /** Insertion-ordered so the oldest key is evicted first. */
   private readonly delivered = new Set<string>()
@@ -207,7 +208,7 @@ export class Delivery {
       this.remember(dedupeKey)
       return messageId ? { delivered: true, messageId } : { delivered: true }
     } catch (error) {
-      this.log(`外发消息失败：${describeError(error)}`)
+      this.log(`外发消息失败：${describeError(error)}`, 'error')
       return { delivered: false, permissionDenied: isPermissionFailure(error) }
     }
   }
@@ -232,7 +233,7 @@ export class Delivery {
       this.remember(dedupeKey)
       return true
     } catch (error) {
-      this.log(`markdown 发送失败，改用纯文本：${describeError(error)}`)
+      this.log(`markdown 发送失败，改用纯文本：${describeError(error)}`, 'warn')
     }
     if (this.isStopped()) return false
     try {
@@ -240,7 +241,7 @@ export class Delivery {
       this.remember(dedupeKey)
       return true
     } catch (error) {
-      this.log(`纯文本发送失败：${describeError(error)}`)
+      this.log(`纯文本发送失败：${describeError(error)}`, 'error')
       return false
     }
   }
@@ -291,10 +292,10 @@ export class Delivery {
       )
       if (!result.delivered) {
         if (sent === 0) {
-          this.log('回复卡片发送失败，降级为原消息格式。')
+          this.log('回复卡片发送失败，降级为原消息格式。', 'warn')
           return this.sendReplyFallback(target, text, options)
         }
-        this.log('回复卡片部分发送失败，已停止后续卡片。')
+        this.log('回复卡片部分发送失败，已停止后续卡片。', 'error')
         return false
       }
       sent += 1
@@ -368,7 +369,7 @@ export class Delivery {
       ) {
         throw error
       }
-      this.log(`话题回复失败，降级为普通回复：${describeError(error)}`)
+      this.log(`话题回复失败，降级为普通回复：${describeError(error)}`, 'warn')
       return await this.channel.send(
         target,
         input,

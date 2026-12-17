@@ -214,8 +214,9 @@ export type TaskCommandKind =
   | '/new'
   | '/status'
 
-/** One recent-task summary. Metadata only: never message text, ids or credentials. */
+/** One recent-task summary. Metadata only: never message text, reply or credentials. */
 export interface RecentTaskView {
+  /** Task correlation id (internal metadata only; not a message body, reply or credential). */
   id: string
   at: number
   scope: TaskScope
@@ -237,7 +238,10 @@ export interface LogEntryView {
 }
 
 export interface LogsListResult extends ActionResult {
-  /** Newest first. */
+  /**
+   * Newest first. When the request omitted `profileId`, only the global log
+   * ring is read; it never falls back to the first profile's ring.
+   */
   entries: LogEntryView[]
 }
 
@@ -449,10 +453,18 @@ declare module 'orca' {
       output: AvatarRefreshResult
     }
     'logs.list': {
+      /**
+       * Omitting `profileId` reads only the global log ring; it never falls
+       * back to the first profile's ring. `level` filters exact level.
+       */
       input: { profileId?: string; level?: LogLevel } | undefined
       output: LogsListResult
     }
     'logs.clear': {
+      /**
+       * Omitting `profileId` clears only the global log ring; it never clears
+       * (or falls back to) any profile's ring.
+       */
       input: { profileId?: string } | undefined
       output: ActionResult
     }

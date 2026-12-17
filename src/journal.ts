@@ -12,6 +12,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { stripAnsi } from './chunk'
 import { sanitizeCliText } from './cli'
+import type { LogLevel } from './protocol'
 
 export interface RichStep {
   name: string
@@ -26,7 +27,7 @@ export interface JournalProgress {
 }
 
 export interface JournalProgressOptions {
-  log?: (message: string) => void
+  log?: (message: string, level?: LogLevel) => void
   /** An explicit user-data directory to look in first. */
   userDataPath?: string
   /** An explicit database file; tests use this. */
@@ -167,7 +168,7 @@ function outputHead(output: unknown): string {
 }
 
 export class JournalProgressReader {
-  private readonly log?: (message: string) => void
+  private readonly log?: (message: string, level?: LogLevel) => void
   private readonly explicitDbPath?: string
   private readonly userDataPath?: string
   private readonly maxRows: number
@@ -381,7 +382,7 @@ export class JournalProgressReader {
     this.closeDatabase()
     if (!this.loggedUnavailable) {
       this.loggedUnavailable = true
-      this.log?.(message)
+      this.log?.(message, 'warn')
     }
   }
 }
