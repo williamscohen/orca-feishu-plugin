@@ -502,3 +502,102 @@ test('an imported display name is stripped of control characters and capped at 8
   assert.equal(second.name!.length, 80)
   assert.equal(second.name, 'N'.repeat(80))
 })
+
+test('async notice and reply title settings are exported and round-trip through a backup', () => {
+  const app = profile('default', 'cli_1', {
+    asyncWaitNoticeDm: '私聊等待提示',
+    asyncWaitNoticeGroup: '群聊等待提示\n第二行',
+    asyncReplyTitleMode: 'custom',
+    asyncReplyTitleCustom: '结果来自 {bot}'
+  })
+  const exported = exportBackup([app], Date.UTC(2026, 0, 1))
+  const out = exported.apps[0]
+  assert.equal(out.asyncWaitNoticeDm, '私聊等待提示')
+  assert.equal(out.asyncWaitNoticeGroup, '群聊等待提示\n第二行')
+  assert.equal(out.asyncReplyTitleMode, 'custom')
+  assert.equal(out.asyncReplyTitleCustom, '结果来自 {bot}')
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].asyncWaitNoticeDm, '私聊等待提示')
+  assert.equal(parsed.apps[0].asyncWaitNoticeGroup, '群聊等待提示\n第二行')
+  assert.equal(parsed.apps[0].asyncReplyTitleMode, 'custom')
+  assert.equal(parsed.apps[0].asyncReplyTitleCustom, '结果来自 {bot}')
+
+  const merged = mergeBackupIntoProfiles([], parsed.apps)
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].asyncWaitNoticeDm, '私聊等待提示')
+  assert.equal(merged.apps[0].asyncWaitNoticeGroup, '群聊等待提示\n第二行')
+  assert.equal(merged.apps[0].asyncReplyTitleMode, 'custom')
+  assert.equal(merged.apps[0].asyncReplyTitleCustom, '结果来自 {bot}')
+})
+
+test('imported async notice and title fields are normalized from hostile input', () => {
+  const dirtyNotice = `  ${'n'.repeat(400)} \u0000\u202E`
+  const dirtyTitle = `  {bot}\r\n\t完成 ${'t'.repeat(200)}  `
+  const result = parseBackup(
+    payload([
+      {
+        appId: 'cli_1',
+        asyncWaitNoticeDm: dirtyNotice,
+        asyncWaitNoticeGroup: ' line1\r\nline2 ',
+        asyncReplyTitleMode: 'bogus',
+        asyncReplyTitleCustom: dirtyTitle
+      }
+    ])
+  )
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  const app = result.apps[0]
+  assert.equal(app.asyncWaitNoticeDm.length, 300)
+  assert.equal(app.asyncWaitNoticeDm.includes('\u0000'), false)
+  assert.equal(app.asyncWaitNoticeDm.includes('\u202E'), false)
+  assert.equal(app.asyncWaitNoticeGroup, 'line1\nline2')
+  assert.equal(app.asyncReplyTitleMode, 'default')
+  assert.equal(app.asyncReplyTitleCustom.startsWith('{bot} 完成 t'), true)
+  assert.equal(app.asyncReplyTitleCustom.length, 120)
+})
+
+test('an older backup without the async notice/title fields imports with defaults', () => {
+  const legacy = parseBackup(
+    payload([
+      {
+        id: 'app_old',
+        appId: 'cli_old',
+        name: 'Legacy',
+        botName: 'OldBot',
+        asyncPushEnabled: true,
+        replyCardMode: 'classic'
+      }
+    ])
+  )
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  const app = legacy.apps[0]
+  assert.equal(app.appId, 'cli_old')
+  assert.equal(app.botName, 'OldBot')
+  assert.equal(app.replyCardMode, 'classic')
+  assert.equal(app.asyncWaitNoticeDm, '')
+  assert.equal(app.asyncWaitNoticeGroup, '')
+  assert.equal(app.asyncReplyTitleMode, 'default')
+  assert.equal(app.asyncReplyTitleCustom, '')
+  const merged = mergeBackupIntoProfiles([profile('default', 'cli_other')], legacy.apps)
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  const imported = merged.apps.find((item) => item.appId === 'cli_old')
+  assert.ok(imported)
+  assert.equal(imported.asyncWaitNoticeDm, '')
+  assert.equal(imported.asyncWaitNoticeGroup, '')
+  assert.equal(imported.asyncReplyTitleMode, 'default')
+  assert.equal(imported.asyncReplyTitleCustom, '')
+})
+
+test('the async fields do not widen the backup field whitelist', () => {
+  for (const field of ['asyncWaitNotice', 'asyncReplyTitle', 'asyncReplyHeader']) {
+    const result = parseBackup(payload([{ appId: 'cli_1', [field]: 'x' }]))
+    assert.equal(result.ok, false)
+    assert.match((result as { error: string }).error, /不支持的字段/)
+  }
+})

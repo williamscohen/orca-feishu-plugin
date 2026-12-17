@@ -1,6 +1,7 @@
 // The panel <-> worker contract, declared once and imported by both sides.
 // Everything here is plain JSON data; the worker never sends the app secret back.
 import type { ReplyCardMode } from './reply-card'
+import type { AsyncReplyTitleMode } from './config'
 
 export interface BotView {
   id: string
@@ -110,6 +111,14 @@ export interface AppProfileView {
   showProgress: boolean
   replyTimeoutMinutes: number
   asyncPushEnabled: boolean
+  /** Custom timeout wait notice when async push lands in a DM (or group owner-dm). */
+  asyncWaitNoticeDm: string
+  /** Custom timeout wait notice when async push lands in a group (in-place). */
+  asyncWaitNoticeGroup: string
+  /** Async reply header mode: default, custom or hidden. */
+  asyncReplyTitleMode: AsyncReplyTitleMode
+  /** Custom async reply header text (`{bot}` expands to the bot name). */
+  asyncReplyTitleCustom: string
   itemCardsEnabled: boolean
   imageTransferEnabled: boolean
   fileTransferEnabled: boolean
@@ -156,6 +165,10 @@ export interface ConfigInput {
   showProgress: boolean
   replyTimeoutMinutes: number
   asyncPushEnabled?: boolean
+  asyncWaitNoticeDm?: string
+  asyncWaitNoticeGroup?: string
+  asyncReplyTitleMode?: AsyncReplyTitleMode
+  asyncReplyTitleCustom?: string
   itemCardsEnabled?: boolean
   imageTransferEnabled?: boolean
   fileTransferEnabled?: boolean

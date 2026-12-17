@@ -405,12 +405,17 @@
   }
 
   // src/text.ts
+  var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
   var ZWNJ = String.fromCharCode(8204);
   var ZWJ = String.fromCharCode(8205);
   var INLINE_UNRENDERABLE_RUN = new RegExp(
     String.raw`(?:[\s\p{Cc}\p{Zl}\p{Zp}]|(?!(?:${ZWNJ}|${ZWJ}))\p{Cf})+`,
     "gu"
   );
+  function collapseInlineUnrenderable(value) {
+    return value.replace(LONE_SURROGATE, "").replace(INLINE_UNRENDERABLE_RUN, " ");
+  }
+  var HANDOFF_CONTROLS = /[\u0000-\u0008\u000B-\u001F\u007F\u0080-\u009F]/g;
   var HANDOFF_FORMAT = new RegExp(
     String.raw`(?!(?:${ZWNJ}|${ZWJ}))\p{Cf}`,
     "gu"
@@ -419,6 +424,19 @@
     `[${String.fromCharCode(8232)}${String.fromCharCode(8233)}]`,
     "g"
   );
+  function sanitizeHandoffText(value) {
+    return value.replace(LONE_SURROGATE, "").replace(HANDOFF_CONTROLS, "").replace(HANDOFF_FORMAT, "").replace(LINE_SEPARATORS, "\n");
+  }
+
+  // src/chunk.ts
+  function truncateUtf16(text, maxLength) {
+    if (maxLength <= 0) return "";
+    if (text.length <= maxLength) return text;
+    let end = maxLength;
+    const code = text.charCodeAt(end - 1);
+    if (code >= 55296 && code <= 56319) end -= 1;
+    return text.slice(0, end);
+  }
 
   // src/reply-card.ts
   var REPLY_CARD_MODES = ["smart", "compact", "expanded", "classic"];
@@ -436,6 +454,35 @@
   }
 
   // src/config.ts
+  var ASYNC_REPLY_TITLE_MODES = [
+    "default",
+    "custom",
+    "hidden"
+  ];
+  function isAsyncReplyTitleMode(value) {
+    return typeof value === "string" && ASYNC_REPLY_TITLE_MODES.includes(value);
+  }
+  function normalizeAsyncReplyTitleMode(value) {
+    return isAsyncReplyTitleMode(value) ? value : "default";
+  }
+  var MAX_ASYNC_WAIT_NOTICE_LENGTH = 300;
+  var MAX_ASYNC_REPLY_TITLE_LENGTH = 120;
+  function normalizeAsyncWaitNotice(value) {
+    if (typeof value !== "string") return "";
+    const text = truncateUtf16(
+      sanitizeHandoffText(value.replace(/\r\n?/g, "\n")).trim(),
+      MAX_ASYNC_WAIT_NOTICE_LENGTH
+    );
+    return text.trimEnd();
+  }
+  function normalizeAsyncReplyTitleCustom(value) {
+    if (typeof value !== "string") return "";
+    const text = truncateUtf16(
+      collapseInlineUnrenderable(value).replace(/\s+/g, " ").trim(),
+      MAX_ASYNC_REPLY_TITLE_LENGTH
+    );
+    return text.trimEnd();
+  }
   var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
   var GROUP_RECENT_CONTEXT_MAX = 50;
   var GROUP_OVERRIDE_PATTERN = /^(oc_[^\s=]{1,200})=(\d{1,3})$/;
@@ -476,6 +523,10 @@
     showProgress: false,
     replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
     asyncPushEnabled: true,
+    asyncWaitNoticeDm: "",
+    asyncWaitNoticeGroup: "",
+    asyncReplyTitleMode: "default",
+    asyncReplyTitleCustom: "",
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,
@@ -486,7 +537,7 @@
   };
   var DEFAULT_APP_NAME = "Feishu App";
   function isBlankAppProfile(app) {
-    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
+    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
   }
 
   // src/panel/state.ts
@@ -534,7 +585,10 @@
     "dmAllowlist",
     "groupAllowlist",
     "groupSenderAllowlist",
-    "groupRecentContextOverrides"
+    "groupRecentContextOverrides",
+    "asyncWaitNoticeDm",
+    "asyncWaitNoticeGroup",
+    "asyncReplyTitleCustom"
   ];
   var DISCRETE_DRAFT_KEYS = [
     "name",
@@ -548,6 +602,7 @@
     "showProgress",
     "replyTimeoutMinutes",
     "asyncPushEnabled",
+    "asyncReplyTitleMode",
     "itemCardsEnabled",
     "imageTransferEnabled",
     "fileTransferEnabled",
@@ -576,6 +631,10 @@
       showProgress: config.showProgress,
       replyTimeoutMinutes: config.replyTimeoutMinutes,
       asyncPushEnabled: config.asyncPushEnabled,
+      asyncWaitNoticeDm: config.asyncWaitNoticeDm,
+      asyncWaitNoticeGroup: config.asyncWaitNoticeGroup,
+      asyncReplyTitleMode: config.asyncReplyTitleMode,
+      asyncReplyTitleCustom: config.asyncReplyTitleCustom,
       itemCardsEnabled: config.itemCardsEnabled,
       imageTransferEnabled: config.imageTransferEnabled,
       fileTransferEnabled: config.fileTransferEnabled,
@@ -602,6 +661,12 @@
   }
   function parseGroupRecentContextOverrideText(text) {
     return normalizeGroupRecentContextOverrides([text]);
+  }
+  function isStringTextDraftKey(key) {
+    return key === "asyncWaitNoticeDm" || key === "asyncWaitNoticeGroup" || key === "asyncReplyTitleCustom";
+  }
+  function normalizeStringTextDraft(key, text) {
+    return key === "asyncReplyTitleCustom" ? normalizeAsyncReplyTitleCustom(text) : normalizeAsyncWaitNotice(text);
   }
   function parsedTextKey(draft, key) {
     return key === "groupRecentContextOverrides" ? parseGroupRecentContextOverrideText(draft[key]) : parseIdLines(draft[key]);
@@ -669,6 +734,10 @@ ${value}` : value;
       showProgress: draft.showProgress,
       replyTimeoutMinutes: draft.replyTimeoutMinutes,
       asyncPushEnabled: draft.asyncPushEnabled,
+      asyncWaitNoticeDm: normalizeAsyncWaitNotice(draft.asyncWaitNoticeDm),
+      asyncWaitNoticeGroup: normalizeAsyncWaitNotice(draft.asyncWaitNoticeGroup),
+      asyncReplyTitleMode: normalizeAsyncReplyTitleMode(draft.asyncReplyTitleMode),
+      asyncReplyTitleCustom: normalizeAsyncReplyTitleCustom(draft.asyncReplyTitleCustom),
       itemCardsEnabled: draft.itemCardsEnabled,
       imageTransferEnabled: draft.imageTransferEnabled,
       fileTransferEnabled: draft.fileTransferEnabled,
@@ -684,9 +753,12 @@ ${value}` : value;
     return left.length === right.length && left.every((value, index) => value === right[index]);
   }
   function dirtyTextKeys(draft, saved) {
-    return TEXT_DRAFT_KEYS.filter(
-      (key) => !sameList(parsedTextKey(draft, key), saved[key])
-    );
+    return TEXT_DRAFT_KEYS.filter((key) => {
+      if (isStringTextDraftKey(key)) {
+        return normalizeStringTextDraft(key, draft[key]) !== saved[key];
+      }
+      return !sameList(parsedTextKey(draft, key), saved[key]);
+    });
   }
   function countDirtyTextKeys(draft, saved) {
     return dirtyTextKeys(draft, saved).length;
@@ -706,6 +778,12 @@ ${value}` : value;
         return { ...draft, groupSenderAllowlist: text };
       case "groupRecentContextOverrides":
         return { ...draft, groupRecentContextOverrides: text };
+      case "asyncWaitNoticeDm":
+        return { ...draft, asyncWaitNoticeDm: text };
+      case "asyncWaitNoticeGroup":
+        return { ...draft, asyncWaitNoticeGroup: text };
+      case "asyncReplyTitleCustom":
+        return { ...draft, asyncReplyTitleCustom: text };
     }
   }
   function buildDiscreteSaveInput(saved, patch) {
@@ -723,6 +801,9 @@ ${value}` : value;
       merged.replyTimeoutMinutes = patch.replyTimeoutMinutes;
     }
     if (patch.asyncPushEnabled !== void 0) merged.asyncPushEnabled = patch.asyncPushEnabled;
+    if (patch.asyncReplyTitleMode !== void 0) {
+      merged.asyncReplyTitleMode = patch.asyncReplyTitleMode;
+    }
     if (patch.itemCardsEnabled !== void 0) merged.itemCardsEnabled = patch.itemCardsEnabled;
     if (patch.imageTransferEnabled !== void 0) {
       merged.imageTransferEnabled = patch.imageTransferEnabled;
@@ -770,12 +851,21 @@ ${value}` : value;
       dmAllowlist: idsToText(saved.dmAllowlist),
       groupAllowlist: idsToText(saved.groupAllowlist),
       groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
-      groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides)
+      groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides),
+      asyncWaitNoticeDm: saved.asyncWaitNoticeDm,
+      asyncWaitNoticeGroup: saved.asyncWaitNoticeGroup,
+      asyncReplyTitleCustom: saved.asyncReplyTitleCustom
     };
   }
   function mergeConfigIntoDraft(next, draft, previous, pendingDiscreteKeys = /* @__PURE__ */ new Set()) {
     const merged = draftFromConfig(next);
     for (const key of TEXT_DRAFT_KEYS) {
+      if (isStringTextDraftKey(key)) {
+        const draftValue = normalizeStringTextDraft(key, draft[key]);
+        if (draftValue === next[key]) continue;
+        if (draftValue !== previous[key]) merged[key] = draft[key];
+        continue;
+      }
       const draftList = parsedTextKey(draft, key);
       if (key === "groupRecentContextOverrides") {
         if (sameList(draftList, next[key])) continue;
@@ -800,6 +890,9 @@ ${value}` : value;
     }
     if (pendingDiscreteKeys.has("asyncPushEnabled")) {
       merged.asyncPushEnabled = draft.asyncPushEnabled;
+    }
+    if (pendingDiscreteKeys.has("asyncReplyTitleMode")) {
+      merged.asyncReplyTitleMode = draft.asyncReplyTitleMode;
     }
     if (pendingDiscreteKeys.has("itemCardsEnabled")) {
       merged.itemCardsEnabled = draft.itemCardsEnabled;
@@ -843,6 +936,8 @@ ${value}` : value;
         return draft.replyTimeoutMinutes === values.replyTimeoutMinutes;
       case "asyncPushEnabled":
         return draft.asyncPushEnabled === values.asyncPushEnabled;
+      case "asyncReplyTitleMode":
+        return draft.asyncReplyTitleMode === values.asyncReplyTitleMode;
       case "itemCardsEnabled":
         return draft.itemCardsEnabled === values.itemCardsEnabled;
       case "imageTransferEnabled":
@@ -894,6 +989,9 @@ ${value}` : value;
           break;
         case "asyncPushEnabled":
           next = { ...next, asyncPushEnabled: saved.asyncPushEnabled };
+          break;
+        case "asyncReplyTitleMode":
+          next = { ...next, asyncReplyTitleMode: saved.asyncReplyTitleMode };
           break;
         case "itemCardsEnabled":
           next = { ...next, itemCardsEnabled: saved.itemCardsEnabled };
@@ -2985,6 +3083,10 @@ ${value}` : value;
     showProgress: false,
     replyTimeoutMinutes: 2,
     asyncPushEnabled: true,
+    asyncWaitNoticeDm: "",
+    asyncWaitNoticeGroup: "",
+    asyncReplyTitleMode: "default",
+    asyncReplyTitleCustom: "",
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,

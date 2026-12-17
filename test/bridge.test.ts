@@ -11,6 +11,8 @@ import {
   NOTIFY,
   buildSubject,
   groupAppLink,
+  resolveAsyncReplyHeader,
+  resolveAsyncWaitNotice,
   sanitizeLabel,
   SUBJECT_LABEL_MAX,
   type BridgeGateway,
@@ -6218,5 +6220,670 @@ test('a mapping conflict while creating a chat marks the observed task as error'
     assert.ok(notices.some((text) => text.includes(NOTIFY.createFailed)))
   } finally {
     ctx.stateFile.cleanup()
+  }
+})
+
+function asyncTurnGateway(chatId = 'chat-1'): {
+  gateway: BridgeGateway
+  answer: (text: string, ref?: string, sender?: string) => void
+} {
+  let handoffBody = ''
+  let state = 'working'
+  const entries: TranscriptEntry[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [{ id: chatId, title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state, entries: [...entries], limited: false }
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+    }
+  }
+  return {
+    gateway,
+    answer(text: string, ref = 'm1', sender = 'user-1') {
+      const dynamic = handoffBody
+        .replace(HANDOFF_STATIC_PREFIX, '')
+        .replace(new RegExp(`\\n\\[ref: ${ref}\\]$`), '')
+      entries.push(handoffEntry(dynamic, sender, ref))
+      entries.push({ kind: 'message', role: 'assistant', text })
+      state = 'done'
+    }
+  }
+}
+
+const DM_MAPPING = { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } }
+const GROUP_MAPPING = { oc_group: { orcaChatId: 'chat-group', updatedAt: 1 } }
+
+test('resolveAsyncWaitNotice picks the custom notice for where the async push lands', () => {
+  const config = {
+    groupReplyMode: 'in-place' as const,
+    asyncWaitNoticeDm: ' 私聊\n提醒 ',
+    asyncWaitNoticeGroup: '群提醒'
+  }
+  assert.equal(resolveAsyncWaitNotice({ chatType: 'p2p' }, config), '私聊\n提醒')
+  assert.equal(resolveAsyncWaitNotice({ chatType: 'group' }, config), '群提醒')
+  assert.equal(
+    resolveAsyncWaitNotice({ chatType: 'group' }, { ...config, groupReplyMode: 'owner-dm' }),
+    '私聊\n提醒'
+  )
+  assert.equal(
+    resolveAsyncWaitNotice({ chatType: 'p2p' }, { ...config, asyncWaitNoticeDm: '  \n\t ' }),
+    NOTIFY.asyncQueued
+  )
+  assert.equal(
+    resolveAsyncWaitNotice({ chatType: 'group' }, { ...config, asyncWaitNoticeGroup: ' \t ' }),
+    NOTIFY.asyncQueued
+  )
+})
+
+test('resolveAsyncReplyHeader expands {bot} literally and falls back cleanly', () => {
+  const defaultTitle = '📬 异步回推（TestBot，任务已完成）'
+  assert.equal(
+    resolveAsyncReplyHeader({ asyncReplyTitleMode: 'default', asyncReplyTitleCustom: 'never' }, 'TestBot'),
+    defaultTitle
+  )
+  assert.equal(
+    resolveAsyncReplyHeader(
+      { asyncReplyTitleMode: 'custom', asyncReplyTitleCustom: '完成：{bot} / {bot}' },
+      'TestBot'
+    ),
+    '完成：TestBot / TestBot'
+  )
+  assert.equal(
+    resolveAsyncReplyHeader(
+      { asyncReplyTitleMode: 'custom', asyncReplyTitleCustom: '任务完成 {bot}' },
+      '$& $1 $$'
+    ),
+    '任务完成 $& $1 $$'
+  )
+  assert.equal(
+    resolveAsyncReplyHeader(
+      { asyncReplyTitleMode: 'custom', asyncReplyTitleCustom: '  标题\n\t控制  完成  ' },
+      'TestBot'
+    ),
+    '标题 控制 完成'
+  )
+  assert.equal(
+    resolveAsyncReplyHeader({ asyncReplyTitleMode: 'custom', asyncReplyTitleCustom: '  \t ' }, 'TestBot'),
+    defaultTitle
+  )
+  assert.equal(
+    resolveAsyncReplyHeader({ asyncReplyTitleMode: 'hidden', asyncReplyTitleCustom: 'x' }, 'TestBot'),
+    ''
+  )
+  assert.equal(
+    resolveAsyncReplyHeader(
+      { asyncReplyTitleMode: 'bogus' as never, asyncReplyTitleCustom: 'x' },
+      'TestBot'
+    ),
+    defaultTitle
+  )
+})
+
+test('a DM timeout uses the custom wait notice and falls back when blank', async () => {
+  const cases: Array<[string, string]> = [
+    ['后台处理中，稍后推送。', '后台处理中，稍后推送。'],
+    ['  \n\t ', NOTIFY.asyncQueued]
+  ]
+  for (const [notice, expected] of cases) {
+    const turn = asyncTurnGateway()
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: turn.gateway,
+        mappings: DM_MAPPING,
+        options: { replyTimeoutMs: 30 },
+        config: { asyncWaitNoticeDm: notice }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      await settle(ctx.bridge)
+      const texts = ctx.sent
+        .map(textOf)
+        .filter((text): text is string => text !== null)
+      assert.deepEqual(texts, [expected])
+      assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a group in-place timeout uses the group notice and never the DM one', async () => {
+  const cases: Array<[string, string]> = [
+    ['群里请稍候', '群里请稍候'],
+    ['   ', NOTIFY.asyncQueued]
+  ]
+  for (const [groupNotice, expected] of cases) {
+    const turn = asyncTurnGateway('chat-group')
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: turn.gateway,
+        mappings: GROUP_MAPPING,
+        options: { replyTimeoutMs: 30 },
+        config: {
+          asyncWaitNoticeDm: '私聊专用',
+          asyncWaitNoticeGroup: groupNotice
+        }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+      await settle(ctx.bridge)
+      const notice = ctx.sent.find((record) => 'text' in record.input)
+      assert.ok(notice && 'text' in notice.input)
+      assert.equal(notice.chatId, 'oc_group')
+      assert.equal(notice.input.text, expected)
+      assert.equal(notice.options?.replyTo, 'm1')
+      assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a group owner-dm timeout uses the DM notice and keeps the group link', async () => {
+  const turn = asyncTurnGateway('chat-group')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: GROUP_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: {
+        groupReplyMode: 'owner-dm',
+        asyncWaitNoticeDm: '私聊提醒',
+        asyncWaitNoticeGroup: '群提醒'
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    await settle(ctx.bridge)
+    const link = groupAppLink('oc_group', 'feishu')
+    const notice = ctx.sent.find((record) => 'text' in record.input)
+    assert.ok(notice && 'text' in notice.input)
+    assert.equal(notice.chatId, 'ou_user')
+    assert.equal(notice.input.text, `私聊提醒\n\n回到原群：${link}`)
+
+    turn.answer('late answer')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.filter((record) => 'markdown' in record.input).at(-1)
+    assert.ok(push && 'markdown' in push.input)
+    assert.equal(push.chatId, 'ou_user')
+    assert.equal(push.input.markdown, `📬 异步回推（TestBot，任务已完成）\n\nlate answer\n\n回到原群：${link}`)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a timeout with async push off keeps the built-in notice despite custom text', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: null },
+    {
+      options: { replyTimeoutMs: 30 },
+      config: {
+        asyncPushEnabled: false,
+        asyncWaitNoticeDm: '自定义私聊等待',
+        asyncWaitNoticeGroup: '自定义群等待'
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, [NOTIFY.timedOut])
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a custom wait notice is cleaned and never sent after a recall or stop', async () => {
+  const turn = asyncTurnGateway()
+  const cleaned = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: { asyncWaitNoticeDm: '\n  第一行\r\n第二行  \n' }
+    }
+  )
+  try {
+    assert.deepEqual(await cleaned.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(cleaned.bridge)
+    const texts = cleaned.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, ['第一行\n第二行'])
+  } finally {
+    cleaned.stateFile.cleanup()
+  }
+
+  for (const action of ['recall', 'stop'] as const) {
+    const readStarted = deferred()
+    const releaseRead = deferred()
+    let handoffSent = false
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff() {
+        handoffSent = true
+      },
+      async readReply() {
+        if (!handoffSent) return emptyRead('done')
+        readStarted.resolve()
+        await releaseRead.promise
+        return emptyRead('working')
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        mappings: DM_MAPPING,
+        options: { replyTimeoutMs: 30 },
+        config: { asyncWaitNoticeDm: '不应发出的自定义等待' }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      await readStarted.promise
+      if (action === 'recall') await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+      else ctx.bridge.stop()
+      releaseRead.resolve()
+      await flushEventLoop()
+      await flushEventLoop()
+      assert.equal(
+        ctx.sent.some((record) => (textOf(record) ?? '').includes('不应发出的自定义等待')),
+        false
+      )
+      assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    } finally {
+      releaseRead.resolve()
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a failed timeout card update falls back to the custom notice while success sends none', async () => {
+  const failedTurn = asyncTurnGateway()
+  const failed = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: failedTurn.gateway,
+      mappings: DM_MAPPING,
+      progress: true,
+      failCardUpdate: true,
+      options: { replyTimeoutMs: 30 },
+      config: { asyncWaitNoticeDm: '后台仍在运行，稍后推送。' }
+    }
+  )
+  try {
+    assert.deepEqual(await failed.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(failed.bridge)
+    const texts = failed.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, ['后台仍在运行，稍后推送。'])
+    assert.equal(failed.bridge.asyncWatcher.size, 1)
+  } finally {
+    failed.stateFile.cleanup()
+  }
+
+  const okTurn = asyncTurnGateway()
+  const ok = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: okTurn.gateway,
+      mappings: DM_MAPPING,
+      progress: true,
+      options: { replyTimeoutMs: 30 },
+      config: { asyncWaitNoticeDm: '不应重复发送' }
+    }
+  )
+  try {
+    assert.deepEqual(await ok.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ok.bridge)
+    assert.equal(ok.sent.some((record) => 'text' in record.input), false)
+    assert.equal(ok.bridge.asyncWatcher.size, 1)
+  } finally {
+    ok.stateFile.cleanup()
+  }
+})
+
+test('a custom async reply header expands {bot} and replaces the default title', async () => {
+  const turn = asyncTurnGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: {
+        botName: 'A$&B$1C$$',
+        asyncReplyTitleMode: 'custom',
+        asyncReplyTitleCustom: '✅ {bot} 已完成'
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('late body')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(push && 'markdown' in push.input)
+    assert.equal(push.input.markdown, '✅ A$&B$1C$$ 已完成\n\nlate body')
+    assert.equal(push.options?.replyTo, 'm1')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a blank custom async reply header falls back to the default title', async () => {
+  const turn = asyncTurnGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: { asyncReplyTitleMode: 'custom', asyncReplyTitleCustom: '  \t ' }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('late body')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(push && 'markdown' in push.input)
+    assert.equal(push.input.markdown, '📬 异步回推（TestBot，任务已完成）\n\nlate body')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a hidden async title strips the header and leading blank lines but keeps formatting', async () => {
+  const turn = asyncTurnGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: { asyncReplyTitleMode: 'hidden' }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('\n\n   indented first\n\t第二行\n\n末尾')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(push && 'markdown' in push.input)
+    assert.equal(push.input.markdown, '   indented first\n\t第二行\n\n末尾')
+    assert.equal(push.options?.replyTo, 'm1')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a hidden async title keeps replyTo, replyInThread and Card 2.0 rendering', async () => {
+  const turn = asyncTurnGateway('chat-group')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: { 'oc_group\u0000thread:m1': { orcaChatId: 'chat-group', updatedAt: 1 } },
+      options: { replyTimeoutMs: 30 },
+      config: {
+        asyncReplyTitleMode: 'hidden',
+        replyCardMode: 'smart',
+        groupThreadMode: true
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('## 结论\n\n已完成')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.find((record) => 'card' in record.input)
+    assert.ok(push && 'card' in push.input)
+    assert.equal(push.chatId, 'oc_group')
+    assert.equal(push.options?.replyTo, 'm1')
+    assert.equal(push.options?.replyInThread, true)
+    const cardText = JSON.stringify(push.input.card)
+    assert.match(cardText, /结论/)
+    assert.match(cardText, /已完成/)
+    assert.equal(cardText.includes('异步回推'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a hidden async title keeps the owner-dm group footer', async () => {
+  const turn = asyncTurnGateway('chat-group')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: GROUP_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: {
+        groupReplyMode: 'owner-dm',
+        asyncReplyTitleMode: 'hidden'
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('late owner answer')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const push = ctx.sent.find((record) => 'markdown' in record.input)
+    assert.ok(push && 'markdown' in push.input)
+    assert.equal(push.chatId, 'ou_user')
+    assert.equal(
+      push.input.markdown,
+      `late owner answer\n\n回到原群：${groupAppLink('oc_group', 'feishu')}`
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('attachment-only async replies still carry the default or custom header first', async () => {
+  const cases: Array<{
+    mode: 'default' | 'custom'
+    custom: string
+    expected: string
+  }> = [
+    { mode: 'default', custom: 'ignored', expected: '📬 异步回推（TestBot，任务已完成）' },
+    { mode: 'custom', custom: '完成 {bot}', expected: '完成 TestBot' }
+  ]
+  for (const item of cases) {
+    const turn = asyncTurnGateway()
+    const image = Buffer.from('89504e470d0a1a0a', 'hex')
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: turn.gateway,
+        mappings: DM_MAPPING,
+        options: { replyTimeoutMs: 30 },
+        config: {
+          asyncReplyTitleMode: item.mode,
+          asyncReplyTitleCustom: item.custom
+        },
+        outboundImages: {
+          async collect() {
+            return { text: '', images: [{ source: image }] }
+          }
+        }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      await settle(ctx.bridge)
+      turn.answer('[图片](/tmp/a.png)')
+      await ctx.bridge.asyncWatcher.pollOnce()
+      const markdown = ctx.sent.find((record) => 'markdown' in record.input)
+      assert.ok(markdown && 'markdown' in markdown.input)
+      assert.equal(markdown.input.markdown, item.expected)
+      assert.equal(markdown.options?.replyTo, 'm1')
+      const sentImage = ctx.sent.find((record) => 'image' in record.input)
+      assert.ok(sentImage)
+      assert.deepEqual(sentImage.input, { image: { source: image } })
+      assert.equal(sentImage.options?.replyTo, 'm1')
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a hidden attachment-only async reply sends images, files, the link and completes the card', async () => {
+  const turn = asyncTurnGateway('chat-group')
+  const image = Buffer.from('89504e470d0a1a0a', 'hex')
+  const file = Buffer.from('# report')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: GROUP_MAPPING,
+      progress: true,
+      options: { replyTimeoutMs: 30 },
+      config: {
+        groupReplyMode: 'owner-dm',
+        asyncReplyTitleMode: 'hidden'
+      },
+      outboundImages: {
+        async collect() {
+          return { text: '', images: [{ source: image }] }
+        }
+      },
+      outboundFiles: {
+        async collect() {
+          return { text: '', files: [{ source: file, fileName: 'report.md' }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('[图片](/tmp/a.png) [report](/tmp/report.md)')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+
+    const link = `回到原群：${groupAppLink('oc_group', 'feishu')}`
+    const markdowns = ctx.sent.filter((record) => 'markdown' in record.input)
+    assert.equal(markdowns.length, 1)
+    assert.equal(markdowns[0]!.chatId, 'ou_user')
+    assert.ok('markdown' in markdowns[0]!.input && markdowns[0]!.input.markdown === link)
+
+    const sentImage = ctx.sent.find((record) => 'image' in record.input)
+    assert.ok(sentImage && 'image' in sentImage.input)
+    assert.equal(sentImage.chatId, 'ou_user')
+    const sentFile = ctx.sent.find((record) => 'file' in record.input)
+    assert.ok(sentFile && 'file' in sentFile.input)
+    assert.equal(sentFile.chatId, 'ou_user')
+    assert.deepEqual(sentFile.input, { file: { source: file, fileName: 'report.md' } })
+    const delivery = (
+      ctx.bridge as unknown as { delivery: { wasDelivered(key: string): boolean } }
+    ).delivery
+    assert.equal(delivery.wasDelivered('async:m1:image:1'), true, 'images use the message dedupe base')
+    assert.equal(delivery.wasDelivered('async:m1:file:1'), true, 'files use the message dedupe base')
+    assert.equal(
+      ctx.sent.some((record) => 'text' in record.input && record.input.text.trim() === ''),
+      false,
+      'no empty text reply is sent'
+    )
+    const doneCard = ctx.updates.at(-1)
+    assert.ok(doneCard)
+    assert.match(cardHeader(doneCard.card).title.content, /已完成/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a hidden attachment-only failure logs and skips completing the progress card', async () => {
+  const turn = asyncTurnGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      progress: true,
+      failImage: 'permission_denied',
+      options: { replyTimeoutMs: 30 },
+      config: { asyncReplyTitleMode: 'hidden' },
+      outboundImages: {
+        async collect() {
+          return { text: '', images: [{ source: Buffer.from('png') }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('[图片](/tmp/a.png)')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.ok(ctx.logs.some((line) => line.includes('异步回推发送失败。')))
+    const last = ctx.updates.at(-1)
+    assert.ok(last)
+    assert.match(cardHeader(last.card).title.content, /等待超时/)
+    assert.equal(
+      ctx.updates.some((update) => cardHeader(update.card).title.content.includes('已完成')),
+      false
+    )
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('hidden async pushes still obey recall, stop, async push off and policy gates', async () => {
+  for (const action of ['recall', 'stop', 'asyncOff', 'policy'] as const) {
+    const turn = asyncTurnGateway()
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: turn.gateway,
+        mappings: DM_MAPPING,
+        options: { replyTimeoutMs: 30 },
+        config: { asyncReplyTitleMode: 'hidden' }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      await settle(ctx.bridge)
+      assert.equal(ctx.bridge.asyncWatcher.size, 1)
+      if (action === 'recall') await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+      else if (action === 'stop') ctx.bridge.stop()
+      else if (action === 'asyncOff') ctx.config.asyncPushEnabled = false
+      else ctx.config.dmAllowlist = []
+      turn.answer('must not leak')
+      await ctx.bridge.asyncWatcher.pollOnce()
+      assert.equal(
+        ctx.sent.some(
+          (record) =>
+            ('markdown' in record.input && record.input.markdown.includes('must not leak')) ||
+            ('text' in record.input && record.input.text.includes('must not leak'))
+        ),
+        false
+      )
+      assert.equal(ctx.bridge.asyncWatcher.size, 0)
+      if (action === 'policy') {
+        assert.ok(ctx.logs.some((line) => line.includes('访问策略已变更')))
+      }
+    } finally {
+      ctx.stateFile.cleanup()
+    }
   }
 })

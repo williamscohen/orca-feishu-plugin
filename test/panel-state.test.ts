@@ -13,13 +13,18 @@ import {
   countDirtyTextKeys,
   decideView,
   dirtyTextKeys,
+  DISCRETE_DRAFT_KEYS,
   draftFromConfig,
   draftToInput,
   idsToText,
   INITIAL_QR_STATE,
   isBlankProfile,
   isConfigDirty,
+  isDiscreteDraftKey,
+  isListTextDraftKey,
   isSafeExternalUrl,
+  isStringTextDraftKey,
+  isTextDraftDirty,
   isUnconfiguredProfile,
   mergeConfigIntoDraft,
   mergeGroupIds,
@@ -38,6 +43,7 @@ import {
   setupDeleteNeedsOwnerConfirm,
   startSessionRequest,
   statusForProfile,
+  TEXT_DRAFT_KEYS,
   withTextDraft,
   type DiscreteDraftKey,
   type QrState
@@ -63,6 +69,10 @@ const CONFIG: AppProfileView = {
   showProgress: false,
   replyTimeoutMinutes: 2,
   asyncPushEnabled: true,
+  asyncWaitNoticeDm: '',
+  asyncWaitNoticeGroup: '',
+  asyncReplyTitleMode: 'default',
+  asyncReplyTitleCustom: '',
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
@@ -154,6 +164,10 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     showProgress: false,
     replyTimeoutMinutes: 2,
     asyncPushEnabled: true,
+    asyncWaitNoticeDm: '',
+    asyncWaitNoticeGroup: '',
+    asyncReplyTitleMode: 'default',
+    asyncReplyTitleCustom: '',
     itemCardsEnabled: true,
     imageTransferEnabled: true,
     fileTransferEnabled: true,
@@ -1089,4 +1103,325 @@ test('noncanonical override text is normalized for dirty checks and adopts the s
   const normalized = parseGroupRecentContextOverrideText(many.join('\n'))
   assert.equal(normalized.length, 50)
   assert.equal(normalized[0], 'oc_g0=9')
+})
+
+test('the async notice and reply title keys are classified as text or discrete', () => {
+  for (const key of ['asyncWaitNoticeDm', 'asyncWaitNoticeGroup', 'asyncReplyTitleCustom'] as const) {
+    assert.equal((TEXT_DRAFT_KEYS as readonly string[]).includes(key), true)
+    assert.equal(isDiscreteDraftKey(key), false)
+    assert.equal(isStringTextDraftKey(key), true)
+    assert.equal(isListTextDraftKey(key), false)
+  }
+  for (const key of ['dmAllowlist', 'groupAllowlist', 'groupSenderAllowlist', 'groupRecentContextOverrides'] as const) {
+    assert.equal(isStringTextDraftKey(key), false)
+    assert.equal(isListTextDraftKey(key), true)
+  }
+  assert.equal((DISCRETE_DRAFT_KEYS as readonly string[]).includes('asyncReplyTitleMode'), true)
+  assert.equal(isDiscreteDraftKey('asyncReplyTitleMode'), true)
+  assert.equal(TEXT_DRAFT_KEYS.length, 7)
+  assert.deepEqual(TEXT_DRAFT_KEYS.slice(4), [
+    'asyncWaitNoticeDm',
+    'asyncWaitNoticeGroup',
+    'asyncReplyTitleCustom'
+  ])
+})
+
+test('draftFromConfig and draftToInput carry and normalize the async notice/title fields', () => {
+  const saved: AppProfileView = {
+    ...CONFIG,
+    asyncWaitNoticeDm: '私聊等待',
+    asyncWaitNoticeGroup: '群聊等待',
+    asyncReplyTitleMode: 'custom',
+    asyncReplyTitleCustom: '结果 {bot}'
+  }
+  const draft = draftFromConfig(saved)
+  assert.equal(draft.asyncWaitNoticeDm, '私聊等待')
+  assert.equal(draft.asyncWaitNoticeGroup, '群聊等待')
+  assert.equal(draft.asyncReplyTitleMode, 'custom')
+  assert.equal(draft.asyncReplyTitleCustom, '结果 {bot}')
+
+  const input = draftToInput({
+    ...draft,
+    asyncWaitNoticeDm: '  dm\r\nline\u0000  ',
+    asyncWaitNoticeGroup: ` ${'g'.repeat(400)} `,
+    asyncReplyTitleMode: 'bogus' as unknown as typeof draft.asyncReplyTitleMode,
+    asyncReplyTitleCustom: '  {bot}\r\n finish\t ' + 'x'.repeat(200)
+  })
+  assert.equal(input.asyncWaitNoticeDm, 'dm\nline')
+  assert.equal(input.asyncWaitNoticeGroup?.length, 300)
+  assert.equal(input.asyncReplyTitleMode, 'default')
+  assert.equal(input.asyncReplyTitleCustom?.startsWith('{bot} finish x'), true)
+  assert.equal(input.asyncReplyTitleCustom?.length, 120)
+})
+
+test('withTextDraft replaces one async string field at a time', () => {
+  const base = draftFromConfig(CONFIG)
+  const dm = withTextDraft(base, 'asyncWaitNoticeDm', 'dm text')
+  assert.equal(dm.asyncWaitNoticeDm, 'dm text')
+  assert.equal(dm.asyncWaitNoticeGroup, base.asyncWaitNoticeGroup)
+  assert.equal(dm.asyncReplyTitleCustom, base.asyncReplyTitleCustom)
+  assert.equal(dm.dmAllowlist, base.dmAllowlist)
+
+  const group = withTextDraft(base, 'asyncWaitNoticeGroup', 'group text')
+  assert.equal(group.asyncWaitNoticeGroup, 'group text')
+  assert.equal(group.asyncWaitNoticeDm, base.asyncWaitNoticeDm)
+  assert.equal(group.asyncReplyTitleCustom, base.asyncReplyTitleCustom)
+
+  const title = withTextDraft(base, 'asyncReplyTitleCustom', '{bot} done')
+  assert.equal(title.asyncReplyTitleCustom, '{bot} done')
+  assert.equal(title.asyncWaitNoticeDm, base.asyncWaitNoticeDm)
+  assert.equal(title.asyncWaitNoticeGroup, base.asyncWaitNoticeGroup)
+  assert.equal(title.asyncReplyTitleMode, base.asyncReplyTitleMode)
+})
+
+test('async string drafts are dirty only when their normalized value differs', () => {
+  const base = draftFromConfig(CONFIG)
+  // Pure formatting differences normalize to what was saved: not dirty.
+  assert.deepEqual(
+    dirtyTextKeys(
+      {
+        ...base,
+        asyncWaitNoticeDm: '   \n ',
+        asyncWaitNoticeGroup: '  \t',
+        asyncReplyTitleCustom: '  \r\n\t '
+      },
+      CONFIG
+    ),
+    []
+  )
+  assert.equal(isTextDraftDirty({ ...base, asyncWaitNoticeDm: '  ' }, CONFIG), false)
+
+  assert.deepEqual(
+    dirtyTextKeys({ ...base, asyncWaitNoticeDm: 'new dm' }, CONFIG),
+    ['asyncWaitNoticeDm']
+  )
+  assert.deepEqual(
+    dirtyTextKeys({ ...base, asyncWaitNoticeGroup: 'new group' }, CONFIG),
+    ['asyncWaitNoticeGroup']
+  )
+  assert.deepEqual(
+    dirtyTextKeys({ ...base, asyncReplyTitleCustom: 'new title' }, CONFIG),
+    ['asyncReplyTitleCustom']
+  )
+  assert.equal(
+    countDirtyTextKeys(
+      {
+        ...base,
+        asyncWaitNoticeDm: 'new dm',
+        asyncWaitNoticeGroup: 'new group',
+        asyncReplyTitleCustom: 'new title'
+      },
+      CONFIG
+    ),
+    3
+  )
+
+  const saved: AppProfileView = {
+    ...CONFIG,
+    asyncWaitNoticeDm: 'line1\nline2',
+    asyncWaitNoticeGroup: '群通知',
+    asyncReplyTitleCustom: '自定义标题'
+  }
+  const clean = draftFromConfig(saved)
+  // CRLF and surrounding whitespace for the saved text are equivalent.
+  assert.deepEqual(
+    dirtyTextKeys(
+      {
+        ...clean,
+        asyncWaitNoticeDm: '  line1\r\nline2  ',
+        asyncWaitNoticeGroup: ' 群通知 ',
+        asyncReplyTitleCustom: '  自定义标题\r\n '
+      },
+      saved
+    ),
+    []
+  )
+  // Changing only the title mode is discrete, never a dirty text draft.
+  assert.deepEqual(dirtyTextKeys({ ...clean, asyncReplyTitleMode: 'hidden' }, saved), [])
+  // Truncated-over-limit text that normalizes to the saved value is clean too.
+  const longSaved: AppProfileView = { ...CONFIG, asyncReplyTitleCustom: 'x'.repeat(120) }
+  assert.equal(
+    isTextDraftDirty(
+      { ...draftFromConfig(longSaved), asyncReplyTitleCustom: `  ${'x'.repeat(130)}  ` },
+      longSaved
+    ),
+    false
+  )
+})
+
+test('revertTextDraft restores async strings but leaves the discrete title mode alone', () => {
+  const saved: AppProfileView = {
+    ...CONFIG,
+    asyncWaitNoticeDm: 'saved dm',
+    asyncWaitNoticeGroup: 'saved group',
+    asyncReplyTitleMode: 'default',
+    asyncReplyTitleCustom: 'saved title'
+  }
+  const draft = {
+    ...draftFromConfig(saved),
+    dmAllowlist: 'changed',
+    asyncWaitNoticeDm: 'draft dm',
+    asyncWaitNoticeGroup: 'draft group',
+    asyncReplyTitleMode: 'hidden' as const,
+    asyncReplyTitleCustom: 'draft title',
+    botName: 'Keep Me'
+  }
+  const reverted = revertTextDraft(draft, saved)
+  assert.equal(reverted.asyncWaitNoticeDm, 'saved dm')
+  assert.equal(reverted.asyncWaitNoticeGroup, 'saved group')
+  assert.equal(reverted.asyncReplyTitleCustom, 'saved title')
+  assert.equal(reverted.asyncReplyTitleMode, 'hidden')
+  assert.equal(reverted.dmAllowlist, idsToText(saved.dmAllowlist))
+  assert.equal(reverted.botName, 'Keep Me')
+  assert.equal(dirtyTextKeys(reverted, saved).length, 0)
+})
+
+test('text and discrete save inputs carry the async notice/title fields', () => {
+  const saved: AppProfileView = {
+    ...CONFIG,
+    asyncWaitNoticeDm: 'saved dm',
+    asyncWaitNoticeGroup: 'saved group',
+    asyncReplyTitleMode: 'custom',
+    asyncReplyTitleCustom: 'saved {bot}'
+  }
+  const draft = {
+    ...draftFromConfig(saved),
+    name: 'Half-typed name',
+    enabled: false,
+    appId: 'cli_half',
+    domain: 'lark' as const,
+    asyncWaitNoticeDm: '  new dm  ',
+    asyncWaitNoticeGroup: 'new\r\ngroup',
+    asyncReplyTitleMode: 'hidden' as const,
+    asyncReplyTitleCustom: '  new\t{bot}\r\ntitle  '
+  }
+  const textInput = buildTextSaveInput(saved, draft)
+  assert.equal(textInput.asyncWaitNoticeDm, 'new dm')
+  assert.equal(textInput.asyncWaitNoticeGroup, 'new\ngroup')
+  assert.equal(textInput.asyncReplyTitleMode, 'hidden')
+  assert.equal(textInput.asyncReplyTitleCustom, 'new {bot} title')
+  assert.equal(textInput.name, saved.name)
+  assert.equal(textInput.enabled, saved.enabled)
+  assert.equal(textInput.appId, saved.appId)
+  assert.equal(textInput.domain, saved.domain)
+
+  const discreteInput = buildDiscreteSaveInput(saved, { asyncReplyTitleMode: 'hidden' })
+  assert.equal(discreteInput.asyncReplyTitleMode, 'hidden')
+  assert.equal(discreteInput.asyncWaitNoticeDm, 'saved dm')
+  assert.equal(discreteInput.asyncWaitNoticeGroup, 'saved group')
+  assert.equal(discreteInput.asyncReplyTitleCustom, 'saved {bot}')
+  assert.equal(discreteInput.name, saved.name)
+  // An in-progress text draft never leaks into a discrete save.
+  const fromDraft = buildTextSaveInput(saved, draft)
+  assert.equal(fromDraft.asyncWaitNoticeDm, 'new dm')
+  const second = buildDiscreteSaveInput(saved, { showProgress: true })
+  assert.equal(second.asyncWaitNoticeDm, 'saved dm')
+  assert.equal(second.asyncReplyTitleMode, 'custom')
+})
+
+test('isConfigDirty tracks async strings by normalizer and title mode directly', () => {
+  const saved: AppProfileView = {
+    ...CONFIG,
+    asyncWaitNoticeDm: 'dm',
+    asyncWaitNoticeGroup: 'group',
+    asyncReplyTitleMode: 'custom',
+    asyncReplyTitleCustom: 'title'
+  }
+  const draft = draftFromConfig(saved)
+  assert.equal(isConfigDirty(draft, saved), false)
+  assert.equal(isConfigDirty({ ...draft, asyncWaitNoticeDm: '  dm  ' }, saved), false)
+  assert.equal(isConfigDirty({ ...draft, asyncWaitNoticeGroup: 'group\r\n' }, saved), false)
+  assert.equal(isConfigDirty({ ...draft, asyncReplyTitleCustom: ' title ' }, saved), false)
+  assert.equal(isConfigDirty({ ...draft, asyncReplyTitleMode: 'hidden' }, saved), true)
+  assert.equal(isConfigDirty({ ...draft, asyncWaitNoticeDm: 'dm2' }, saved), true)
+  assert.equal(isConfigDirty({ ...draft, asyncWaitNoticeGroup: 'group2' }, saved), true)
+  assert.equal(isConfigDirty({ ...draft, asyncReplyTitleCustom: 'title2' }, saved), true)
+  assert.equal(isConfigDirty(draftFromConfig(CONFIG), CONFIG), false)
+})
+
+test('mergeConfigIntoDraft keeps genuinely dirty async drafts and adopts normalized server values', () => {
+  const previous: AppProfileView = {
+    ...CONFIG,
+    asyncWaitNoticeDm: 'prev dm',
+    asyncWaitNoticeGroup: 'prev group',
+    asyncReplyTitleMode: 'default',
+    asyncReplyTitleCustom: 'prev title'
+  }
+  const base = draftFromConfig(previous)
+
+  // Genuinely unsaved edits survive a server update, raw text preserved.
+  const editing = {
+    ...base,
+    asyncWaitNoticeDm: '  my dm draft  ',
+    asyncWaitNoticeGroup: 'my group draft',
+    asyncReplyTitleCustom: 'my title draft'
+  }
+  const next: AppProfileView = {
+    ...previous,
+    botName: 'ServerBot',
+    asyncWaitNoticeDm: 'server dm',
+    asyncWaitNoticeGroup: 'server group',
+    asyncReplyTitleCustom: 'server title'
+  }
+  const kept = mergeConfigIntoDraft(next, editing, previous, new Set())
+  assert.equal(kept.asyncWaitNoticeDm, '  my dm draft  ')
+  assert.equal(kept.asyncWaitNoticeGroup, 'my group draft')
+  assert.equal(kept.asyncReplyTitleCustom, 'my title draft')
+  assert.equal(kept.botName, 'ServerBot')
+
+  // A draft that normalizes to the server's new value adopts the canonical text
+  // and is no longer dirty.
+  const normalizedToNext = {
+    ...base,
+    asyncWaitNoticeDm: '  server dm\r\n ',
+    asyncWaitNoticeGroup: ' server group ',
+    asyncReplyTitleCustom: '  server\ttitle  '
+  }
+  const adopted = mergeConfigIntoDraft(next, normalizedToNext, previous, new Set())
+  assert.equal(adopted.asyncWaitNoticeDm, next.asyncWaitNoticeDm)
+  assert.equal(adopted.asyncWaitNoticeGroup, next.asyncWaitNoticeGroup)
+  assert.equal(adopted.asyncReplyTitleCustom, next.asyncReplyTitleCustom)
+  assert.deepEqual(dirtyTextKeys(adopted, next), [])
+
+  // A draft that still normalizes to `previous` and not to `next` follows the server.
+  const untouched = mergeConfigIntoDraft(next, base, previous, new Set())
+  assert.equal(untouched.asyncWaitNoticeDm, next.asyncWaitNoticeDm)
+  assert.equal(untouched.asyncWaitNoticeGroup, next.asyncWaitNoticeGroup)
+  assert.equal(untouched.asyncReplyTitleCustom, next.asyncReplyTitleCustom)
+
+  // Each string key independently: only the matching key survives / adopts.
+  const onlyDm = mergeConfigIntoDraft(
+    next,
+    { ...base, asyncWaitNoticeDm: 'server dm' },
+    previous,
+    new Set()
+  )
+  assert.equal(onlyDm.asyncWaitNoticeDm, 'server dm')
+  assert.equal(onlyDm.asyncWaitNoticeGroup, 'server group')
+  assert.equal(onlyDm.asyncReplyTitleCustom, 'server title')
+})
+
+test('mergeConfigIntoDraft keeps the optimistic title mode only while its save is pending', () => {
+  const previous = CONFIG
+  const next: AppProfileView = { ...CONFIG, asyncReplyTitleMode: 'custom' }
+  const draft = { ...draftFromConfig(previous), asyncReplyTitleMode: 'hidden' as const }
+  const pending = mergeConfigIntoDraft(next, draft, previous, new Set(['asyncReplyTitleMode']))
+  assert.equal(pending.asyncReplyTitleMode, 'hidden')
+  const settled = mergeConfigIntoDraft(next, draft, previous, new Set())
+  assert.equal(settled.asyncReplyTitleMode, 'custom')
+})
+
+test('rollbackDiscreteDraft restores the async title mode only if it still matches the attempt', () => {
+  const saved: AppProfileView = { ...CONFIG, asyncReplyTitleMode: 'default' }
+  const draft = { ...draftFromConfig(saved), asyncReplyTitleMode: 'custom' as const }
+  const rolledBack = rollbackDiscreteDraft(draft, { asyncReplyTitleMode: 'custom' }, saved, [
+    'asyncReplyTitleMode'
+  ])
+  assert.equal(rolledBack.asyncReplyTitleMode, 'default')
+  // A newer edit is left alone, matching the other discrete keys.
+  const newer = { ...draft, asyncReplyTitleMode: 'hidden' as const }
+  const kept = rollbackDiscreteDraft(newer, { asyncReplyTitleMode: 'custom' }, saved, [
+    'asyncReplyTitleMode'
+  ])
+  assert.equal(kept.asyncReplyTitleMode, 'hidden')
 })

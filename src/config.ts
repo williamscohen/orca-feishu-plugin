@@ -2,7 +2,7 @@
 // passes through here: it lives only in the plugin's encrypted secrets store.
 import type { LastRefused, QrDomain } from './protocol'
 import { REFUSED_ID_MAX_LENGTH } from './refused'
-import { collapseInlineUnrenderable } from './text'
+import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { truncateUtf16 } from './chunk'
 import { normalizeReplyCardMode, type ReplyCardMode } from './reply-card'
 import { isReservedBotName } from './route'
@@ -10,6 +10,57 @@ import { isReservedBotName } from './route'
 export type { ReplyCardMode } from './reply-card'
 
 export type GroupReplyMode = 'in-place' | 'owner-dm'
+
+export type AsyncReplyTitleMode = 'default' | 'custom' | 'hidden'
+
+export const ASYNC_REPLY_TITLE_MODES: readonly AsyncReplyTitleMode[] = [
+  'default',
+  'custom',
+  'hidden'
+]
+
+export function isAsyncReplyTitleMode(value: unknown): value is AsyncReplyTitleMode {
+  return (
+    typeof value === 'string' && (ASYNC_REPLY_TITLE_MODES as readonly string[]).includes(value)
+  )
+}
+
+/** Missing or damaged values fall back to the default reply title mode. */
+export function normalizeAsyncReplyTitleMode(value: unknown): AsyncReplyTitleMode {
+  return isAsyncReplyTitleMode(value) ? value : 'default'
+}
+
+/** UTF-16 code units allowed for one custom async wait notice. */
+export const MAX_ASYNC_WAIT_NOTICE_LENGTH = 300
+/** UTF-16 code units allowed for a custom async reply title. */
+export const MAX_ASYNC_REPLY_TITLE_LENGTH = 120
+
+/**
+ * Cleans the custom timeout notice shown when async push is on: newlines are
+ * unified, controls/bidi/lone surrogates are stripped while `\n` and `\t`
+ * survive, and the result is trimmed and bounded.
+ */
+export function normalizeAsyncWaitNotice(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const text = truncateUtf16(
+    sanitizeHandoffText(value.replace(/\r\n?/g, '\n')).trim(),
+    MAX_ASYNC_WAIT_NOTICE_LENGTH
+  )
+  return text.trimEnd()
+}
+
+/**
+ * Cleans the custom async reply title: one line, no controls, trimmed and
+ * bounded. An empty result falls back to the default title in the bridge.
+ */
+export function normalizeAsyncReplyTitleCustom(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const text = truncateUtf16(
+    collapseInlineUnrenderable(value).replace(/\s+/g, ' ').trim(),
+    MAX_ASYNC_REPLY_TITLE_LENGTH
+  )
+  return text.trimEnd()
+}
 
 export interface BridgeConfig {
   appId: string
@@ -71,6 +122,26 @@ export interface BridgeConfig {
    * same Feishu conversation. On by default: long tasks need no setup.
    */
   asyncPushEnabled: boolean
+  /**
+   * Custom timeout notice when async push is on and the push goes to a DM
+   * (private chats, and group `owner-dm` mode). Blank uses the default.
+   */
+  asyncWaitNoticeDm: string
+  /**
+   * Custom timeout notice when async push is on and the push lands in a group
+   * (`in-place` group replies). Blank uses the default.
+   */
+  asyncWaitNoticeGroup: string
+  /**
+   * Final async reply header: `default`, `custom` (uses
+   * `asyncReplyTitleCustom`) or `hidden` (no header at all).
+   */
+  asyncReplyTitleMode: AsyncReplyTitleMode
+  /**
+   * Custom async reply header text; `{bot}` expands to the bot name. Blank
+   * falls back to the default header, never to hidden.
+   */
+  asyncReplyTitleCustom: string
   /**
    * Push Orca `Needs you` items to explicitly allowlisted owner DMs as
    * decision cards, so an owner can answer without opening Orca. On by default.
@@ -316,6 +387,10 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   showProgress: false,
   replyTimeoutMinutes: REPLY_TIMEOUT_MINUTES.default,
   asyncPushEnabled: true,
+  asyncWaitNoticeDm: '',
+  asyncWaitNoticeGroup: '',
+  asyncReplyTitleMode: 'default',
+  asyncReplyTitleCustom: '',
   itemCardsEnabled: true,
   imageTransferEnabled: true,
   fileTransferEnabled: true,
@@ -397,6 +472,10 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // On by default: only an explicit `false` opts out, so a v0.4.0 upgrade
     // gets the zero-config background push.
     asyncPushEnabled: value.asyncPushEnabled !== false,
+    asyncWaitNoticeDm: normalizeAsyncWaitNotice(value.asyncWaitNoticeDm),
+    asyncWaitNoticeGroup: normalizeAsyncWaitNotice(value.asyncWaitNoticeGroup),
+    asyncReplyTitleMode: normalizeAsyncReplyTitleMode(value.asyncReplyTitleMode),
+    asyncReplyTitleCustom: normalizeAsyncReplyTitleCustom(value.asyncReplyTitleCustom),
     itemCardsEnabled: value.itemCardsEnabled !== false,
     // On by default: only an explicit `false` opts out, so an older config
     // keeps the new image capability without any migration.
@@ -473,6 +552,10 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
     app.showProgress === DEFAULT_CONFIG.showProgress &&
     app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes &&
     app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled &&
+    app.asyncWaitNoticeDm === '' &&
+    app.asyncWaitNoticeGroup === '' &&
+    app.asyncReplyTitleMode === 'default' &&
+    app.asyncReplyTitleCustom === '' &&
     app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled &&
     app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled &&
     app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled &&
