@@ -730,7 +730,6 @@ export class Bridge {
     if (!this.active()) return
     const id = typeof messageId === 'string' ? messageId.trim() : ''
     if (!id) return
-    const duplicate = this.recalls.has(id)
     this.recalls.mark(id, typeof chatId === 'string' ? chatId.trim() || undefined : undefined)
 
     let removedQueued = false
@@ -762,13 +761,13 @@ export class Bridge {
     const cancelledWatch = this.asyncWatches.cancelMessage(id)
     if (!this.active()) return
     if (removedQueued || cancelledTurn || cancelledWatch) {
-      // Metadata only: message/chat ids, never message text or sender identity.
-      this.log(
-        `消息已撤回，已取消对应处理：messageId=${id}${chatId ? ` chatId=${chatId}` : ''}`
-      )
-    } else if (!duplicate) {
-      this.log(`消息已撤回，未找到待处理任务：messageId=${id}`)
+      // One generic line only: never raw external ids (a non-allowlisted
+      // group/chat id could leak into the log ring), message text or sender.
+      this.log('收到消息撤回事件，已取消对应处理。')
     }
+    // Recalls for messages this bridge never queued, tracked or watched are
+    // silent: any group member recalling ordinary messages must not flood the
+    // bounded diagnostic log ring.
     this.settleIdle()
   }
 
@@ -1458,7 +1457,12 @@ export class Bridge {
     // caps and its own untrusted boundary; any error degrades to a notice in
     // the reference area and never blocks the handoff.
     let docContext = ''
-    const messageText = item.content ?? ''
+    // Direct links come first, then links quoted or forward-merged into the
+    // reference block. `groupContext` is deliberately never scanned: other
+    // members' unrelated group messages must not trigger document reads.
+    const messageText = [item.content ?? '', reference?.text ?? '']
+      .filter(Boolean)
+      .join('\n')
     if (
       config.docReadingEnabled === true &&
       this.docReader &&

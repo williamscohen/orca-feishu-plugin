@@ -142453,6 +142453,7 @@ function isFeishuHost(host) {
 }
 var DOC_LINK_PATTERN = /(?<![A-Za-z0-9._~:/?#@!$&'*+,;=%-])https:\/\/([A-Za-z0-9.-]+)\/(docx|wiki|docs)\/([^\s"'<>()[\]{}|\\^\u0060?#/，。；：！？、（）【】《》「」『』]+)/gi;
 var TRAILING_DOC_PUNCTUATION = /[.,;:!?]+$/u;
+var TRAILING_SLASH_FOLLOW = /^$|^[\s?#"'<>()[\]{}|\\^`\u0060.,;:!?，。；：！？、（）【】《》「」『』]/u;
 function findAllDocLinks(text2) {
   const out = [];
   const seen = /* @__PURE__ */ new Set();
@@ -142465,8 +142466,13 @@ function findAllDocLinks(text2) {
     const token = (match[3] ?? "").replace(TRAILING_DOC_PUNCTUATION, "");
     if (!isFeishuHost(host)) continue;
     if (!DOC_TOKEN_PATTERN.test(token)) continue;
-    const after = text2.slice(match.index + match[0].length, match.index + match[0].length + 1);
-    if (after === "/" || after === "\\") continue;
+    const afterIndex = match.index + match[0].length;
+    const after = text2.slice(afterIndex, afterIndex + 1);
+    if (after === "\\") continue;
+    if (after === "/") {
+      const next = text2.slice(afterIndex + 1, afterIndex + 2);
+      if (!TRAILING_SLASH_FOLLOW.test(next)) continue;
+    }
     const kind = rawKind.toLowerCase();
     const url = `https://${host.toLowerCase()}/${kind}/${token}`;
     if (seen.has(url)) continue;
@@ -142514,7 +142520,7 @@ function createRawClientDocReaderClient(rawClient) {
       const space = v2 && isRecord4(v2.space) ? v2.space : null;
       const getNode = space ? space.getNode : void 0;
       if (typeof getNode !== "function") throw new Error("wiki getNode unavailable");
-      return getNode.call(space, { params: { token: input.token, obj_type: "docx" } });
+      return getNode.call(space, { params: { token: input.token } });
     },
     async getDocxRawContent(input) {
       const docx = isRecord4(root.docx) ? root.docx : null;
@@ -142642,7 +142648,7 @@ ${DOC_BUDGET_TRUNCATED_MARKER}`;
     let text2 = `${DOC_UNTRUSTED_NOTICE}
 
 ${blocks.join("\n\n")}`;
-    if (truncated && !text2.includes(DOC_TRUNCATED_MARKER)) {
+    if (truncated && !text2.includes(DOC_TRUNCATED_MARKER) && !text2.includes(DOC_BUDGET_TRUNCATED_MARKER)) {
       text2 += `
 
 ${DOC_BUDGET_TRUNCATED_MARKER}`;
@@ -143185,7 +143191,6 @@ var Bridge = class {
     if (!this.active()) return;
     const id = typeof messageId === "string" ? messageId.trim() : "";
     if (!id) return;
-    const duplicate = this.recalls.has(id);
     this.recalls.mark(id, typeof chatId === "string" ? chatId.trim() || void 0 : void 0);
     let removedQueued = false;
     for (const [queueChatId, queue] of [...this.queues]) {
@@ -143213,11 +143218,7 @@ var Bridge = class {
     const cancelledWatch = this.asyncWatches.cancelMessage(id);
     if (!this.active()) return;
     if (removedQueued || cancelledTurn || cancelledWatch) {
-      this.log(
-        `\u6D88\u606F\u5DF2\u64A4\u56DE\uFF0C\u5DF2\u53D6\u6D88\u5BF9\u5E94\u5904\u7406\uFF1AmessageId=${id}${chatId ? ` chatId=${chatId}` : ""}`
-      );
-    } else if (!duplicate) {
-      this.log(`\u6D88\u606F\u5DF2\u64A4\u56DE\uFF0C\u672A\u627E\u5230\u5F85\u5904\u7406\u4EFB\u52A1\uFF1AmessageId=${id}`);
+      this.log("\u6536\u5230\u6D88\u606F\u64A4\u56DE\u4E8B\u4EF6\uFF0C\u5DF2\u53D6\u6D88\u5BF9\u5E94\u5904\u7406\u3002");
     }
     this.settleIdle();
   }
@@ -143703,7 +143704,7 @@ var Bridge = class {
       }
     }
     let docContext = "";
-    const messageText = item.content ?? "";
+    const messageText = [item.content ?? "", reference?.text ?? ""].filter(Boolean).join("\n");
     if (config.docReadingEnabled === true && this.docReader && extractDocLinks(messageText, 1).length > 0) {
       if (this.turnCancelled(item, control)) return;
       try {

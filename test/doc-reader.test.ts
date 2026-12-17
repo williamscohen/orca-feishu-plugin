@@ -61,6 +61,28 @@ test('extractDocLinks defaults to three links and honors a custom cap', () => {
   assert.deepEqual(links(text, 0), [])
 })
 
+test('extractDocLinks accepts a single trailing slash and rejects extra path segments', () => {
+  const accepted: Array<[string, string]> = [
+    ['https://acme.feishu.cn/docx/AbCd123/', 'https://acme.feishu.cn/docx/AbCd123'],
+    ['https://acme.feishu.cn/docx/AbCd123/ next', 'https://acme.feishu.cn/docx/AbCd123'],
+    ['https://acme.feishu.cn/docx/AbCd123/，中文', 'https://acme.feishu.cn/docx/AbCd123'],
+    ['https://acme.feishu.cn/docx/AbCd123/?from=share', 'https://acme.feishu.cn/docx/AbCd123'],
+    ['https://acme.feishu.cn/docx/AbCd123/#heading', 'https://acme.feishu.cn/docx/AbCd123'],
+    ['https://acme.feishu.cn/wiki/WikiTok/)', 'https://acme.feishu.cn/wiki/WikiTok']
+  ]
+  for (const [text, url] of accepted) {
+    assert.deepEqual(
+      links(text).map((link) => link.url),
+      [url],
+      `expected one link for ${text}`
+    )
+  }
+  assert.deepEqual(
+    links('https://acme.feishu.cn/docx/AbCd123/extra https://acme.feishu.cn/docx/AbCd123//'),
+    []
+  )
+})
+
 test('extractDocLinks rejects non-Feishu, non-https, lookalike hosts and malformed tokens', () => {
   const rejected = [
     'http://acme.feishu.cn/docx/Token',
@@ -196,6 +218,9 @@ test('DocReader honors the total injection cap across documents', async () => {
   assert.equal(result.docCount, 2)
   assert.equal(result.truncated, true)
   assert.ok(result.text.includes(DOC_BUDGET_TRUNCATED_MARKER))
+  // The budget marker is appended once, never duplicated by the final check.
+  assert.equal(result.text.split(DOC_BUDGET_TRUNCATED_MARKER).length - 1, 1)
+  assert.equal(result.text.includes(DOC_TRUNCATED_MARKER), false)
 })
 
 test('DocReader resolves wiki links through getNode and reads the docx token', async () => {
@@ -516,7 +541,12 @@ test('createRawClientDocReaderClient calls only getNode and rawContent with SDK 
   }
   const client = createRawClientDocReaderClient(raw)
   const node = await client.getWikiNode({ token: 'WikiTok' })
-  assert.deepEqual(wikiCalls, [{ params: { token: 'WikiTok', obj_type: 'docx' } }])
+  // `obj_type` describes the input token; omitting it resolves a wiki node_token.
+  assert.deepEqual(wikiCalls, [{ params: { token: 'WikiTok' } }])
+  assert.equal(
+    Object.hasOwn((wikiCalls[0] as { params: Record<string, unknown> }).params, 'obj_type'),
+    false
+  )
   assert.deepEqual(node, { code: 0, data: { node: { obj_token: 'DocxFromWiki', obj_type: 'docx' } } })
   const rawContent = await client.getDocxRawContent({ documentId: 'DocTok' })
   assert.deepEqual(docxCalls, [{ path: { document_id: 'DocTok' } }])

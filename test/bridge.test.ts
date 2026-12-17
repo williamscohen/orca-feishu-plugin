@@ -5698,12 +5698,16 @@ test('recall cancels an in-flight turn, removes reaction, freezes progress and p
     assert.equal(cardHeader(card).title.content, 'Orca Bot 处理中…')
     const mapping = await ctx.mappings.get('oc_dm_1')
     assert.equal(mapping?.orcaChatId, 'chat-1')
-    assert.ok(ctx.logs.some((line) => line.includes('消息已撤回')))
+    assert.ok(ctx.logs.includes('收到消息撤回事件，已取消对应处理。'))
+    assert.equal(ctx.logs.some((line) => line.includes('消息已撤回')), false)
     assert.equal(ctx.logs.some((line) => line.includes('hello secret body')), false)
+    assert.equal(ctx.logs.some((line) => line.includes('oc_dm_1')), false)
 
-    // Duplicate and unknown recalls are harmless no-ops.
+    // Duplicate and unknown recalls are harmless no-ops and write no log.
+    const logsAfterRecall = ctx.logs.length
     await ctx.bridge.handleRecall('m1', 'oc_dm_1')
     await ctx.bridge.handleRecall('m-unknown', 'oc_dm_1')
+    assert.equal(ctx.logs.length, logsAfterRecall)
     assert.equal(ctx.reactionRemoves.length, 1)
 
     // The same conversation keeps working for later normal messages.
@@ -5787,6 +5791,142 @@ test('recall before message arrival drops that message and later messages still 
     assert.equal(ctx.stateFile.read<{ sent?: unknown[] }>().sent?.length, 1)
     assert.equal(ctx.sent.length, 1)
     assert.deepEqual(ctx.sent[0]!.input, { markdown: 'ok' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading scans links quoted in a reference block', async () => {
+  const seen: string[] = []
+  const docReader: DocReaderPort = {
+    async read(input) {
+      seen.push(input.text)
+      return {
+        text: `${DOC_UNTRUSTED_NOTICE}\n\n<<<FEISHU_DOC source="https://acme.feishu.cn/docx/RefDoc" title="引用文档">\nref body\nFEISHU_DOC>>>`,
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const references: ReferencePort = {
+    expand: async () => ({
+      text: '<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/RefDoc\nREFERENCE_CONTEXT>>>',
+      itemCount: 1,
+      truncated: false,
+      timedOut: false,
+      failed: false
+    })
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { docReader, references }
+  )
+  try {
+    await ctx.bridge.handleMessage({
+      ...dm('m-ref-doc', '看看引用的文档'),
+      parentId: 'om_parent'
+    })
+    await settle(ctx.bridge)
+    assert.equal(seen.length, 1)
+    assert.ok(seen[0]!.includes('https://acme.feishu.cn/docx/RefDoc'))
+    const body = ctx.stateFile.read<{ sent: Array<{ body: string }> }>().sent[0]!.body
+    assert.ok(body.includes('<<<FEISHU_DOC source="https://acme.feishu.cn/docx/RefDoc"'))
+    assert.ok(body.includes('ref body'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading scans links inside a merged forward record', async () => {
+  const seen: string[] = []
+  const docReader: DocReaderPort = {
+    async read(input) {
+      seen.push(input.text)
+      return {
+        text: `${DOC_UNTRUSTED_NOTICE}\n\n<<<FEISHU_DOC source="https://acme.feishu.cn/docx/FwdDoc" title="">\nfwd body\nFEISHU_DOC>>>`,
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const references: ReferencePort = {
+    expand: async () => ({
+      text: '<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/FwdDoc\nREFERENCE_CONTEXT>>>',
+      itemCount: 1,
+      truncated: false,
+      timedOut: false,
+      failed: false
+    })
+  }
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { docReader, references }
+  )
+  try {
+    const mergeMessage: IncomingMessage = {
+      ...dm('m-fwd-doc', ''),
+      content: '',
+      rawContentType: 'merge_forward'
+    }
+    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(seen.length, 1)
+    assert.ok(seen[0]!.includes('https://acme.feishu.cn/docx/FwdDoc'))
+    const body = ctx.stateFile.read<{ sent: Array<{ body: string }> }>().sent[0]!.body
+    assert.ok(body.includes('fwd body'))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('doc reading never scans group history context for links', async () => {
+  let reads = 0
+  const docReader: DocReaderPort = {
+    async read() {
+      reads += 1
+      return {
+        text: 'unexpected',
+        docCount: 1,
+        truncated: false,
+        timedOut: false,
+        failed: false
+      }
+    }
+  }
+  const groupHistory: GroupHistorySource = {
+    async fetchRecent() {
+      return [
+        {
+          message_id: 'g0',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: 'https://acme.feishu.cn/docx/GroupDoc' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: '1'
+        }
+      ]
+    }
+  }
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      docReader,
+      groupHistory,
+      config: { groupRecentContextMessages: 2 }
+    }
+  )
+  try {
+    await ctx.bridge.handleMessage(group('g1'))
+    await settle(ctx.bridge)
+    assert.equal(reads, 0)
+    assert.equal(scripted.handoffs.length, 1)
+    assert.ok(scripted.handoffs[0]!.includes('GROUP_CONTEXT'))
+    assert.equal(scripted.handoffs[0]!.includes('FEISHU_DOC'), false)
   } finally {
     ctx.stateFile.cleanup()
   }

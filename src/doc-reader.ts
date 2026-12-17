@@ -103,6 +103,14 @@ const DOC_LINK_PATTERN =
 /** Sentence punctuation that commonly follows a URL in prose/markdown. */
 const TRAILING_DOC_PUNCTUATION = /[.,;:!?]+$/u
 
+/**
+ * Characters that may follow a single trailing `/` without turning it into an
+ * extra path segment: end of text, whitespace, query/fragment markers, quotes,
+ * brackets or sentence punctuation. A path-like character (`extra`) after the
+ * slash means the link points at a sub-resource and is rejected.
+ */
+const TRAILING_SLASH_FOLLOW = /^$|^[\s?#"'<>()[\]{}|\\^`\u0060.,;:!?，。；：！？、（）【】《》「」『』]/u
+
 /** Parses every unique cloud-document link in a message body, in order. */
 function findAllDocLinks(text: string): DocLink[] {
   const out: DocLink[] = []
@@ -116,8 +124,15 @@ function findAllDocLinks(text: string): DocLink[] {
     const token = (match[3] ?? '').replace(TRAILING_DOC_PUNCTUATION, '')
     if (!isFeishuHost(host)) continue
     if (!DOC_TOKEN_PATTERN.test(token)) continue
-    const after = text.slice(match.index + match[0].length, match.index + match[0].length + 1)
-    if (after === '/' || after === '\\') continue
+    const afterIndex = match.index + match[0].length
+    const after = text.slice(afterIndex, afterIndex + 1)
+    if (after === '\\') continue
+    if (after === '/') {
+      // A single trailing slash (optionally followed by punctuation/query) is
+      // just the link's canonical form; a further path segment is not.
+      const next = text.slice(afterIndex + 1, afterIndex + 2)
+      if (!TRAILING_SLASH_FOLLOW.test(next)) continue
+    }
     const kind = rawKind.toLowerCase() as DocKind
     const url = `https://${host.toLowerCase()}/${kind}/${token}`
     if (seen.has(url)) continue
@@ -223,7 +238,10 @@ export function createRawClientDocReaderClient(rawClient: unknown): DocReaderCli
       const space = v2 && isRecord(v2.space) ? v2.space : null
       const getNode = space ? space.getNode : undefined
       if (typeof getNode !== 'function') throw new Error('wiki getNode unavailable')
-      return getNode.call(space, { params: { token: input.token, obj_type: 'docx' } })
+      // `obj_type` is the type of the *input* token, not the target node.
+      // Omit it (defaults to `wiki`) so `/wiki/<token>` links resolve their
+      // node_token; the returned `node.obj_type` is validated by the reader.
+      return getNode.call(space, { params: { token: input.token } })
     },
     async getDocxRawContent(input) {
       const docx = isRecord(root.docx) ? root.docx : null
@@ -410,7 +428,11 @@ export class DocReader implements DocReaderPort {
 
     if (!isActive() || blocks.length === 0) return { ...EMPTY_DOC_CONTEXT }
     let text = `${DOC_UNTRUSTED_NOTICE}\n\n${blocks.join('\n\n')}`
-    if (truncated && !text.includes(DOC_TRUNCATED_MARKER)) {
+    if (
+      truncated &&
+      !text.includes(DOC_TRUNCATED_MARKER) &&
+      !text.includes(DOC_BUDGET_TRUNCATED_MARKER)
+    ) {
       text += `\n\n${DOC_BUDGET_TRUNCATED_MARKER}`
     }
     return {
