@@ -1318,17 +1318,27 @@ test('worker logs redact secrets before sanitizing', async () => {
     assert.equal(line.includes('log-secret-value'), false)
     assert.match(line, /\[已隐藏\]/)
 
-    // The per-profile diagnostic ring applies the same redaction.
+    // Profile-less diagnostics go to the global ring only: the first app's
+    // ring stays clean so another app's errors can never pollute it.
     const listed = (await worker.request('logs.list', { profileId: 'default' })) as {
       ok: boolean
       entries: Array<{ level: string; scope: string; message: string; profileId?: string }>
     }
     assert.equal(listed.ok, true)
-    const ringLine = listed.entries.find((entry) => entry.message.includes('二维码授权失败'))
-    assert.ok(ringLine, 'expected the QR failure in the log ring')
-    assert.equal(ringLine!.level, 'info')
-    assert.equal(ringLine!.scope, 'worker')
-    assert.equal(ringLine!.profileId, 'default')
+    assert.equal(
+      listed.entries.some((entry) => entry.message.includes('二维码授权失败')),
+      false
+    )
+    const global = (await worker.request('logs.list')) as {
+      ok: boolean
+      entries: Array<{ level: string; scope: string; message: string; profileId?: string }>
+    }
+    assert.equal(global.ok, true)
+    const ringLine = global.entries.find((entry) => entry.message.includes('二维码授权失败'))
+    assert.ok(ringLine, 'expected the QR failure in the global log ring')
+    assert.equal(ringLine!.level, 'warn')
+    assert.equal(ringLine!.scope, 'qr')
+    assert.equal(ringLine!.profileId, undefined)
     assert.equal(ringLine!.message.includes('log-secret-value'), false)
     assert.match(ringLine!.message, /\[已隐藏\]/)
   } finally {
@@ -7870,7 +7880,10 @@ async function avatarWorker(options: {
   channel?: ReturnType<typeof fakeChannel>
   cli?: ReturnType<typeof fakeCli>['cli'] | Record<string, unknown>
   config?: Record<string, unknown>
+  qr?: QrOverrides
 }) {
+  // Overrides are captured when the worker activates, so install them first.
+  if (options.qr) main.setQrRuntimeOverrides(options.qr)
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   const channel = options.channel ?? fakeChannel([])
@@ -8271,6 +8284,14 @@ test('bridge turns update messagesToday, activeCount, recentTasks and activeBind
       worker,
       (view) => view.profiles[0]?.metrics?.activeBindings === 1
     )
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          (post.payload as { profiles?: Array<Record<string, any>> }).profiles?.[0]?.metrics
+            ?.activeBindings === 1
+      )
+    )
     assert.equal(seeded.profiles[0]!.metrics.messagesToday, 0)
     assert.equal(seeded.profiles[0]!.metrics.activeCount, 0)
 
@@ -8278,6 +8299,19 @@ test('bridge turns update messagesToday, activeCount, recentTasks and activeBind
     const running = await waitForStatus(
       worker,
       (view) => view.profiles[0]?.metrics?.activeCount === 1
+    )
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          post.event === 'status.changed' &&
+          profile?.metrics?.messagesToday === 1 &&
+          profile?.metrics?.activeCount === 1 &&
+          profile?.recentTasks?.[0]?.status === 'running'
+        )
+      })
     )
     const runningTask = running.profiles[0]!.recentTasks[0]!
     assert.equal(runningTask.id, 'om_metric_1')
@@ -8292,6 +8326,18 @@ test('bridge turns update messagesToday, activeCount, recentTasks and activeBind
     const timedOut = await waitForStatus(
       worker,
       (view) => view.profiles[0]?.recentTasks?.[0]?.status === 'timeout'
+    )
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          post.event === 'status.changed' &&
+          profile?.recentTasks?.[0]?.status === 'timeout' &&
+          profile?.metrics?.activeCount === 0
+        )
+      })
     )
     assert.equal(timedOut.profiles[0]!.metrics.activeCount, 0)
     assert.equal(timedOut.profiles[0]!.metrics.messagesToday, 1)
@@ -8310,14 +8356,478 @@ test('bridge turns update messagesToday, activeCount, recentTasks and activeBind
         view.profiles[0]?.recentTasks?.[0]?.id === 'om_metric_2' &&
         view.profiles[0]?.recentTasks?.[0]?.status === 'done'
     )
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          post.event === 'status.changed' &&
+          profile?.recentTasks?.[0]?.id === 'om_metric_2' &&
+          profile?.recentTasks?.[0]?.status === 'done' &&
+          profile?.metrics?.messagesToday === 2
+        )
+      })
+    )
     assert.equal(command.profiles[0]!.recentTasks[0]!.commandKind, '/help')
     assert.equal(command.profiles[0]!.recentTasks[0]!.status, 'done')
     assert.equal(command.profiles[0]!.metrics.messagesToday, 2)
     assert.equal(command.profiles[0]!.metrics.activeCount, 0)
     assert.equal(command.profiles[0]!.recentTasks[0]!.scope, 'dm')
+
+    // Removing the binding refreshes the cached count and pushes status.
+    const reset = (await worker.request('mapping.reset', {
+      profileId: 'default',
+      key: 'oc_dm'
+    })) as { ok: boolean; error?: string }
+    assert.equal(reset.ok, true, reset.error)
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          (post.payload as { profiles?: Array<Record<string, any>> }).profiles?.[0]?.metrics
+            ?.activeBindings === 0
+      )
+    )
   } finally {
     replyRelease.resolve()
     main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('item scans push pendingItemsCount and clear it when item cards are disabled or disconnected', async () => {
+  const row = {
+    uid: 'u1',
+    number: 9,
+    owner: { name: 'TestBot' },
+    title: 'Ship?',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-9',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({ channel, cli })
+  const baseConfig = {
+    profileId: 'default',
+    appId: 'cli_worker_test',
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  }
+  try {
+    await main.pollItemsOnceForTest()
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          (post.payload as { profiles?: Array<Record<string, any>> }).profiles?.[0]
+            ?.pendingItemsCount === 1
+      )
+    )
+
+    // Turning item cards off drops the stale count on the next scan.
+    const disabled = (await worker.request('config.save', {
+      ...baseConfig,
+      itemCardsEnabled: false
+    })) as { ok: boolean; error?: string }
+    assert.equal(disabled.ok, true, disabled.error)
+    await main.pollItemsOnceForTest()
+    const afterDisable = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(afterDisable.profiles[0]!.pendingItemsCount, undefined)
+    const lastDisabled = worker.posts
+      .filter((post) => post.event === 'status.changed')
+      .at(-1)!.payload as { profiles: Array<Record<string, any>> }
+    assert.equal('pendingItemsCount' in lastDisabled.profiles[0]!, false)
+
+    // Re-enabling publishes the count again; disconnecting clears it.
+    const enabled = (await worker.request('config.save', {
+      ...baseConfig,
+      itemCardsEnabled: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(enabled.ok, true, enabled.error)
+    await main.pollItemsOnceForTest()
+    const afterEnable = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(afterEnable.profiles[0]!.pendingItemsCount, 1)
+    const disconnected = (await worker.request('bridge.disconnect', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(disconnected.ok, true, disconnected.error)
+    const afterDisconnect = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(afterDisconnect.profiles[0]!.pendingItemsCount, undefined)
+    const lastDisconnected = worker.posts
+      .filter((post) => post.event === 'status.changed')
+      .at(-1)!.payload as { profiles: Array<Record<string, any>> }
+    assert.equal('pendingItemsCount' in lastDisconnected.profiles[0]!, false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('rebinding appId or domain clears the cached avatar and bot display name', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Old Bot'
+      }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    }
+  })
+  const baseConfig = {
+    profileId: 'default',
+    appId: 'cli_rebound',
+    domain: 'feishu' as const,
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    itemCardsEnabled: true,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  }
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, uri)
+
+    const saved = (await worker.request('config.save', baseConfig)) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(saved.ok, true, saved.error)
+    const cleared = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.avatarDataUri === undefined &&
+        view.profiles[0]?.botDisplayName === undefined
+    )
+    assert.equal(cleared.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(cleared.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+    const deletes = host.callsOf('storage.delete') as Array<{ key?: string }>
+    assert.equal(deletes.some((call) => call.key === 'avatar'), true)
+
+    // A refresh under the new binding repopulates it; a domain change clears it
+    // again just like an appId change.
+    const refreshed = (await worker.request('avatar.refresh', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(refreshed.ok, true, refreshed.error)
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, uri)
+    const savedDomain = (await worker.request('config.save', {
+      ...baseConfig,
+      domain: 'lark'
+    })) as { ok: boolean; error?: string }
+    assert.equal(savedDomain.ok, true, savedDomain.error)
+    const clearedAgain = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.avatarDataUri === undefined &&
+        view.profiles[0]?.botDisplayName === undefined
+    )
+    assert.equal(clearedAgain.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(clearedAgain.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('rebinding while an avatar download is in flight drops the stale result', async () => {
+  const downloadEntered = deferred()
+  const downloadRelease = deferred()
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Late Bot'
+      }),
+      download: async () => {
+        downloadEntered.resolve()
+        await downloadRelease.promise
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,BBBB',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await downloadEntered.promise
+    const saved = (await worker.request('config.save', {
+      profileId: 'default',
+      appId: 'cli_rebound_inflight',
+      domain: 'feishu',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    downloadRelease.resolve()
+    await flushAsyncWork()
+    assert.equal(host.data().storage.avatar, undefined)
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+  } finally {
+    downloadRelease.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('QR re-authorization onto another app clears the previous avatar', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const qrSecret = 'qr-rebound-secret-value'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Old Bot'
+      }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    },
+    qr: {
+      register: async () => ({
+        client_id: 'cli_qr_rebound',
+        client_secret: qrSecret,
+        user_info: { open_id: 'ou_scan', tenant_brand: 'feishu' }
+      }),
+      connect: async () => ({ ok: true })
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    const started = (await worker.request('qr.start', {
+      domain: 'feishu',
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(started.ok, true, started.error)
+    await waitFor(() => host.data().secrets.appSecret === qrSecret)
+    const status = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.appId === 'cli_qr_rebound' &&
+        view.profiles[0]?.avatarDataUri === undefined
+    )
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    main.resetQrRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('backup import rebinding a profile clears its cached avatar', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Old Bot'
+      }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    const incoming = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      apps: [
+        {
+          id: 'default',
+          name: 'Feishu App',
+          enabled: false,
+          appId: 'cli_import_rebound',
+          domain: 'feishu',
+          dmAllowlist: ['ou_user']
+        }
+      ]
+    })
+    const applied = (await worker.request('backup.import', { json: incoming })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(applied.ok, true, applied.error)
+    const status = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.appId === 'cli_import_rebound' &&
+        view.profiles[0]?.avatarDataUri === undefined
+    )
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('diagnostic logs stay isolated per profile and global logs never land in the first app ring', async () => {
+  // Overrides are captured when the worker activates, so install them first.
+  main.setQrRuntimeOverrides({
+    register: async () => {
+      throw { code: 'server_error', description: 'qr backend down' }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const controlled = controlledChannel({ gateConnect: false, failDisconnect: true })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Q',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt',
+    updatedAt: 0
+  }).cli
+  main.setRuntimeOverrides({
+    channelFactory: () => controlled.channel,
+    cli: () => cli
+  })
+  try {
+    const baseConfig = {
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    }
+    const savedFirst = (await worker.request('config.save', {
+      ...baseConfig,
+      appId: 'cli_app_one'
+    })) as { ok: boolean; error?: string }
+    assert.equal(savedFirst.ok, true, savedFirst.error)
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile: { id: string }
+      error?: string
+    }
+    assert.equal(created.ok, true, created.error)
+    const secondId = created.profile.id
+    const savedSecond = (await worker.request('config.save', {
+      ...baseConfig,
+      profileId: secondId,
+      appId: 'cli_app_two'
+    })) as { ok: boolean; error?: string }
+    assert.equal(savedSecond.ok, true, savedSecond.error)
+
+    // Profile-less QR failure goes to the global ring only.
+    const failed = (await worker.request('qr.start', { domain: 'feishu' })) as {
+      ok: boolean
+    }
+    assert.equal(failed.ok, false)
+    const globalLogs = (await worker.request('logs.list')) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(globalLogs.ok, true)
+    const qrEntry = globalLogs.entries.find((entry) => entry.scope === 'qr')
+    assert.ok(qrEntry)
+    assert.equal(qrEntry!.level, 'warn')
+    assert.equal(qrEntry!.profileId, undefined)
+    assert.match(qrEntry!.message, /二维码授权失败/)
+    assert.equal(globalLogs.entries.some((entry) => entry.profileId !== undefined), false)
+    const firstLogs = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    const secondLogsBefore = (await worker.request('logs.list', {
+      profileId: secondId
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(firstLogs.entries.some((entry) => entry.scope === 'qr'), false)
+    assert.equal(secondLogsBefore.entries.some((entry) => entry.scope === 'qr'), false)
+
+    // A profile-specific failure on the second app is recorded as an error on
+    // that app alone and never appears in the first app's ring or globally.
+    await worker.request('secret.set', { profileId: secondId, value: 'second-secret-value' })
+    const connected = (await worker.request('bridge.connect', { profileId: secondId })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(connected.ok, true, connected.error)
+    const disconnected = (await worker.request('bridge.disconnect', {
+      profileId: secondId
+    })) as { ok: boolean }
+    assert.equal(disconnected.ok, false)
+
+    const secondErrors = (await worker.request('logs.list', {
+      profileId: secondId,
+      level: 'error'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    const bridgeError = secondErrors.entries.find((entry) => entry.scope === 'bridge')
+    assert.ok(bridgeError, 'expected a bridge error in the second app ring')
+    assert.equal(bridgeError!.profileId, secondId)
+    assert.match(bridgeError!.message, /断开连接失败/)
+    const secondWarns = (await worker.request('logs.list', {
+      profileId: secondId,
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(secondWarns.entries.some((entry) => entry.scope === 'bridge'), false)
+    const firstAfter = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(firstAfter.entries.some((entry) => entry.profileId === secondId), false)
+    assert.equal(firstAfter.entries.some((entry) => entry.scope === 'bridge'), false)
+    const globalAfter = (await worker.request('logs.list')) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(globalAfter.entries.some((entry) => entry.profileId === secondId), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    main.resetQrRuntimeOverrides()
     await worker.deactivate()
   }
 })

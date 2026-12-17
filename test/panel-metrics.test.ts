@@ -91,6 +91,7 @@ test('ProfileMetrics counts today, active foreground tasks, bindings and refusal
   let now = new Date(2026, 2, 10, 9, 0, 0).getTime()
   const metrics = new ProfileMetrics({ now: () => now })
   metrics.setActiveBindings(3)
+  assert.equal(metrics.activeBindingsCount, 3)
   metrics.recordMessage()
   metrics.recordMessage()
   const turn = metrics.startTask({

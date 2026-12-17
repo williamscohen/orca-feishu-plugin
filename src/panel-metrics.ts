@@ -211,6 +211,11 @@ export class ProfileMetrics {
     }
   }
 
+  /** Last cached active binding count (lets the worker skip unchanged status posts). */
+  get activeBindingsCount(): number {
+    return this.activeBindings
+  }
+
   /** Records a started task and returns its completion handle. */
   startTask(input: TaskStartInput): TaskHandle {
     const at = this.now()

@@ -1230,6 +1230,7 @@ export class Bridge {
     // switch owns.
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
+      task.finish('cancelled')
       return
     }
     // A new foreground turn supersedes a background watch for this exact
@@ -1241,6 +1242,7 @@ export class Bridge {
     if (!this.active()) return
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
+      task.finish('cancelled')
       return
     }
     // A handoff may only proceed after a successful read of the pre-send chat
@@ -1256,6 +1258,7 @@ export class Bridge {
       // A burst of queued messages all fail here; one notice per chat/window is
       // enough. The next message still retries the read.
       await this.noticeDrop(item, NOTIFY.chatListFailed)
+      task.finish('error')
       return
     }
     // `listChats` is a local CLI read, but a stop/delete that committed while
@@ -1443,6 +1446,7 @@ export class Bridge {
       if (!discovered) {
         this.logActive('新建 Bot 会话后没有找到新的会话 id')
         await this.notify(item, NOTIFY.createFailed, false)
+        task.finish('error')
         return
       }
       orcaChatId = discovered.id
@@ -1466,6 +1470,7 @@ export class Bridge {
           this.logActive('新建 Bot 会话已被其他飞书会话绑定，已放弃写入映射。')
           await this.notify(item, NOTIFY.createFailed, false)
         }
+        task.finish('error')
         return
       }
     } else {
