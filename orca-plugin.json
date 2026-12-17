@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "feishu-bridge",
   "name": "Feishu Bridge",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "飞书 / Lark 消息 ↔ Orca Bot：扫码建应用、多应用并行、选择 Orca Bot、直接聊天；无需 Webhook 或 MCP；默认拒绝、最小权限（仅 secrets:own + storage:own）、零遥测、凭据脱敏；企业内网 TLS 拦截开箱可用（合并系统根证书，不关闭校验）；机器人真实头像同步与首字降级、可观测指标与脱敏诊断日志、飞书云文档/知识库链接纯文本直读（可关，不下载内嵌图片/附件）与消息撤回取消；OnIt 处理表情、/BotName 多 Bot 路由、主标签页与右侧栏双入口、群聊选择器与群话题串隔离、卡片引用安全展开、群聊可仅私聊回复触发者；图片与文件双向传输、长 PNG 自动切片、私聊配对、会话绑定管理；Card 2.0 四种阅读模式（智能折叠/精简首屏/正文展开/经典气泡）、Needs you 决策卡一屏优化；超时后异步回推；可选群聊近期上下文（默认关闭，需手动开通 im:message.group_msg）；中英双语 5 页签控制台（概览 / 路由与回复 / 安全与访问 / 会话绑定 / 诊断日志）。非官方插件，与飞书 / Lark 无隶属关系。",
   "license": "MIT",
   "repository": "https://github.com/williamscohen/orca-feishu-plugin",

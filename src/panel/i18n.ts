@@ -11,7 +11,7 @@ export const THEME_STORAGE_KEY = 'feishu-bridge.panel.theme'
 export const I18N: Record<Lang, Record<string, string>> = {
   zh: {
     brandTitle: 'Feishu Bridge',
-    brandSub: 'v0.7.0 控制台',
+    brandSub: 'v0.7.1 控制台',
     railApps: '飞书应用（{count}）',
     railAppsEmpty: '暂无应用',
     addApp: '接入飞书应用',
@@ -528,7 +528,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
   },
   en: {
     brandTitle: 'Feishu Bridge',
-    brandSub: 'v0.7.0 Console',
+    brandSub: 'v0.7.1 Console',
     railApps: 'Feishu Apps ({count})',
     railAppsEmpty: 'No apps yet',
     addApp: 'Add Feishu app',
