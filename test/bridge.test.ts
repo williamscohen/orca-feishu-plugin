@@ -5830,7 +5830,10 @@ test('doc reading scans links quoted in a reference block', async () => {
     })
     await settle(ctx.bridge)
     assert.equal(seen.length, 1)
-    assert.ok(seen[0]!.includes('https://acme.feishu.cn/docx/RefDoc'))
+    assert.equal(
+      seen[0],
+      '看看引用的文档\n<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/RefDoc\nREFERENCE_CONTEXT>>>'
+    )
     const body = ctx.stateFile.read<{ sent: Array<{ body: string }> }>().sent[0]!.body
     assert.ok(body.includes('<<<FEISHU_DOC source="https://acme.feishu.cn/docx/RefDoc"'))
     assert.ok(body.includes('ref body'))
@@ -5875,7 +5878,10 @@ test('doc reading scans links inside a merged forward record', async () => {
     assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true })
     await settle(ctx.bridge)
     assert.equal(seen.length, 1)
-    assert.ok(seen[0]!.includes('https://acme.feishu.cn/docx/FwdDoc'))
+    assert.equal(
+      seen[0],
+      '<<<REFERENCE_CONTEXT\n- User 1: https://acme.feishu.cn/docx/FwdDoc\nREFERENCE_CONTEXT>>>'
+    )
     const body = ctx.stateFile.read<{ sent: Array<{ body: string }> }>().sent[0]!.body
     assert.ok(body.includes('fwd body'))
   } finally {
