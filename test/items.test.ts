@@ -253,6 +253,7 @@ function service(
   const updates: Array<{ messageId: string; card: object }> = []
   const registry = options.registry ?? new DecisionCardRegistry()
   const logs: string[] = []
+  const logEntries: Array<{ message: string; level?: string }> = []
   let updateAttempts = 0
   const svc = new ItemAnswerService({
     showItem: detailFor,
@@ -274,9 +275,12 @@ function service(
     registry,
     profileId: 'default',
     allowedBots: () => options.allowedBots ?? [BOT],
-    log: (message) => logs.push(message)
+    log: (message, level) => {
+      logs.push(message)
+      logEntries.push({ message, level })
+    }
   })
-  return { svc, handoffs, updates, registry, logs }
+  return { svc, handoffs, updates, registry, logs, logEntries }
 }
 
 test('an item owned by another bot is never answered', async () => {
@@ -392,6 +396,7 @@ test('a pre-upgrade card that rejects Card 2.0 still turns green with the legacy
   assert.equal(retried.header.template, 'green')
   assert.equal(retried.elements.some((element) => element.tag === 'note'), true)
   assert.match(ctx.logs.join('\n'), /Card 2\.0/)
+  assert.equal(ctx.logEntries[0]!.level, 'warn')
   // The answer itself succeeded, so the card is still forgotten.
   assert.equal(registry.get('om_old'), null)
 })
@@ -418,6 +423,10 @@ test('a card update that fails both shapes never blocks the answer', async () =>
   assert.equal(ctx.handoffs.length, 1)
   assert.equal(ctx.updates.length, 0)
   assert.match(ctx.logs.join('\n'), /更新决策卡失败/)
+  assert.deepEqual(
+    ctx.logEntries.map((entry) => entry.level),
+    ['warn', 'error']
+  )
   assert.equal(registry.get('om_bad'), null)
 })
 
@@ -719,4 +728,43 @@ test('itemSnapshotKey is null without a version or event and stable otherwise', 
   assert.equal(itemSnapshotKey({ version: 3, lastEventId: 'e9' }), '3:e9')
   assert.equal(itemSnapshotKey({ version: 0, lastEventId: 'e9' }), '0:e9')
   assert.equal(itemSnapshotKey({ version: 3, lastEventId: '' }), '3:')
+})
+
+
+test('item answer failures are logged at error level', async () => {
+  const readFailed = service(async () => {
+    throw new Error('cli read failed')
+  })
+  const readResult = await readFailed.svc.answerByNumber(42, 'yes')
+  assert.equal(readResult.ok, false)
+  assert.equal(readFailed.logEntries.length, 1)
+  assert.match(readFailed.logEntries[0]!.message, /读取事项 #42 失败/)
+  assert.equal(readFailed.logEntries[0]!.level, 'error')
+
+  const sendFailed = service(async () => detail(), {
+    sendHandoff: async () => {
+      throw new Error('handoff down')
+    }
+  })
+  const sendResult = await sendFailed.svc.answerByNumber(42, 'yes')
+  assert.equal(sendResult.ok, false)
+  assert.equal(sendFailed.logEntries.length, 1)
+  assert.match(sendFailed.logEntries[0]!.message, /发送答复失败/)
+  assert.equal(sendFailed.logEntries[0]!.level, 'error')
+})
+
+test('sendDecisionCard logs send failures at error level', async () => {
+  const logEntries: Array<{ message: string; level?: string }> = []
+  const delivered = await sendDecisionCard(
+    ['ou_a'],
+    async () => {
+      throw new Error('card send down')
+    },
+    () => {},
+    (message, level) => logEntries.push({ message, level })
+  )
+  assert.equal(delivered, false)
+  assert.equal(logEntries.length, 1)
+  assert.match(logEntries[0]!.message, /card send down/)
+  assert.equal(logEntries[0]!.level, 'error')
 })

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import {
   createRedactingLogger,
   redactLogArgs,
+  redactLogLine,
   redactLogValue,
+  scrubSecrets,
   type LarkLogLevel
 } from '../src/logger'
 
@@ -185,4 +187,33 @@ test('logger swallows a broken sink', () => {
   })
 
   assert.doesNotThrow(() => logger.error('anything'))
+})
+
+
+test('scrubSecrets removes exact secrets and credential-shaped assignments', () => {
+  const scrubbed = scrubSecrets(
+    `token ${APP_SECRET} body {"app_secret":"abc123","tenant_access_token":"t-1"} Authorization: Bearer raw-bearer`,
+    [APP_SECRET]
+  )
+  assert.equal(scrubbed.includes(APP_SECRET), false)
+  assert.equal(scrubbed.includes('abc123'), false)
+  assert.equal(scrubbed.includes('t-1'), false)
+  assert.equal(scrubbed.includes('raw-bearer'), false)
+  assert.match(scrubbed, /\[redacted\]/)
+  // Empty secrets are ignored instead of matching everywhere.
+  assert.equal(scrubSecrets('plain text', ['', 'plain']), '[redacted] text')
+})
+
+test('redactLogLine collapses CR/LF/C0 controls onto one bounded line', () => {
+  const line = redactLogLine(`first\r\nsecond\tthird\u0000fourth ${APP_SECRET}`, [APP_SECRET], 20)
+  assert.equal(/[\u0000-\u001f\u007f]/.test(line), false)
+  assert.equal(line.includes(APP_SECRET), false)
+  assert.ok(line.length <= 20)
+  assert.equal(line, 'first second third f')
+  const long = redactLogLine('x'.repeat(900))
+  assert.equal(long.length, 500)
+  assert.equal(redactLogLine(undefined), '')
+  assert.equal(redactLogLine(null), '')
+  assert.equal(redactLogLine(42), '42')
+  assert.equal(redactLogLine('a   b', [], 0), 'a b')
 })

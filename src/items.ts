@@ -16,6 +16,7 @@ import { isNeedsYou, type OrcaItem, type OrcaItemAsk, type OrcaItemDetail } from
 import { collapseInlineUnrenderable } from './text'
 import { truncateUtf16 } from './chunk'
 import { redactSecrets } from './progress'
+import type { LogLevel } from './protocol'
 
 export type {
   OrcaItem,
@@ -317,7 +318,8 @@ export interface ItemAnswerDeps {
   profileId: string
   /** The configured bot names of this app, in configured spelling. */
   allowedBots(): string[]
-  log(message: string): void
+  /** Failure/degradation logs; `level` defaults to `'info'` when omitted. */
+  log(message: string, level?: LogLevel): void
 }
 
 function clean(value: unknown, maxLength: number): string {
@@ -410,7 +412,8 @@ export class ItemAnswerService {
       detail = await this.deps.showItem(itemNumber)
     } catch (error) {
       this.deps.log(
-        `读取事项 #${itemNumber} 失败：${error instanceof Error ? error.message : String(error)}`
+        `读取事项 #${itemNumber} 失败：${error instanceof Error ? error.message : String(error)}`,
+        'error'
       )
       return { ok: false, message: '读取事项失败，请稍后重试。' }
     }
@@ -502,7 +505,7 @@ export class ItemAnswerService {
         body
       })
     } catch (error) {
-      this.deps.log(`发送答复失败：${error instanceof Error ? error.message : String(error)}`)
+      this.deps.log(`发送答复失败：${error instanceof Error ? error.message : String(error)}`, 'error')
       return { ok: false, message: '发送答复失败，请稍后重试。' }
     }
     this.rememberAnswered(itemPushKey(item.number, ask.askEventId))
@@ -531,13 +534,15 @@ export class ItemAnswerService {
         // version change in place; retry once with the legacy Card 1.0 shape
         // so the older card still turns green. Never block the answer itself.
         this.deps.log(
-          `更新决策卡失败（Card 2.0），尝试旧版卡片：${error instanceof Error ? error.message : String(error)}`
+          `更新决策卡失败（Card 2.0），尝试旧版卡片：${error instanceof Error ? error.message : String(error)}`,
+          'warn'
         )
         try {
           await this.deps.updateCard(messageId, buildLegacyAnsweredDecisionCard(input))
         } catch (retryError) {
           this.deps.log(
-            `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`
+            `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`,
+            'error'
           )
         }
       } finally {
@@ -560,7 +565,7 @@ export async function sendDecisionCard(
   targets: readonly string[],
   send: (target: string) => Promise<unknown>,
   remember: (messageId: string) => void,
-  log: (message: string) => void,
+  log: (message: string, level?: LogLevel) => void,
   shouldStop?: () => boolean
 ): Promise<boolean> {
   let delivered = false
@@ -578,7 +583,7 @@ export async function sendDecisionCard(
           : undefined
       if (typeof messageId === 'string' && messageId) remember(messageId)
     } catch (error) {
-      log(error instanceof Error ? error.message : String(error))
+      log(error instanceof Error ? error.message : String(error), 'error')
     }
   }
   return delivered
