@@ -19,6 +19,14 @@ import {
   serializeBackup
 } from './backup'
 import {
+  downloadAvatarImage,
+  normalizeCachedAvatar,
+  requestBotInfo,
+  validateAvatarUrl,
+  type CachedAvatar,
+  type FetchAvatarDeps
+} from './bot-avatar'
+import {
   Bridge,
   describeError,
   type BridgeOptions,
@@ -46,6 +54,7 @@ import {
   type OrcaItem
 } from './items'
 import {
+  avatarKeyForProfile,
   DEFAULT_APP_NAME,
   DEFAULT_PROFILE_ID,
   findDuplicateAppId,
@@ -69,7 +78,7 @@ import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { parseRecallPayload } from './recall'
-import { createRedactingLogger } from './logger'
+import { createRedactingLogger, redactLogLine } from './logger'
 import {
   findMapping,
   KeyedStorage,
@@ -81,6 +90,7 @@ import { cleanupDefaultMediaRoot, inboundTextFor, mediaLogAllowed, MediaStore } 
 import { OutboundImageCollector } from './outbound-image'
 import { OutboundFileCollector } from './outbound-file'
 import { PairingStore } from './pairing'
+import { LogRing, ProfileObservability } from './panel-metrics'
 import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
 import { redactSecrets } from './redact'
 import {
@@ -105,6 +115,7 @@ import { installSystemCaTrust } from './system-ca'
 import type {
   ActionResult,
   AppProfileView,
+  AvatarRefreshResult,
   BackupImportResult,
   BackupPreview,
   BotView,
@@ -114,6 +125,8 @@ import type {
   ConfigView,
   ConnectionState,
   LastRefused,
+  LogLevel,
+  LogsListResult,
   PairingResult,
   ProfileStatusView,
   QrDomain,
@@ -179,9 +192,14 @@ interface RuntimeOverrides {
   cli?: () => OrcaCli
   /** Test-only Bridge options (for deterministic reply timeouts/async polls). */
   bridgeOptions?: BridgeOptions
+  /** Test-only avatar seam (bot-info read and guarded image download). */
+  avatar?: FetchAvatarDeps
 }
 
 let runtimeOverrides: RuntimeOverrides = {}
+
+/** Counts from the last `installSystemCaTrust()` call; set once at activation. */
+let systemCaStatus: { installed: boolean; system: number; total: number } | undefined
 
 export function setRuntimeOverrides(overrides: RuntimeOverrides): void {
   runtimeOverrides = overrides
@@ -271,6 +289,18 @@ interface AppInstance {
    * `showItem`/card work before the persistent `pushedItems` gate is reached.
    */
   itemSnapshots: Map<string, string>
+  /** Memory-only per-profile metrics, recent tasks and redacted log ring. */
+  observability: ProfileObservability
+  /** Cached avatar data URI loaded from plugin storage or refreshed this run. */
+  avatarDataUri?: string
+  /** Sanitized platform display name of the bot, when known. */
+  botDisplayName?: string
+  /** Bumped on each avatar refresh so a superseded refresh cannot overwrite a newer one. */
+  avatarSyncSeq: number
+  /** Bumped on each binding-count read so a stale concurrent load cannot overwrite a newer count. */
+  activeBindingsSeq: number
+  /** Owned `needs-you` rows counted by the most recent completed item scan. */
+  pendingItemsCount?: number
 }
 
 function aggregateState(states: readonly ConnectionState[]): ConnectionState {
@@ -312,6 +342,13 @@ class FeishuBridgeRuntime {
 
   private apps: AppProfileConfig[] = []
   private readonly instances = new Map<string, AppInstance>()
+  /**
+   * Diagnostics that belong to no single profile (plugin startup, status
+   * command, QR authorization, config read). Kept apart from every profile's
+   * ring so a multi-app worker never attributes one app's noise to the first
+   * app in the list. Returned only when `logs.list` omits `profileId`.
+   */
+  private readonly globalLogs = new LogRing()
   /**
    * FIFO tail for every commit that changes the profile list or a profile's
    * stored secret. Per-profile connect/pair queues cannot order cross-profile
@@ -370,7 +407,8 @@ class FeishuBridgeRuntime {
       onStatusChange: ({ sessionId }) =>
         this.postQrUpdate({ sessionId, status: 'polling' }),
       onSuccess: (result) => this.completeQrAuth(result),
-      log: (message) => this.log(message)
+      log: (message) =>
+        this.logEvent(message.includes('已取消') ? 'info' : 'warn', 'qr', message)
     })
 
     orca.panels.handle('config.get', async () => this.configView())
@@ -419,6 +457,11 @@ class FeishuBridgeRuntime {
     orca.panels.handle('pairing.revoke', async (input) => this.revokePairing(input?.profileId))
     orca.panels.handle('backup.export', async () => this.exportBackupRpc())
     orca.panels.handle('backup.import', async (input) => this.importBackupRpc(input))
+    orca.panels.handle('avatar.refresh', async (input) =>
+      this.refreshAvatarRpc(input?.profileId)
+    )
+    orca.panels.handle('logs.list', async (input) => this.listLogs(input))
+    orca.panels.handle('logs.clear', async (input) => this.clearLogs(input?.profileId))
 
     // The two palette commands behind `contributes.commands`. The status bar
     // item runs `feishu.reconnect`, so clicking it acts immediately. Orca
@@ -433,7 +476,7 @@ class FeishuBridgeRuntime {
       // Refresh the visible tooltip as well as returning text for the command
       // palette / CLI. The log line carries no secret.
       await this.applyStatusBar()
-      this.log(`已刷新状态栏：${this.summaryLabel()}`)
+      this.logEvent('info', 'status', `已刷新状态栏：${this.summaryLabel()}`)
       return this.commandStatus()
     })
   }
@@ -526,12 +569,12 @@ class FeishuBridgeRuntime {
         try {
           await this.persistApps()
         } catch (error) {
-          this.log(`迁移配置写回失败：${describeError(error)}`)
+          this.logEvent('error', 'config', `迁移配置写回失败：${describeError(error)}`)
         }
       }
     } catch (error) {
       this.apps = normalizeAppProfiles(null).apps
-      this.log(`读取配置失败：${describeError(error)}`)
+      this.logEvent('error', 'config', `读取配置失败：${describeError(error)}`)
     }
     for (const app of this.apps) {
       await this.materializeInstance(app)
@@ -562,7 +605,7 @@ class FeishuBridgeRuntime {
       }
     } catch (error) {
       hasSecret = false
-      this.log(`读取密钥状态失败：${describeError(error)}`)
+      this.logEvent('warn', 'secrets', `读取密钥状态失败：${describeError(error)}`, profile.id)
     }
 
     let rawHistory: unknown = null
@@ -577,6 +620,16 @@ class FeishuBridgeRuntime {
       }
     } catch {
       rawHistory = null
+    }
+
+    // Cached bot avatar (per-profile key; validated defensively on read). A
+    // damaged or oversized record is treated as no cache, never thrown.
+    let cachedAvatar: CachedAvatar | null = null
+    try {
+      const rawAvatar = await this.profileStorage.get(avatarKeyForProfile(profile.id))
+      cachedAvatar = normalizeCachedAvatar(rawAvatar)
+    } catch {
+      cachedAvatar = null
     }
 
     const decisionCards = new DecisionCardRegistry()
@@ -610,7 +663,7 @@ class FeishuBridgeRuntime {
       // connection after a reconnect on the same instance, not just "the
       // instance still exists".
       connection: () => instance.connectionEpoch,
-      log: (message, connection) => {
+      log: (message, level = 'info', connection) => {
         // MediaStore already suppresses prepare-scoped logs once its activity
         // token is invalidated. This is the second gate: the instance must
         // still exist, a prepare-scoped log must belong to the current
@@ -625,7 +678,7 @@ class FeishuBridgeRuntime {
         ) {
           return
         }
-        this.log(`[${profileDisplayName(profile)}] ${message}`)
+        this.logEvent(level, 'media', message, profile.id)
       }
     })
     instance = {
@@ -679,13 +732,22 @@ class FeishuBridgeRuntime {
         registry: decisionCards,
         profileId: profile.id,
         allowedBots: () => configuredBots(instance.profile),
-        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`)
+        log: (message, level = 'info') =>
+          this.logEvent(level, 'items', message, instance.profile.id)
       }),
       pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
       ownMessages: new OwnMessageIds(),
-      itemSnapshots: new Map<string, string>()
+      itemSnapshots: new Map<string, string>(),
+      observability: new ProfileObservability(),
+      ...(cachedAvatar ? { avatarDataUri: cachedAvatar.dataUri } : {}),
+      ...(cachedAvatar?.botDisplayName ? { botDisplayName: cachedAvatar.botDisplayName } : {}),
+      avatarSyncSeq: 0,
+      activeBindingsSeq: 0
     }
     this.instances.set(profile.id, instance)
+    // Seed the cached active-binding count without blocking materialization on
+    // a failed storage read (the metric stays at its last known value).
+    void this.syncActiveBindings(instance)
     return instance
   }
 
@@ -724,6 +786,21 @@ class FeishuBridgeRuntime {
   private statusView(): StatusView {
     const profiles: ProfileStatusView[] = this.apps.map((app) => {
       const instance = this.instances.get(app.id)
+      const refusedHistory = instance?.refusedRecorder.entries ?? []
+      const refusedCount = refusedHistory.reduce(
+        (sum, entry) => sum + (Number.isFinite(entry.count) && entry.count > 0 ? entry.count : 0),
+        0
+      )
+      const observability = instance?.observability
+      const snapshot = observability
+        ? observability.metrics.snapshot({
+            asyncWatches: instance?.bridge?.asyncWatcher.size ?? 0,
+            refusedCount
+          })
+        : {
+            metrics: { messagesToday: 0, activeCount: 0, activeBindings: 0, refusedCount },
+            recentTasks: []
+          }
       return {
         id: app.id,
         name: profileDisplayName(app),
@@ -733,7 +810,14 @@ class FeishuBridgeRuntime {
         appId: app.appId,
         hasSecret: instance?.hasSecret ?? false,
         botName: app.botName,
-        refusedHistory: instance?.refusedRecorder.entries ?? []
+        refusedHistory,
+        ...(instance?.avatarDataUri ? { avatarDataUri: instance.avatarDataUri } : {}),
+        ...(instance?.botDisplayName ? { botDisplayName: instance.botDisplayName } : {}),
+        metrics: snapshot.metrics,
+        recentTasks: snapshot.recentTasks,
+        ...(instance?.pendingItemsCount !== undefined
+          ? { pendingItemsCount: instance.pendingItemsCount }
+          : {})
       }
     })
     const primary = profiles[0]
@@ -747,7 +831,227 @@ class FeishuBridgeRuntime {
       botName: primary?.botName ?? '',
       profiles,
       connectedCount: profiles.filter((profile) => profile.state === 'connected').length,
-      totalCount: profiles.length
+      totalCount: profiles.length,
+      ...(systemCaStatus ? { systemCa: { ...systemCaStatus } } : {})
+    }
+  }
+
+  /** Cached active-binding count from the profile's MappingStore; never throws. */
+  private async syncActiveBindings(instance: AppInstance): Promise<void> {
+    const seq = (instance.activeBindingsSeq += 1)
+    try {
+      if (!this.isCurrentInstance(instance)) return
+      const all = await instance.mappings.load()
+      // A newer sync started while this load was in flight: its snapshot is
+      // the authority, so a stale read must never overwrite the count.
+      if (!this.isCurrentInstance(instance) || instance.activeBindingsSeq !== seq) return
+      const nextCount = Object.keys(all).length
+      const previous = instance.observability.metrics.activeBindingsCount
+      instance.observability.metrics.setActiveBindings(nextCount)
+      if (previous !== nextCount && this.isCurrentInstance(instance)) this.postStatus()
+    } catch {
+      // A failed read leaves the last cached count in place.
+    }
+  }
+
+  private observabilityInstanceFor(profileId?: string): AppInstance | undefined {
+    if (profileId) {
+      const instance = this.instances.get(profileId)
+      return instance && !instance.retired ? instance : undefined
+    }
+    const first = this.apps[0]
+    if (!first) return undefined
+    const instance = this.instances.get(first.id)
+    return instance && !instance.retired ? instance : undefined
+  }
+
+  private listLogs(input?: { profileId?: string; level?: LogLevel }): LogsListResult {
+    const level = input?.level
+    const safeLevel: LogLevel | undefined =
+      level === 'info' || level === 'warn' || level === 'error' ? level : undefined
+    const profileId = input?.profileId
+    // Without a profile id only the global ring is returned: profile rings are
+    // strictly per-app, so one app's diagnostics never leak into another's.
+    if (!profileId) return { ok: true, entries: this.globalLogs.list(safeLevel) }
+    if (!this.apps.some((app) => app.id === profileId)) {
+      return { ok: false, error: '目标应用不存在。', entries: [] }
+    }
+    const instance = this.observabilityInstanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', entries: [] }
+    return { ok: true, entries: instance.observability.logs.list(safeLevel) }
+  }
+
+  private clearLogs(profileId?: string): ActionResult {
+    if (!profileId) {
+      this.globalLogs.clear()
+      return { ok: true }
+    }
+    if (!this.apps.some((app) => app.id === profileId)) {
+      return { ok: false, error: '目标应用不存在。' }
+    }
+    const instance = this.observabilityInstanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。' }
+    instance.observability.logs.clear()
+    return { ok: true }
+  }
+
+  /**
+   * Clears the cached bot avatar and display name after a profile is rebound
+   * to another Feishu app (manual appId/domain save, QR re-authorization or
+   * backup import). Incrementing the sync sequence invalidates any refresh
+   * still in flight for the old app before the persisted copy is removed.
+   */
+  private async resetAvatarForProfileChange(instance: AppInstance): Promise<void> {
+    instance.avatarSyncSeq += 1
+    delete instance.avatarDataUri
+    delete instance.botDisplayName
+    if (!this.isCurrentInstance(instance)) return
+    try {
+      await this.profileStorage.delete(avatarKeyForProfile(instance.profile.id))
+    } catch (error) {
+      this.logEvent(
+        'warn',
+        'avatar',
+        `清除旧头像缓存失败：${describeError(error)}`,
+        instance.profile.id
+      )
+    }
+  }
+
+  /** Publishes a changed `Needs you` count; a no-op when the value is unchanged. */
+  private setPendingItemsCount(instance: AppInstance, count: number | undefined): void {
+    if (!this.isCurrentInstance(instance)) return
+    if (instance.pendingItemsCount === count) return
+    instance.pendingItemsCount = count
+    this.postStatus()
+  }
+
+  /** True only while the exact channel/epoch/refresh generation still owns the profile. */
+  private avatarRefreshAllowed(
+    instance: AppInstance,
+    channel: LarkChannel,
+    connectionEpoch: number,
+    seq: number
+  ): boolean {
+    return (
+      this.isCurrentInstance(instance) &&
+      instance.channel === channel &&
+      instance.connectionEpoch === connectionEpoch &&
+      instance.avatarSyncSeq === seq
+    )
+  }
+
+  /**
+   * Reads bot info, downloads under the guarded chain and persists the bounded
+   * data URI. Every await is followed by the identity gate before any memory
+   * or storage write. Never throws and never returns or logs the raw URL.
+   */
+  private async syncAvatar(
+    instance: AppInstance,
+    channel: LarkChannel,
+    connectionEpoch: number,
+    seq: number
+  ): Promise<
+    | { ok: true; avatarDataUri: string; mime: CachedAvatar['mime']; botDisplayName?: string }
+    | { ok: false; reason: 'stale' | 'invalid_url' | 'failed' }
+  > {
+    const deps = runtimeOverrides.avatar ?? {}
+    try {
+      const readInfo = await (deps.requestBotInfo ?? requestBotInfo)(
+        channel as unknown as Parameters<typeof requestBotInfo>[0]
+      )
+      if (!this.avatarRefreshAllowed(instance, channel, connectionEpoch, seq)) {
+        return { ok: false, reason: 'stale' }
+      }
+      if (!readInfo.ok || !readInfo.avatarUrl) return { ok: false, reason: 'failed' }
+      if (!validateAvatarUrl(readInfo.avatarUrl)) return { ok: false, reason: 'invalid_url' }
+      const downloaded = await (deps.download ?? downloadAvatarImage)(readInfo.avatarUrl, deps)
+      if (!this.avatarRefreshAllowed(instance, channel, connectionEpoch, seq)) {
+        return { ok: false, reason: 'stale' }
+      }
+      if (!downloaded.ok) return { ok: false, reason: 'failed' }
+      const record: CachedAvatar = {
+        dataUri: downloaded.avatarDataUri,
+        mime: downloaded.mime,
+        fetchedAt: Date.now(),
+        ...(readInfo.botDisplayName ? { botDisplayName: readInfo.botDisplayName } : {})
+      }
+      await this.profileStorage.set(
+        avatarKeyForProfile(instance.profile.id),
+        record as unknown as JsonValue
+      )
+      if (!this.avatarRefreshAllowed(instance, channel, connectionEpoch, seq)) {
+        return { ok: false, reason: 'stale' }
+      }
+      instance.avatarDataUri = record.dataUri
+      if (record.botDisplayName) instance.botDisplayName = record.botDisplayName
+      this.postStatus()
+      return {
+        ok: true,
+        avatarDataUri: record.dataUri,
+        mime: record.mime,
+        ...(record.botDisplayName ? { botDisplayName: record.botDisplayName } : {})
+      }
+    } catch {
+      if (!this.avatarRefreshAllowed(instance, channel, connectionEpoch, seq)) {
+        return { ok: false, reason: 'stale' }
+      }
+      return { ok: false, reason: 'failed' }
+    }
+  }
+
+  /** Fire-and-forget avatar refresh after connect/reconnect; never blocks a turn. */
+  private triggerAvatarRefresh(instance: AppInstance): void {
+    const channel = instance.channel
+    if (!channel || !this.isCurrentInstance(instance)) return
+    // Channels without a raw client (unit fakes) and no injected avatar seam
+    // have nothing to read; stay silent rather than logging a failure per connect.
+    if (
+      typeof channel.rawClient?.request !== 'function' &&
+      !runtimeOverrides.avatar?.requestBotInfo
+    ) {
+      return
+    }
+    const connectionEpoch = instance.connectionEpoch
+    instance.avatarSyncSeq += 1
+    const seq = instance.avatarSyncSeq
+    void this.syncAvatar(instance, channel, connectionEpoch, seq)
+      .then((outcome) => {
+        if (!outcome.ok && outcome.reason !== 'stale') {
+          this.logEvent('warn', 'avatar', '头像同步失败。', instance.profile.id)
+        }
+      })
+      .catch(() => {
+        // syncAvatar already swallows failures; this is belt and braces.
+      })
+  }
+
+  /** Panel-triggered avatar refresh; returns the bounded data URI on success. */
+  private async refreshAvatarRpc(profileId?: string): Promise<AvatarRefreshResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。' }
+    }
+    const channel = instance.channel
+    if (!channel || !this.isCurrentChannel(instance, channel)) {
+      return { ok: false, error: '应用未连接。' }
+    }
+    const connectionEpoch = instance.connectionEpoch
+    instance.avatarSyncSeq += 1
+    const seq = instance.avatarSyncSeq
+    const outcome = await this.syncAvatar(instance, channel, connectionEpoch, seq)
+    if (!outcome.ok) {
+      if (outcome.reason === 'stale') return { ok: false, error: '应用已断开或已删除。' }
+      this.logEvent('warn', 'avatar', '头像同步失败。', instance.profile.id)
+      return {
+        ok: false,
+        error: outcome.reason === 'invalid_url' ? '头像地址不受信任。' : '头像获取失败。'
+      }
+    }
+    return {
+      ok: true,
+      avatarDataUri: outcome.avatarDataUri,
+      ...(outcome.botDisplayName ? { botDisplayName: outcome.botDisplayName } : {})
     }
   }
 
@@ -865,12 +1169,24 @@ class FeishuBridgeRuntime {
    */
   private async pollInstanceItems(instance: AppInstance): Promise<void> {
     const config = instance.profile
-    if (!config.itemCardsEnabled) return
-    if (instance.state !== 'connected' || !instance.channel) return
+    if (!config.itemCardsEnabled) {
+      this.setPendingItemsCount(instance, undefined)
+      return
+    }
+    if (instance.state !== 'connected' || !instance.channel) {
+      this.setPendingItemsCount(instance, undefined)
+      return
+    }
     const targets = explicitDmTargets(config.dmAllowlist)
-    if (targets.length === 0) return
+    if (targets.length === 0) {
+      this.setPendingItemsCount(instance, undefined)
+      return
+    }
     const bots = configuredBots(config)
-    if (bots.length === 0) return
+    if (bots.length === 0) {
+      this.setPendingItemsCount(instance, undefined)
+      return
+    }
     const channel = instance.channel
     if (!this.isCurrentChannel(instance, channel)) return
     try {
@@ -879,13 +1195,20 @@ class FeishuBridgeRuntime {
       return
     }
     if (!this.isCurrentChannel(instance, channel)) return
+    // Owned `needs-you` rows seen in this scan; published only once every
+    // configured bot has been listed so a partial scan never undercounts.
+    let pendingCount = 0
+    let scanIncomplete = false
     for (const bot of bots) {
       if (this.disposed || !this.isCurrentChannel(instance, channel)) return
       let items: OrcaItem[]
       try {
         items = await this.cli.listItems(bot, { status: 'needs-you', limit: 20 })
       } catch (error) {
-        this.log(`读取 ${bot} 的待确认事项失败：${describeError(error)}`)
+        // One failed bot makes the whole scan partial: keep the last stable
+        // count instead of publishing an undercount.
+        scanIncomplete = true
+        this.logEvent('warn', 'items', `读取 ${bot} 的待确认事项失败：${describeError(error)}`, instance.profile.id)
         continue
       }
       if (!this.isCurrentChannel(instance, channel)) return
@@ -895,6 +1218,7 @@ class FeishuBridgeRuntime {
         // Secondary owner gate, mirroring `/items`: a row echoed under another
         // bot's name is never treated as this app's item.
         if (!owningConfiguredBot(listed, bots)) continue
+        pendingCount += 1
         const snapshot = itemSnapshotKey(listed)
         // Cheap pre-dedupe: the row is byte-identical to the previous scan, so
         // skip `showItem` and the whole card pipeline. The persistent
@@ -906,7 +1230,7 @@ class FeishuBridgeRuntime {
         try {
           detail = await this.cli.showItem(listed.number)
         } catch (error) {
-          this.log(`读取事项 #${listed.number} 失败：${describeError(error)}`)
+          this.logEvent('warn', 'items', `读取事项 #${listed.number} 失败：${describeError(error)}`, instance.profile.id)
           continue
         }
         // The delete may have committed while showItem was in flight. Nothing
@@ -953,7 +1277,8 @@ class FeishuBridgeRuntime {
             instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
             instance.ownMessages.add(messageId)
           },
-          (message) => this.log(`发送决策卡失败：${describeError(message)}`),
+          (message, level = 'error') =>
+            this.logEvent(level, 'items', `发送决策卡失败：${describeError(message)}`, instance.profile.id),
           () => !stillCurrent()
         )
         // A delete during one target's send cancels every later target. Even
@@ -969,12 +1294,13 @@ class FeishuBridgeRuntime {
           try {
             await instance.pushedItems.remember([key])
           } catch (error) {
-            this.log(`保存事项推送记录失败：${describeError(error)}`)
+            this.logEvent('warn', 'items', `保存事项推送记录失败：${describeError(error)}`, instance.profile.id)
           }
           if (!stillCurrent()) return
         }
       }
     }
+    if (!scanIncomplete) this.setPendingItemsCount(instance, pendingCount)
   }
 
   /** Records one item's list fingerprint; bounded so a long run cannot grow. */
@@ -1016,7 +1342,7 @@ class FeishuBridgeRuntime {
     })
     if (parsed.kind === 'ignore') return
     if (parsed.kind === 'reject') {
-      if (parsed.log) this.log(parsed.log)
+      if (parsed.log) this.logEvent('warn', 'items', parsed.log, instance.profile.id)
       return { toast: { type: parsed.toast, content: parsed.message } }
     }
     const messageId = event?.messageId
@@ -1033,12 +1359,12 @@ class FeishuBridgeRuntime {
         cardMessageId: messageId
       })
       if (!result.ok) {
-        this.log(`决策卡答复失败：${result.message}`)
+        this.logEvent('warn', 'items', `决策卡答复失败：${result.message}`, instance.profile.id)
         return { toast: { type: 'error', content: result.message } }
       }
       return { toast: { type: 'success', content: result.message } }
     } catch (error) {
-      this.log(`决策卡答复异常：${describeError(error)}`)
+      this.logEvent('error', 'items', `决策卡答复异常：${describeError(error)}`, instance.profile.id)
       return { toast: { type: 'error', content: '答复失败，请稍后重试。' } }
     }
   }
@@ -1183,7 +1509,7 @@ class FeishuBridgeRuntime {
         persistError = error
       }
       if (persistError !== undefined) {
-        this.log(`保存配置失败：${describeError(persistError)}`)
+        this.logEvent('error', 'config', `保存配置失败：${describeError(persistError)}`, id)
         return { ok: false as const, error: '保存配置失败，请查看插件日志。' }
       }
       this.apps = candidate
@@ -1193,6 +1519,12 @@ class FeishuBridgeRuntime {
         this.lastProfileWrites.set(id, { clientId, seq: clientSeq, baseRevision })
       }
       const instance = await this.materializeInstance(next)
+      // Rebinding a profile to a different Feishu app (appId or domain) makes
+      // the cached avatar and bot name belong to the previous app. Clear both
+      // in memory and storage before any reconnect can publish status.
+      if (target && (target.appId !== next.appId || target.domain !== next.domain)) {
+        await this.resetAvatarForProfileChange(instance)
+      }
       return { ok: true as const, next, target, instance }
     })
 
@@ -1277,7 +1609,7 @@ class FeishuBridgeRuntime {
         persistError = error
       }
       if (persistError !== undefined) {
-        this.log(`保存配置失败：${describeError(persistError)}`)
+        this.logEvent('error', 'config', `保存配置失败：${describeError(persistError)}`, id)
         return { ok: false as const, error: '保存配置失败，请查看插件日志。' }
       }
       this.apps = candidate
@@ -1335,7 +1667,7 @@ class FeishuBridgeRuntime {
         persistError = error
       }
       if (persistError !== undefined) {
-        this.log(`保存配置失败：${describeError(persistError)}`)
+        this.logEvent('error', 'config', `保存配置失败：${describeError(persistError)}`, target.id)
         return { ok: false as const, error: '保存配置失败，请查看插件日志。' }
       }
       this.apps = candidate
@@ -1356,7 +1688,7 @@ class FeishuBridgeRuntime {
         try {
           instance.bridge?.stop()
         } catch (error) {
-          this.log(`停止已删除应用的旧连接失败：${describeError(error)}`)
+          this.logEvent('error', 'bridge', `停止已删除应用的旧连接失败：${describeError(error)}`, target.id)
           runtimeCleanupFailed = true
         }
         instance.bridge = null
@@ -1372,7 +1704,7 @@ class FeishuBridgeRuntime {
         // profile, so this also removes the v0.3.x secret. No second delete.
         await this.orca.secrets.delete(secretKeyForProfile(target.id))
       } catch (error) {
-        this.log(`清除应用密钥失败：${describeError(error)}`)
+        this.logEvent('error', 'secrets', `清除应用密钥失败：${describeError(error)}`, target.id)
         cleanupFailed = true
       }
       try {
@@ -1387,12 +1719,15 @@ class FeishuBridgeRuntime {
           // Local runtime state: the next (possibly new) profile with this id
           // must start with a clean item history.
           await this.profileStorage.delete(pushedItemsKeyForProfile(target.id))
+          // Cached bot avatar is per-profile plugin storage; delete it with
+          // the profile so a same-id rebuild never inherits a stale image.
+          await this.profileStorage.delete(avatarKeyForProfile(target.id))
           if (target.id === DEFAULT_PROFILE_ID) {
             await this.profileStorage.delete(STORAGE_KEYS.lastRefused)
           }
         }
       } catch (error) {
-        this.log(`清理应用存储失败：${describeError(error)}`)
+        this.logEvent('error', 'storage', `清理应用存储失败：${describeError(error)}`, target.id)
         cleanupFailed = true
       }
       return { ok: true as const, instance, cleanupFailed, runtimeCleanupFailed }
@@ -1415,7 +1750,12 @@ class FeishuBridgeRuntime {
       try {
         const disconnected = await this.disconnectInstance(deleted.instance)
         if (!disconnected.ok) {
-          this.log(`断开已删除应用的旧连接失败：${disconnected.error ?? '未知错误'}`)
+          this.logEvent(
+            'error',
+            'bridge',
+            `断开已删除应用的旧连接失败：${disconnected.error ?? '未知错误'}`,
+            deleted.instance.profile.id
+          )
           warning ??= '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
         }
         deleted.instance.itemAnswers.dispose()
@@ -1425,7 +1765,12 @@ class FeishuBridgeRuntime {
         // leak memory and could make a new profile skip a legitimate reference.
         deleted.instance.ownMessages.clear()
       } catch (error) {
-        this.log(`清理已删除应用的运行时状态失败：${describeError(error)}`)
+        this.logEvent(
+          'error',
+          'bridge',
+          `清理已删除应用的运行时状态失败：${describeError(error)}`,
+          deleted.instance.profile.id
+        )
         warning ??= '应用已删除，但部分连接或媒体清理失败；详见插件日志。'
       }
     }
@@ -1463,7 +1808,7 @@ class FeishuBridgeRuntime {
         this.postStatus()
         return { ok: true, hasSecret: true }
       } catch (error) {
-        this.log(`保存密钥失败：${describeError(error)}`)
+        this.logEvent('error', 'secrets', `保存密钥失败：${describeError(error)}`, profile.id)
         const message =
           this.redactSecrets(sanitizeCliText(describeError(error))) || '保存密钥失败。'
         return { ok: false, error: message }
@@ -1487,7 +1832,7 @@ class FeishuBridgeRuntime {
         if (instance) instance.hasSecret = false
         return { ok: true as const, instance }
       } catch (error) {
-        this.log(`清除密钥失败：${describeError(error)}`)
+        this.logEvent('error', 'secrets', `清除密钥失败：${describeError(error)}`, profile.id)
         return { ok: false as const, error: '清除密钥失败。' }
       }
     })
@@ -1497,7 +1842,12 @@ class FeishuBridgeRuntime {
       try {
         await this.disconnectInstance(cleared.instance)
       } catch (error) {
-        this.log(`断开已清除密钥的应用失败：${describeError(error)}`)
+        this.logEvent(
+          'error',
+          'bridge',
+          `断开已清除密钥的应用失败：${describeError(error)}`,
+          cleared.instance.profile.id
+        )
       }
     }
     this.postStatus()
@@ -1630,6 +1980,15 @@ class FeishuBridgeRuntime {
       this.bumpProfileRevision(updated.id)
       const instance = await this.materializeInstance(updated)
       instance.hasSecret = true
+      // Re-authorizing an existing profile may bind it to another app; never
+      // let the panel show the previous app's avatar or bot name meanwhile.
+      if (
+        !addedNew &&
+        target &&
+        (target.appId !== updated.appId || target.domain !== updated.domain)
+      ) {
+        await this.resetAvatarForProfileChange(instance)
+      }
       return updated.id
     })
 
@@ -1950,7 +2309,7 @@ class FeishuBridgeRuntime {
       // write itself succeeded, but the panel must not claim a live binding.
       updatedMapping = written.mapping ?? null
     } catch (error) {
-      this.log(`改绑会话失败：${describeError(error)}`)
+      this.logEvent('error', 'mapping', `改绑会话失败：${describeError(error)}`, instance.profile.id)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
     } finally {
       lease.release()
@@ -1959,6 +2318,7 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '应用已删除，操作已取消。' }
     }
     if (!updatedMapping) return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
+    void this.syncActiveBindings(instance)
     // Built after releasing the lease so the panel receives the real live
     // busy state (false unless another switch already started).
     return {
@@ -2006,9 +2366,10 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: '应用已删除，操作已取消。' }
       }
+      void this.syncActiveBindings(instance)
       return { ok: true }
     } catch (error) {
-      this.log(`重置会话绑定失败：${describeError(error)}`)
+      this.logEvent('error', 'mapping', `重置会话绑定失败：${describeError(error)}`, instance.profile.id)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
     } finally {
       lease.release()
@@ -2115,7 +2476,7 @@ class FeishuBridgeRuntime {
         secret = (await this.orca.secrets.get(secretKeyForProfile(profile.id))) ?? ''
         if (secret) this.redactedSecrets.add(secret)
       } catch (error) {
-        this.log(`读取密钥失败：${describeError(error)}`)
+        this.logEvent('error', 'secrets', `读取密钥失败：${describeError(error)}`, profile.id)
         return this.connectFailed(instance, '无法读取已保存的 App Secret。')
       }
       if (!this.isCurrentInstance(instance)) {
@@ -2228,7 +2589,41 @@ class FeishuBridgeRuntime {
         switchGate: instance.sessionGate,
         options: runtimeOverrides.bridgeOptions,
         getConfig: () => instance.profile,
-        log: (message) => this.log(`[${profileDisplayName(instance.profile)}] ${message}`),
+        log: (message, level = 'info') =>
+          this.logEvent(level, 'bridge', message, instance.profile.id),
+        observer: {
+          admitted: () => {
+            instance.observability.metrics.recordMessage()
+            this.postStatus()
+          },
+          taskStarted: (input) => {
+            try {
+              const handle = instance.observability.metrics.startTask({
+                id: input.messageId,
+                scope: input.scope,
+                botName: input.botName,
+                commandKind: input.commandKind,
+                foreground: input.foreground
+              })
+              return {
+                finish: (outcome) => {
+                  handle.finish(outcome)
+                  this.postStatus()
+                },
+                setForeground: (foreground) => {
+                  handle.setForeground?.(foreground)
+                  this.postStatus()
+                }
+              }
+            } catch {
+              return undefined
+            }
+          },
+          mappingChanged: () => {
+            void this.syncActiveBindings(instance)
+          },
+          asyncWatchChanged: () => this.postStatus()
+        },
         onRefused: (refused) => this.recordRefused(instance, refused),
         // Second gate next to `bridge.stop()`: a delete/retire that commits
         // while a turn is awaiting a mapping/handoff/poll stops every later
@@ -2282,7 +2677,12 @@ class FeishuBridgeRuntime {
             if (typeof code === 'number' && code !== 0) {
               // Distinguish a business failure cheaply without logging raw
               // response text; the caller degrades to "no context".
-              this.log(`群聊近期上下文读取失败：飞书返回错误码 ${code}`)
+              this.logEvent(
+                'warn',
+                'bridge',
+                `群聊近期上下文读取失败：飞书返回错误码 ${code}`,
+                instance.profile.id
+              )
               throw new Error('群聊近期上下文读取失败。')
             }
             const items = raw?.data?.items
@@ -2290,7 +2690,12 @@ class FeishuBridgeRuntime {
               // A 2xx response without a message list is a read failure, not an
               // empty history: degrade through loadGroupContext's failed path
               // and log only this generic reason (never the raw response).
-              this.log('群聊近期上下文读取失败：响应缺少消息列表。')
+              this.logEvent(
+                'warn',
+                'bridge',
+                '群聊近期上下文读取失败：响应缺少消息列表。',
+                instance.profile.id
+              )
               throw new Error('群聊近期上下文读取失败。')
             }
             return items as RawReferenceItem[]
@@ -2310,6 +2715,11 @@ class FeishuBridgeRuntime {
         onPair: (message) => this.attemptPair(instance, message)
       })
       this.setInstanceState(instance, 'connected')
+      // Seed the cached binding count for the freshly connected profile and
+      // start the async avatar sync. QR authorization persists credentials and
+      // then calls `connect()`, so the scan flow reuses this same trigger.
+      void this.syncActiveBindings(instance)
+      this.triggerAvatarRefresh(instance)
       return { ok: true }
     }
 
@@ -2337,11 +2747,14 @@ class FeishuBridgeRuntime {
       try {
         instance.bridge?.stop()
       } catch (error) {
-        this.log(`停止 Bridge 失败：${describeError(error)}`)
+        this.logEvent('error', 'bridge', `停止 Bridge 失败：${describeError(error)}`, instance.profile.id)
         failure ??= '停止 Bridge 失败。'
       }
       instance.bridge = null
       instance.ownMessages.clear()
+      // A Needs-you count belongs to the live connection; never leave a stale
+      // number in the Trust Strip after disconnecting.
+      instance.pendingItemsCount = undefined
       const closeError = await this.closeChannel(instance)
       if (closeError) failure ??= closeError
       // Downloaded images outlive one turn but never a connection: drop this
@@ -2371,7 +2784,7 @@ class FeishuBridgeRuntime {
     } catch (error) {
       const message =
         this.redactSecrets(sanitizeCliText(describeError(error))) || '断开连接失败。'
-      this.log(`断开迟到的连接失败：${message}`)
+      this.logEvent('error', 'bridge', `断开迟到的连接失败：${message}`, instance.profile.id)
       instance.cleanupFailure ??= message
     }
   }
@@ -2389,7 +2802,7 @@ class FeishuBridgeRuntime {
       await channel.disconnect()
       return null
     } catch (error) {
-      this.log(`断开连接失败：${describeError(error)}`)
+      this.logEvent('error', 'bridge', `断开连接失败：${describeError(error)}`, instance.profile.id)
       return this.redactSecrets(sanitizeCliText(describeError(error))) || '断开连接失败。'
     }
   }
@@ -2427,6 +2840,9 @@ class FeishuBridgeRuntime {
     channel.on('reconnected', () => {
       if (this.disposed || !this.isCurrentInstance(instance)) return
       this.setInstanceState(instance, 'connected')
+      // Reconnected channel gets a fresh avatar sync; the epoch gate discards
+      // any refresh started on the previous connection.
+      this.triggerAvatarRefresh(instance)
     })
     // Message recall arrives as a raw IM event, not a normalized message.
     // The handler is defensive and never lets a malformed/foreign event throw
@@ -2461,10 +2877,20 @@ class FeishuBridgeRuntime {
       const recall = parseRecallPayload(payload)
       if (!recall) return
       void bridge.handleRecall(recall.messageId, recall.chatId).catch((error) => {
-        this.log(`处理消息撤回失败：${describeError(error)}`)
+        this.logEvent(
+          'warn',
+          'bridge',
+          `处理消息撤回失败：${describeError(error)}`,
+          instance.profile.id
+        )
       })
     } catch (error) {
-      this.log(`处理消息撤回异常：${describeError(error)}`)
+      this.logEvent(
+        'warn',
+        'bridge',
+        `处理消息撤回异常：${describeError(error)}`,
+        instance.profile.id
+      )
     }
   }
 
@@ -2539,9 +2965,11 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentInstance(instance) || !instance.bridge) return
       const decision = await instance.bridge.handleMessage(item)
       if (decision && !decision.allowed && decision.reason !== 'duplicate') {
-        this.logDrop(decision.reason)
+        this.logDrop(decision.reason, instance.profile.id)
       }
-    })().catch((error) => this.log(`消息处理异常：${describeError(error)}`))
+    })().catch((error) =>
+      this.logEvent('error', 'bridge', `消息处理异常：${describeError(error)}`, instance.profile.id)
+    )
   }
 
   private async resolveChatName(
@@ -2702,7 +3130,7 @@ class FeishuBridgeRuntime {
           persistError = error
         }
         if (persistError !== undefined) {
-          this.log(`保存配对结果失败：${describeError(persistError)}`)
+          this.logEvent('error', 'pairing', `保存配对结果失败：${describeError(persistError)}`, current.id)
           return { kind: 'failed' as const }
         }
         this.apps = candidate
@@ -2840,7 +3268,13 @@ class FeishuBridgeRuntime {
         }
       }
       for (const app of this.apps) {
-        await this.materializeInstance(app)
+        const instance = await this.materializeInstance(app)
+        const previous = previousById.get(app.id)
+        // An import that changes appId or domain rebinds the profile to another
+        // Feishu app: drop the previous app's avatar cache and bot name.
+        if (previous && (previous.appId !== app.appId || previous.domain !== app.domain)) {
+          await this.resetAvatarForProfileChange(instance)
+        }
       }
       return { ok: true as const, apps: [...this.apps], previousById, preview }
     })
@@ -2872,11 +3306,11 @@ class FeishuBridgeRuntime {
     return { ok: true, preview: committed.preview, config: this.configView() }
   }
 
-  private logDrop(reason: string): void {
+  private logDrop(reason: string, profileId?: string): void {
     // Never log message text. Cap the volume of policy-drop lines.
     if (this.loggedDrop >= 50) return
     this.loggedDrop += 1
-    this.log(`丢弃消息：${reason}`)
+    this.logEvent('warn', 'bridge', `丢弃消息：${reason}`, profileId)
   }
 
   /** Removes every secret seen this run from text shown in UI/log surfaces. */
@@ -2962,9 +3396,32 @@ class FeishuBridgeRuntime {
     }
   }
 
-  private log(message: string): void {
+  /**
+   * Writes one redacted, single-line diagnostic both to the Orca worker log
+   * and to the owning profile's bounded log ring. Never throws.
+   */
+  private logEvent(level: LogLevel, scope: string, message: string, profileId?: string): void {
+    let safe = ''
     try {
-      this.orca.log(sanitizeCliText(this.redactSecrets(message), 500))
+      safe = sanitizeCliText(this.redactSecrets(message), 500)
+    } catch {
+      safe = sanitizeCliText(String(message ?? ''), 500)
+    }
+    try {
+      const redacted = redactLogLine(safe, this.redactedSecrets)
+      const instance = profileId ? this.instances.get(profileId) : undefined
+      if (instance && !instance.retired) {
+        instance.observability.logs.push(level, scope, redacted, instance.profile.id)
+      } else {
+        // No owning profile ring (global diagnostics, or a profile already
+        // deleted): keep it out of every app's ring so apps never cross-talk.
+        this.globalLogs.push(level, scope, redacted, profileId)
+      }
+    } catch {
+      // Observability must never break the bridge.
+    }
+    try {
+      this.orca.log(safe)
     } catch {
       // Logging must never break the bridge.
     }
@@ -2982,6 +3439,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // before any SDK request runs. Counts only; certificate data never reaches
   // the log.
   const ca = installSystemCaTrust()
+  systemCaStatus = { installed: ca.installed, system: ca.system, total: ca.total }
   try {
     orca.log(
       ca.installed

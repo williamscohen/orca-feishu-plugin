@@ -645,3 +645,65 @@ test('createRawClientDocReaderClient calls only getNode and rawContent with SDK 
   await assert.rejects(() => missing.getWikiNode({ token: 'x' }))
   await assert.rejects(() => missing.getDocxRawContent({ documentId: 'x' }))
 })
+
+test('DocReader emits warn level for overflow, failure and timeout logs', async () => {
+  const failureLogs: Array<{ message: string; level?: string }> = []
+  const failing = fakeClient({
+    async getDocxRawContent() {
+      return { code: 99991679, msg: 'raw error body' }
+    }
+  })
+  const failureReader = new DocReader(failing.client, {
+    log: (message, level) => failureLogs.push({ message, level })
+  })
+  const failed = await failureReader.read({ text: 'https://acme.feishu.cn/docx/DocDenied' })
+  assert.equal(failed.failed, true)
+  const failure = failureLogs.find((entry) => entry.message === '直读失败 code=99991679')
+  assert.ok(failure)
+  assert.equal(failure!.level, 'warn')
+  const attempt = failureLogs.find((entry) => entry.message === '尝试直读云文档。')
+  assert.ok(attempt)
+  assert.equal(attempt!.level, undefined, 'the attempt log stays at the default info level')
+
+  const timeoutLogs: Array<{ message: string; level?: string }> = []
+  const timers: Array<{ handler: () => void; ms: number }> = []
+  const hung = fakeClient({
+    async getDocxRawContent() {
+      return new Promise(() => {})
+    }
+  })
+  const timeoutReader = new DocReader(hung.client, {
+    now: () => 1000,
+    setTimer: (handler, ms) => {
+      timers.push({ handler, ms })
+      return timers.length as unknown as ReturnType<typeof setTimeout>
+    },
+    clearTimer: () => {},
+    log: (message, level) => timeoutLogs.push({ message, level })
+  })
+  const pending = timeoutReader.read({ text: 'https://acme.feishu.cn/docx/Slow' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(timers.length, 1)
+  timers[0]!.handler()
+  const timedOut = await pending
+  assert.equal(timedOut.timedOut, true)
+  const timeout = timeoutLogs.find((entry) => entry.message === '直读失败：超时。')
+  assert.ok(timeout)
+  assert.equal(timeout!.level, 'warn')
+
+  const overflowLogs: Array<{ message: string; level?: string }> = []
+  const overflowing = fakeClient({
+    async getDocxRawContent() {
+      return { code: 0, data: { content: 'doc body' } }
+    }
+  })
+  const overflowReader = new DocReader(overflowing.client, {
+    log: (message, level) => overflowLogs.push({ message, level })
+  })
+  await overflowReader.read({
+    text: [1, 2, 3, 4].map((n) => `https://acme.feishu.cn/docx/Over${n}`).join(' ')
+  })
+  const overflow = overflowLogs.find((entry) => entry.message.includes('仅处理前 3 条'))
+  assert.ok(overflow)
+  assert.equal(overflow!.level, 'warn')
+})

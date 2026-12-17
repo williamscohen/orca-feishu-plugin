@@ -14,6 +14,7 @@ import {
   type TranscriptSnapshot
 } from './replies'
 import type { BridgeConfig } from './config'
+import type { LogLevel } from './protocol'
 import {
   evaluatePolicy,
   type PolicyMessage
@@ -64,7 +65,14 @@ export interface AsyncWatchDeps {
   readReply(chatId: string): Promise<AsyncTranscript>
   getConfig(): BridgeConfig
   now(): number
-  log(message: string): void
+  /** Failure and degradation logs; `level` defaults to `'info'` when omitted. */
+  log(message: string, level?: LogLevel): void
+  /**
+   * Called whenever the watch table changes (register/cancel/stop/delivery/TTL
+   * expiry) so the host can refresh its observability state. Observer errors
+   * are swallowed and never disrupt the watch path.
+   */
+  onChange?(): void
   /** Delivers the reply. Return false when policy now forbids the push. */
   onReply(watch: AsyncWatch, text: string): Promise<void>
   pollIntervalMs?: number
@@ -149,12 +157,14 @@ export class AsyncWatchRegistry {
       lastSignature: null
     })
     this.ensureTimer()
+    this.notifyChange()
   }
 
   /** Cancels one conversation's watch. A no-op when none exists. */
   cancel(key: string): void {
-    this.watches.delete(key)
+    if (!this.watches.delete(key)) return
     if (this.watches.size === 0) this.clearTimer()
+    this.notifyChange()
   }
 
   /**
@@ -170,14 +180,17 @@ export class AsyncWatchRegistry {
       cancelled = true
     }
     if (this.watches.size === 0) this.clearTimer()
+    if (cancelled) this.notifyChange()
     return cancelled
   }
 
   /** Drops every watch and destroys the timer. */
   stop(): void {
     this.stopped = true
+    const hadWatches = this.watches.size > 0
     this.watches.clear()
     this.clearTimer()
+    if (hadWatches) this.notifyChange()
   }
 
   /**
@@ -200,7 +213,11 @@ export class AsyncWatchRegistry {
         const now = this.deps.now()
         if (now - watch.startedAt >= this.ttlMs) {
           this.watches.delete(watch.key)
-          this.deps.log(`异步回推已停止：超过 ${Math.round(this.ttlMs / 60_000)} 分钟未见回复。`)
+          this.deps.log(
+            `异步回推已停止：超过 ${Math.round(this.ttlMs / 60_000)} 分钟未见回复。`,
+            'warn'
+          )
+          this.notifyChange()
           continue
         }
         let reply: AsyncTranscript
@@ -225,11 +242,15 @@ export class AsyncWatchRegistry {
         if (this.stopped || this.watches.get(watch.key) !== watch) continue
 
         this.watches.delete(watch.key)
+        this.notifyChange()
         this.markDelivering(watch.key, 1)
         try {
           await this.deps.onReply(watch, text)
         } catch (error) {
-          this.deps.log(`异步回推失败：${error instanceof Error ? error.message : String(error)}`)
+          this.deps.log(
+            `异步回推失败：${error instanceof Error ? error.message : String(error)}`,
+            'error'
+          )
         } finally {
           this.markDelivering(watch.key, -1)
         }
@@ -248,6 +269,14 @@ export class AsyncWatchRegistry {
    */
   isStillAuthorized(watch: AsyncWatch): boolean {
     return asyncPushStillAllowed(watch.item, this.deps.getConfig(), this.deps.now())
+  }
+
+  private notifyChange(): void {
+    try {
+      this.deps.onChange?.()
+    } catch {
+      // An observer failure must never disrupt the watch path.
+    }
   }
 
   private markDelivering(key: string, delta: number): void {

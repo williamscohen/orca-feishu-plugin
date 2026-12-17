@@ -4,6 +4,7 @@
 // back to tool names and states alone (see `src/journal.ts`).
 import { sanitizeCliText } from './cli'
 import type { ProgressView } from './replies'
+import type { LogLevel } from './protocol'
 
 export type ProgressStatus = 'working' | 'done' | 'timeout' | 'failed'
 
@@ -234,7 +235,7 @@ export interface ProgressCardOptions {
 export class ProgressCard {
   private readonly channel: ProgressCardChannel
   private readonly messageId: string
-  private readonly log: (message: string) => void
+  private readonly log: (message: string, level?: LogLevel) => void
   private readonly minIntervalMs: number
   private readonly heartbeatMs: number
   private readonly maxFailures: number
@@ -256,7 +257,7 @@ export class ProgressCard {
   constructor(
     channel: ProgressCardChannel,
     messageId: string,
-    log: (message: string) => void,
+    log: (message: string, level?: LogLevel) => void,
     options: ProgressCardOptions = {}
   ) {
     this.channel = channel
@@ -389,7 +390,7 @@ export class ProgressCard {
       return true
     } catch (error) {
       this.failures += 1
-      if (this.failures === 1) this.log(`进度卡片更新失败：${describeError(error)}`)
+      if (this.failures === 1) this.log(`进度卡片更新失败：${describeError(error)}`, 'warn')
       if (this.failures >= this.maxFailures) await this.recall()
       return false
     }
@@ -404,7 +405,7 @@ export class ProgressCard {
     try {
       await recallMessage.call(this.channel, this.messageId)
     } catch (error) {
-      this.log(`撤回进度卡片失败：${describeError(error)}`)
+      this.log(`撤回进度卡片失败：${describeError(error)}`, 'warn')
     }
   }
 }

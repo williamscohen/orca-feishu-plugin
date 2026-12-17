@@ -27,6 +27,8 @@ import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
+import type { BridgeObserver } from '../src/panel-metrics'
+import { SessionSwitchGate } from '../src/session-gate'
 import { MediaStore } from '../src/media'
 import {
   ReferenceExpander,
@@ -124,6 +126,10 @@ interface SetupOverrides {
   isActive?: () => boolean
   /** Optional cloud-document reader seam; absent disables doc reading. */
   docReader?: import('../src/doc-reader').DocReaderPort
+  /** Shared session switch gate for switch-race tests. */
+  switchGate?: SessionSwitchGate
+  /** Observability observer capturing task outcomes. */
+  observer?: BridgeObserver
 }
 
 interface ReactionRecord {
@@ -259,6 +265,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     onPair: overrides.onPair,
     isActive: overrides.isActive,
     docReader: overrides.docReader,
+    switchGate: overrides.switchGate,
+    observer: overrides.observer,
     now,
     sleep
   })
@@ -5115,7 +5123,9 @@ test('a stop during the pre-handoff transcript read discards a completed image p
     await readEntered.promise
     const dir = join(root, 'readsnapshot-stop')
     // The prepare has already returned successfully and written its image.
-    assert.deepEqual(await readdir(dir), ['readsnapshot-stop-1.png'])
+    const stopNames = await readdir(dir)
+    assert.equal(stopNames.length, 1)
+    assert.match(stopNames[0]!, /^readsnapshot-stop-[0-9a-f]{8}-1\.png$/)
     const logsAtStop = ctx.logs.length
     ctx.bridge.stop()
     readRelease.resolve()
@@ -5193,7 +5203,9 @@ test('a stop during the following file prepare discards the completed image and 
       assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
       await fileEntered.promise
       const dir = join(root, `inter-media-${outcome}`)
-      assert.deepEqual(await readdir(dir), [`inter-media-${outcome}-1.png`])
+      const interNames = await readdir(dir)
+      assert.equal(interNames.length, 1)
+      assert.match(interNames[0]!, new RegExp(`^inter-media-${outcome}-[0-9a-f]{8}-1\\.png$`))
       ctx.bridge.stop()
       fileRelease.resolve()
       await drainUntil(async () => (await readdir(dir)).length === 0)
@@ -5273,7 +5285,9 @@ test('a stop during the group history read discards media prepared earlier in th
     assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
     await historyEntered.promise
     const dir = join(root, 'group-history-stop')
-    assert.deepEqual(await readdir(dir), ['group-history-stop-1.png'])
+    const historyNames = await readdir(dir)
+    assert.equal(historyNames.length, 1)
+    assert.match(historyNames[0]!, /^group-history-stop-[0-9a-f]{8}-1\.png$/)
     ctx.bridge.stop()
     historyRelease.resolve()
     await drainUntil(async () => (await readdir(dir)).length === 0)
@@ -5353,7 +5367,8 @@ test('a stop after the handoff started keeps the attachment paths the body refer
     assert.equal(handoffBodies.length, 1)
     const dir = join(root, 'after-handoff-stop')
     const names = await readdir(dir)
-    assert.deepEqual(names, ['after-handoff-stop-1.png'])
+    assert.equal(names.length, 1)
+    assert.match(names[0]!, /^after-handoff-stop-[0-9a-f]{8}-1\.png$/)
     assert.equal(handoffBodies[0]!.includes(join(dir, names[0]!)), true)
     ctx.bridge.stop()
     pollRelease.resolve()
@@ -6045,6 +6060,162 @@ test('recall before message arrival drops a /new reset and preserves the mapping
     await settle(ctx.bridge)
     assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-old')
     assert.equal(ctx.sent.length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+function taskRecorder() {
+  const finishes: Array<{ id: string; outcome: string }> = []
+  const foregrounds: Array<{ id: string; foreground: boolean }> = []
+  const observer: BridgeObserver = {
+    admitted: () => {},
+    taskStarted: (input) => ({
+      finish: (outcome) => {
+        finishes.push({ id: input.messageId, outcome })
+      },
+      setForeground: (foreground) => {
+        foregrounds.push({ id: input.messageId, foreground })
+      }
+    })
+  }
+  return { observer, finishes, foregrounds }
+}
+
+test('a binding switch refusal marks the observed task cancelled, not done', async () => {
+  const reactionEntered = { resolve: () => {} } as { resolve: () => void; promise: Promise<void> }
+  reactionEntered.promise = new Promise<void>((resolve) => {
+    reactionEntered.resolve = resolve
+  })
+  const reactionRelease = { resolve: () => {} } as { resolve: () => void; promise: Promise<void> }
+  reactionRelease.promise = new Promise<void>((resolve) => {
+    reactionRelease.resolve = resolve
+  })
+  const gate = new SessionSwitchGate()
+  const tasks = taskRecorder()
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'x' },
+    {
+      switchGate: gate,
+      observer: tasks.observer,
+      reactions: true,
+      channelOverrides: {
+        addReaction: async () => {
+          reactionEntered.resolve()
+          await reactionRelease.promise
+          return 'reaction-1'
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await reactionEntered.promise
+    const lease = gate.tryBegin('oc_dm_1')
+    assert.ok(lease, 'the test must own the switch gate')
+    reactionRelease.resolve()
+    await settle(ctx.bridge)
+    assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'cancelled' }])
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.ok(notices.some((text) => text.includes('绑定正在切换')))
+    lease!.release()
+  } finally {
+    reactionRelease.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a chat-list failure marks the observed task as error', async () => {
+  const tasks = taskRecorder()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      throw new Error('chats down')
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup({ bots: [], chats: [] }, { gateway, observer: tasks.observer })
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'error' }])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a failed new-chat discovery marks the observed task as error', async () => {
+  const tasks = taskRecorder()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }
+      ]
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, observer: tasks.observer, options: { newChatTimeoutMs: 5, newChatPollMs: 1 } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'error' }])
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.ok(notices.some((text) => text.includes(NOTIFY.createFailed)))
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a mapping conflict while creating a chat marks the observed task as error', async () => {
+  const tasks = taskRecorder()
+  let listCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 1) {
+        return [
+          { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false }
+        ]
+      }
+      return [
+        { id: 'chat-1', title: 'Feishu: user-1', lastActivityAt: 0, lastSaid: null, closed: false },
+        {
+          id: 'chat-new-1',
+          title: 'Feishu: user-1',
+          lastActivityAt: 1,
+          lastSaid: null,
+          closed: false
+        }
+      ]
+    },
+    async readReply() {
+      throw new Error('the reply path must not run')
+    },
+    async sendHandoff() {}
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      observer: tasks.observer,
+      mappings: { oc_other: { orcaChatId: 'chat-new-1', updatedAt: 1 } }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'error' }])
+    assert.equal(await ctx.mappings.get('oc_dm_1'), null)
+    const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.ok(notices.some((text) => text.includes(NOTIFY.createFailed)))
   } finally {
     ctx.stateFile.cleanup()
   }

@@ -15,6 +15,7 @@
 //   a 12 s total budget, 12,000 characters per document and 20,000 characters
 //   total; truncation is marked explicitly and never throws into the turn.
 import { truncateUtf16 } from './chunk'
+import type { LogLevel } from './protocol'
 import { sanitizeHandoffText } from './text'
 
 export type DocKind = 'docx' | 'wiki' | 'docs'
@@ -306,7 +307,7 @@ export interface DocReaderOptions {
   setTimer?: (handler: () => void, ms: number) => ReturnType<typeof setTimeout>
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void
   /** Metadata-only logger; never receives document text, tokens or URLs. */
-  log?: (message: string) => void
+  log?: (message: string, level?: LogLevel) => void
   limits?: Partial<DocReadLimits>
 }
 
@@ -372,7 +373,7 @@ export class DocReader implements DocReaderPort {
   private readonly now: () => number
   private readonly setTimer: (handler: () => void, ms: number) => ReturnType<typeof setTimeout>
   private readonly clearTimer: (handle: ReturnType<typeof setTimeout>) => void
-  private readonly log: (message: string) => void
+  private readonly log: (message: string, level?: LogLevel) => void
   private readonly limits: DocReadLimits
 
   constructor(client: DocReaderClient, options: DocReaderOptions = {}) {
@@ -393,7 +394,10 @@ export class DocReader implements DocReaderPort {
 
     if (all.length > limits.maxLinks) {
       // Only the metadata count is logged; the extra links are never read.
-      this.log(`消息包含 ${all.length} 条云文档链接，仅处理前 ${limits.maxLinks} 条。`)
+      this.log(
+        `消息包含 ${all.length} 条云文档链接，仅处理前 ${limits.maxLinks} 条。`,
+        'warn'
+      )
     }
     const selected = all.slice(0, limits.maxLinks)
     const budget: ReadBudget = {
@@ -612,7 +616,7 @@ export class DocReader implements DocReaderPort {
   }
 
   private failureFromCode(link: DocLink, code: number | null, legacy: boolean): LinkReadResult {
-    this.log(code !== null ? `直读失败 code=${code}` : '直读失败：响应异常。')
+    this.log(code !== null ? `直读失败 code=${code}` : '直读失败：响应异常。', 'warn')
     const body = legacy ? this.legacyFailureBody(code) : docErrorMessageForCode(code)
     return { source: link, title: '', body, ok: false, timedOut: false, code }
   }
@@ -624,11 +628,11 @@ export class DocReader implements DocReaderPort {
   ): LinkReadResult {
     const code = outcome.timedOut ? null : errorCodeOf(outcome.error)
     if (outcome.timedOut) {
-      this.log('直读失败：超时。')
+      this.log('直读失败：超时。', 'warn')
     } else if (code !== null) {
-      this.log(`直读失败 code=${code}`)
+      this.log(`直读失败 code=${code}`, 'warn')
     } else {
-      this.log('直读失败：网络或调用异常。')
+      this.log('直读失败：网络或调用异常。', 'warn')
     }
     const body = legacy ? this.legacyFailureBody(code) : docErrorMessageForCode(code)
     return {

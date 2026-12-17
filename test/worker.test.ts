@@ -21,6 +21,7 @@ interface RuntimeOverrides {
   channelFactory?: (options: unknown) => unknown
   cli?: () => unknown
   bridgeOptions?: Record<string, unknown>
+  avatar?: Record<string, unknown>
 }
 
 const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
@@ -1318,6 +1319,30 @@ test('worker logs redact secrets before sanitizing', async () => {
     assert.ok(line, 'expected a QR failure log line')
     assert.equal(line.includes('log-secret-value'), false)
     assert.match(line, /\[已隐藏\]/)
+
+    // Profile-less diagnostics go to the global ring only: the first app's
+    // ring stays clean so another app's errors can never pollute it.
+    const listed = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<{ level: string; scope: string; message: string; profileId?: string }>
+    }
+    assert.equal(listed.ok, true)
+    assert.equal(
+      listed.entries.some((entry) => entry.message.includes('二维码授权失败')),
+      false
+    )
+    const global = (await worker.request('logs.list')) as {
+      ok: boolean
+      entries: Array<{ level: string; scope: string; message: string; profileId?: string }>
+    }
+    assert.equal(global.ok, true)
+    const ringLine = global.entries.find((entry) => entry.message.includes('二维码授权失败'))
+    assert.ok(ringLine, 'expected the QR failure in the global log ring')
+    assert.equal(ringLine!.level, 'warn')
+    assert.equal(ringLine!.scope, 'qr')
+    assert.equal(ringLine!.profileId, undefined)
+    assert.equal(ringLine!.message.includes('log-secret-value'), false)
+    assert.match(ringLine!.message, /\[已隐藏\]/)
   } finally {
     await worker.deactivate()
     main.resetQrRuntimeOverrides()
@@ -1683,7 +1708,15 @@ test('the item scan pre-dedupes, pushes one card, and card actions answer once',
   const cli = fakeCli(row, { questionCount: 2, multiSelect: true })
   const { worker } = await connectedWorker({ channel, cli })
   try {
+    const beforeScan = (await worker.request('status.get')) as {
+      profiles: Array<{ pendingItemsCount?: number }>
+    }
+    assert.equal(beforeScan.profiles[0]!.pendingItemsCount, undefined)
     await main.pollItemsOnceForTest()
+    const afterScan = (await worker.request('status.get')) as {
+      profiles: Array<{ pendingItemsCount?: number }>
+    }
+    assert.equal(afterScan.profiles[0]!.pendingItemsCount, 1)
     const cardSend = channel.sent.find((record) => record.input.card)
     assert.ok(cardSend)
     const cardJson = JSON.stringify(cardSend.input.card)
@@ -8043,6 +8076,1587 @@ test('bridge.connect wires channel.rawClient for linked cloud document reading',
       body.includes('<<<FEISHU_DOC source="https://acme.feishu.cn/docx/DocTok" title="">')
     )
     assert.ok(body.includes('FEISHU_DOC>>>'))
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v0.7.0 Phase 1: avatar sync + observability
+// ---------------------------------------------------------------------------
+
+async function waitForStatus(
+  worker: Awaited<ReturnType<typeof mountWorker>>,
+  predicate: (status: {
+    profiles: Array<Record<string, any>>
+    systemCa?: { installed: boolean; system: number; total: number }
+  }) => boolean,
+  timeoutMs = 2000
+): Promise<{ profiles: Array<Record<string, any>>; systemCa?: { installed: boolean; system: number; total: number } }> {
+  const started = Date.now()
+  for (;;) {
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+      systemCa?: { installed: boolean; system: number; total: number }
+    }
+    if (predicate(status)) return status
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`timed out waiting for status: ${JSON.stringify(status)}`)
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+async function avatarWorker(options: {
+  avatar: Record<string, unknown>
+  channel?: ReturnType<typeof fakeChannel>
+  cli?: ReturnType<typeof fakeCli>['cli'] | Record<string, unknown>
+  config?: Record<string, unknown>
+  qr?: QrOverrides
+}) {
+  // Overrides are captured when the worker activates, so install them first.
+  if (options.qr) main.setQrRuntimeOverrides(options.qr)
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const channel = options.channel ?? fakeChannel([])
+  const cli =
+    options.cli ??
+    fakeCli({
+      uid: 'u1',
+      number: 7,
+      owner: { name: 'TestBot' },
+      title: 'Ship?',
+      status: 'needs_you',
+      chat: null,
+      question: null,
+      version: 1,
+      lastEventId: 'evt',
+      updatedAt: 0
+    }).cli
+  main.setRuntimeOverrides({
+    channelFactory: () => channel.channel,
+    cli: () => cli,
+    avatar: options.avatar
+  })
+  await worker.request('config.save', {
+    appId: 'cli_avatar_test',
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    itemCardsEnabled: true,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true,
+    ...options.config
+  })
+  await worker.request('secret.set', { value: 'avatar-secret-value' })
+  await worker.request('bridge.connect', { profileId: 'default' })
+  return { worker, host, channel, cli }
+}
+
+test('connect syncs the bot avatar, persists it once, and exposes it in status', async () => {
+  const firstUri = `data:image/png;base64,${Buffer.from('first-avatar-bytes').toString('base64')}`
+  const secondUri = `data:image/png;base64,${Buffer.from('second-avatar-bytes').toString('base64')}`
+  let downloads = 0
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/obj/avatar.png',
+        botDisplayName: 'Avatar Bot'
+      }),
+      download: async () => {
+        downloads += 1
+        return {
+          ok: true,
+          avatarDataUri: downloads === 1 ? firstUri : secondUri,
+          mime: 'image/png',
+          bytes: 10
+        }
+      }
+    }
+  })
+  try {
+    const status = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.avatarDataUri === firstUri
+    )
+    const profile = status.profiles[0]!
+    assert.equal(profile.botDisplayName, 'Avatar Bot')
+    assert.deepEqual(profile.metrics, {
+      messagesToday: 0,
+      activeCount: 0,
+      activeBindings: 0,
+      refusedCount: 0
+    })
+    assert.deepEqual(profile.recentTasks, [])
+    assert.equal(profile.pendingItemsCount, undefined)
+    // System CA merge result is counts only and present after activation.
+    assert.ok(status.systemCa)
+    assert.equal(typeof status.systemCa!.installed, 'boolean')
+    assert.equal(typeof status.systemCa!.system, 'number')
+    assert.equal(typeof status.systemCa!.total, 'number')
+    assert.equal('certificates' in (status.systemCa as unknown as Record<string, unknown>), false)
+
+    const stored = host.data().storage.avatar as Record<string, unknown>
+    assert.equal(stored.dataUri, firstUri)
+    assert.equal(stored.mime, 'image/png')
+    assert.equal(stored.botDisplayName, 'Avatar Bot')
+    assert.equal(typeof stored.fetchedAt, 'number')
+    assert.ok((stored.fetchedAt as number) > 0)
+    assert.equal(JSON.stringify(stored).includes('https://'), false, 'the raw avatar URL is never persisted')
+
+    // Manual refresh replaces the cached avatar and returns the bounded data URI.
+    const refreshed = (await worker.request('avatar.refresh', { profileId: 'default' })) as {
+      ok: boolean
+      avatarDataUri?: string
+      botDisplayName?: string
+      error?: string
+    }
+    assert.equal(refreshed.ok, true, refreshed.error)
+    assert.equal(refreshed.avatarDataUri, secondUri)
+    assert.equal(refreshed.botDisplayName, 'Avatar Bot')
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, secondUri)
+    const updated = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.avatarDataUri === secondUri
+    )
+    assert.equal(updated.profiles[0]!.avatarDataUri, secondUri)
+
+    // Backup export never carries the avatar cache.
+    const backup = (await worker.request('backup.export')) as { ok: boolean; json?: string }
+    assert.equal(backup.ok, true)
+    assert.equal((backup.json ?? '').includes(secondUri), false)
+    assert.equal((backup.json ?? '').includes('"avatar"'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('avatar.refresh reports missing profiles and a disconnected channel', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const disconnected = (await worker.request('avatar.refresh', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.deepEqual(disconnected, { ok: false, error: '应用未连接。' })
+    const missing = (await worker.request('avatar.refresh', { profileId: 'nope' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.deepEqual(missing, { ok: false, error: '目标应用不存在。' })
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+
+test('a disconnect while bot info is in flight drops the avatar refresh', async () => {
+  const infoEntered = deferred()
+  const infoRelease = deferred()
+  let downloads = 0
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => {
+        infoEntered.resolve()
+        await infoRelease.promise
+        return { ok: true, avatarUrl: 'https://a.feishucdn.com/a.png' }
+      },
+      download: async () => {
+        downloads += 1
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,AAAA',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await infoEntered.promise
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    infoRelease.resolve()
+    await flushAsyncWork()
+    assert.equal(downloads, 0, 'a stale bot-info answer must not start a download')
+    assert.equal(host.data().storage.avatar, undefined)
+    const status = (await worker.request('status.get')) as { profiles: Array<Record<string, any>> }
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a disconnect while the avatar download is in flight drops the cache write', async () => {
+  const downloadEntered = deferred()
+  const downloadRelease = deferred()
+  const { worker, host, channel } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Late Bot'
+      }),
+      download: async () => {
+        downloadEntered.resolve()
+        await downloadRelease.promise
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,AAAA',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await downloadEntered.promise
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    downloadRelease.resolve()
+    await flushAsyncWork()
+    assert.equal(host.data().storage.avatar, undefined)
+    const status = (await worker.request('status.get')) as { profiles: Array<Record<string, any>> }
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+    // A manual refresh on the disconnected channel is refused without writing.
+    const refused = (await worker.request('avatar.refresh', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.deepEqual(refused, { ok: false, error: '应用未连接。' })
+    assert.equal(channel.sent.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a reconnected channel triggers a fresh avatar sync', async () => {
+  const firstUri = 'data:image/png;base64,AAAA'
+  const secondUri = 'data:image/png;base64,BBBB'
+  let downloads = 0
+  const { worker, channel } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Reconnect Bot'
+      }),
+      download: async () => {
+        downloads += 1
+        return {
+          ok: true,
+          avatarDataUri: downloads === 1 ? firstUri : secondUri,
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === firstUri)
+    channel.emit('reconnected', undefined)
+    const status = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.avatarDataUri === secondUri
+    )
+    assert.equal(status.profiles[0]!.avatarDataUri, secondUri)
+    assert.equal(downloads, 2)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('avatar failures log one sanitized warning and logs.list/clear operate per profile', async () => {
+  const { worker } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/secret-path/avatar.png'
+      }),
+      download: async () => ({ ok: false, reason: 'http_status' })
+    }
+  })
+  try {
+    // Poll until the failed connect refresh has written its ring entry.
+    let logs = { ok: false, entries: [] as Array<Record<string, any>> }
+    for (let i = 0; i < 100; i += 1) {
+      logs = (await worker.request('logs.list', { profileId: 'default' })) as typeof logs
+      if (logs.entries.some((entry) => entry.scope === 'avatar')) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 5))
+    }
+    const avatarEntry = logs.entries.find((entry) => entry.scope === 'avatar')
+    assert.ok(avatarEntry, 'expected an avatar log entry')
+    assert.equal(avatarEntry!.level, 'warn')
+    assert.equal(avatarEntry!.message, '头像同步失败。')
+    assert.equal(avatarEntry!.profileId, 'default')
+    assert.equal(typeof avatarEntry!.id, 'string')
+    assert.equal(JSON.stringify(logs).includes('secret-path'), false)
+    assert.equal(JSON.stringify(logs).includes('https://'), false)
+    assert.equal(JSON.stringify(logs).includes('avatar-secret-value'), false)
+
+    const errors = (await worker.request('logs.list', { profileId: 'default', level: 'error' })) as {
+      ok: boolean
+      entries: unknown[]
+    }
+    assert.equal(errors.ok, true)
+    assert.deepEqual(errors.entries, [])
+    const infos = (await worker.request('logs.list', { profileId: 'default', level: 'info' })) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(infos.entries.some((entry) => entry.scope === 'avatar'), false)
+
+    const missing = (await worker.request('logs.list', { profileId: 'nope' })) as {
+      ok: boolean
+      entries: unknown[]
+      error?: string
+    }
+    assert.equal(missing.ok, false)
+    assert.deepEqual(missing.entries, [])
+
+    const cleared = (await worker.request('logs.clear', { profileId: 'default' })) as { ok: boolean }
+    assert.equal(cleared.ok, true)
+    const afterClear = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: unknown[]
+    }
+    assert.deepEqual(afterClear.entries, [])
+    const clearMissing = (await worker.request('logs.clear', { profileId: 'nope' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(clearMissing.ok, false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('profile.delete removes the cached avatar key', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({ ok: true, avatarUrl: 'https://a.feishucdn.com/a.png' }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, uri)
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile: { id: string }
+    }
+    assert.equal(created.ok, true)
+    const deleted = (await worker.request('profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(deleted.ok, true, deleted.error)
+    assert.equal(host.data().storage.avatar, undefined)
+    const deletes = host.callsOf('storage.delete') as Array<{ key?: string }>
+    assert.equal(deletes.some((call) => call.key === 'avatar'), true)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('bridge turns update messagesToday, activeCount, recentTasks and activeBindings', async () => {
+  const replyEntered = deferred()
+  const replyRelease = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      replyEntered.resolve()
+      await replyRelease.promise
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false },
+    bridgeOptions: { replyTimeoutMs: 30, pollIntervalMs: 5 }
+  })
+  try {
+    const seeded = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.metrics?.activeBindings === 1
+    )
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          (post.payload as { profiles?: Array<Record<string, any>> }).profiles?.[0]?.metrics
+            ?.activeBindings === 1
+      )
+    )
+    assert.equal(seeded.profiles[0]!.metrics.messagesToday, 0)
+    assert.equal(seeded.profiles[0]!.metrics.activeCount, 0)
+
+    channel.emit('message', dmEvent('om_metric_1', 'oc_dm'))
+    const running = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.metrics?.activeCount === 1
+    )
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          post.event === 'status.changed' &&
+          profile?.metrics?.messagesToday === 1 &&
+          profile?.metrics?.activeCount === 1 &&
+          profile?.recentTasks?.[0]?.status === 'running'
+        )
+      })
+    )
+    const runningTask = running.profiles[0]!.recentTasks[0]!
+    assert.equal(runningTask.id, 'om_metric_1')
+    assert.equal(runningTask.scope, 'dm')
+    assert.equal(runningTask.botName, 'TestBot')
+    assert.equal(runningTask.commandKind, 'message')
+    assert.equal(runningTask.status, 'running')
+    assert.equal(typeof runningTask.durationMs, 'number')
+    assert.equal(running.profiles[0]!.metrics.messagesToday, 1)
+
+    replyRelease.resolve()
+    const timedOut = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.recentTasks?.[0]?.status === 'timeout'
+    )
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          post.event === 'status.changed' &&
+          profile?.recentTasks?.[0]?.status === 'timeout' &&
+          profile?.metrics?.activeCount === 0
+        )
+      })
+    )
+    assert.equal(timedOut.profiles[0]!.metrics.activeCount, 0)
+    assert.equal(timedOut.profiles[0]!.metrics.messagesToday, 1)
+    assert.equal(timedOut.profiles[0]!.metrics.activeBindings, 1)
+    assert.equal(timedOut.profiles[0]!.recentTasks[0]!.durationMs >= 0, true)
+    assert.equal(handoffs.length, 1)
+    assert.equal(JSON.stringify(timedOut.profiles[0]!.recentTasks).includes('hello'), false)
+
+    // A zero-token command is recorded as a finished command task and never
+    // counts as an active foreground turn.
+    const commandEvent = { ...dmEvent('om_metric_2', 'oc_group_help'), content: '/help' }
+    channel.emit('message', commandEvent)
+    const command = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.recentTasks?.[0]?.id === 'om_metric_2' &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'done'
+    )
+    await waitFor(() =>
+      worker.posts.some((post) => {
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          post.event === 'status.changed' &&
+          profile?.recentTasks?.[0]?.id === 'om_metric_2' &&
+          profile?.recentTasks?.[0]?.status === 'done' &&
+          profile?.metrics?.messagesToday === 2
+        )
+      })
+    )
+    assert.equal(command.profiles[0]!.recentTasks[0]!.commandKind, '/help')
+    assert.equal(command.profiles[0]!.recentTasks[0]!.status, 'done')
+    assert.equal(command.profiles[0]!.metrics.messagesToday, 2)
+    assert.equal(command.profiles[0]!.metrics.activeCount, 0)
+    assert.equal(command.profiles[0]!.recentTasks[0]!.scope, 'dm')
+
+    // Removing the binding refreshes the cached count and pushes status.
+    const reset = (await worker.request('mapping.reset', {
+      profileId: 'default',
+      key: 'oc_dm'
+    })) as { ok: boolean; error?: string }
+    assert.equal(reset.ok, true, reset.error)
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          (post.payload as { profiles?: Array<Record<string, any>> }).profiles?.[0]?.metrics
+            ?.activeBindings === 0
+      )
+    )
+  } finally {
+    replyRelease.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('item scans push pendingItemsCount and clear it when item cards are disabled or disconnected', async () => {
+  const row = {
+    uid: 'u1',
+    number: 9,
+    owner: { name: 'TestBot' },
+    title: 'Ship?',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-9',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({ channel, cli })
+  const baseConfig = {
+    profileId: 'default',
+    appId: 'cli_worker_test',
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  }
+  try {
+    await main.pollItemsOnceForTest()
+    await waitFor(() =>
+      worker.posts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          (post.payload as { profiles?: Array<Record<string, any>> }).profiles?.[0]
+            ?.pendingItemsCount === 1
+      )
+    )
+
+    // Turning item cards off drops the stale count on the next scan.
+    const disabled = (await worker.request('config.save', {
+      ...baseConfig,
+      itemCardsEnabled: false
+    })) as { ok: boolean; error?: string }
+    assert.equal(disabled.ok, true, disabled.error)
+    await main.pollItemsOnceForTest()
+    const afterDisable = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(afterDisable.profiles[0]!.pendingItemsCount, undefined)
+    const lastDisabled = worker.posts
+      .filter((post) => post.event === 'status.changed')
+      .at(-1)!.payload as { profiles: Array<Record<string, any>> }
+    assert.equal('pendingItemsCount' in lastDisabled.profiles[0]!, false)
+
+    // Re-enabling publishes the count again; disconnecting clears it.
+    const enabled = (await worker.request('config.save', {
+      ...baseConfig,
+      itemCardsEnabled: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(enabled.ok, true, enabled.error)
+    await main.pollItemsOnceForTest()
+    const afterEnable = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(afterEnable.profiles[0]!.pendingItemsCount, 1)
+    const disconnected = (await worker.request('bridge.disconnect', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(disconnected.ok, true, disconnected.error)
+    const afterDisconnect = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(afterDisconnect.profiles[0]!.pendingItemsCount, undefined)
+    const lastDisconnected = worker.posts
+      .filter((post) => post.event === 'status.changed')
+      .at(-1)!.payload as { profiles: Array<Record<string, any>> }
+    assert.equal('pendingItemsCount' in lastDisconnected.profiles[0]!, false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('rebinding appId or domain clears the cached avatar and bot display name', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Old Bot'
+      }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    }
+  })
+  const baseConfig = {
+    profileId: 'default',
+    appId: 'cli_rebound',
+    domain: 'feishu' as const,
+    enabled: true,
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    itemCardsEnabled: true,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true
+  }
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, uri)
+
+    const saved = (await worker.request('config.save', baseConfig)) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(saved.ok, true, saved.error)
+    const cleared = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.avatarDataUri === undefined &&
+        view.profiles[0]?.botDisplayName === undefined
+    )
+    assert.equal(cleared.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(cleared.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+    const deletes = host.callsOf('storage.delete') as Array<{ key?: string }>
+    assert.equal(deletes.some((call) => call.key === 'avatar'), true)
+
+    // A refresh under the new binding repopulates it; a domain change clears it
+    // again just like an appId change.
+    const refreshed = (await worker.request('avatar.refresh', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(refreshed.ok, true, refreshed.error)
+    assert.equal((host.data().storage.avatar as Record<string, unknown>).dataUri, uri)
+    const savedDomain = (await worker.request('config.save', {
+      ...baseConfig,
+      domain: 'lark'
+    })) as { ok: boolean; error?: string }
+    assert.equal(savedDomain.ok, true, savedDomain.error)
+    const clearedAgain = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.avatarDataUri === undefined &&
+        view.profiles[0]?.botDisplayName === undefined
+    )
+    assert.equal(clearedAgain.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(clearedAgain.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('rebinding while an avatar download is in flight drops the stale result', async () => {
+  const downloadEntered = deferred()
+  const downloadRelease = deferred()
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Late Bot'
+      }),
+      download: async () => {
+        downloadEntered.resolve()
+        await downloadRelease.promise
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,BBBB',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  })
+  try {
+    await downloadEntered.promise
+    const saved = (await worker.request('config.save', {
+      profileId: 'default',
+      appId: 'cli_rebound_inflight',
+      domain: 'feishu',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean; error?: string }
+    assert.equal(saved.ok, true, saved.error)
+    downloadRelease.resolve()
+    await flushAsyncWork()
+    assert.equal(host.data().storage.avatar, undefined)
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+  } finally {
+    downloadRelease.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('QR re-authorization onto another app clears the previous avatar', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const qrSecret = 'qr-rebound-secret-value'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Old Bot'
+      }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    },
+    qr: {
+      register: async () => ({
+        client_id: 'cli_qr_rebound',
+        client_secret: qrSecret,
+        user_info: { open_id: 'ou_scan', tenant_brand: 'feishu' }
+      }),
+      connect: async () => ({ ok: true })
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    const started = (await worker.request('qr.start', {
+      domain: 'feishu',
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(started.ok, true, started.error)
+    await waitFor(() => host.data().secrets.appSecret === qrSecret)
+    const status = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.appId === 'cli_qr_rebound' &&
+        view.profiles[0]?.avatarDataUri === undefined
+    )
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    main.resetQrRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('backup import rebinding a profile clears its cached avatar', async () => {
+  const uri = 'data:image/png;base64,AAAA'
+  const { worker, host } = await avatarWorker({
+    avatar: {
+      requestBotInfo: async () => ({
+        ok: true,
+        avatarUrl: 'https://a.feishucdn.com/a.png',
+        botDisplayName: 'Old Bot'
+      }),
+      download: async () => ({ ok: true, avatarDataUri: uri, mime: 'image/png', bytes: 3 })
+    }
+  })
+  try {
+    await waitForStatus(worker, (view) => view.profiles[0]?.avatarDataUri === uri)
+    const incoming = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      apps: [
+        {
+          id: 'default',
+          name: 'Feishu App',
+          enabled: false,
+          appId: 'cli_import_rebound',
+          domain: 'feishu',
+          dmAllowlist: ['ou_user']
+        }
+      ]
+    })
+    const applied = (await worker.request('backup.import', { json: incoming })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(applied.ok, true, applied.error)
+    const status = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.appId === 'cli_import_rebound' &&
+        view.profiles[0]?.avatarDataUri === undefined
+    )
+    assert.equal(status.profiles[0]!.avatarDataUri, undefined)
+    assert.equal(status.profiles[0]!.botDisplayName, undefined)
+    assert.equal(host.data().storage.avatar, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('diagnostic logs stay isolated per profile and global logs never land in the first app ring', async () => {
+  // Overrides are captured when the worker activates, so install them first.
+  main.setQrRuntimeOverrides({
+    register: async () => {
+      throw { code: 'server_error', description: 'qr backend down' }
+    }
+  })
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const controlled = controlledChannel({ gateConnect: false, failDisconnect: true })
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 1,
+    owner: { name: 'TestBot' },
+    title: 'Q',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt',
+    updatedAt: 0
+  }).cli
+  main.setRuntimeOverrides({
+    channelFactory: () => controlled.channel,
+    cli: () => cli
+  })
+  try {
+    const baseConfig = {
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: true,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    }
+    const savedFirst = (await worker.request('config.save', {
+      ...baseConfig,
+      appId: 'cli_app_one'
+    })) as { ok: boolean; error?: string }
+    assert.equal(savedFirst.ok, true, savedFirst.error)
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile: { id: string }
+      error?: string
+    }
+    assert.equal(created.ok, true, created.error)
+    const secondId = created.profile.id
+    const savedSecond = (await worker.request('config.save', {
+      ...baseConfig,
+      profileId: secondId,
+      appId: 'cli_app_two'
+    })) as { ok: boolean; error?: string }
+    assert.equal(savedSecond.ok, true, savedSecond.error)
+
+    // Profile-less QR failure goes to the global ring only.
+    const failed = (await worker.request('qr.start', { domain: 'feishu' })) as {
+      ok: boolean
+    }
+    assert.equal(failed.ok, false)
+    const globalLogs = (await worker.request('logs.list')) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(globalLogs.ok, true)
+    const qrEntry = globalLogs.entries.find((entry) => entry.scope === 'qr')
+    assert.ok(qrEntry)
+    assert.equal(qrEntry!.level, 'warn')
+    assert.equal(qrEntry!.profileId, undefined)
+    assert.match(qrEntry!.message, /二维码授权失败/)
+    assert.equal(globalLogs.entries.some((entry) => entry.profileId !== undefined), false)
+    const firstLogs = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    const secondLogsBefore = (await worker.request('logs.list', {
+      profileId: secondId
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(firstLogs.entries.some((entry) => entry.scope === 'qr'), false)
+    assert.equal(secondLogsBefore.entries.some((entry) => entry.scope === 'qr'), false)
+
+    // A profile-specific failure on the second app is recorded as an error on
+    // that app alone and never appears in the first app's ring or globally.
+    await worker.request('secret.set', { profileId: secondId, value: 'second-secret-value' })
+    const connected = (await worker.request('bridge.connect', { profileId: secondId })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(connected.ok, true, connected.error)
+    const disconnected = (await worker.request('bridge.disconnect', {
+      profileId: secondId
+    })) as { ok: boolean }
+    assert.equal(disconnected.ok, false)
+
+    const secondErrors = (await worker.request('logs.list', {
+      profileId: secondId,
+      level: 'error'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    const bridgeError = secondErrors.entries.find((entry) => entry.scope === 'bridge')
+    assert.ok(bridgeError, 'expected a bridge error in the second app ring')
+    assert.equal(bridgeError!.profileId, secondId)
+    assert.match(bridgeError!.message, /断开连接失败/)
+    const secondWarns = (await worker.request('logs.list', {
+      profileId: secondId,
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(secondWarns.entries.some((entry) => entry.scope === 'bridge'), false)
+    const firstAfter = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(firstAfter.entries.some((entry) => entry.profileId === secondId), false)
+    assert.equal(firstAfter.entries.some((entry) => entry.scope === 'bridge'), false)
+    const globalAfter = (await worker.request('logs.list')) as {
+      ok: boolean
+      entries: Array<Record<string, any>>
+    }
+    assert.equal(globalAfter.entries.some((entry) => entry.profileId === secondId), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    main.resetQrRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('async watch delivery and TTL expiry push status.changed with activeCount zero', async () => {
+  let noticeResolve!: () => void
+  let noticePromise = new Promise<void>((resolve) => {
+    noticeResolve = resolve
+  })
+  let handoffBody = ''
+  let entries: Array<Record<string, unknown>> = []
+  const state: string | null = 'done'
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffBody = input.body
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const originalSend = channel.channel.send as (
+    chatId: string,
+    input: { text?: string; markdown?: string }
+  ) => Promise<unknown>
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    const text = input.text ?? input.markdown ?? ''
+    if (text.includes('后台运行')) noticeResolve()
+    return originalSend(chatId, input)
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 50 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-async-watch-1', 'oc_dm_1'))
+    await noticePromise
+    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    const beforeDelivery = worker.posts.length
+    entries = [
+      { kind: 'message', role: 'user', text: handoffBody },
+      { kind: 'message', role: 'assistant', text: 'async late answer' }
+    ]
+    await main.pollAsyncOnceForTest()
+    await waitFor(() =>
+      worker.posts.slice(beforeDelivery).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (post.payload as { profiles?: Array<Record<string, any>> } | undefined)
+          ?.profiles?.[0]
+        return profile?.metrics?.activeCount === 0
+      })
+    )
+    assert.ok(channel.sent.some((record) => JSON.stringify(record.input).includes('async late answer')))
+
+    // A watch that never receives a reply expires by TTL and still refreshes
+    // status so the panel does not stay stuck at activeCount 1.
+    noticePromise = new Promise<void>((resolve) => {
+      noticeResolve = resolve
+    })
+    channel.emit('message', dmEvent('m-async-watch-2', 'oc_dm_1'))
+    await noticePromise
+    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const beforeTtl = worker.posts.length
+    await main.pollAsyncOnceForTest()
+    await waitFor(() =>
+      worker.posts.slice(beforeTtl).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (post.payload as { profiles?: Array<Record<string, any>> } | undefined)
+          ?.profiles?.[0]
+        return profile?.metrics?.activeCount === 0
+      })
+    )
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    const stopped = warns.entries.find(
+      (entry) => entry.scope === 'bridge' && entry.message.includes('异步回推已停止')
+    )
+    assert.ok(stopped, 'TTL expiry must log a bridge warning')
+    assert.equal(stopped!.level, 'warn')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('logs.list level filters bridge, media and item failure logs accurately', async () => {
+  let failChats = false
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      if (failChats) throw new Error('chat list unavailable')
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async showItem() {
+      throw new Error('item lookup unavailable')
+    },
+    async listItems() {
+      return []
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.downloadResourceToFile = async () => {
+    throw new Error('media download unavailable')
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      imageTransferEnabled: true,
+      fileTransferEnabled: false,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0 }
+  })
+  try {
+    // Media download degradation is a warning.
+    channel.emit('message', {
+      ...dmEvent('m-level-media', 'oc_dm_1'),
+      rawContentType: 'image',
+      content: '',
+      resources: [{ type: 'image', fileKey: 'img_level' }]
+    })
+    await waitFor(() => worker.logs.join('\n').includes('下载图片失败'))
+
+    // ItemAnswerService hard failure is an error.
+    channel.emit('message', {
+      ...dmEvent('m-level-items', 'oc_dm_1'),
+      content: '/answer 1 yes'
+    })
+    await waitFor(() => worker.logs.join('\n').includes('读取事项 #1 失败'))
+
+    // Bridge hard failure is an error.
+    failChats = true
+    channel.emit('message', dmEvent('m-level-bridge', 'oc_dm_1'))
+    await waitFor(() => worker.logs.join('\n').includes('读取 Bot 会话失败'))
+
+    const errors = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'error'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(errors.ok, true)
+    assert.equal(warns.ok, true)
+    assert.ok(errors.entries.every((entry) => entry.level === 'error'))
+    assert.ok(warns.entries.every((entry) => entry.level === 'warn'))
+    assert.ok(
+      errors.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message.includes('读取 Bot 会话失败')
+      )
+    )
+    assert.ok(
+      errors.entries.some(
+        (entry) => entry.scope === 'items' && entry.message.includes('读取事项 #1 失败')
+      )
+    )
+    assert.equal(
+      errors.entries.some((entry) => entry.scope === 'media'),
+      false,
+      'media degradation must not be classified as an error'
+    )
+    assert.ok(
+      warns.entries.some(
+        (entry) => entry.scope === 'media' && entry.message.includes('下载图片失败')
+      )
+    )
+    assert.equal(
+      warns.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message.includes('读取 Bot 会话失败')
+      ),
+      false
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('pendingItemsCount keeps its last stable value when a multi-bot scan is partial', async () => {
+  const row = {
+    uid: 'u1',
+    number: 9,
+    owner: { name: 'TestBot' },
+    title: 'Ship?',
+    status: 'needs_you',
+    chat: null,
+    question: null,
+    version: 1,
+    lastEventId: 'evt-9',
+    updatedAt: 1
+  }
+  let failPrimary = false
+  const listCalls: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return []
+    },
+    async listItems(bot: string) {
+      listCalls.push(bot)
+      if (failPrimary && bot === 'TestBot') throw new Error('bot A down')
+      if (bot === 'BotB') return []
+      return [row]
+    },
+    async showItem() {
+      return {
+        item: row,
+        ask: {
+          askEventId: 'evt-1',
+          context: 'A release decision',
+          prompt: 'Ship it?',
+          options: [{ label: 'Yes' }],
+          recommended: 0
+        }
+      }
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: { mappings: {} },
+    cli,
+    channel,
+    config: {
+      botName: 'TestBot',
+      routableBots: ['BotB'],
+      itemCardsEnabled: true,
+      dmAllowlist: ['ou_user']
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const first = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(first.profiles[0]!.pendingItemsCount, 1)
+    assert.deepEqual(listCalls, ['TestBot', 'BotB'])
+
+    // The primary bot's list now fails while BotB succeeds with zero rows: a
+    // partial scan must not overwrite the last stable count with an undercount.
+    failPrimary = true
+    const postsBefore = worker.posts.length
+    await main.pollItemsOnceForTest()
+    const second = (await worker.request('status.get')) as {
+      profiles: Array<Record<string, any>>
+    }
+    assert.equal(second.profiles[0]!.pendingItemsCount, 1)
+    assert.equal(listCalls.at(-1), 'BotB')
+    const newPosts = worker.posts.slice(postsBefore) as Array<{
+      event?: string
+      payload?: { profiles?: Array<Record<string, any>> }
+    }>
+    assert.equal(
+      newPosts.some(
+        (post) =>
+          post.event === 'status.changed' &&
+          post.payload?.profiles?.[0]?.pendingItemsCount === 0
+      ),
+      false,
+      'a partial multi-bot scan must not publish a zero count'
+    )
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.ok(
+      warns.entries.some(
+        (entry) =>
+          entry.scope === 'items' && entry.message.includes('读取 TestBot 的待确认事项失败')
+      )
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('recall cancels an active async watch and pushes status.changed with activeCount zero', async () => {
+  let noticeResolve!: () => void
+  const noticePromise = new Promise<void>((resolve) => {
+    noticeResolve = resolve
+  })
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const originalSend = channel.channel.send as (
+    chatId: string,
+    input: { text?: string; markdown?: string }
+  ) => Promise<unknown>
+  channel.channel.send = async (chatId: string, input: { text?: string; markdown?: string }) => {
+    const text = input.text ?? input.markdown ?? ''
+    if (text.includes('后台运行')) noticeResolve()
+    return originalSend(chatId, input)
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 60000 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-recall-watch', 'oc_dm'))
+    await noticePromise
+    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    const beforeRecall = worker.posts.length
+    channel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-recall-watch', chat_id: 'oc_dm' }
+    })
+    await waitFor(() =>
+      worker.posts.slice(beforeRecall).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return profile?.metrics?.activeCount === 0
+      })
+    )
+    const after = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.metrics?.activeCount === 0
+    )
+    assert.equal(after.profiles[0]!.metrics.activeCount, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('recall cancels an in-flight foreground turn and records recentTasks status cancelled', async () => {
+  const replyEntered = deferred()
+  const replyRelease = deferred()
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+    },
+    async readReply() {
+      // The pre-handoff baseline read returns immediately; only the reply poll
+      // after the handoff is held open so the recall lands while the turn runs.
+      if (handoffs.length === 0) {
+        return { text: null, state: 'working', entries: [], limited: false }
+      }
+      replyEntered.resolve()
+      await replyRelease.promise
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: false, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 30, pollIntervalMs: 5 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-recall-fg', 'oc_dm'))
+    await replyEntered.promise
+    await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.metrics?.activeCount === 1 &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'running'
+    )
+    const beforeRecall = worker.posts.length
+    channel.emitRaw('im.message.recalled_v1', {
+      event: { message_id: 'm-recall-fg', chat_id: 'oc_dm' }
+    })
+    await waitFor(() =>
+      worker.logs.some((line) => line.includes('收到消息撤回事件，已取消对应处理。'))
+    )
+    replyRelease.resolve()
+    const after = await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.recentTasks?.[0]?.id === 'm-recall-fg' &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'cancelled' &&
+        view.profiles[0]?.metrics?.activeCount === 0
+    )
+    await waitFor(() =>
+      worker.posts.slice(beforeRecall).some((post) => {
+        if (post.event !== 'status.changed') return false
+        const profile = (
+          post.payload as { profiles?: Array<Record<string, any>> } | undefined
+        )?.profiles?.[0]
+        return (
+          profile?.recentTasks?.[0]?.id === 'm-recall-fg' &&
+          profile?.recentTasks?.[0]?.status === 'cancelled' &&
+          profile?.metrics?.activeCount === 0
+        )
+      })
+    )
+    assert.equal(after.profiles[0]!.recentTasks[0]!.status, 'cancelled')
+    assert.equal(after.profiles[0]!.metrics.activeCount, 0)
+    assert.equal(handoffs.length, 1)
+    const infos = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'info'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.ok(
+      infos.entries.some(
+        (entry) =>
+          entry.scope === 'bridge' && entry.message === '收到消息撤回事件，已取消对应处理。'
+      )
+    )
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(
+      warns.entries.some((entry) => entry.message === '收到消息撤回事件，已取消对应处理。'),
+      false,
+      'the generic recall log must stay at info level'
+    )
+  } finally {
+    replyRelease.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('doc reading failures emit warn logs retrievable by logs.list level filter', async () => {
+  const handoffs: string[] = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open', lastActivityAt: 1, closed: false }]
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input.body)
+    }
+  }
+  const channel = fakeChannel([])
+  channel.channel.rawClient = {
+    docx: {
+      v1: {
+        document: {
+          async rawContent() {
+            return { code: 99991679, msg: 'raw error secret body' }
+          }
+        }
+      }
+    }
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { docReadingEnabled: true },
+    bridgeOptions: { replyTimeoutMs: 0, pollIntervalMs: 1 }
+  })
+  try {
+    channel.emit('message', {
+      ...dmEvent('m-doc-warn', 'oc_dm'),
+      content: '看 https://acme.feishu.cn/docx/DocDenied'
+    })
+    await waitFor(() => handoffs.some((body) => body.includes('[ref: m-doc-warn]')))
+    const warns = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'warn'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(warns.ok, true)
+    assert.ok(warns.entries.every((entry) => entry.level === 'warn'))
+    assert.ok(
+      warns.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message === '云文档直读失败，已降级。'
+      )
+    )
+    assert.ok(
+      warns.entries.some(
+        (entry) => entry.scope === 'bridge' && entry.message === '直读失败 code=99991679'
+      )
+    )
+    const infos = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'info'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(
+      infos.entries.some((entry) => entry.message === '云文档直读失败，已降级。'),
+      false
+    )
+    const errors = (await worker.request('logs.list', {
+      profileId: 'default',
+      level: 'error'
+    })) as { ok: boolean; entries: Array<Record<string, any>> }
+    assert.equal(
+      errors.entries.some(
+        (entry) => entry.message.includes('云文档直读') || entry.message.includes('直读失败')
+      ),
+      false
+    )
+    assert.equal(JSON.stringify(warns).includes('raw error secret body'), false)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()
