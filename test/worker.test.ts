@@ -81,6 +81,8 @@ const EMPTY_PROFILE = {
   fileTransferEnabled: true,
   docReadingEnabled: true,
   replyCardMode: 'smart',
+  streamingReplyEnabled: true,
+  replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
   hasSecret: false,
@@ -1434,6 +1436,42 @@ test('doc reading switch saves discretely with changedFields', async () => {
     // The next full save without the field keeps the stored false value.
     await worker.request('config.save', { ...base, botName: 'Still DocBot' })
     assert.equal(appOf(await worker.request('config.get')).docReadingEnabled, false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('streamingReplyEnabled and replyCardMetaFooter save discretely and never reconnect', async () => {
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const base = {
+      appId: 'cli_stream_switch',
+      botName: 'StreamBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2
+    }
+    const saved = (await worker.request('config.save', {
+      ...base,
+      streamingReplyEnabled: false,
+      replyCardMetaFooter: true,
+      changedFields: ['streamingReplyEnabled', 'replyCardMetaFooter']
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+    const view = appOf(await worker.request('config.get'))
+    assert.equal(view.streamingReplyEnabled, false)
+    assert.equal(view.replyCardMetaFooter, true)
+
+    // Subsequent save omitting those fields keeps their stored values.
+    await worker.request('config.save', { ...base, botName: 'StreamBot2' })
+    const kept = appOf(await worker.request('config.get'))
+    assert.equal(kept.streamingReplyEnabled, false)
+    assert.equal(kept.replyCardMetaFooter, true)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -6049,7 +6087,8 @@ test('group history production wiring asks im.v1.message.list once and degrades 
         container_id_type: 'chat',
         container_id: 'oc_group',
         sort_type: 'ByCreateTimeDesc',
-        page_size: 3
+        page_size: 3,
+        card_msg_content_type: 'user_card_content'
       }
     })
     assert.equal(calls.length, 4)

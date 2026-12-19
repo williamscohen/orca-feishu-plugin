@@ -352,6 +352,37 @@ test('doc reading survives an export/import round-trip and defaults on', () => {
   assert.equal(legacy.apps[0].docReadingEnabled, true)
 })
 
+test('streamingReplyEnabled and replyCardMetaFooter survive backup round-trip with safe legacy defaults', () => {
+  const exported = exportBackup(
+    [profile('default', 'cli_1', { streamingReplyEnabled: false, replyCardMetaFooter: true })],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].streamingReplyEnabled, false)
+  assert.equal(exported.apps[0].replyCardMetaFooter, true)
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].streamingReplyEnabled, false)
+  assert.equal(parsed.apps[0].replyCardMetaFooter, true)
+
+  const merged = mergeBackupIntoProfiles(
+    [profile('default', 'cli_1', { streamingReplyEnabled: true, replyCardMetaFooter: false })],
+    parsed.apps,
+    () => 'app_generated'
+  )
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].streamingReplyEnabled, false)
+  assert.equal(merged.apps[0].replyCardMetaFooter, true)
+
+  const legacy = parseBackup(payload([{ appId: 'cli_legacy' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].streamingReplyEnabled, true)
+  assert.equal(legacy.apps[0].replyCardMetaFooter, false)
+})
+
 test('group thread mode and image transfer survive an export/import round-trip', () => {
   const exported = exportBackup(
     [profile('default', 'cli_1', { groupThreadMode: true, imageTransferEnabled: false })],

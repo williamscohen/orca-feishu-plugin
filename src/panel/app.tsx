@@ -93,6 +93,8 @@ const EMPTY_PROFILE: AppProfileView = {
   fileTransferEnabled: true,
   docReadingEnabled: true,
   replyCardMode: 'smart',
+  streamingReplyEnabled: true,
+  replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
   hasSecret: false,

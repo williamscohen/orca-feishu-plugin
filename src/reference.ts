@@ -150,6 +150,87 @@ export function neutralizeReferenceBoundary(text: string): string {
 const CARD_TYPES = new Set(['interactive', 'card'])
 
 /**
+ * Feishu Card 2.0 downgrade fallback placeholders returned when a card cannot
+ * be expanded into its original DSL. Stripped from extracted card text so they
+ * never pollute referenced or recent-group context.
+ */
+const CARD_DOWNGRADE_PLACEHOLDERS: readonly RegExp[] = [
+  /^请升级至最新版本客户端[，,]?\s*以查看内容[。.]?$/,
+  /^\[Interactive Card\]$/i
+]
+
+/** True when `text` is only a Feishu Card 2.0 downgrade placeholder string. */
+export function isCardDowngradePlaceholder(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  return CARD_DOWNGRADE_PLACEHOLDERS.some((pattern) => pattern.test(trimmed))
+}
+
+function unwrapCardEnvelope(raw: unknown): Record<string, unknown> | null {
+  let card = raw
+  // A few envelopes wrap the real card one level down (`card` or `json_card`).
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (!isRecord(card)) break
+    if (isRecord(card.card)) {
+      card = card.card
+      continue
+    }
+    if (typeof card.card === 'string') {
+      card = parseJson(card.card)
+      continue
+    }
+    if (isRecord(card.json_card)) {
+      card = card.json_card
+      continue
+    }
+    if (typeof card.json_card === 'string') {
+      card = parseJson(card.json_card)
+      continue
+    }
+    break
+  }
+  return isRecord(card) ? card : null
+}
+
+/**
+ * True when a raw Feishu message carries only a Card 2.0 downgrade placeholder
+ * (`请升级至最新版本客户端，以查看内容` or `[Interactive Card]`) and no real
+ * readable content.
+ */
+export function isCardDowngradeContent(msgType: string, rawContent: unknown): boolean {
+  const type = msgType.trim().toLowerCase()
+  if (type === 'text') {
+    const parsed = parseJson(rawContent)
+    const value =
+      parsed && typeof parsed === 'object' ? (parsed as { text?: unknown }).text : undefined
+    return typeof value === 'string' && isCardDowngradePlaceholder(sanitizeHandoffText(value))
+  }
+  if (!CARD_TYPES.has(type)) return false
+  if (typeof rawContent === 'string' && isCardDowngradePlaceholder(sanitizeHandoffText(rawContent))) {
+    return true
+  }
+  const parsed = parseJson(rawContent)
+  if (extractCardText(parsed, 500) !== '') return false
+  const card = unwrapCardEnvelope(parsed)
+  if (!card) return false
+  const candidates: string[] = []
+  const headerTitle = isRecord(card.header) ? card.header.title : undefined
+  pushTextNode(candidates, headerTitle ?? card.title, 0)
+  pushTextNode(candidates, card.text, 0)
+  const body = isRecord(card.body) ? card.body : card
+  const links: string[] = []
+  const hasLink = new Set<string>()
+  collectCardElements(candidates, links, hasLink, body.elements, 0)
+  if (body !== card) collectCardElements(candidates, links, hasLink, card.elements, 0)
+  return candidates.some((entry) =>
+    sanitizeHandoffText(entry)
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .some((line) => isCardDowngradePlaceholder(line))
+  )
+}
+
+/**
  * Extracts readable text from a Feishu `body.content` JSON string.
  *
  * Text messages yield their `text`; card messages are flattened by
@@ -427,30 +508,18 @@ function collectLinks(texts: readonly string[], has: Set<string>, out: string[])
  * the caller can fall back to `[卡片消息]`.
  */
 export function extractCardText(raw: unknown, maxLength: number): string {
-  let card = raw
-  // A few envelopes wrap the real card one level down.
-  for (let depth = 0; depth < 3; depth += 1) {
-    if (!isRecord(card)) break
-    if (isRecord(card.card)) {
-      card = card.card
-      continue
-    }
-    if (typeof card.card === 'string') {
-      card = parseJson(card.card)
-      continue
-    }
-    break
-  }
-  if (!isRecord(card)) return ''
+  const card = unwrapCardEnvelope(raw)
+  if (!card) return ''
 
   // Degraded/user-facing cards often put the title at the top level.
   const headerTitle = isRecord(card.header) ? card.header.title : undefined
   const titleNode = headerTitle ?? card.title
   const titleOut: string[] = []
   pushTextNode(titleOut, titleNode, 0)
-  const title = scrubCardMentions(
+  const rawTitle = scrubCardMentions(
     sanitizeHandoffText(titleOut.join(' ')).replace(/\s+/g, ' ')
   ).trim()
+  const title = isCardDowngradePlaceholder(rawTitle) ? '' : rawTitle
 
   const body = isRecord(card.body) ? card.body : card
   const texts: string[] = []
@@ -458,19 +527,22 @@ export function extractCardText(raw: unknown, maxLength: number): string {
   const hasLink = new Set<string>()
   collectCardElements(texts, links, hasLink, body.elements, 0)
   if (body !== card) collectCardElements(texts, links, hasLink, card.elements, 0)
-  const bodyText = scrubCardMentions(
+  const bodyLines = scrubCardMentions(
     sanitizeHandoffText(texts.join('\n')).replace(/\r\n?/g, '\n')
-  ).trim()
+  )
+    .split('\n')
+    .filter((line) => !isCardDowngradePlaceholder(line))
+  const bodyText = bodyLines.join('\n').trim()
 
   // Markdown/plain URLs in visible text are added after explicit
   // `href`/`url`/`multi_url` targets, all through the same safe-link gate.
-  collectLinks([title, ...texts], hasLink, links)
+  collectLinks([title, ...bodyLines], hasLink, links)
 
   const lines: string[] = []
   lines.push(title ? `[卡片] ${title}` : '[卡片]')
   if (bodyText) lines.push(bodyText)
   if (links.length > 0) lines.push(`链接：${links.join(' ')}`)
-  if (lines.length === 1) return ''
+  if (lines.length === 1 && !title) return ''
   return truncateUtf16(lines.join('\n'), maxLength)
 }
 

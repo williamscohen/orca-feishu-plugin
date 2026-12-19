@@ -94,6 +94,11 @@ import {
   type DocReaderPort
 } from './doc-reader'
 import { RecallRegistry } from './recall'
+import {
+  resolveCardKitClient,
+  StreamingReplyController,
+  type StreamingCardKitClient
+} from './streaming-card'
 
 // Re-exported because callers/tests treat it as part of the handoff contract.
 export { HANDOFF_STATIC_PREFIX }
@@ -119,6 +124,7 @@ export interface ChannelPort {
       | { markdown: string }
       | { text: string }
       | { card: object }
+      | { cardId: string }
       | { image: { source: Buffer } }
       | { file: { source: Buffer; fileName: string } },
     options?: {
@@ -129,6 +135,10 @@ export interface ChannelPort {
   ): Promise<{ messageId?: string } | unknown>
   /** In-place card update; must exist before the bridge posts a progress card. */
   updateCard?(messageId: string, card: object): Promise<void>
+  /** CardKit 2.0 entity creation (`cardkit.v1.card.create`); optional. */
+  createCard?(cardJson: object): Promise<{ cardId: string }>
+  /** CardKit 2.0 full card replacement (`cardkit.v1.card.update`); optional. */
+  updateCardById?(cardId: string, cardJson: object, sequence: number): Promise<void>
   recallMessage?(messageId: string): Promise<void>
   /** Adds an emoji reaction; returns the reaction id the platform assigned. */
   addReaction?(messageId: string, emojiType: string): Promise<string>
@@ -338,6 +348,35 @@ export function resolveAsyncReplyHeader(
   return defaultTitle
 }
 
+/** Optional metadata rendered in the outer Card 2.0 footer (`Bot 名 · 用时 Xs`). */
+export interface ReplyMetaFooterInput {
+  enabled?: boolean
+  botName?: string
+  elapsedMs?: number
+}
+
+/**
+ * Builds the outer Card 2.0 footer. Combines the opt-in `Bot 名 · 用时 Xs`
+ * metadata line with `owner-dm`'s `回到原群：...` link so both coexist cleanly.
+ */
+export function formatReplyCardFooter(options: {
+  appendLink?: string
+  meta?: ReplyMetaFooterInput
+}): string | undefined {
+  const parts: string[] = []
+  if (options.meta?.enabled === true) {
+    const safeBot = sanitizeLabel(options.meta.botName, 'Bot', 60)
+    const elapsed =
+      typeof options.meta.elapsedMs === 'number' && Number.isFinite(options.meta.elapsedMs)
+        ? Math.max(0, Math.round(options.meta.elapsedMs / 1000))
+        : 0
+    parts.push(`${safeBot} · 用时 ${elapsed}s`)
+  }
+  const link = typeof options.appendLink === 'string' ? options.appendLink.trim() : ''
+  if (link) parts.push(`回到原群：${link}`)
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
 /** One-click jump back to the group a private reply came from. */
 export function groupAppLink(chatId: string, domain: 'feishu' | 'lark'): string {
   const host = domain === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn'
@@ -476,6 +515,7 @@ interface TurnControl {
   cancelled: boolean
   reaction: ReactionHandle | null
   progress: ProgressCards | null
+  streaming: StreamingReplyController | null
 }
 
 export interface BridgeDeps {
@@ -602,6 +642,10 @@ export class Bridge {
   private readonly docReader: DocReaderPort | null
   /** Bounded in-memory recalled message ids (idempotency + out-of-order). */
   private readonly recalls: RecallRegistry
+  /** CardKit 2.0 streaming client resolved from channel/rawClient; null if unavailable. */
+  private readonly cardKitClient: StreamingCardKitClient | null
+  /** Cached per connection instance once CardKit returns a permission/unsupported error. */
+  private cardkitUnsupported = false
   /** In-flight turn controls keyed by Feishu message id. */
   private readonly controls = new Map<string, TurnControl>()
   private journal: JournalProgressReader | null
@@ -658,6 +702,7 @@ export class Bridge {
     this.observer = deps.observer ?? {}
     this.ownerActive = deps.isActive ?? (() => true)
     this.recalls = new RecallRegistry({ now: this.now })
+    this.cardKitClient = resolveCardKitClient(deps.channel)
     this.docReader =
       deps.docReader ??
       (deps.channel.rawClient !== undefined
@@ -703,6 +748,16 @@ export class Bridge {
    */
   private active(): boolean {
     return !this.stopped && this.ownerActive()
+  }
+
+  /** Caches CardKit unavailability on this connection instance (logged once). */
+  private markCardKitUnsupported(): void {
+    if (this.cardkitUnsupported) return
+    this.cardkitUnsupported = true
+    this.logActive(
+      'CardKit 2.0 流式回复不可用（缺少 cardkit:card:write 权限或接口不支持），当前连接已自动降级为标准 Card 2.0 回复。',
+      'warn'
+    )
   }
 
   /** Writes a diagnostic only while this Bridge instance is still active. */
@@ -890,21 +945,26 @@ export class Bridge {
     let cancelledTurn = false
     const control = this.controls.get(id)
     let reaction: ReactionHandle | null = null
+    let streaming: StreamingReplyController | null = null
     if (control) {
       cancelledTurn = !control.cancelled
       control.cancelled = true
       const progress = control.progress
       control.progress = null
       progress?.dispose()
+      streaming = control.streaming
+      control.streaming = null
       reaction = control.reaction
       control.reaction = null
     }
 
-    // Cancel the background watch synchronously before any awaited reaction
-    // removal: a hung or slow `removeReaction` must never delay watch
+    // Cancel the background watch and mark streaming cancelled synchronously
+    // before any awaited cleanup: a slow API call must never delay watch
     // cancellation or release of the session-busy marker.
+    const cancelStreaming = streaming ? streaming.cancel() : null
     const cancelledWatch = this.asyncWatches.cancelMessage(id)
     try {
+      if (cancelStreaming) await cancelStreaming
       // Re-check after the synchronous cancellation: a stop/retire committed
       // before this point must not issue a reaction request.
       if (reaction && this.active()) {
@@ -1006,6 +1066,9 @@ export class Bridge {
       control.cancelled = true
       control.progress?.dispose()
       control.progress = null
+      const streaming = control.streaming
+      control.streaming = null
+      if (streaming) void streaming.cancel()
     }
     this.controls.clear()
     this.recalls.clear()
@@ -1190,7 +1253,8 @@ export class Bridge {
           messageId: queued.message.messageId,
           cancelled: false,
           reaction: null,
-          progress: null
+          progress: null,
+          streaming: null
         }
         this.controls.set(control.messageId, control)
         try {
@@ -1526,9 +1590,15 @@ export class Bridge {
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
       // Only a successful list that omits the mapped chat confirms it is gone
       // or closed; read that as a dead end and start over.
+      const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true)
       try {
         await this.mappings.remove(key)
         this.notifyMappingChanged()
+        if (this.turnCancelled(item, control)) return
+        this.logActive(
+          `原绑定会话${closed ? '已关闭' : '已不存在'}，已自动重置并新建 Orca 会话。`,
+          'info'
+        )
       } catch (error) {
         if (this.turnCancelled(item, control)) return
         this.logActive(`删除失效会话映射失败：${describeError(error)}`, 'error')
@@ -1789,60 +1859,115 @@ export class Bridge {
     }
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
-    const reply = await this.waitForReply(
-      bot,
-      orcaChatId,
-      baseline,
-      sentAt,
-      body,
-      progress
-        ? (basic, detail) => {
-            // The poll may have been in flight when the stop/recall committed;
-            // a progress card update is still an outbound side effect.
-            if (this.turnCancelled(item, control)) return
-            lastBasic = basic
-            lastDetail = detail
-            void progress.update(basic, detail, 'working')
-          }
-        : undefined,
-      progress ? progress.needsDetail : false,
-      () => this.turnCancelled(item, control)
-    )
-
-    // `waitForReply` exits as soon as `stopped`/recall is set, but it can also
-    // return a reply found in the same poll. Neither a card finish nor a
-    // timeout queued notice may go out after the stop/delete/recall commit.
-    if (this.turnCancelled(item, control)) {
-      control.progress = null
-      progress?.dispose()
-      return
-    }
-
-    if (reply) {
-      const forwarded = await this.forward(item, reply.text, config, () =>
-        this.turnCancelled(item, control)
+    const streamingTarget = this.replyTarget(item, config)
+    const streamingMode = normalizeReplyCardMode(config.replyCardMode)
+    const streaming =
+      config.streamingReplyEnabled === true &&
+      streamingMode !== 'classic' &&
+      !this.cardkitUnsupported &&
+      this.cardKitClient !== null &&
+      streamingTarget.chatId !== ''
+        ? new StreamingReplyController({
+            client: this.cardKitClient,
+            delivery: this.delivery,
+            target: streamingTarget,
+            dedupeKey: `stream:${item.messageId}`,
+            stripLocalImages: config.imageTransferEnabled,
+            stripLocalFiles: config.fileTransferEnabled,
+            now: this.now,
+            isCancelled: () => this.turnCancelled(item, control),
+            onUnsupported: () => this.markCardKitUnsupported(),
+            log: (message, level) => this.logActive(message, level)
+          })
+        : null
+    control.streaming = streaming
+    let reply: { text: string; basic: ProgressView; detail: ProgressView | null } | null = null
+    try {
+      reply = await this.waitForReply(
+        bot,
+        orcaChatId,
+        baseline,
+        sentAt,
+        body,
+        progress
+          ? (basic, detail) => {
+              // The poll may have been in flight when the stop/recall committed;
+              // a progress card update is still an outbound side effect.
+              if (this.turnCancelled(item, control)) return
+              lastBasic = basic
+              lastDetail = detail
+              void progress.update(basic, detail, 'working')
+            }
+          : undefined,
+        progress ? progress.needsDetail : false,
+        () => this.turnCancelled(item, control),
+        streaming
+          ? async (partialText) => {
+              if (this.turnCancelled(item, control)) return
+              await streaming.push(partialText)
+            }
+          : undefined
       )
-      // The forward itself may have been stopped/recalled midway; never mark
-      // the card done/failed or send a fallback notice for a retired turn.
+
+      // `waitForReply` exits as soon as `stopped`/recall is set, but it can also
+      // return a reply found in the same poll. Neither a card finish nor a
+      // timeout queued notice may go out after the stop/delete/recall commit.
       if (this.turnCancelled(item, control)) {
         control.progress = null
         progress?.dispose()
+        if (control.streaming === streaming) control.streaming = null
+        if (streaming) await streaming.cancel()
         return
       }
-      if (progress) {
-        const finished = await progress.finish(
-          forwarded ? 'done' : 'failed',
-          reply.basic,
-          reply.detail
+
+      if (reply) {
+        const meta: ReplyMetaFooterInput | undefined = config.replyCardMetaFooter
+          ? {
+              enabled: true,
+              botName: bot,
+              elapsedMs: Math.max(0, this.now() - sentAt)
+            }
+          : undefined
+        const forwarded = await this.forward(
+          item,
+          reply.text,
+          config,
+          () => this.turnCancelled(item, control),
+          streaming,
+          meta
         )
-        control.progress = null
-        // The card already says it failed; a second Feishu message would be noise.
-        if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
-      } else if (!forwarded) {
-        await this.notify(item, NOTIFY.forwardFailed, false)
+        if (control.streaming === streaming) control.streaming = null
+        // The forward itself may have been stopped/recalled midway; never mark
+        // the card done/failed or send a fallback notice for a retired turn.
+        if (this.turnCancelled(item, control)) {
+          control.progress = null
+          progress?.dispose()
+          return
+        }
+        if (progress) {
+          const finished = await progress.finish(
+            forwarded ? 'done' : 'failed',
+            reply.basic,
+            reply.detail
+          )
+          control.progress = null
+          // The card already says it failed; a second Feishu message would be noise.
+          if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
+        } else if (!forwarded) {
+          await this.notify(item, NOTIFY.forwardFailed, false)
+        }
+        task.finish(forwarded ? 'done' : 'error')
+        return
       }
-      task.finish(forwarded ? 'done' : 'error')
-      return
+
+      // Timed out: stop any live streaming card before posting the timeout notice.
+      if (control.streaming === streaming) control.streaming = null
+      if (streaming) await streaming.cancel()
+    } finally {
+      if (control.streaming === streaming) {
+        control.streaming = null
+        if (streaming) void streaming.cancel()
+      }
     }
 
     const timeoutNotice = config.asyncPushEnabled
@@ -1869,6 +1994,7 @@ export class Bridge {
         item,
         body,
         baseline,
+        turnStartedAt: sentAt,
         // A timed-out card is updated to "done" when the late reply lands, but
         // only after `deliverAsyncReply` re-checks stopped/switch/policy.
         completeProgress: progress
@@ -1943,12 +2069,20 @@ export class Bridge {
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return
     const mode = normalizeReplyCardMode(config.replyCardMode)
     const header = resolveAsyncReplyHeader(config, watch.bot)
+    const meta: ReplyMetaFooterInput | undefined = config.replyCardMetaFooter
+      ? {
+          enabled: true,
+          botName: watch.bot,
+          elapsedMs: Math.max(0, this.now() - (watch.turnStartedAt ?? watch.startedAt))
+        }
+      : undefined
     if (hasText) {
-      // Drop only leading blank lines so a hidden header starts at the reply's
-      // own first line; the first line's indentation and all inner formatting stay.
-      const cleanBody = withFiles.text.replace(/^(?:[ \t]*\r?\n)+/, '')
+      // Drop only leading blank lines (including CR, NBSP and full-width spaces)
+      // so a hidden header starts at the reply's own first line; the first line's
+      // indentation and all inner formatting stay.
+      const cleanBody = withFiles.text.replace(/^(?:[ \t\u00A0\u3000]*(?:\r\n|\r|\n))+/, '')
       const text = header !== '' ? `${header}\n\n${cleanBody}` : cleanBody
-      if (!(await this.sendReplyText(target, text, mode, blocked))) {
+      if (!(await this.sendReplyText(target, text, mode, blocked, meta))) {
         if (!blocked()) this.logActive('异步回推发送失败。', 'error')
         return
       }
@@ -1961,7 +2095,7 @@ export class Bridge {
     } else if (header !== '') {
       // An attachment-only late reply still carries the push header, so the
       // owner sees which task finished before the pictures/files.
-      if (!(await this.sendReplyText(target, header, mode, blocked))) {
+      if (!(await this.sendReplyText(target, header, mode, blocked, meta))) {
         if (!blocked()) this.logActive('异步回推发送失败。', 'error')
         return
       }
@@ -1986,8 +2120,9 @@ export class Bridge {
         blocked
       )
       if (blocked()) return
+      let linkOk = true
       if (target.appendLink) {
-        await this.sendWithFallback(
+        linkOk = await this.sendWithFallback(
           target.chatId,
           `回到原群：${target.appendLink}`,
           target.replyTo,
@@ -1995,8 +2130,15 @@ export class Bridge {
         )
       }
       if (blocked()) return
-      if (!imagesOk || !filesOk) {
-        if (!blocked()) this.logActive('异步回推发送失败。', 'error')
+      if (!imagesOk || !filesOk || !linkOk) {
+        if (!blocked()) {
+          this.logActive(
+            !linkOk && imagesOk && filesOk
+              ? '异步回推回群链接发送失败。'
+              : '异步回推发送失败。',
+            'error'
+          )
+        }
         return
       }
     }
@@ -2438,7 +2580,8 @@ export class Bridge {
       state: string | null
     ) => void,
     wantDetail = false,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    onPartialReply?: (text: string) => void | Promise<void>
   ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
     const stopped = (): boolean => !this.active() || isCancelled?.() === true
     const deadline = this.now() + this.resolveReplyTimeoutMs()
@@ -2482,6 +2625,21 @@ export class Bridge {
           basic = progressView(reply.entries, 8, false)
           if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries)
           onProgress(basic, detail, reply.state)
+        }
+        // Stream incremental assistant text anchored strictly to this turn's
+        // handoff (`handoffReplyText`) while the bot is still working, so a
+        // previous turn's reply can never leak into a streaming card.
+        if (
+          !chatClosed &&
+          reply.state === 'working' &&
+          onPartialReply &&
+          transcriptChanged(baseline, reply.entries)
+        ) {
+          const partial = handoffReplyText(reply.entries, body)
+          if (typeof partial === 'string' && partial.trim() && !stopped()) {
+            await onPartialReply(partial)
+            if (stopped()) return null
+          }
         }
         // A transcript that changed after the send, in a settled state, with a
         // new assistant text after our own handoff entry (prefix + ref). The
@@ -2569,13 +2727,19 @@ export class Bridge {
     item: IncomingMessage,
     reply: string,
     config: BridgeConfig,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    streaming: StreamingReplyController | null = null,
+    meta?: ReplyMetaFooterInput
   ): Promise<boolean> {
     const blocked = (): boolean => !this.active() || isCancelled?.() === true
     // A reply found in the last poll can be returned after a stop/recall.
-    if (blocked()) return false
+    if (blocked()) {
+      if (streaming) await streaming.cancel()
+      return false
+    }
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
+      if (streaming) await streaming.cancel()
       this.logActive(NOTIFY.privateUnavailable, 'warn')
       return false
     }
@@ -2585,16 +2749,45 @@ export class Bridge {
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    if (blocked()) return false
+    if (blocked()) {
+      if (streaming) await streaming.cancel()
+      return false
+    }
     const withFiles = config.fileTransferEnabled
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
-    if (blocked()) return false
+    if (blocked()) {
+      if (streaming) await streaming.cancel()
+      return false
+    }
     const hasText = withFiles.text.trim() !== ''
-    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return false
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
+      if (streaming) await streaming.cancel()
+      return false
+    }
     const mode = normalizeReplyCardMode(config.replyCardMode)
-    const textOk =
-      hasText ? await this.sendReplyText(target, withFiles.text, mode, blocked) : true
+    const cardFooter = formatReplyCardFooter({ appendLink: target.appendLink, meta })
+    let textOk = true
+    if (hasText) {
+      if (streaming && streaming.hasSentMessage()) {
+        const finalized = await streaming.finalize(withFiles.text, {
+          mode,
+          footer: cardFooter
+        })
+        textOk = finalized.handled
+          ? finalized.delivered
+          : await this.sendReplyText(target, withFiles.text, mode, blocked, meta)
+      } else {
+        if (streaming) await streaming.cancel()
+        textOk = await this.sendReplyText(target, withFiles.text, mode, blocked, meta)
+      }
+    } else if (streaming) {
+      if (streaming.hasSentMessage()) {
+        await streaming.finalize('', { mode, footer: cardFooter })
+      } else {
+        await streaming.cancel()
+      }
+    }
     if (blocked()) return false
     const imagesOk = await this.sendImages(
       target,
@@ -2634,21 +2827,22 @@ export class Bridge {
 
   /**
    * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
-   * mode). The owner-dm AppLink is a footer outside the fold, so it never
-   * disappears inside a collapsible panel.
+   * mode). The owner-dm AppLink and opt-in metadata line sit in the outer
+   * footer outside the fold, so they never disappear inside a collapsible panel.
    */
   private async sendReplyText(
     target: ReplyTarget,
     text: string,
     mode: ReplyCardMode,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    meta?: ReplyMetaFooterInput
   ): Promise<boolean> {
     if (isCancelled?.()) return false
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
       return false
     }
-    const footer = target.appendLink ? `回到原群：${target.appendLink}` : undefined
+    const footer = formatReplyCardFooter({ appendLink: target.appendLink, meta })
     if (usesReplyCard(mode, text)) {
       return this.delivery.sendReply(target.chatId, text, {
         replyTo: target.replyTo,

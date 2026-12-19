@@ -279,6 +279,53 @@ export function parseMappingKey(key: string): ParsedMappingKey | null {
   return { chatId, botName: trimmedBot, threadKey: trimmedThread }
 }
 
+/**
+ * Strips leading whitespace-delimited `@mention` tokens in linear time
+ * (no nested quantifiers or regex backtracking).
+ */
+function stripLeadingMentions(input: string): string {
+  let rest = input.trimStart()
+  while (rest.startsWith('@')) {
+    const { rest: after } = splitToken(rest)
+    if (!after) return ''
+    rest = after
+  }
+  return rest
+}
+
+/**
+ * True when `text` carries a `/pair` command in any shape `resolveRoute`
+ * intercepts: `/pair ...`, `/new /pair ...`, `/new <Bot> /pair ...`,
+ * `/<Bot> /pair ...`, or `/<Bot> /new /pair ...` (with optional leading
+ * `@mention` tokens and arbitrary Unicode bot names). Used by group history
+ * filtering so pairing codes never enter `GROUP_CONTEXT`.
+ */
+export function isPairControlText(text: string): boolean {
+  if (typeof text !== 'string') return false
+  const body = stripLeadingMentions(text)
+  if (!body.startsWith('/')) return false
+  if (pairCommand(body) !== null) return true
+
+  const { token, rest } = splitToken(body)
+  if (!token.startsWith('/') || token.length < 2 || !rest) return false
+  const name = token.slice(1)
+
+  if (sameName(name, 'new')) {
+    if (pairCommand(rest) !== null) return true
+    const nested = splitToken(rest)
+    return nested.rest !== '' && pairCommand(nested.rest) !== null
+  }
+
+  if (pairCommand(rest) !== null) return true
+  if (rest.startsWith('/')) {
+    const nested = splitToken(rest)
+    if (nested.token.startsWith('/') && sameName(nested.token.slice(1), 'new')) {
+      return nested.rest !== '' && pairCommand(nested.rest) !== null
+    }
+  }
+  return false
+}
+
 /** `true` when the text is exactly one of the built-ins (no bot prefix). */
 export function isBuiltInCommand(content: string): boolean {
   const { token, rest } = splitToken(content)

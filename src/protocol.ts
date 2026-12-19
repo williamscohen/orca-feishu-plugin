@@ -133,6 +133,10 @@ export interface AppProfileView {
   /** Try reading linked Feishu cloud documents into the handoff. */
   docReadingEnabled: boolean
   replyCardMode: ReplyCardMode
+  /** Stream incremental replies via CardKit 2.0 when supported. */
+  streamingReplyEnabled: boolean
+  /** Append `Bot 名 · 用时 Xs` footer to final Card 2.0 replies. */
+  replyCardMetaFooter: boolean
   groupRecentContextMessages: number
   /** Canonical `"<chat_id>=<count>"` entries; see `groupRecentContextLimit`. */
   groupRecentContextOverrides: string[]
@@ -182,6 +186,8 @@ export interface ConfigInput {
   fileTransferEnabled?: boolean
   docReadingEnabled?: boolean
   replyCardMode?: ReplyCardMode
+  streamingReplyEnabled?: boolean
+  replyCardMetaFooter?: boolean
   /** Absent keeps the stored value, matching the other optional switches. */
   groupRecentContextMessages?: number
   groupRecentContextOverrides?: string[]

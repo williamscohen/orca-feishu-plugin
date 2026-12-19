@@ -102,10 +102,10 @@ const APP_PRESET = {
 // `preset: false` keeps the created app on the minimal base: only the scopes
 // and event below, never the platform's default template. No callbacks: the
 // bridge does not use card actions. `im:resource` is requested only for the
-// bounded image read/send path (max four images, 10 MB each); files, audio,
-// video and cardkit remain absent, and non-text references still degrade to
-// placeholders. Older apps authorized before this scope was added fail image
-// download with a clear hint and their text still goes through.
+// bounded image/file read/send path; `cardkit:card:write` enables CardKit 2.0
+// streaming replies (older apps without this scope degrade silently to standard
+// Card 2.0 replies). Audio and video remain absent, and non-text references
+// still degrade to placeholders.
 const TENANT_SCOPES = [
   'im:message',
   'im:message:send_as_bot',
@@ -114,7 +114,8 @@ const TENANT_SCOPES = [
   'im:message.reactions:write_only',
   'im:chat:readonly',
   'im:chat.members:read',
-  'im:resource'
+  'im:resource',
+  'cardkit:card:write'
 ] as const
 // `im.message.recalled_v1` relies on the existing `im:message` scope only;
 // no additional permission scope is requested. Apps authorized before this

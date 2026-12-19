@@ -178,6 +178,20 @@ export interface BridgeConfig {
    */
   replyCardMode: ReplyCardMode
   /**
+   * Stream incremental assistant text into a CardKit 2.0 card while the bot is
+   * working, then upgrade it in place to the final block-safe Card 2.0 when
+   * done. Requires `cardkit:card:write` (auto-requested on QR onboarding); older
+   * apps without the scope silently degrade to standard Card 2.0 replies.
+   * Ignored in `classic` mode; changing it never reconnects.
+   */
+  streamingReplyEnabled: boolean
+  /**
+   * Append a minimal metadata footer (`Bot 名 · 用时 Xs`) to final Card 2.0
+   * replies (coexists cleanly with the `owner-dm` return-to-group link). Off by
+   * default to keep replies clean; changing it never reconnects.
+   */
+  replyCardMetaFooter: boolean
+  /**
    * How many recent group messages one `@Bot` turn may read as untrusted
    * reference context. `0` (the default) disables the feature entirely; the
    * bridge never calls `im.message.list` unless this is greater than zero and
@@ -396,6 +410,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   fileTransferEnabled: true,
   docReadingEnabled: true,
   replyCardMode: 'smart',
+  streamingReplyEnabled: true,
+  replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: []
 }
@@ -489,6 +505,12 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     // An older config (field absent) or a damaged value reads as the
     // recommended `smart` mode; a plain setting change never reconnects.
     replyCardMode: normalizeReplyCardMode(value.replyCardMode),
+    // On by default: only an explicit `false` disables CardKit 2.0 streaming;
+    // older apps without the scope degrade silently per connection.
+    streamingReplyEnabled: value.streamingReplyEnabled !== false,
+    // Opt-in only: keep replies clean by default; only an explicit `true`
+    // appends the `Bot 名 · 用时 Xs` footer to final Card 2.0 replies.
+    replyCardMetaFooter: value.replyCardMetaFooter === true,
     // Off by default: an older config, or one without the field, never reads
     // group history. Only an explicit positive value enables it.
     groupRecentContextMessages: normalizeGroupRecentContextMessages(
@@ -561,6 +583,8 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
     app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled &&
     app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled &&
     app.replyCardMode === DEFAULT_CONFIG.replyCardMode &&
+    app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled &&
+    app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter &&
     app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages &&
     app.groupRecentContextOverrides.length === 0
   )

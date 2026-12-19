@@ -125,6 +125,10 @@ export interface DraftConfig {
   docReadingEnabled: boolean
   /** Card 2.0 reply reading mode; saved as soon as it changes. */
   replyCardMode: ReplyCardMode
+  /** Stream incremental replies via CardKit 2.0; discrete. */
+  streamingReplyEnabled: boolean
+  /** Append `Bot 名 · 用时 Xs` footer to final Card 2.0 replies; discrete. */
+  replyCardMetaFooter: boolean
   /** Global cap for optional recent group context; 0 keeps it off. */
   groupRecentContextMessages: number
   /** Per-group overrides, one canonical `oc_xxx=n` line each. */
@@ -163,6 +167,8 @@ export type DiscreteDraftKey =
   | 'fileTransferEnabled'
   | 'docReadingEnabled'
   | 'replyCardMode'
+  | 'streamingReplyEnabled'
+  | 'replyCardMetaFooter'
   | 'groupRecentContextMessages'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
@@ -193,6 +199,8 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'fileTransferEnabled',
   'docReadingEnabled',
   'replyCardMode',
+  'streamingReplyEnabled',
+  'replyCardMetaFooter',
   'groupRecentContextMessages'
 ]
 
@@ -227,6 +235,8 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     fileTransferEnabled: config.fileTransferEnabled,
     docReadingEnabled: config.docReadingEnabled,
     replyCardMode: config.replyCardMode,
+    streamingReplyEnabled: config.streamingReplyEnabled,
+    replyCardMetaFooter: config.replyCardMetaFooter,
     groupRecentContextMessages: config.groupRecentContextMessages,
     groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
   }
@@ -400,6 +410,8 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     fileTransferEnabled: draft.fileTransferEnabled,
     docReadingEnabled: draft.docReadingEnabled,
     replyCardMode: draft.replyCardMode,
+    streamingReplyEnabled: draft.streamingReplyEnabled,
+    replyCardMetaFooter: draft.replyCardMetaFooter,
     groupRecentContextMessages: draft.groupRecentContextMessages,
     groupRecentContextOverrides: parseGroupRecentContextOverrideText(
       draft.groupRecentContextOverrides
@@ -435,6 +447,8 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.fileTransferEnabled !== saved.fileTransferEnabled ||
     draft.docReadingEnabled !== saved.docReadingEnabled ||
     draft.replyCardMode !== saved.replyCardMode ||
+    draft.streamingReplyEnabled !== saved.streamingReplyEnabled ||
+    draft.replyCardMetaFooter !== saved.replyCardMetaFooter ||
     draft.groupRecentContextMessages !== saved.groupRecentContextMessages ||
     !sameList(
       parseGroupRecentContextOverrideText(draft.groupRecentContextOverrides),
@@ -532,6 +546,12 @@ export function buildDiscreteSaveInput(
     merged.docReadingEnabled = patch.docReadingEnabled
   }
   if (patch.replyCardMode !== undefined) merged.replyCardMode = patch.replyCardMode
+  if (patch.streamingReplyEnabled !== undefined) {
+    merged.streamingReplyEnabled = patch.streamingReplyEnabled
+  }
+  if (patch.replyCardMetaFooter !== undefined) {
+    merged.replyCardMetaFooter = patch.replyCardMetaFooter
+  }
   if (patch.groupRecentContextMessages !== undefined) {
     merged.groupRecentContextMessages = patch.groupRecentContextMessages
   }
@@ -664,6 +684,12 @@ export function mergeConfigIntoDraft(
     merged.docReadingEnabled = draft.docReadingEnabled
   }
   if (pendingDiscreteKeys.has('replyCardMode')) merged.replyCardMode = draft.replyCardMode
+  if (pendingDiscreteKeys.has('streamingReplyEnabled')) {
+    merged.streamingReplyEnabled = draft.streamingReplyEnabled
+  }
+  if (pendingDiscreteKeys.has('replyCardMetaFooter')) {
+    merged.replyCardMetaFooter = draft.replyCardMetaFooter
+  }
   if (pendingDiscreteKeys.has('groupRecentContextMessages')) {
     merged.groupRecentContextMessages = draft.groupRecentContextMessages
   }
@@ -710,6 +736,10 @@ function discreteValueMatches(
       return draft.docReadingEnabled === values.docReadingEnabled
     case 'replyCardMode':
       return draft.replyCardMode === values.replyCardMode
+    case 'streamingReplyEnabled':
+      return draft.streamingReplyEnabled === values.streamingReplyEnabled
+    case 'replyCardMetaFooter':
+      return draft.replyCardMetaFooter === values.replyCardMetaFooter
     case 'groupRecentContextMessages':
       return draft.groupRecentContextMessages === values.groupRecentContextMessages
   }
@@ -779,6 +809,12 @@ export function rollbackDiscreteDraft(
         break
       case 'replyCardMode':
         next = { ...next, replyCardMode: saved.replyCardMode }
+        break
+      case 'streamingReplyEnabled':
+        next = { ...next, streamingReplyEnabled: saved.streamingReplyEnabled }
+        break
+      case 'replyCardMetaFooter':
+        next = { ...next, replyCardMetaFooter: saved.replyCardMetaFooter }
         break
       case 'groupRecentContextMessages':
         next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages }

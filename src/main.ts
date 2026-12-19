@@ -1525,6 +1525,8 @@ class FeishuBridgeRuntime {
           fileTransferEnabled: payload.fileTransferEnabled ?? target?.fileTransferEnabled,
           docReadingEnabled: payload.docReadingEnabled ?? target?.docReadingEnabled,
           replyCardMode: payload.replyCardMode ?? target?.replyCardMode,
+          streamingReplyEnabled: payload.streamingReplyEnabled ?? target?.streamingReplyEnabled,
+          replyCardMetaFooter: payload.replyCardMetaFooter ?? target?.replyCardMetaFooter,
           groupRecentContextMessages:
             payload.groupRecentContextMessages ?? target?.groupRecentContextMessages,
           groupRecentContextOverrides:
@@ -2974,7 +2976,16 @@ class FeishuBridgeRuntime {
         },
         // Read-only doc reading uses the two existing tenant-authorized
         // endpoints through this raw client; no extra scope is requested.
-        rawClient: channel!.rawClient
+        rawClient: channel!.rawClient,
+        ...(typeof channel!.createCard === 'function'
+          ? { createCard: (cardJson: object) => channel!.createCard(cardJson) }
+          : {}),
+        ...(typeof channel!.updateCardById === 'function'
+          ? {
+              updateCardById: (cardId: string, cardJson: object, sequence: number) =>
+                channel!.updateCardById(cardId, cardJson, sequence)
+            }
+          : {})
       }
       // Capture this connection generation for the tools created below. The
       // same instance is reused across reconnects, so checking only
@@ -3060,7 +3071,8 @@ class FeishuBridgeRuntime {
                 container_id_type: 'chat',
                 container_id: chatId,
                 sort_type: 'ByCreateTimeDesc',
-                page_size: pageSize
+                page_size: pageSize,
+                card_msg_content_type: 'user_card_content'
               }
             })
             // A disconnect/delete/reconnect while the request was in flight
