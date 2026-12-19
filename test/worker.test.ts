@@ -22,6 +22,8 @@ interface RuntimeOverrides {
   cli?: () => unknown
   bridgeOptions?: Record<string, unknown>
   avatar?: Record<string, unknown>
+  updateChecker?: Record<string, unknown>
+  now?: () => number
 }
 
 const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
@@ -9944,6 +9946,683 @@ test('M3 two queued saves of one profile merge all four async settings', async (
     assert.equal(app.asyncReplyTitleMode, 'custom', 'the second queued title mode was lost')
     assert.equal(app.asyncReplyTitleCustom, '完成 {bot}', 'the first queued custom title was reverted')
   } finally {
+    await worker.deactivate()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v0.8.0 Phase 2: update.check, group avatars/descriptions, session previews & mapping.send
+// ---------------------------------------------------------------------------
+
+test('update.check is strictly on-demand, caches 5 minutes, honours force and never leaks raw bodies', async () => {
+  let calls = 0
+  let clock = 5_000_000
+  const releaseResponses = [
+    {
+      statusCode: 200,
+      body: JSON.stringify({
+        tag_name: 'v0.8.0',
+        html_url: 'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+        published_at: '2026-12-19T12:00:00Z'
+      })
+    },
+    {
+      statusCode: 200,
+      body: JSON.stringify({
+        tag_name: 'v0.9.0',
+        html_url: 'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.9.0'
+      })
+    },
+    {
+      statusCode: 502,
+      body: 'UPSTREAM_RAW_SECRET_PAYLOAD_SHOULD_NOT_ESCAPE'
+    }
+  ]
+
+  const mockHttpsRequest = (
+    _options: Record<string, unknown>,
+    callback: (res: {
+      statusCode?: number
+      headers?: Record<string, string>
+      on: (event: string, listener: (...args: unknown[]) => void) => void
+      destroy?: () => void
+    }) => void
+  ) => {
+    const spec = releaseResponses[calls] ?? releaseResponses[releaseResponses.length - 1]!
+    calls += 1
+    return {
+      on() {
+        return this
+      },
+      end() {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+        const res = {
+          statusCode: spec.statusCode,
+          headers: {},
+          on(event: string, listener: (...args: unknown[]) => void) {
+            const list = listeners.get(event) ?? []
+            list.push(listener)
+            listeners.set(event, list)
+          },
+          destroy() {}
+        }
+        callback(res)
+        for (const fn of listeners.get('data') ?? []) fn(Buffer.from(spec.body, 'utf8'))
+        for (const fn of listeners.get('end') ?? []) fn()
+      },
+      destroy() {}
+    }
+  }
+
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    updateChecker: {
+      readCurrentVersion: () => '0.7.1',
+      request: mockHttpsRequest,
+      now: () => clock
+    }
+  })
+  try {
+    // Strictly on-demand: startup must never call GitHub.
+    assert.equal(calls, 0)
+
+    const first = (await worker.request('update.check')) as {
+      ok: boolean
+      currentVersion: string
+      latestVersion?: string
+      hasUpdate: boolean
+      releaseUrl?: string
+      cached?: boolean
+    }
+    assert.equal(first.ok, true)
+    assert.equal(first.currentVersion, '0.7.1')
+    assert.equal(first.latestVersion, '0.8.0')
+    assert.equal(first.hasUpdate, true)
+    assert.equal(
+      first.releaseUrl,
+      'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0'
+    )
+    assert.equal(first.cached, false)
+    assert.equal(calls, 1)
+
+    // Cached within 5 minutes.
+    clock += 60_000
+    const cached = (await worker.request('update.check')) as {
+      ok: boolean
+      latestVersion?: string
+      cached?: boolean
+    }
+    assert.equal(cached.ok, true)
+    assert.equal(cached.latestVersion, '0.8.0')
+    assert.equal(cached.cached, true)
+    assert.equal(calls, 1)
+
+    // force: true bypasses cache.
+    const forced = (await worker.request('update.check', { force: true })) as {
+      ok: boolean
+      latestVersion?: string
+      cached?: boolean
+    }
+    assert.equal(forced.ok, true)
+    assert.equal(forced.latestVersion, '0.9.0')
+    assert.equal(forced.cached, false)
+    assert.equal(calls, 2)
+
+    // Errors are sanitized and never leak raw upstream body.
+    const failed = (await worker.request('update.check', { force: true })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(failed.ok, false)
+    assert.ok(failed.error)
+    assert.equal(JSON.stringify(failed).includes('UPSTREAM_RAW_SECRET_PAYLOAD_SHOULD_NOT_ESCAPE'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('chats.list reads rawClient pages, sanitizes descriptions, guards/caches avatars and clears on disconnect/delete', async () => {
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52
+  ])
+  const pngUri = `data:image/png;base64,${pngBytes.toString('base64')}`
+  const downloads: string[] = []
+  let clock = 2_000_000
+
+  const pages: Array<{
+    code: number
+    data: {
+      items: Array<{ chat_id: string; name: string; avatar?: string; description?: string }>
+      has_more: boolean
+      page_token?: string
+    }
+  }> = [
+    {
+      code: 0,
+      data: {
+        items: [
+          {
+            chat_id: 'oc_1',
+            name: 'Alpha Group',
+            avatar: 'https://sf3-cn.feishucdn.com/obj/alpha.png',
+            description: `\u001b[31mLine1\nLine2\u202e ${'详'.repeat(100)}`
+          },
+          {
+            chat_id: 'oc_ssrf',
+            name: 'Beta SSRF',
+            avatar: 'http://127.0.0.1/evil.png',
+            description: 'Safe short desc'
+          }
+        ],
+        has_more: true,
+        page_token: 'tok_2'
+      }
+    },
+    {
+      code: 0,
+      data: {
+        items: [
+          {
+            chat_id: 'oc_2',
+            name: 'Gamma Group',
+            avatar: 'https://p3.byteimg.com/obj/gamma.png',
+            description: '   '
+          }
+        ],
+        has_more: false
+      }
+    }
+  ]
+
+  const makeRawChannel = () => {
+    const base = fakeChannel([])
+    ;(base.channel as unknown as Record<string, unknown>).rawClient = {
+      im: {
+        v1: {
+          chat: {
+            list: async (req?: { params?: { page_token?: string } }) =>
+              req?.params?.page_token === 'tok_2' ? pages[1] : pages[0]
+          }
+        }
+      }
+    }
+    return base
+  }
+
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    channelFactory: () => makeRawChannel().channel,
+    cli: () => mappingCli([]).cli,
+    now: () => clock,
+    avatar: {
+      now: () => clock,
+      download: async (url: string) => {
+        downloads.push(url)
+        return { ok: true, avatarDataUri: pngUri, mime: 'image/png', bytes: pngBytes.length }
+      }
+    }
+  })
+
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_group_avatar',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: true,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+
+    const first = (await worker.request('chats.list', { profileId: 'default' })) as {
+      ok: boolean
+      chats: Array<{ id: string; name?: string; description?: string; avatarDataUri?: string }>
+    }
+    assert.equal(first.ok, true)
+    assert.equal(first.chats.length, 3)
+    const alpha = first.chats.find((c) => c.id === 'oc_1')!
+    const beta = first.chats.find((c) => c.id === 'oc_ssrf')!
+    const gamma = first.chats.find((c) => c.id === 'oc_2')!
+
+    assert.equal(alpha.avatarDataUri, pngUri)
+    assert.ok(alpha.description && alpha.description.length <= 80)
+    assert.equal(alpha.description.includes('\n'), false)
+    assert.equal(alpha.description.includes('\u202e'), false)
+    assert.equal(alpha.description.includes('\u001b'), false)
+
+    // SSRF URL is rejected before download and never leaks to panel.
+    assert.equal(beta.avatarDataUri, undefined)
+    assert.equal(beta.description, 'Safe short desc')
+    assert.equal(gamma.avatarDataUri, pngUri)
+    assert.equal(gamma.description, undefined)
+    assert.equal(JSON.stringify(first).includes('https://'), false)
+    assert.equal(JSON.stringify(first).includes('http://'), false)
+    assert.deepEqual(downloads.sort(), [
+      'https://p3.byteimg.com/obj/gamma.png',
+      'https://sf3-cn.feishucdn.com/obj/alpha.png'
+    ])
+
+    // Second call uses the per-app 30-minute memory cache (no new downloads).
+    const second = (await worker.request('chats.list', { profileId: 'default' })) as typeof first
+    assert.equal(second.ok, true)
+    assert.equal(downloads.length, 2)
+
+    // Disconnect clears the avatar cache, so reconnecting fetches fresh avatars.
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+    const afterReconnect = (await worker.request('chats.list', { profileId: 'default' })) as typeof first
+    assert.equal(afterReconnect.ok, true)
+    assert.equal(downloads.length, 4)
+
+    // Deleting a second profile clears its cache too.
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile?: { id: string }
+    }
+    assert.equal(created.ok, true)
+    const secondId = created.profile!.id
+    await worker.request('config.save', {
+      profileId: secondId,
+      appId: 'cli_group_avatar_2',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: true,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { profileId: secondId, value: 'worker-secret-2' })
+    await worker.request('bridge.connect', { profileId: secondId })
+    await worker.request('chats.list', { profileId: secondId })
+    assert.equal(downloads.length, 6)
+    const del = (await worker.request('profile.delete', { profileId: secondId })) as { ok: boolean }
+    assert.equal(del.ok, true)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mappings.list redacts/truncates lastAsked & lastSaid and backfills missing group/topic chatName from cache', async () => {
+  const storage = {
+    mappings: {
+      oc_dm_prev: {
+        orcaChatId: 'chat-dm',
+        updatedAt: 100,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      oc_grp_missing: {
+        orcaChatId: 'chat-grp',
+        updatedAt: 200,
+        scope: { chatType: 'group', botName: 'TestBot' }
+      },
+      'oc_grp_missing\u0000thread:om_root_9': {
+        orcaChatId: 'chat-topic',
+        updatedAt: 300,
+        scope: { chatType: 'group', botName: 'TestBot', threadKey: 'om_root_9' }
+      },
+      oc_grp_named: {
+        orcaChatId: 'chat-named',
+        updatedAt: 400,
+        scope: { chatType: 'group', chatName: 'Existing Name', botName: 'TestBot' }
+      }
+    }
+  }
+
+  const chats = [
+    {
+      id: 'chat-dm',
+      title: 'DM Session',
+      lastActivityAt: 100,
+      lastAsked: `\u001b[32mAsk with worker-secret-value\n${'问'.repeat(200)}`,
+      lastSaid: `Reply with worker-secret-value \u202e ${'答'.repeat(200)}`,
+      closed: false
+    },
+    {
+      id: 'chat-grp',
+      title: 'Group Session',
+      lastActivityAt: 200,
+      lastAsked: 'short ask',
+      lastSaid: 'short answer',
+      closed: false
+    },
+    {
+      id: 'chat-topic',
+      title: 'Topic Session',
+      lastActivityAt: 300,
+      lastAsked: null,
+      lastSaid: null,
+      closed: false
+    },
+    {
+      id: 'chat-named',
+      title: 'Named Session',
+      lastActivityAt: 400,
+      lastAsked: '   ',
+      lastSaid: '',
+      closed: false
+    }
+  ]
+
+  const channel = fakeChannel([
+    { id: 'oc_grp_missing', name: 'Backfilled Group' },
+    { id: 'oc_grp_named', name: 'Other Cached Name' },
+    { id: 'oc_dm_prev', name: 'Should Not Apply To DM' }
+  ])
+  const cli = mappingCli(chats)
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } }, storage })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    channelFactory: () => channel.channel,
+    cli: () => cli.cli
+  })
+
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_preview_test',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: true,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+
+    // Warm this app's group name cache via chats.list.
+    const chatList = (await worker.request('chats.list')) as { ok: boolean }
+    assert.equal(chatList.ok, true)
+
+    const listed = (await worker.request('mappings.list')) as {
+      ok: boolean
+      sessions: Array<{
+        key: string
+        scope: string
+        chatName?: string
+        lastAsked?: string
+        lastSaid?: string
+      }>
+    }
+    assert.equal(listed.ok, true)
+
+    const dm = listed.sessions.find((s) => s.key === 'oc_dm_prev')!
+    const grp = listed.sessions.find((s) => s.key === 'oc_grp_missing')!
+    const topic = listed.sessions.find((s) => s.key === 'oc_grp_missing\u0000thread:om_root_9')!
+    const named = listed.sessions.find((s) => s.key === 'oc_grp_named')!
+
+    // Previews are redacted, sanitized, and <= 160 chars.
+    assert.ok(dm.lastAsked && dm.lastAsked.length <= 160)
+    assert.ok(dm.lastSaid && dm.lastSaid.length <= 160)
+    assert.equal(dm.lastAsked.includes('worker-secret-value'), false)
+    assert.equal(dm.lastSaid.includes('worker-secret-value'), false)
+    assert.equal(dm.lastAsked.includes('[已隐藏]'), true)
+    assert.equal(dm.lastSaid.includes('[已隐藏]'), true)
+    assert.equal(dm.lastAsked.includes('\u001b'), false)
+    assert.equal(dm.lastSaid.includes('\u202e'), false)
+
+    assert.equal(grp.lastAsked, 'short ask')
+    assert.equal(grp.lastSaid, 'short answer')
+    assert.equal(topic.lastAsked, undefined)
+    assert.equal(named.lastAsked, undefined)
+
+    // Backfill applies only to group/topic missing chatName; never to DM or existing chatName.
+    assert.equal(dm.chatName, undefined)
+    assert.equal(grp.chatName, 'Backfilled Group')
+    assert.equal(topic.chatName, 'Backfilled Group')
+    assert.equal(named.chatName, 'Existing Name')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.send validates ownership/connection/text, deduplicates clientRequestId, supports topic fallback and never logs message body', async () => {
+  const storage = {
+    mappings: {
+      oc_dm_send: {
+        orcaChatId: 'chat-dm',
+        updatedAt: 100,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      'oc_grp_send\u0000thread:om_root_7': {
+        orcaChatId: 'chat-topic',
+        updatedAt: 200,
+        scope: { chatType: 'group', chatName: 'Topic Group', botName: 'TestBot', threadKey: 'om_root_7' }
+      }
+    }
+  }
+
+  let clock = 9_000_000
+  const sentCalls: Array<{
+    chatId: string
+    input: unknown
+    options?: { replyTo?: string; replyInThread?: boolean }
+  }> = []
+  let failThreadOnce = false
+  let failNextSend: Error | null = null
+  let sendDelayMs = 0
+
+  const baseChannel = fakeChannel([])
+  ;(baseChannel.channel as unknown as Record<string, unknown>).send = async (
+    chatId: string,
+    input: unknown,
+    options?: { replyTo?: string; replyInThread?: boolean }
+  ) => {
+    if (sendDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, sendDelayMs))
+    if (failNextSend) {
+      const err = failNextSend
+      failNextSend = null
+      throw err
+    }
+    if (failThreadOnce && options?.replyInThread === true) {
+      failThreadOnce = false
+      throw new Error('replyInThread not supported')
+    }
+    sentCalls.push({ chatId, input, options })
+    return { messageId: `om_sent_${sentCalls.length}` }
+  }
+
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } }, storage })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    channelFactory: () => baseChannel.channel,
+    cli: () => mappingCli([]).cli,
+    now: () => clock
+  })
+
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_send_test',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: true,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+
+    // 1. Disconnected app is rejected.
+    const offline = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'hello'
+    })) as { ok: boolean; error?: string }
+    assert.equal(offline.ok, false)
+    assert.match(offline.error ?? '', /尚未连接/)
+
+    await worker.request('bridge.connect', { profileId: 'default' })
+
+    // 2. Unbound chat_id and prototype keys are strictly rejected.
+    for (const badKey of ['oc_unbound_stranger', '__proto__', 'constructor', '']) {
+      const denied = (await worker.request('mapping.send', {
+        key: badKey,
+        text: 'hello'
+      })) as { ok: boolean }
+      assert.equal(denied.ok, false, `expected rejected key: ${badKey}`)
+    }
+
+    // 3. Empty/control-only and >2000 UTF-16 text are rejected.
+    const emptyRes = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: ' \u0000\u202e\uD800 '
+    })) as { ok: boolean }
+    assert.equal(emptyRes.ok, false)
+    const tooLongRes = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'a'.repeat(2001)
+    })) as { ok: boolean }
+    assert.equal(tooLongRes.ok, false)
+    assert.equal(sentCalls.length, 0)
+
+    // 4. Sanitizes controls/bidi/lone surrogates while preserving newlines, and never logs body.
+    const secretBody = 'UNIQUE_PANEL_BODY_TOKEN_98765'
+    const dmOk = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: `  ${secretBody}\r\nLine2\u0007\u202e\uD800  `,
+      clientRequestId: 'req-1'
+    })) as { ok: boolean }
+    assert.equal(dmOk.ok, true)
+    assert.equal(sentCalls.length, 1)
+    assert.equal(sentCalls[0]!.chatId, 'oc_dm_send')
+    assert.deepEqual(sentCalls[0]!.input, { text: `${secretBody}\nLine2` })
+    assert.equal(sentCalls[0]!.options, undefined)
+
+    // 5. Idempotency within 60 s window; expires after 60 s.
+    const dup = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'different body same request id',
+      clientRequestId: 'req-1'
+    })) as { ok: boolean }
+    assert.equal(dup.ok, true)
+    assert.equal(sentCalls.length, 1)
+
+    clock += 60_001
+    const afterTtl = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'after ttl',
+      clientRequestId: 'req-1'
+    })) as { ok: boolean }
+    assert.equal(afterTtl.ok, true)
+    assert.equal(sentCalls.length, 2)
+
+    // 6. Concurrent duplicate clientRequestId collapses to a single send.
+    sendDelayMs = 20
+    const [c1, c2] = (await Promise.all([
+      worker.request('mapping.send', {
+        key: 'oc_dm_send',
+        text: 'concurrent msg',
+        clientRequestId: 'req-concurrent'
+      }),
+      worker.request('mapping.send', {
+        key: 'oc_dm_send',
+        text: 'concurrent msg',
+        clientRequestId: 'req-concurrent'
+      })
+    ])) as [{ ok: boolean }, { ok: boolean }]
+    sendDelayMs = 0
+    assert.equal(c1.ok, true)
+    assert.equal(c2.ok, true)
+    assert.equal(sentCalls.length, 3)
+
+    // 7. Topic binding sends replyInThread: true + replyTo: threadKey, and falls back on thread rejection.
+    const topicKey = 'oc_grp_send\u0000thread:om_root_7'
+    const topicOk = (await worker.request('mapping.send', {
+      key: topicKey,
+      text: 'topic direct'
+    })) as { ok: boolean }
+    assert.equal(topicOk.ok, true)
+    assert.equal(sentCalls[3]!.chatId, 'oc_grp_send')
+    assert.deepEqual(sentCalls[3]!.options, { replyTo: 'om_root_7', replyInThread: true })
+
+    failThreadOnce = true
+    const topicFallback = (await worker.request('mapping.send', {
+      key: topicKey,
+      text: 'TOPIC_FALLBACK_SECRET_BODY_555'
+    })) as { ok: boolean }
+    assert.equal(topicFallback.ok, true)
+    assert.equal(sentCalls[4]!.chatId, 'oc_grp_send')
+    assert.deepEqual(sentCalls[4]!.options, { replyTo: 'om_root_7' })
+
+    // 8. Failed send is not cached (can retry with same clientRequestId) and error never leaks body.
+    failNextSend = new Error(`sdk echo: FAILED_BODY_TOKEN_444 worker-secret-value`)
+    const failed = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'FAILED_BODY_TOKEN_444',
+      clientRequestId: 'req-retry'
+    })) as { ok: boolean; error?: string }
+    assert.equal(failed.ok, false)
+    assert.equal((failed.error ?? '').includes('FAILED_BODY_TOKEN_444'), false)
+    assert.equal((failed.error ?? '').includes('worker-secret-value'), false)
+
+    const retried = (await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'FAILED_BODY_TOKEN_444',
+      clientRequestId: 'req-retry'
+    })) as { ok: boolean }
+    assert.equal(retried.ok, true)
+
+    // 9. Diagnostic logs record scope & length only — zero message body anywhere.
+    const logs = (await worker.request('logs.list', { profileId: 'default' })) as {
+      ok: boolean
+      entries: Array<{ message: string }>
+    }
+    assert.equal(logs.ok, true)
+    const allLogs = [...worker.logs, ...logs.entries.map((entry) => entry.message)].join('\n')
+    assert.match(allLogs, /范围：dm/)
+    assert.match(allLogs, /范围：topic/)
+    assert.match(allLogs, /长度：/)
+    assert.equal(allLogs.includes(secretBody), false)
+    assert.equal(allLogs.includes('TOPIC_FALLBACK_SECRET_BODY_555'), false)
+    assert.equal(allLogs.includes('FAILED_BODY_TOKEN_444'), false)
+
+    // 10. Bounded 200-entry idempotency cache evicts the oldest clientRequestId.
+    const beforeCap = sentCalls.length
+    for (let i = 0; i < 205; i += 1) {
+      const res = (await worker.request('mapping.send', {
+        key: 'oc_dm_send',
+        text: 'cap-check',
+        clientRequestId: `cap-${i}`
+      })) as { ok: boolean }
+      assert.equal(res.ok, true)
+    }
+    assert.equal(sentCalls.length, beforeCap + 205)
+    // cap-204 is still cached; cap-0 was evicted once size exceeded 200.
+    await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'cap-check',
+      clientRequestId: 'cap-204'
+    })
+    assert.equal(sentCalls.length, beforeCap + 205)
+    await worker.request('mapping.send', {
+      key: 'oc_dm_send',
+      text: 'cap-check',
+      clientRequestId: 'cap-0'
+    })
+    assert.equal(sentCalls.length, beforeCap + 206)
+  } finally {
+    main.resetRuntimeOverrides()
     await worker.deactivate()
   }
 })

@@ -3,11 +3,19 @@ import assert from 'node:assert/strict'
 import {
   AVATAR_MAX_BYTES,
   AVATAR_MAX_DATA_URI_LENGTH,
+  CHAT_AVATAR_CACHE_MAX_ENTRIES,
+  CHAT_AVATAR_CACHE_TTL_MS,
+  CHAT_AVATAR_CONCURRENCY,
+  CHAT_AVATAR_MAX_BYTES,
+  CHAT_AVATAR_MAX_UNCACHED_PER_LIST,
+  CHAT_AVATAR_TIMEOUT_MS,
+  ChatAvatarCache,
   avatarDataUriFor,
   avatarMimeForKind,
   detectAvatarImageKind,
   downloadAvatarImage,
   fetchBotAvatar,
+  fetchChatAvatars,
   isAllowedAvatarHost,
   isLogLevel,
   isPublicUnicastAddress,
@@ -784,4 +792,139 @@ test('isLogLevel accepts only the three ring levels', () => {
   assert.equal(isLogLevel('debug'), false)
   assert.equal(isLogLevel('INFO'), false)
   assert.equal(isLogLevel(undefined), false)
+})
+
+// ---------------------------------------------------------------------------
+// Group picker avatar cache + bounded batch fetcher
+// ---------------------------------------------------------------------------
+
+test('ChatAvatarCache honours 30-minute TTL, URL change invalidation, 200-entry cap and clear', () => {
+  const cache = new ChatAvatarCache()
+  let now = 1_000_000
+  const uri = avatarDataUriFor(PNG, 'png')
+
+  cache.set('oc_1', 'https://a.feishucdn.com/1.png', uri, now)
+  assert.equal(cache.get('oc_1', 'https://a.feishucdn.com/1.png', now + 1000), uri)
+  // URL change invalidates stale entry.
+  assert.equal(cache.get('oc_1', 'https://a.feishucdn.com/2.png', now + 1000), undefined)
+
+  cache.set('oc_1', 'https://a.feishucdn.com/1.png', uri, now)
+  assert.equal(
+    cache.get('oc_1', 'https://a.feishucdn.com/1.png', now + CHAT_AVATAR_CACHE_TTL_MS - 1),
+    uri
+  )
+  assert.equal(
+    cache.get('oc_1', 'https://a.feishucdn.com/1.png', now + CHAT_AVATAR_CACHE_TTL_MS),
+    undefined
+  )
+
+  // Bounded at 200 entries with LRU eviction.
+  for (let i = 0; i < CHAT_AVATAR_CACHE_MAX_ENTRIES + 25; i += 1) {
+    cache.set(`oc_${i}`, `https://a.feishucdn.com/${i}.png`, uri, now + i)
+  }
+  assert.equal(cache.size, CHAT_AVATAR_CACHE_MAX_ENTRIES)
+  assert.equal(cache.get('oc_0', 'https://a.feishucdn.com/0.png', now + 500), undefined)
+  assert.equal(
+    cache.get(
+      `oc_${CHAT_AVATAR_CACHE_MAX_ENTRIES + 24}`,
+      `https://a.feishucdn.com/${CHAT_AVATAR_CACHE_MAX_ENTRIES + 24}.png`,
+      now + 500
+    ),
+    uri
+  )
+
+  cache.clear()
+  assert.equal(cache.size, 0)
+})
+
+test('fetchChatAvatars enforces SSRF guard, 128 KiB limit, 2.5 s timeout, <=4 concurrency and 40 uncached cap', async () => {
+  // 1. SSRF and oversized images are rejected via downloadAvatarImage guard chain.
+  const oversize = Buffer.concat([PNG, Buffer.alloc(CHAT_AVATAR_MAX_BYTES + 1, 0)])
+  const { request, calls } = mockRequest({
+    specs: [
+      { statusCode: 200, chunks: [PNG] },
+      { statusCode: 200, chunks: [oversize] }
+    ]
+  })
+  const cache = new ChatAvatarCache()
+  const guarded = await fetchChatAvatars(
+    [
+      { id: 'oc_ssrf', avatarUrl: 'https://169.254.169.254/latest/meta-data' },
+      { id: 'oc_http', avatarUrl: 'http://a.feishucdn.com/a.png' },
+      { id: 'oc_ok', avatarUrl: 'https://a.feishucdn.com/ok.png' },
+      { id: 'oc_big', avatarUrl: 'https://a.feishucdn.com/big.png' }
+    ],
+    {
+      cache,
+      lookup: lookupWith([PUBLIC_V4]),
+      request
+    }
+  )
+  assert.equal(guarded.has('oc_ssrf'), false)
+  assert.equal(guarded.has('oc_http'), false)
+  assert.equal(guarded.get('oc_ok'), avatarDataUriFor(PNG, 'png'))
+  assert.equal(guarded.has('oc_big'), false)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0]!.maxBytes, CHAT_AVATAR_MAX_BYTES)
+  assert.equal(calls[0]!.timeout, CHAT_AVATAR_TIMEOUT_MS)
+
+  // 2. Bounded concurrency (<= 4) and max 40 uncached fetches per list call.
+  let active = 0
+  let maxActive = 0
+  let downloaded = 0
+  const batchCache = new ChatAvatarCache()
+  const items = Array.from({ length: 50 }, (_, index) => ({
+    id: `oc_g_${index}`,
+    avatarUrl: `https://a.feishucdn.com/g_${index}.png`
+  }))
+  const uri = avatarDataUriFor(PNG, 'png')
+  const firstBatch = await fetchChatAvatars(items, {
+    cache: batchCache,
+    concurrency: 99, // clamped to CHAT_AVATAR_CONCURRENCY (4)
+    maxUncached: 99, // clamped to CHAT_AVATAR_MAX_UNCACHED_PER_LIST (40)
+    download: async () => {
+      active += 1
+      if (active > maxActive) maxActive = active
+      downloaded += 1
+      await new Promise((resolve) => setTimeout(resolve, 2))
+      active -= 1
+      return { ok: true, avatarDataUri: uri, mime: 'image/png', bytes: PNG.length }
+    }
+  })
+  assert.equal(downloaded, CHAT_AVATAR_MAX_UNCACHED_PER_LIST)
+  assert.ok(maxActive <= CHAT_AVATAR_CONCURRENCY)
+  assert.equal(firstBatch.size, CHAT_AVATAR_MAX_UNCACHED_PER_LIST)
+  assert.equal(firstBatch.has('oc_g_39'), true)
+  assert.equal(firstBatch.has('oc_g_40'), false)
+
+  // 3. Second call serves first 40 from cache and fetches the remaining 10.
+  downloaded = 0
+  const secondBatch = await fetchChatAvatars(items, {
+    cache: batchCache,
+    download: async () => {
+      downloaded += 1
+      return { ok: true, avatarDataUri: uri, mime: 'image/png', bytes: PNG.length }
+    }
+  })
+  assert.equal(downloaded, 10)
+  assert.equal(secondBatch.size, 50)
+})
+
+test('fetchChatAvatars respects cancellation and does not write into a cleared cache', async () => {
+  const cache = new ChatAvatarCache()
+  let cancelled = false
+  const uri = avatarDataUriFor(PNG, 'png')
+  const result = await fetchChatAvatars(
+    [{ id: 'oc_c', avatarUrl: 'https://a.feishucdn.com/c.png' }],
+    {
+      cache,
+      isCancelled: () => cancelled,
+      download: async () => {
+        cancelled = true
+        return { ok: true, avatarDataUri: uri, mime: 'image/png', bytes: PNG.length }
+      }
+    }
+  )
+  assert.equal(result.size, 0)
+  assert.equal(cache.size, 0)
 })
