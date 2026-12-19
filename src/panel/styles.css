@@ -2649,17 +2649,6 @@ html.dark .app.theme-auto {
   color: var(--fb-danger);
 }
 
-.group-picker-row {
-  flex-wrap: nowrap;
-  align-items: flex-start;
-  padding: 7px 8px;
-  gap: 10px;
-}
-
-.group-picker-row input[type='checkbox'] {
-  margin-top: 8px;
-}
-
 .group-picker-avatar {
   width: 32px;
   height: 32px;
@@ -2757,6 +2746,17 @@ html.dark .app.theme-auto {
   height: 15px;
   accent-color: var(--fb-primary);
   flex: none;
+}
+
+.check-row.group-picker-row {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  padding: 7px 8px;
+  gap: 10px;
+}
+
+.check-row.group-picker-row input[type='checkbox'] {
+  margin-top: 8px;
 }
 
 .check-label {

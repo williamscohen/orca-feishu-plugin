@@ -15,6 +15,7 @@ import { Icon } from './icons'
 import { mergeGroupIds, RequestGeneration, type DraftConfig } from './state'
 
 const EMPTY_PAIRING: PairingView = { active: false }
+const MANUAL_GROUP_ID_RE = /^oc_[A-Za-z0-9_-]{1,120}$/
 
 /** `mm:ss` left before a code expires; never negative. */
 export function countdownLabel(expiresAt: number | undefined, now: number): string {
@@ -84,6 +85,8 @@ export function GroupPickerModal({
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const requestGate = useRef(new RequestGeneration()).current
   const mountedRef = useRef(true)
+  const trRef = useRef(tr)
+  trRef.current = tr
 
   useEffect(() => {
     mountedRef.current = true
@@ -105,18 +108,18 @@ export function GroupPickerModal({
       if (!mountedRef.current || !requestGate.isCurrent(seq)) return
       if (!result.ok) {
         setChats([])
-        setError(result.error ?? tr('pickGroupsLoadFailed'))
+        setError(result.error ?? trRef.current('pickGroupsLoadFailed'))
         return
       }
       setChats(result.chats)
     } catch (failure) {
       if (!mountedRef.current || !requestGate.isCurrent(seq)) return
       setChats([])
-      setError(describeError(failure, tr('pickGroupsLoadFailed')))
+      setError(describeError(failure, trRef.current('pickGroupsLoadFailed')))
     } finally {
       if (mountedRef.current && requestGate.isCurrent(seq)) setLoading(false)
     }
-  }, [configId, requestGate, tr])
+  }, [configId, requestGate])
 
   useEffect(() => {
     requestGate.invalidate()
@@ -176,7 +179,7 @@ export function GroupPickerModal({
 
   const addManualGroup = (): void => {
     const id = manualInput.trim()
-    if (!id.startsWith('oc_') || id.length <= 3 || /\s/.test(id)) {
+    if (!MANUAL_GROUP_ID_RE.test(id)) {
       setManualError(tr('pickGroupsManualInvalid'))
       return
     }
@@ -259,6 +262,7 @@ export function GroupPickerModal({
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault()
+              if (manualInput.trim() === '') return
               addManualGroup()
             }
           }}

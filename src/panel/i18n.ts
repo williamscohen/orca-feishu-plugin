@@ -127,7 +127,6 @@ export const I18N: Record<Lang, Record<string, string>> = {
 
     updateTitle: '版本与更新',
     updateDesc: '仅在你手动点击时检查 GitHub Releases，不后台自动联网，零遥测。',
-    updateCurrentLabel: '当前版本',
     updateCheckBtn: '检查更新',
     updateChecking: '检查中…',
     updateUpToDate: '已是最新',
@@ -396,6 +395,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     bindingSending: '发送中…',
     bindingSendSuccess: '消息已发送。',
     bindingSendFailed: '发送失败，请稍后重试。',
+    bindingSendTooLong: '消息内容不能超过 {max} 个字符。',
     bindingSendShortcut: 'Ctrl/Cmd+Enter 发送',
     rebindTitle: '改绑到已有 Orca 会话',
     rebindHint: '选择同一 Bot 下打开且未被其它绑定占用的 Orca 会话：',
@@ -688,7 +688,6 @@ export const I18N: Record<Lang, Record<string, string>> = {
 
     updateTitle: 'Version & Updates',
     updateDesc: 'Checks GitHub Releases only when clicked; no background requests, zero telemetry.',
-    updateCurrentLabel: 'Current version',
     updateCheckBtn: 'Check for updates',
     updateChecking: 'Checking…',
     updateUpToDate: 'Up to date',
@@ -957,6 +956,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     bindingSending: 'Sending…',
     bindingSendSuccess: 'Message sent.',
     bindingSendFailed: 'Could not send message; try again.',
+    bindingSendTooLong: 'Message cannot exceed {max} characters.',
     bindingSendShortcut: 'Ctrl/Cmd+Enter to send',
     rebindTitle: 'Rebind to an Existing Orca Chat',
     rebindHint: 'Pick an open Orca chat under the same Bot that is not occupied by another binding:',

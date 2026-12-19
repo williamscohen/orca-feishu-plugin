@@ -537,6 +537,7 @@
   }
 
   // src/panel/state.ts
+  var INSTALLED_PLUGIN_VERSION = "0.8.0";
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
   }
@@ -1758,7 +1759,6 @@ ${value}` : value;
       copyCmd: "\u590D\u5236 {cmd}",
       updateTitle: "\u7248\u672C\u4E0E\u66F4\u65B0",
       updateDesc: "\u4EC5\u5728\u4F60\u624B\u52A8\u70B9\u51FB\u65F6\u68C0\u67E5 GitHub Releases\uFF0C\u4E0D\u540E\u53F0\u81EA\u52A8\u8054\u7F51\uFF0C\u96F6\u9065\u6D4B\u3002",
-      updateCurrentLabel: "\u5F53\u524D\u7248\u672C",
       updateCheckBtn: "\u68C0\u67E5\u66F4\u65B0",
       updateChecking: "\u68C0\u67E5\u4E2D\u2026",
       updateUpToDate: "\u5DF2\u662F\u6700\u65B0",
@@ -2018,6 +2018,7 @@ ${value}` : value;
       bindingSending: "\u53D1\u9001\u4E2D\u2026",
       bindingSendSuccess: "\u6D88\u606F\u5DF2\u53D1\u9001\u3002",
       bindingSendFailed: "\u53D1\u9001\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+      bindingSendTooLong: "\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u8D85\u8FC7 {max} \u4E2A\u5B57\u7B26\u3002",
       bindingSendShortcut: "Ctrl/Cmd+Enter \u53D1\u9001",
       rebindTitle: "\u6539\u7ED1\u5230\u5DF2\u6709 Orca \u4F1A\u8BDD",
       rebindHint: "\u9009\u62E9\u540C\u4E00 Bot \u4E0B\u6253\u5F00\u4E14\u672A\u88AB\u5176\u5B83\u7ED1\u5B9A\u5360\u7528\u7684 Orca \u4F1A\u8BDD\uFF1A",
@@ -2297,7 +2298,6 @@ ${value}` : value;
       copyCmd: "Copy {cmd}",
       updateTitle: "Version & Updates",
       updateDesc: "Checks GitHub Releases only when clicked; no background requests, zero telemetry.",
-      updateCurrentLabel: "Current version",
       updateCheckBtn: "Check for updates",
       updateChecking: "Checking\u2026",
       updateUpToDate: "Up to date",
@@ -2557,6 +2557,7 @@ ${value}` : value;
       bindingSending: "Sending\u2026",
       bindingSendSuccess: "Message sent.",
       bindingSendFailed: "Could not send message; try again.",
+      bindingSendTooLong: "Message cannot exceed {max} characters.",
       bindingSendShortcut: "Ctrl/Cmd+Enter to send",
       rebindTitle: "Rebind to an Existing Orca Chat",
       rebindHint: "Pick an open Orca chat under the same Bot that is not occupied by another binding:",
@@ -2866,6 +2867,7 @@ ${value}` : value;
 
   // src/panel/tabs-shared.tsx
   var EMPTY_PAIRING = { active: false };
+  var MANUAL_GROUP_ID_RE = /^oc_[A-Za-z0-9_-]{1,120}$/;
   function countdownLabel(expiresAt, now) {
     if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return "--:--";
     const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1e3));
@@ -2910,6 +2912,8 @@ ${value}` : value;
     const [selected, setSelected] = d2(/* @__PURE__ */ new Set());
     const requestGate = A2(new RequestGeneration()).current;
     const mountedRef = A2(true);
+    const trRef = A2(tr);
+    trRef.current = tr;
     h2(() => {
       mountedRef.current = true;
       return () => {
@@ -2929,18 +2933,18 @@ ${value}` : value;
         if (!mountedRef.current || !requestGate.isCurrent(seq)) return;
         if (!result.ok) {
           setChats([]);
-          setError(result.error ?? tr("pickGroupsLoadFailed"));
+          setError(result.error ?? trRef.current("pickGroupsLoadFailed"));
           return;
         }
         setChats(result.chats);
       } catch (failure) {
         if (!mountedRef.current || !requestGate.isCurrent(seq)) return;
         setChats([]);
-        setError(describeError(failure, tr("pickGroupsLoadFailed")));
+        setError(describeError(failure, trRef.current("pickGroupsLoadFailed")));
       } finally {
         if (mountedRef.current && requestGate.isCurrent(seq)) setLoading(false);
       }
-    }, [configId, requestGate, tr]);
+    }, [configId, requestGate]);
     h2(() => {
       requestGate.invalidate();
       setChats([]);
@@ -2987,7 +2991,7 @@ ${value}` : value;
     };
     const addManualGroup = () => {
       const id = manualInput.trim();
-      if (!id.startsWith("oc_") || id.length <= 3 || /\s/.test(id)) {
+      if (!MANUAL_GROUP_ID_RE.test(id)) {
         setManualError(tr("pickGroupsManualInvalid"));
         return;
       }
@@ -3068,6 +3072,7 @@ ${value}` : value;
                 onKeyDown: (event) => {
                   if (event.key === "Enter") {
                     event.preventDefault();
+                    if (manualInput.trim() === "") return;
                     addManualGroup();
                   }
                 }
@@ -3873,7 +3878,6 @@ ${value}` : value;
   }
 
   // src/panel/overview-tab.tsx
-  var INSTALLED_VERSION = "0.8.0";
   function formatReleaseDate(iso) {
     if (typeof iso !== "string") return null;
     const match = /^(\d{4}-\d{2}-\d{2})/.exec(iso);
@@ -3977,6 +3981,7 @@ ${value}` : value;
         setUpdateError(null);
       } catch (failure) {
         if (!mountedRef.current || !updateGate.isCurrent(seq)) return;
+        setUpdateResult(null);
         setUpdateError(describeError(failure, tr("updateCheckFailed")));
       } finally {
         if (mountedRef.current && updateGate.isCurrent(seq)) {
@@ -3984,7 +3989,7 @@ ${value}` : value;
         }
       }
     };
-    const currentVersion = updateResult?.currentVersion || INSTALLED_VERSION;
+    const currentVersion = updateResult?.currentVersion || INSTALLED_PLUGIN_VERSION;
     const safeReleaseUrl = updateResult?.releaseUrl && isSafeReleaseUrl(updateResult.releaseUrl) ? updateResult.releaseUrl.trim() : null;
     const releaseDate = formatReleaseDate(updateResult?.publishedAt);
     const handleViewRelease = async () => {
@@ -4952,6 +4957,8 @@ ${value}` : value;
     const sendGates = A2(/* @__PURE__ */ new Map()).current;
     const mountedRef = A2(true);
     const profileIdRef = A2(config.id);
+    const trRef = A2(tr);
+    trRef.current = tr;
     const currentView = () => ({
       mounted: mountedRef.current,
       profileId: profileIdRef.current
@@ -4975,7 +4982,7 @@ ${value}` : value;
         if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return;
         if (!result.ok) {
           setSessions([]);
-          setError(result.error ?? tr("bindingsLoadFailed"));
+          setError(result.error ?? trRef.current("bindingsLoadFailed"));
           return;
         }
         setSessions(result.sessions);
@@ -4984,11 +4991,11 @@ ${value}` : value;
       } catch (failure) {
         if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return;
         setSessions([]);
-        setError(describeError(failure, tr("bindingsLoadFailed")));
+        setError(describeError(failure, trRef.current("bindingsLoadFailed")));
       } finally {
         if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false);
       }
-    }, [config.id, gate, tr]);
+    }, [config.id, gate]);
     h2(() => {
       mountedRef.current = true;
       return () => {
@@ -5158,6 +5165,16 @@ ${value}` : value;
       const raw = sendDrafts[key] ?? "";
       const text = raw.trim();
       if (!text) return;
+      if (text.length > MAX_DIRECT_SEND_LENGTH) {
+        setSendStates((current) => ({
+          ...current,
+          [key]: {
+            sending: false,
+            error: tr("bindingSendTooLong", { max: MAX_DIRECT_SEND_LENGTH })
+          }
+        }));
+        return;
+      }
       if (sendStates[key]?.sending) return;
       let keyGate = sendGates.get(key);
       if (!keyGate) {

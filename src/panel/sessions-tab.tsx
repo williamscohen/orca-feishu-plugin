@@ -103,6 +103,8 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
   const sendGates = useRef(new Map<string, RequestGeneration>()).current
   const mountedRef = useRef(true)
   const profileIdRef = useRef(config.id)
+  const trRef = useRef(tr)
+  trRef.current = tr
   const currentView = (): { mounted: boolean; profileId: string } => ({
     mounted: mountedRef.current,
     profileId: profileIdRef.current
@@ -128,7 +130,7 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
       if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
       if (!result.ok) {
         setSessions([])
-        setError(result.error ?? tr('bindingsLoadFailed'))
+        setError(result.error ?? trRef.current('bindingsLoadFailed'))
         return
       }
       setSessions(result.sessions)
@@ -137,11 +139,11 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
     } catch (failure) {
       if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
       setSessions([])
-      setError(describeError(failure, tr('bindingsLoadFailed')))
+      setError(describeError(failure, trRef.current('bindingsLoadFailed')))
     } finally {
       if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false)
     }
-  }, [config.id, gate, tr])
+  }, [config.id, gate])
 
   useEffect(() => {
     mountedRef.current = true
@@ -322,6 +324,16 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
     const raw = sendDrafts[key] ?? ''
     const text = raw.trim()
     if (!text) return
+    if (text.length > MAX_DIRECT_SEND_LENGTH) {
+      setSendStates((current) => ({
+        ...current,
+        [key]: {
+          sending: false,
+          error: tr('bindingSendTooLong', { max: MAX_DIRECT_SEND_LENGTH })
+        }
+      }))
+      return
+    }
     if (sendStates[key]?.sending) return
 
     let keyGate = sendGates.get(key)

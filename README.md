@@ -20,7 +20,7 @@
 
 - 插件 id：`feishu-bridge`，显示名 `Feishu Bridge`，版本 `0.8.0`。
 - 运行方式：`trusted-worker`，一个 Node worker 进程（`dist/main.mjs`）。
-- 入站支持**文本**、受限的文本/代码/日志类文件附件与**合并转发**；引用回复与合并转发会在**不可信边界内**按需展开（见「引用与合并转发」）。图片（含长截图切片）在开启图片传输时下载并附上本地路径，文件附件在开启文件传输时下载并附上本地路径；未开启或下载失败时显示可读占位说明。处理合法消息时默认加 `OnIt` 表情、完成后移除（可在面板关闭）。支持右侧栏面板与主标签页宽屏入口；群聊可选择只私聊回复触发者。不支持流式输出和终端 Agent。开启「同步处理过程」后会发处理进度卡片（默认关闭，见「处理过程同步」）。等待超时后可在后台继续监听并异步回推（默认开启），`Needs you` 事项可同步为飞书决策卡（默认开启），并提供 `/help`、`/bots`、`/items`、`/answer` 零 token 指令。最终回复按「回复卡片阅读模式」渲染为 Card 2.0，租户不支持时无感回退为分段 Markdown / 纯文本。消息撤回会取消尚未完成的处理（见「消息撤回取消」）；消息中的飞书云文档 / 知识库链接可按 `docReadingEnabled` 直读为不可信参考上下文（见「云文档与知识库链接直读」）。
+- 入站支持**文本**、受限的文本/代码/日志类文件附件与**合并转发**；引用回复与合并转发会在**不可信边界内**按需展开（见「引用与合并转发」）。图片（含长截图切片）在开启图片传输时下载并附上本地路径，文件附件在开启文件传输时下载并附上本地路径；未开启或下载失败时显示可读占位说明。处理合法消息时默认加 `OnIt` 表情、完成后移除（可在面板关闭）。支持右侧栏面板与主标签页宽屏入口；群聊可选择只私聊回复触发者。默认开启 **CardKit 2.0 流式回复**（旧应用缺失 `cardkit:card:write` 时按连接静默降级为标准 Card 2.0，`classic` 模式下不启用）；不支持终端 Agent。开启「同步处理过程」后会发处理进度卡片（默认关闭，见「处理过程同步」）。等待超时后可在后台继续监听并异步回推（默认开启），`Needs you` 事项可同步为飞书决策卡（默认开启），并提供 `/help`、`/bots`、`/items`、`/answer` 零 token 指令。最终回复按「回复卡片阅读模式」渲染为 Card 2.0（可选极简元信息页脚 `Bot 名 · 用时 Xs`），租户不支持时无感回退为分段 Markdown / 纯文本。消息撤回会取消尚未完成的处理（见「消息撤回取消」）；消息中的飞书云文档 / 知识库链接可按 `docReadingEnabled` 直读为不可信参考上下文（见「云文档与知识库链接直读」）。
 - 不发布、不联网（除了 Feishu 长连接、账号域名和本机 `orca` CLI），没有遥测；默认不读取群聊未引用的历史消息（仅在 Owner 显式开启并手动开通 `im:message.group_msg` 后，按有界上限读取最近 N 条）；长回复绝不自动 `orca artifacts share`；不在插件沙箱外写文件。面板 HTML 不加载任何外链字体、CDN 脚本/样式/图标或远程图片，机器人头像只使用 worker 下发并通过 `data:image/...;base64,` 校验的 data URI。
 
 ## 工作原理
@@ -61,7 +61,9 @@ Feishu 长连接（@larksuite/channel）
 | `assets/icon.png` / `assets/cover.webp` | 原创商店图标（512×512 PNG）与封面（1600×1000 WEBP） |
 | `assets/screenshots/` | 6 张商店截图（概览 / 路由与回复 / 诊断日志 × 浅色/深色，1440×960 PNG，由真实构建的面板渲染，合成示例数据） |
 | `src/main.ts` | worker 入口：连接生命周期、面板请求、状态栏与 `feishu.reconnect` / `feishu.status` 命令 |
-| `src/qr.ts` | 一键授权：调用 `registerApp`（`preset: false` 最小权限）、15 秒二维码超时、取消与错误映射、PNG 二维码 data URI 渲染（本 PR 零改动，与 main 一致；v0.7.0 将 `im.message.recalled_v1` 加入 `TENANT_EVENTS`，复用既有 `im:message` scope，`TENANT_SCOPES` 未变） |
+| `src/qr.ts` | 一键授权：调用 `registerApp`（`preset: false` 最小权限）、15 秒二维码超时、取消与错误映射、PNG 二维码 data URI 渲染；`TENANT_SCOPES` 已含 `cardkit:card:write`（仍不预申请 `im:message.group_msg`），`TENANT_EVENTS` 已含 `im.message.receive_v1` 与 `im.message.recalled_v1`（复用既有 `im:message` scope） |
+| `src/streaming-card.ts` | CardKit 2.0 增量流式卡片生命周期管理（350ms 节流、序号递增、正文脱敏与未闭合本地路径标记过滤、完成原地升级为最终 Card 2.0、缺 `cardkit:card:write` 时按连接静默降级、撤回取消即时停流） |
+| `src/update-checker.ts` | 严格按需的零遥测 GitHub Releases 更新检查器（仅固定端点 `api.github.com`、仅 `User-Agent`/`Accept` 头、拒绝跨站重定向、256 KiB / 8 s 上限、5 分钟内存缓存、稳定版 SemVer 与精确 tag URL 校验） |
 | `src/bot-avatar.ts` | 机器人真实头像拉取、SSRF 守卫（HTTPS/官方 CDN 域名/公网单播 DNS 固定/最多 2 次重定向复检）、魔数/格式校验、按应用有界持久化缓存（`profileStorage`）与 `data:image/...;base64,...` 输出（PR A） |
 | `src/panel-metrics.ts` | 每应用内存态可观测指标、最近任务元数据与有界诊断日志环形缓冲（`LogRing`：每应用最多 200 条、单条 500 字符，不持久化、不含消息正文，PR A） |
 | `src/logger.ts` | 飞书 SDK 日志脱敏（仅保留安全结构字段，抹除 secrets/token/凭据键，PR A） |
@@ -98,13 +100,13 @@ Feishu 长连接（@larksuite/channel）
 - **两个入口**：右侧栏面板；以及通过 `contributes.customEditors` + `contributes.newFiles` 打开的**主标签页宽屏视图**（`.feishu-bridge` 文件，图标 `assets/icon.png`），复用同一份 HTML 面板；不新增任何 capability。
 - **首次接入**（没有 App ID 或密钥时）：品牌栏、三步说明、一键授权 / 手动填写。二维码是 worker 生成的 260px PNG data URI（组件面板无法显示图片，所以改为 HTML 面板）；也可以直接打开或复制授权链接。
 - **5 页签控制台**（已配置时，顺序固定）：
-  1. **概览**：四项 KPI（今日处理消息 `metrics.messagesToday`、活跃会话 `metrics.activeBindings`、进行中任务 `metrics.activeCount`、已拦截未授权 `metrics.refusedCount`）、`Needs you` 待确认事项（`pendingItemsCount`）、最近任务列表（本地时间、私聊/群聊/话题范围、Bot 名、命令类型或「消息」、状态徽标与耗时；**只显示元数据**，绝不显示消息正文）、引导与凭据摘要、应用设置、备份/导入与危险区。字段缺失或旧 worker 未提供时显示 0 或占位，不崩溃。
-  2. **路由与回复**：主 Bot 与刷新 Bot 列表、`/<BotName>` 多 Bot 路由白名单、Card 2.0 四种回复阅读模式选择器（带内联 SVG 线框示意图）、能力开关（`onItReaction`、`showProgress`、`imageTransferEnabled`、`fileTransferEnabled`、`asyncPushEnabled`、`itemCardsEnabled`、`docReadingEnabled` 云文档直读）、自定义异步回推等待提示（私聊 / 群聊）与最终结果标题三选一（默认 / 自定义（支持可选 `{bot}` 占位符）/ 隐藏）、回复等待滑动条、群聊设置（群会话开关、群回复模式、群话题隔离、群聊近期上下文条数与按群覆盖折叠区），以及展示已配置群/群成员数量的紧凑提示条和「前往「安全与访问」编辑白名单」跳转按钮。
-  3. **安全与访问**：`/pair` 私聊配对英雄卡片（生成/撤销、6 位配对码、倒计时与进度条、复制）、**全部三层白名单的唯一编辑入口**（DM、群 `chat_id` + 群选择器、群成员发送者 `open_id`）、最近被拒绝来源审计（立即加入/忽略/清空）、凭据区（App ID 展示、App Secret 只写输入框，保存/清除经 `secret.set`/`secret.clear`，永不回显）、危险区；群会话开关未开启时显示提示与「前往「路由与回复」开启群聊」按钮。
-  4. **会话绑定**：列出本应用每条私聊/群聊/话题绑定（`mappings.list`），支持搜索与范围过滤，按「飞书来源 ──→ Orca Bot · 会话」卡片展示；空闲绑定可改绑到同 Bot 下未被占用的打开会话（已占用候选禁用并提示「已被占用」）或重置为下条新建；忙碌时禁用并拒绝；重置有二次确认。
+  1. **概览**：四项 KPI（今日处理消息 `metrics.messagesToday`、活跃会话 `metrics.activeBindings`、进行中任务 `metrics.activeCount`、已拦截未授权 `metrics.refusedCount`）、`Needs you` 待确认事项（`pendingItemsCount`）、严格按需触发的「版本与更新」条（`update.check`：首次点击走缓存，再次点击强制刷新，仅在点击时联网、零遥测，发现新版本时经 `isSafeReleaseUrl` 严格校验后通过 `openReleaseUrl` 打开或回退复制链接）、最近任务列表（本地时间、私聊/群聊/话题范围、Bot 名、命令类型或「消息」、状态徽标与耗时；**只显示元数据**，绝不显示消息正文）、引导与凭据摘要、应用设置、备份/导入与危险区。字段缺失或旧 worker 未提供时显示 0 或占位，不崩溃。
+  2. **路由与回复**：主 Bot 与刷新 Bot 列表、`/<BotName>` 多 Bot 路由白名单、Card 2.0 四种回复阅读模式选择器（带内联 SVG 线框示意图）及同卡片内的 `streamingReplyEnabled`（CardKit 2.0 流式回复）与 `replyCardMetaFooter`（极简元信息页脚 `Bot 名 · 用时 Xs`，`classic` 模式下自动禁用并提示）、能力开关（`onItReaction`、`showProgress`、`imageTransferEnabled`、`fileTransferEnabled`、`asyncPushEnabled`、`itemCardsEnabled`、`docReadingEnabled` 云文档直读）、自定义异步回推等待提示（私聊 / 群聊）与最终结果标题三选一（默认 / 自定义（支持可选 `{bot}` 占位符）/ 隐藏）、回复等待滑动条、群聊设置（群会话开关、群回复模式、群话题隔离、群聊近期上下文条数与按群覆盖折叠区），以及展示已配置群/群成员数量的紧凑提示条和「前往「安全与访问」编辑白名单」跳转按钮。
+  3. **安全与访问**：`/pair` 私聊配对英雄卡片（生成/撤销、6 位配对码、倒计时与进度条、复制）、**全部三层白名单的唯一编辑入口**（DM、群 `chat_id` + 升级版群选择器（32×32 圆形头像、单行截断群简介、名称/简介/ID 搜索、弹窗内刷新、手动 `oc_` 快速加入）、群成员发送者 `open_id`）、最近被拒绝来源审计（立即加入/忽略/清空）、凭据区（App ID 展示、App Secret 只写输入框，保存/清除经 `secret.set`/`secret.clear`，永不回显）、危险区；群会话开关未开启时显示提示与「前往「路由与回复」开启群聊」按钮。
+  4. **会话绑定**：列出本应用每条私聊/群聊/话题绑定（`mappings.list`），支持搜索与范围过滤，按「飞书来源 ──→ Orca Bot · 会话」卡片展示；每条绑定支持默认折叠的 `lastAsked` / `lastSaid` 脱敏预览与内联直发消息（`mapping.send`，离线禁用并提示、2000 字符上限与实时计数、`Ctrl/Cmd+Enter` 发送、独立 `clientRequestId`）；空闲绑定可改绑到同 Bot 下未被占用的打开会话（已占用候选禁用并提示「已被占用」）或重置为下条新建；忙碌时禁用并拒绝；重置有二次确认。
   5. **诊断日志**：始终以当前应用的非空 `profileId` 调用 `logs.list({ profileId, level? })` 读取**当前应用**的隔离日志（不传 `profileId` 时 worker 只返回全局日志 ring，绝不回退到首个应用；本面板不提供会误清全局或其他应用日志的入口；应用配置 id 为空时短路为空列表并禁用清空）；级别筛选（全部 / info / warn / error）作为 `level` 传给 worker，展示时间、级别徽标、scope 与消息（长消息截断并保留完整 `title`，等宽换行）；带「已自动脱敏」徽标；可复制当前可见日志到剪贴板（本地 `navigator.clipboard`，不可用时回退 `execCommand`）、二次确认后调用 `logs.clear({ profileId })` 仅清空当前应用日志并刷新；进入页签时拉取、可手动刷新，`status.changed` 时按 1.5 秒节流合并刷新，不做高频轮询。
 - **原生响应式与视觉**：全幅原生外壳（无外框圆角/阴影、无演示顶栏或布局切换控件，桌面与窄屏仅由 `@media (max-width: 720px)` 驱动；`html.dark` 根背景避免滚动露白）。桌面（`>720px`）为 228px 左侧栏（品牌行、应用列表、头像/名称/启用开关、添加应用，底部粘性工具行放主题与语言切换）+ 工作区（大 Avatar 满幅渲染真实头像、应用名称、连接状态、Bot 显示名、App ID 复制、重连、刷新头像、信任条、页签栏、页签内容）；窄屏（`≤720px`）切换为单行 `.narrow-topbar`（头像切换胶囊、启用开关、重连、添加，右侧 `.narrow-actions` 放主题与语言切换），不重复显示桌面侧栏或头区；首次接入页 `.topbar` 也提供语言切换。信任条四项：最小权限 · 2 项（固定 `secrets:own` + `storage:own`）、企业 TLS · 根证书就绪（来自 `StatusView.systemCa`）、默认拒绝 · 双层白名单、待确认事项。
-- **双语与主题**：`src/panel/i18n.ts` 提供完整对等的中文 / 英文词典（键集合一致、占位符一致，均有用例校验；`permDesc` 覆盖 `im.message.receive_v1` 与 `im.message.recalled_v1`，`setupFootnote` 反映 v0.7.0 文本/图片/文件与 Card 2.0 能力），语言偏好持久化在 webview 本地 `localStorage`（不可用时静默回退内存）；主题默认跟随 Orca `theme` 事件，可在原生控件按 跟随 Orca → 浅色 → 深色 循环切换并保存；仅持久化语言与主题偏好。
+- **双语与主题**：`src/panel/i18n.ts` 提供完整对等的中文 / 英文词典（键集合一致、占位符一致，均有用例校验；`brandSub` 为 `v0.8.0 控制台` / `v0.8.0 Console`，`permDesc` 覆盖 `cardkit:card:write`、`im.message.receive_v1` 与 `im.message.recalled_v1`，`setupFootnote` 反映文本/图片/文件双向传输与 Card 2.0 能力），语言偏好持久化在 webview 本地 `localStorage`（不可用时静默回退内存）；主题默认跟随 Orca `theme` 事件，可在原生控件按 跟随 Orca → 浅色 → 深色 循环切换并保存；仅持久化语言与主题偏好。
 - **头像**：worker 拉取并校验后按应用缓存于插件 `profileStorage`（键 `avatarKeyForProfile`，有界校验，应用重绑/重新授权/导入/删除时清除），以 `avatarDataUri` 下发；面板只以 `statusForProfile(status, app.id)?.avatarDataUri` 为唯一数据源（不再维护额外的覆盖缓存），只接受 `data:image/(png|jpeg|webp|gif);base64,` 且长度有界的 data URI，以 `object-fit: cover` 满幅铺满圆角容器；非 data URI、超长或缺失时回退首字 monogram。刷新头像为文字按钮「刷新头像 / Refresh avatar」，调用 `avatar.refresh`，未连接或缺凭据时禁用并给出提示，失败只显示脱敏通用提示，不暴露任何 URL 或原始错误体。
 - **保存语义（与 v0.6.0 一致）**：保留 `SaveQueue`、`PendingDiscreteTracker`、每应用 `revision`、`saveClientId`/`saveSeq` 分层保存状态机；离散控件（Bot、开关、下拉、路由勾选、卡片模式、回复等待滑动条）改动后即时自动保存，文本域（白名单、按群覆盖等）有未保存更改时底部显示浮动保存条（保存 / 放弃）并支持 `Ctrl/Cmd+S`；切换应用或离开有未保存更改时弹出确认框；页签行右侧只在 `saving`/`saved`/`dirty`/`error` 时显示紧凑自动保存胶囊，空闲 `ready` 不占空间。
 - 所有错误都显示为卡片内提示或自动消失的 toast；清除密钥、重置绑定、清空日志等使用页面内确认框（插件 frame 中 `confirm()` 不可用）。
@@ -446,7 +448,7 @@ v0.7.0 新增 `im.message.recalled_v1` 事件处理（`TENANT_EVENTS = ['im.mess
 - **主 Bot 切换后的旧路由键**：修改主 Bot 名称或移除路由 Bot 后，既有显式 `/<OldBot>` 映射键不会被静默迁移或删除；它们仍按旧键保留在绑定列表中，可在面板中重置。
 - **串行化边界**：映射写入、切换闸门与忙碌判断在**单个 worker 进程内**串行且原子；多个 worker 进程或外部直接改 storage 不在此保证内。
 - **实时状态与运行中回合**：改绑/重置的忙碌检查覆盖在途回合、排队消息、后台异步回推与切换闸门；它不阻止正在等待回复的回合继续完成，也不替代 Orca 侧会话权限控制。
-- **一轮一条回复**：每轮只转发最新一条 assistant 消息；流式输出不会实时同步。
+- **流式回复与降级策略**：v0.8.0 默认开启 CardKit 2.0 流式回复（`streamingReplyEnabled`），在 Bot 生成期间节流（≥350ms）原地更新卡片正文，结束后原地升级为最终 Card 2.0 回复；`classic` 模式下不启用流式卡片，既有老应用缺失 `cardkit:card:write` 时按连接静默降级为标准 Card 2.0（每轮完成后发送最终回复，不阻塞）。
 - **回复等待可配置（默认 2 分钟）**：等不到回复会给 Feishu 会话发一条超时提示，然后处理下一条排队消息。面板可调 1–60 分钟；插件只停止等待，**不会取消** Orca 里仍在跑的回合。
 - **每个 Feishu 会话串行**：同一会话最多一个 handoff 在途，后续消息排队。
 - **一个插件配置一个主 Bot**；`/<BotName>` 只能路由到面板里勾选的本机 Bot（最多 20 个），未勾选的 Bot 无法被驱动。每个（Feishu 会话, Bot）各有一条独立映射和队列。
@@ -473,7 +475,7 @@ orca plugin check .   # HTML 面板不渲染，但会校验 manifest 与入口
 ```
 
 - `dist/main.mjs` 与 HTML 面板产物都已提交，克隆后可直接作为开发文件夹加载，不需要 `npm install` 也能运行。
-- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树包含 6 张商店截图（`assets/screenshots/`，686,647 字节，约 0.65 MiB）；入口 `dist/main.mjs` 约 6.8 MiB，面板脚本约 320 KB，样式约 46 KB。
+- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树包含 6 张商店截图（`assets/screenshots/`，681,530 字节，约 0.65 MiB）；入口 `dist/main.mjs` 约 6.8 MiB（7,155,200 字节），面板脚本 `dist/panel.js` 373,278 字节（约 365 KB），样式 `dist/panel.css` 51,644 字节（约 50 KB）。
 - 注意：如果在包含 `node_modules` 的工作目录里直接运行 `orca plugin inspect .`，它会把依赖计入 50 MiB 限制并报错；请对提交树（不含 `node_modules`）运行，或只在开发文件夹模式下加载（Orca 会跳过 `node_modules`）。
 - 打包不压缩/不混淆，源码在 `src/` 中；HTML 面板由 esbuild 打成一个自包含的 IIFE，不加载 CDN 或外部资源。
 - 面板使用 `--fb-*` 设计令牌并兼容 Orca 暴露的 `theme` 事件；支持跟随 Orca / 浅色 / 深色主题，原生响应式布局仅在 720px 断点切换侧栏/窄屏顶栏，无演示顶栏或布局切换控件。

@@ -23,6 +23,12 @@ import {
 
 export type PanelView = 'setup' | 'settings'
 
+/**
+ * Installed plugin version displayed by the panel before an on-demand update
+ * check completes. Tested against `orca-plugin.json` in `test/update-checker.test.ts`.
+ */
+export const INSTALLED_PLUGIN_VERSION = '0.8.0'
+
 /** Setup is the first-run view until an app id and a stored secret both exist. */
 export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>): PanelView {
   return config.appId.trim() !== '' && config.hasSecret ? 'settings' : 'setup'

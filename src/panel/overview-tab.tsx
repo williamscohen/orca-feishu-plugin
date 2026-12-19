@@ -8,10 +8,8 @@ import { Alert, Switch } from './components'
 import type { ConsoleProps } from './console-props'
 import { formatDuration, formatLocalTime, formatRelativeTime, metricCount } from './format'
 import { Icon } from './icons'
-import { isSafeReleaseUrl, RequestGeneration } from './state'
+import { INSTALLED_PLUGIN_VERSION, isSafeReleaseUrl, RequestGeneration } from './state'
 import { DangerZone } from './tabs-shared'
-
-const INSTALLED_VERSION = '0.8.0'
 
 function formatReleaseDate(iso: string | undefined): string | null {
   if (typeof iso !== 'string') return null
@@ -125,6 +123,7 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
       setUpdateError(null)
     } catch (failure) {
       if (!mountedRef.current || !updateGate.isCurrent(seq)) return
+      setUpdateResult(null)
       setUpdateError(describeError(failure, tr('updateCheckFailed')))
     } finally {
       if (mountedRef.current && updateGate.isCurrent(seq)) {
@@ -133,7 +132,7 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
     }
   }
 
-  const currentVersion = updateResult?.currentVersion || INSTALLED_VERSION
+  const currentVersion = updateResult?.currentVersion || INSTALLED_PLUGIN_VERSION
   const safeReleaseUrl =
     updateResult?.releaseUrl && isSafeReleaseUrl(updateResult.releaseUrl)
       ? updateResult.releaseUrl.trim()
