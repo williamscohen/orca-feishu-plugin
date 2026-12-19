@@ -450,6 +450,12 @@ test('group context filters isolated zero-token control commands while preservin
     '/new',
     '/pair',
     '/pair 123456',
+    '/new /pair 123456',
+    '/MyBot /pair 123456',
+    '/new MyBot /pair 123456',
+    '/MyBot /new /pair 123456',
+    '@Bot /new /pair 123456',
+    '/助手 /pair 123456',
     '@Bot /status',
     '@_user_1 /new',
     '<at user_id="ou_bot">Bot</at> /help'
@@ -469,6 +475,12 @@ test('group context filters isolated zero-token control commands while preservin
       textItem('c4', 'ou_bob', '/items', 40),
       textItem('c5', 'ou_bob', '@_user_1 /new', 50),
       textItem('c6', 'ou_bob', '/pair 654321', 60),
+      textItem('c7', 'ou_bob', '/new /pair 123456', 61),
+      textItem('c8', 'ou_bob', '/MyBot /pair 123456', 62),
+      textItem('c9', 'ou_bob', '/new MyBot /pair 123456', 63),
+      textItem('c10', 'ou_bob', '/MyBot /new /pair 123456', 64),
+      textItem('c11', 'ou_bob', '@Bot /new /pair 123456', 65),
+      textItem('c12', 'ou_bob', '/助手 /pair 123456', 66),
       textItem('k1', 'ou_carol', '/new 请分析线上慢查询', 70),
       textItem('k2', 'ou_dave', '已排查完数据库锁', 80)
     ],
@@ -483,6 +495,7 @@ test('group context filters isolated zero-token control commands while preservin
   assert.equal(result.text.includes('/items'), false)
   assert.equal(result.text.includes('/pair'), false)
   assert.equal(result.text.includes('654321'), false)
+  assert.equal(result.text.includes('123456'), false)
   assert.equal(result.text.includes('ou_carol'), false)
   assert.equal(result.text.includes('ou_dave'), false)
 })

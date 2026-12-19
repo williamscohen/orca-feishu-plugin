@@ -7426,3 +7426,314 @@ test('hidden pure-attachment async reply checks owner-dm back-link send result a
     ctx.stateFile.cleanup()
   }
 })
+
+test('Bridge prefers rawClient CardKit over LarkChannel createCard/updateCardById to catch 2xx business errors', async () => {
+  // Scenario A: card.create returns HTTP 2xx { code: 99991672 } -> caches cardkitUnsupported and skips on turn 2.
+  {
+    let rawCreateCalls = 0
+    let channelCreateCalls = 0
+    let lastBody = ''
+    let turnNumber = 0
+    let turnPoll = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+      },
+      async sendHandoff(input) {
+        lastBody = input.body
+        turnNumber += 1
+        turnPoll = 0
+      },
+      async readReply() {
+        if (!lastBody) return { text: null, state: 'idle', entries: [], limited: false }
+        turnPoll += 1
+        const text = turnPoll === 1 ? `部分 ${turnNumber}` : `完整 ${turnNumber}`
+        return {
+          text,
+          state: turnPoll === 1 ? 'working' : 'idle',
+          entries: [
+            { kind: 'message', role: 'user', text: lastBody },
+            { kind: 'message', role: 'assistant', text }
+          ],
+          limited: false
+        }
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        mappings: DM_MAPPING,
+        channelOverrides: {
+          async createCard() {
+            channelCreateCalls += 1
+            return { cardId: 'should_not_be_called' }
+          },
+          async updateCardById() {},
+          rawClient: {
+            cardkit: {
+              v1: {
+                card: {
+                  async create() {
+                    rawCreateCalls += 1
+                    return { code: 99991672, msg: 'no permission' }
+                  },
+                  async settings() {
+                    return { code: 0 }
+                  },
+                  async update() {
+                    return { code: 0 }
+                  }
+                },
+                cardElement: {
+                  async content() {
+                    return { code: 0 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        config: { replyCardMode: 'smart', streamingReplyEnabled: true },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 5000 }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_1', 'first')), { allowed: true })
+      await settle(ctx.bridge)
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_2', 'second')), { allowed: true })
+      await settle(ctx.bridge)
+      assert.equal(channelCreateCalls, 0)
+      assert.equal(rawCreateCalls, 1, '2xx 99991672 must cache cardkitUnsupported and skip turn 2')
+      assert.equal(ctx.sent.length, 2)
+      assert.ok('card' in ctx.sent[0]!.input)
+      assert.ok('card' in ctx.sent[1]!.input)
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+
+  // Scenario B: card.update returns HTTP 2xx { code: 230099 } -> finalize reports delivered: false (not silent success).
+  {
+    let channelUpdateCalls = 0
+    const outcomes: string[] = []
+    let lastBody = ''
+    let turnPoll = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+      },
+      async sendHandoff(input) {
+        lastBody = input.body
+        turnPoll = 0
+      },
+      async readReply() {
+        if (!lastBody) return { text: null, state: 'idle', entries: [], limited: false }
+        turnPoll += 1
+        return {
+          text: turnPoll === 1 ? '流式部分' : '最终正文',
+          state: turnPoll === 1 ? 'working' : 'idle',
+          entries: [
+            { kind: 'message', role: 'user', text: lastBody },
+            { kind: 'message', role: 'assistant', text: turnPoll === 1 ? '流式部分' : '最终正文' }
+          ],
+          limited: false
+        }
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        mappings: DM_MAPPING,
+        channelOverrides: {
+          async createCard() {
+            return { cardId: 'unused' }
+          },
+          async updateCardById() {
+            channelUpdateCalls += 1
+          },
+          rawClient: {
+            cardkit: {
+              v1: {
+                card: {
+                  async create() {
+                    return { code: 0, data: { card_id: 'ck_2xx_upd' } }
+                  },
+                  async settings() {
+                    return { code: 0 }
+                  },
+                  async update() {
+                    return { code: 230099, msg: 'rejected' }
+                  }
+                },
+                cardElement: {
+                  async content() {
+                    return { code: 0 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        config: { replyCardMode: 'smart', streamingReplyEnabled: true },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 5000 },
+        observer: {
+          taskStarted: () => ({
+            finish: (status) => outcomes.push(status)
+          })
+        }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_upd', 'go')), { allowed: true })
+      await settle(ctx.bridge)
+      assert.equal(channelUpdateCalls, 0)
+      assert.deepEqual(outcomes, ['error'])
+      assert.ok(
+        ctx.sent.some((r) => 'text' in r.input && r.input.text === NOTIFY.forwardFailed),
+        '2xx card.update failure must report forwardFailed instead of silent success'
+      )
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while TTL still uses watch startedAt', async () => {
+  // Part 1: 120s foreground wait + 30s async wait -> footer shows `用时 150s` and watch does NOT prematurely expire at ttlMs=60s.
+  let clock = 1_000_000
+  const turn = asyncTurnGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      options: {
+        pollIntervalMs: 60_000,
+        replyTimeoutMs: 120_000,
+        asyncTtlMs: 60_000
+      },
+      config: {
+        replyCardMode: 'smart',
+        replyCardMetaFooter: true,
+        asyncReplyTitleMode: 'default'
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_async_meta_1')), { allowed: true })
+    await settle(ctx.bridge)
+    // Foreground timed out after 120s; watch registered at clock = 1_120_000.
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(clock, 1_120_000)
+
+    // Advance 30s (< 60s TTL since watch registration, total turn elapsed = 150s).
+    clock += 30_000
+    turn.answer('异步完成的正文')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    const cardSend = ctx.sent.find((r) => 'card' in r.input)
+    assert.ok(cardSend && 'card' in cardSend.input, 'async reply must be sent as Card 2.0')
+    assert.match(JSON.stringify(cardSend.input.card), /TestBot · 用时 150s/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+
+  // Part 2: watch expires at watch registration + ttlMs (60s), NOT turnStartedAt + ttlMs.
+  let clock2 = 2_000_000
+  const turn2 = asyncTurnGateway()
+  const ctx2 = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn2.gateway,
+      mappings: DM_MAPPING,
+      now: () => clock2,
+      sleep: async (ms) => {
+        clock2 += ms
+      },
+      options: {
+        pollIntervalMs: 60_000,
+        replyTimeoutMs: 120_000,
+        asyncTtlMs: 60_000
+      },
+      config: {
+        replyCardMode: 'smart',
+        replyCardMetaFooter: true
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx2.bridge.handleMessage(dm('m_async_ttl_1')), { allowed: true })
+    await settle(ctx2.bridge)
+    assert.equal(ctx2.bridge.asyncWatcher.size, 1)
+    // At +59s since watch registration (179s since turn start), watch is still alive.
+    clock2 += 59_000
+    await ctx2.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx2.bridge.asyncWatcher.size, 1)
+    // At +60s since watch registration, TTL expires.
+    clock2 += 1_000
+    await ctx2.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx2.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx2.stateFile.cleanup()
+  }
+})
+
+test('bound session auto-reset does not log self-heal info when mappings.remove fails', async () => {
+  const logEntries: Array<{ level: string; message: string }> = []
+  let created = false
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return created
+        ? [{ id: 'chat-fresh', title: 'Feishu: user-1', lastActivityAt: 2, lastSaid: null, closed: false }]
+        : [{ id: 'chat-stale', title: 'Old', lastActivityAt: 1, lastSaid: null, closed: true }]
+    },
+    async sendHandoff(input) {
+      if (input.chat === 'new') created = true
+    },
+    async readReply() {
+      return {
+        text: 'ok',
+        state: 'idle',
+        entries: [
+          { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello\n[ref: m_rm_fail]' },
+          { kind: 'message', role: 'assistant', text: 'ok' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const storage = memoryStorage({
+    mappings: { oc_dm_1: { orcaChatId: 'chat-stale', updatedAt: 1 } }
+  })
+  const mappings = new MappingStore(storage)
+  mappings.remove = async () => {
+    throw new Error('disk full')
+  }
+  const bridge = new Bridge({
+    gateway,
+    channel: { async send() { return { messageId: 'out-1' } } },
+    mappings,
+    getConfig: () => ({
+      ...DEFAULT_CONFIG,
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      replyCardMode: 'classic'
+    }),
+    log: (message, level = 'info') => logEntries.push({ level, message }),
+    options: FAST
+  })
+  assert.deepEqual(await bridge.handleMessage(dm('m_rm_fail', 'hello')), { allowed: true })
+  await settle(bridge)
+  assert.equal(
+    logEntries.some((entry) => entry.message.includes('已自动重置并新建')),
+    false,
+    'info self-heal log must not fire when remove() failed'
+  )
+  assert.ok(logEntries.some((entry) => entry.level === 'error' && entry.message.includes('删除失效会话映射失败')))
+})

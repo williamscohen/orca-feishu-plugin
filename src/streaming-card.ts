@@ -145,23 +145,26 @@ export function resolveCardKitClient(channel: StreamingChannelSource): Streaming
 
   return {
     async createCard(cardJson: object): Promise<string> {
-      if (channelCreate) {
-        const result = await channelCreate(cardJson)
-        const cardId = typeof result?.cardId === 'string' ? result.cardId.trim() : ''
+      // Prefer `rawClient.cardkit.v1.card.create` so HTTP 2xx business error
+      // codes (e.g. 99991672 missing scope) are inspected by `checkRawResponse`
+      // instead of being masked by `LarkChannel.createCard`.
+      if (rawCreate) {
+        const response = checkRawResponse(
+          await rawCreate({
+            data: {
+              type: 'card_json',
+              data: JSON.stringify(cardJson)
+            }
+          }),
+          'cardkit.card.create'
+        )
+        const data = isRecord(response.data) ? response.data : null
+        const cardId = typeof data?.card_id === 'string' ? data.card_id.trim() : ''
         if (!cardId) throw new Error('cardkit.card.create returned no card_id')
         return cardId
       }
-      const response = checkRawResponse(
-        await rawCreate!({
-          data: {
-            type: 'card_json',
-            data: JSON.stringify(cardJson)
-          }
-        }),
-        'cardkit.card.create'
-      )
-      const data = isRecord(response.data) ? response.data : null
-      const cardId = typeof data?.card_id === 'string' ? data.card_id.trim() : ''
+      const result = await channelCreate!(cardJson)
+      const cardId = typeof result?.cardId === 'string' ? result.cardId.trim() : ''
       if (!cardId) throw new Error('cardkit.card.create returned no card_id')
       return cardId
     },
@@ -198,22 +201,25 @@ export function resolveCardKitClient(channel: StreamingChannelSource): Streaming
     },
 
     async updateCard(cardId: string, cardJson: object, sequence: number): Promise<void> {
-      if (channelUpdateById) {
-        await channelUpdateById(cardId, cardJson, sequence)
+      // Prefer `rawClient.cardkit.v1.card.update` so HTTP 2xx business error
+      // codes (e.g. 230099) are caught via `checkRawResponse` and `uuid` stays
+      // bounded to <= 50 characters.
+      if (rawUpdate) {
+        const response = await rawUpdate({
+          path: { card_id: cardId },
+          data: {
+            card: {
+              type: 'card_json',
+              data: JSON.stringify(cardJson)
+            },
+            sequence,
+            uuid: makeUuid('u', cardId, sequence)
+          }
+        })
+        checkRawResponse(response, 'cardkit.card.update')
         return
       }
-      const response = await rawUpdate!({
-        path: { card_id: cardId },
-        data: {
-          card: {
-            type: 'card_json',
-            data: JSON.stringify(cardJson)
-          },
-          sequence,
-          uuid: makeUuid('u', cardId, sequence)
-        }
-      })
-      checkRawResponse(response, 'cardkit.card.update')
+      await channelUpdateById!(cardId, cardJson, sequence)
     }
   }
 }
@@ -362,7 +368,10 @@ export function sanitizeStreamingText(
       text = text.replace(/!\[[^\n]*$/, '')
     }
     if (options.stripLocalFiles !== false) {
-      text = text.replace(/(?<!!)\[[^\]\n]*\]\((?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/, '')
+      text = text.replace(
+        /(?<!!)\[[^\]\n]*\]\(\s*<?(?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/i,
+        ''
+      )
     }
   }
 
@@ -390,7 +399,8 @@ export function buildStreamingCard(content: string, summary?: string): object {
     schema: '2.0',
     config: {
       streaming_mode: true,
-      wide_screen_mode: true,
+      width_mode: 'fill',
+      update_multi: true,
       summary: { content: preview },
       streaming_config: {
         print_frequency_ms: { default: 70 },
@@ -549,7 +559,6 @@ export class StreamingReplyController {
         )
         if (!result.delivered) {
           this.pushDisabled = true
-          if (result.permissionDenied) this.onUnsupported?.()
           await this.bestEffortCloseStreaming()
           return
         }
@@ -622,16 +631,23 @@ export class StreamingReplyController {
         return { handled: true, delivered: true }
       }
 
-      const plan = planReplyCards(finalText, {
+      const summary = options.summary?.trim() || streamingSummary(finalText)
+      let plan = planReplyCards(finalText, {
         mode: options.mode,
         footer: options.footer,
-        summary: options.summary
+        summary
       })
-      const summary = options.summary?.trim() || streamingSummary(finalText)
-
       if (plan.cards.length === 0) {
         // Mode switched to `classic` mid-turn after the streaming card was
-        // already posted: close streaming cleanly without sending a duplicate.
+        // already posted: fall back to `smart` Card 2.0 so the already-sent
+        // card is upgraded in place with the final answer instead of losing it.
+        plan = planReplyCards(finalText, {
+          mode: 'smart',
+          footer: options.footer,
+          summary
+        })
+      }
+      if (plan.cards.length === 0) {
         await this.bestEffortCloseStreaming(summary)
         return { handled: true, delivered: true }
       }

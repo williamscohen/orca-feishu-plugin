@@ -109,12 +109,19 @@ test('incremental streaming creates card, throttles >= 350ms, increments sequenc
 
   const created = kit.calls[0]?.cardJson as {
     schema: string
-    config: { streaming_mode: boolean; wide_screen_mode: boolean; summary: { content: string } }
+    config: {
+      streaming_mode: boolean
+      width_mode: string
+      update_multi: boolean
+      summary: { content: string }
+    }
     body: { elements: Array<{ tag: string; element_id: string; content: string }> }
   }
   assert.equal(created.schema, '2.0')
   assert.equal(created.config.streaming_mode, true)
-  assert.equal(created.config.wide_screen_mode, true)
+  assert.equal(created.config.width_mode, 'fill')
+  assert.equal(created.config.update_multi, true)
+  assert.equal('wide_screen_mode' in created.config, false)
   assert.equal(created.config.summary.content, '第一段内容')
   assert.deepEqual(created.body.elements, [
     { tag: 'markdown', element_id: STREAMING_ELEMENT_ID, content: '第一段内容' }
@@ -281,6 +288,12 @@ test('sanitizeStreamingText strips ANSI, complete/unclosed local markers, preser
   assert.equal(sanitizeStreamingText('[报告](/tmp/report.pdf)'), '')
   assert.equal(sanitizeStreamingText('[报告](file:///tmp/report'), '')
   assert.equal(sanitizeStreamingText('[报告](C:\\temp\\report'), '')
+  assert.equal(sanitizeStreamingText('[报告](<C:\\Users\\alice\\secret.pdf'), '')
+  assert.equal(sanitizeStreamingText('[报告](<file:///tmp/a'), '')
+  assert.equal(sanitizeStreamingText('[报告](FILE:///C:/Users/alice/a.pdf'), '')
+  assert.equal(sanitizeStreamingText('[报告]( /tmp/secret.pdf'), '')
+  assert.equal(sanitizeStreamingText('正文\n[报告](<C:\\Users\\alice\\secret.pdf'), '正文')
+  assert.equal(sanitizeStreamingText('正文\n[报告](FILE:///C:/Users/alice/a.pdf'), '正文')
 
   // Partial marker appended after real prose leaves the prose intact.
   assert.equal(sanitizeStreamingText('结果如下：\n![图1](/tmp/a'), '结果如下：')
@@ -351,4 +364,121 @@ test('resolveCardKitClient resolves from rawClient and rejects non-zero response
     (error: unknown) => isCardKitUnsupportedError(error)
   )
   assert.deepEqual(rawCalls, ['create', 'content', 'settings', 'update'])
+})
+
+test('resolveCardKitClient prefers rawClient over channel.createCard/updateCardById so 2xx business errors are never swallowed', async () => {
+  let channelCreateCalls = 0
+  let channelUpdateCalls = 0
+  let createResp: Record<string, unknown> = { code: 99991672, msg: 'no permission' }
+  let updateResp: Record<string, unknown> = { code: 230099, msg: 'rejected' }
+  const seenUuids: string[] = []
+
+  const larkChannelStub = {
+    async createCard() {
+      channelCreateCalls += 1
+      return { cardId: 'should_not_be_used' }
+    },
+    async updateCardById() {
+      channelUpdateCalls += 1
+      // Simulates LarkChannel.updateCardById swallowing 2xx business errors.
+    },
+    rawClient: {
+      cardkit: {
+        v1: {
+          card: {
+            async create() {
+              return createResp
+            },
+            async settings(req: { data: { uuid: string } }) {
+              seenUuids.push(req.data.uuid)
+              return { code: 0 }
+            },
+            async update(req: { data: { uuid: string } }) {
+              seenUuids.push(req.data.uuid)
+              return updateResp
+            }
+          },
+          cardElement: {
+            async content(req: { data: { uuid: string } }) {
+              seenUuids.push(req.data.uuid)
+              return { code: 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const client = resolveCardKitClient(larkChannelStub)
+  assert.ok(client)
+
+  // Case 1: card.create returns HTTP 2xx with code 99991672 -> triggers onUnsupported.
+  let unsupported = 0
+  const del1 = fakeDelivery()
+  const c1 = new StreamingReplyController({
+    client,
+    delivery: del1.delivery,
+    target: { chatId: 'oc_dm' },
+    onUnsupported: () => {
+      unsupported += 1
+    }
+  })
+  await c1.push('hello')
+  assert.equal(unsupported, 1)
+  assert.equal(c1.hasSentMessage(), false)
+  assert.equal(channelCreateCalls, 0)
+
+  // Case 2: card.create succeeds, card.update returns HTTP 2xx with code 230099 -> finalize returns delivered: false.
+  createResp = { code: 0, data: { card_id: 'card_very_long_identifier_0123456789_abcdef_extra' } }
+  updateResp = { code: 230099, msg: 'rejected' }
+  const del2 = fakeDelivery()
+  const c2 = new StreamingReplyController({
+    client,
+    delivery: del2.delivery,
+    target: { chatId: 'oc_dm' }
+  })
+  await c2.push('delta 1')
+  assert.equal(c2.hasSentMessage(), true)
+  const finalized = await c2.finalize('final body', { mode: 'smart' })
+  assert.deepEqual(finalized, { handled: true, delivered: false })
+  assert.equal(channelUpdateCalls, 0)
+  for (const uuid of seenUuids) {
+    assert.ok(uuid.length <= 50, `uuid must stay <= 50 chars, got ${uuid.length}`)
+  }
+})
+
+test('delivery.send permission failure does not pollute cardkitUnsupported and mid-turn classic switch still updates final card', async () => {
+  // IM send permission failure must NOT invoke onUnsupported.
+  const kit1 = fakeCardKit()
+  const delPermFail = fakeDelivery({
+    failSend: Object.assign(new Error('missing im:message:send_as_bot'), { code: 99991672 })
+  })
+  let unsupported = 0
+  const c1 = new StreamingReplyController({
+    client: kit1.client,
+    delivery: delPermFail.delivery,
+    target: { chatId: 'oc_dm' },
+    onUnsupported: () => {
+      unsupported += 1
+    }
+  })
+  await c1.push('hello')
+  assert.equal(c1.hasSentMessage(), false)
+  assert.equal(unsupported, 0, 'IM send permission error must not mark CardKit unsupported')
+
+  // Mid-turn switch to classic mode still upgrades the already-sent streaming card with smart Card 2.0.
+  const kit2 = fakeCardKit()
+  const del2 = fakeDelivery()
+  const c2 = new StreamingReplyController({
+    client: kit2.client,
+    delivery: del2.delivery,
+    target: { chatId: 'oc_dm' }
+  })
+  await c2.push('partial')
+  const res = await c2.finalize('最终完整正文', { mode: 'classic', footer: 'Bot · 用时 2s' })
+  assert.deepEqual(res, { handled: true, delivered: true })
+  const updateCall = kit2.calls.find((c) => c.op === 'update')
+  assert.ok(updateCall, 'already-sent streaming card must still be upgraded in place')
+  assert.match(JSON.stringify(updateCall.cardJson), /最终完整正文/)
+  assert.match(JSON.stringify(updateCall.cardJson), /Bot · 用时 2s/)
 })

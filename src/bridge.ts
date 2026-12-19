@@ -1591,13 +1591,14 @@ export class Bridge {
       // Only a successful list that omits the mapped chat confirms it is gone
       // or closed; read that as a dead end and start over.
       const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true)
-      this.logActive(
-        `原绑定会话${closed ? '已关闭' : '已不存在'}，已自动重置并新建 Orca 会话。`,
-        'info'
-      )
       try {
         await this.mappings.remove(key)
         this.notifyMappingChanged()
+        if (this.turnCancelled(item, control)) return
+        this.logActive(
+          `原绑定会话${closed ? '已关闭' : '已不存在'}，已自动重置并新建 Orca 会话。`,
+          'info'
+        )
       } catch (error) {
         if (this.turnCancelled(item, control)) return
         this.logActive(`删除失效会话映射失败：${describeError(error)}`, 'error')
@@ -1993,6 +1994,7 @@ export class Bridge {
         item,
         body,
         baseline,
+        turnStartedAt: sentAt,
         // A timed-out card is updated to "done" when the late reply lands, but
         // only after `deliverAsyncReply` re-checks stopped/switch/policy.
         completeProgress: progress
@@ -2071,7 +2073,7 @@ export class Bridge {
       ? {
           enabled: true,
           botName: watch.bot,
-          elapsedMs: Math.max(0, this.now() - watch.startedAt)
+          elapsedMs: Math.max(0, this.now() - (watch.turnStartedAt ?? watch.startedAt))
         }
       : undefined
     if (hasText) {

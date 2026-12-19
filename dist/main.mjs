@@ -138840,6 +138840,37 @@ function parseMappingKey(key) {
   if (trimmedThread && isReservedObjectKey(trimmedThread)) return null;
   return { chatId, botName: trimmedBot, threadKey: trimmedThread };
 }
+function stripLeadingMentions(input) {
+  let rest = input.trimStart();
+  while (rest.startsWith("@")) {
+    const { rest: after } = splitToken(rest);
+    if (!after) return "";
+    rest = after;
+  }
+  return rest;
+}
+function isPairControlText(text2) {
+  if (typeof text2 !== "string") return false;
+  const body = stripLeadingMentions(text2);
+  if (!body.startsWith("/")) return false;
+  if (pairCommand(body) !== null) return true;
+  const { token, rest } = splitToken(body);
+  if (!token.startsWith("/") || token.length < 2 || !rest) return false;
+  const name = token.slice(1);
+  if (sameName(name, "new")) {
+    if (pairCommand(rest) !== null) return true;
+    const nested = splitToken(rest);
+    return nested.rest !== "" && pairCommand(nested.rest) !== null;
+  }
+  if (pairCommand(rest) !== null) return true;
+  if (rest.startsWith("/")) {
+    const nested = splitToken(rest);
+    if (nested.token.startsWith("/") && sameName(nested.token.slice(1), "new")) {
+      return nested.rest !== "" && pairCommand(nested.rest) !== null;
+    }
+  }
+  return false;
+}
 
 // src/config.ts
 var ASYNC_REPLY_TITLE_MODES = [
@@ -140775,12 +140806,18 @@ var EMPTY2 = {
 function neutralizeGroupBoundary(text2) {
   return neutralizeReferenceBoundary(text2).replace(/<<<GROUP_CONTEXT/gi, "[GROUP_CONTEXT_OPEN]").replace(/GROUP_CONTEXT>>>/gi, "[GROUP_CONTEXT_CLOSE]");
 }
-var ISOLATED_CONTROL_COMMAND = /^(?:@\S+\s+)*\/(?:status|help|bots|items|new|pair)$/i;
-var PAIR_CONTROL_COMMAND = /^(?:@\S+\s+)*\/pair(?:\s+[\s\S]*)?$/i;
+var BARE_CONTROL_COMMAND = /^\/(?:status|help|bots|items|new|pair)$/i;
 function isIsolatedGroupControlCommand(text2) {
   const trimmed2 = text2.trim();
   if (!trimmed2) return false;
-  return ISOLATED_CONTROL_COMMAND.test(trimmed2) || PAIR_CONTROL_COMMAND.test(trimmed2);
+  if (isPairControlText(trimmed2)) return true;
+  let rest = trimmed2;
+  while (rest.startsWith("@")) {
+    const space = rest.search(/\s/);
+    if (space < 0) return false;
+    rest = rest.slice(space).trimStart();
+  }
+  return BARE_CONTROL_COMMAND.test(rest);
 }
 function createTimeOf(item) {
   const value = typeof item.create_time === "string" ? Number(item.create_time) : item.create_time;
@@ -145522,23 +145559,23 @@ function resolveCardKitClient(channel) {
   }
   return {
     async createCard(cardJson) {
-      if (channelCreate) {
-        const result = await channelCreate(cardJson);
-        const cardId2 = typeof result?.cardId === "string" ? result.cardId.trim() : "";
+      if (rawCreate) {
+        const response = checkRawResponse(
+          await rawCreate({
+            data: {
+              type: "card_json",
+              data: JSON.stringify(cardJson)
+            }
+          }),
+          "cardkit.card.create"
+        );
+        const data = isRecord6(response.data) ? response.data : null;
+        const cardId2 = typeof data?.card_id === "string" ? data.card_id.trim() : "";
         if (!cardId2) throw new Error("cardkit.card.create returned no card_id");
         return cardId2;
       }
-      const response = checkRawResponse(
-        await rawCreate({
-          data: {
-            type: "card_json",
-            data: JSON.stringify(cardJson)
-          }
-        }),
-        "cardkit.card.create"
-      );
-      const data = isRecord6(response.data) ? response.data : null;
-      const cardId = typeof data?.card_id === "string" ? data.card_id.trim() : "";
+      const result = await channelCreate(cardJson);
+      const cardId = typeof result?.cardId === "string" ? result.cardId.trim() : "";
       if (!cardId) throw new Error("cardkit.card.create returned no card_id");
       return cardId;
     },
@@ -145567,22 +145604,22 @@ function resolveCardKitClient(channel) {
       checkRawResponse(response, "cardkit.card.settings");
     },
     async updateCard(cardId, cardJson, sequence) {
-      if (channelUpdateById) {
-        await channelUpdateById(cardId, cardJson, sequence);
+      if (rawUpdate) {
+        const response = await rawUpdate({
+          path: { card_id: cardId },
+          data: {
+            card: {
+              type: "card_json",
+              data: JSON.stringify(cardJson)
+            },
+            sequence,
+            uuid: makeUuid("u", cardId, sequence)
+          }
+        });
+        checkRawResponse(response, "cardkit.card.update");
         return;
       }
-      const response = await rawUpdate({
-        path: { card_id: cardId },
-        data: {
-          card: {
-            type: "card_json",
-            data: JSON.stringify(cardJson)
-          },
-          sequence,
-          uuid: makeUuid("u", cardId, sequence)
-        }
-      });
-      checkRawResponse(response, "cardkit.card.update");
+      await channelUpdateById(cardId, cardJson, sequence);
     }
   };
 }
@@ -145690,7 +145727,10 @@ function sanitizeStreamingText(raw, options = {}) {
       text2 = text2.replace(/!\[[^\n]*$/, "");
     }
     if (options.stripLocalFiles !== false) {
-      text2 = text2.replace(/(?<!!)\[[^\]\n]*\]\((?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/, "");
+      text2 = text2.replace(
+        /(?<!!)\[[^\]\n]*\]\(\s*<?(?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/i,
+        ""
+      );
     }
   }
   const cleaned = tidyText(text2);
@@ -145710,7 +145750,8 @@ function buildStreamingCard2(content, summary) {
     schema: "2.0",
     config: {
       streaming_mode: true,
-      wide_screen_mode: true,
+      width_mode: "fill",
+      update_multi: true,
       summary: { content: preview },
       streaming_config: {
         print_frequency_ms: { default: 70 },
@@ -145844,7 +145885,6 @@ var StreamingReplyController = class {
         );
         if (!result.delivered) {
           this.pushDisabled = true;
-          if (result.permissionDenied) this.onUnsupported?.();
           await this.bestEffortCloseStreaming();
           return;
         }
@@ -145912,12 +145952,19 @@ var StreamingReplyController = class {
         await this.bestEffortCloseStreaming();
         return { handled: true, delivered: true };
       }
-      const plan = planReplyCards(finalText, {
+      const summary = options.summary?.trim() || streamingSummary(finalText);
+      let plan = planReplyCards(finalText, {
         mode: options.mode,
         footer: options.footer,
-        summary: options.summary
+        summary
       });
-      const summary = options.summary?.trim() || streamingSummary(finalText);
+      if (plan.cards.length === 0) {
+        plan = planReplyCards(finalText, {
+          mode: "smart",
+          footer: options.footer,
+          summary
+        });
+      }
       if (plan.cards.length === 0) {
         await this.bestEffortCloseStreaming(summary);
         return { handled: true, delivered: true };
@@ -146855,13 +146902,14 @@ var Bridge = class {
     let orcaChatId = mapping?.orcaChatId ?? null;
     if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
       const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true);
-      this.logActive(
-        `\u539F\u7ED1\u5B9A\u4F1A\u8BDD${closed ? "\u5DF2\u5173\u95ED" : "\u5DF2\u4E0D\u5B58\u5728"}\uFF0C\u5DF2\u81EA\u52A8\u91CD\u7F6E\u5E76\u65B0\u5EFA Orca \u4F1A\u8BDD\u3002`,
-        "info"
-      );
       try {
         await this.mappings.remove(key);
         this.notifyMappingChanged();
+        if (this.turnCancelled(item, control)) return;
+        this.logActive(
+          `\u539F\u7ED1\u5B9A\u4F1A\u8BDD${closed ? "\u5DF2\u5173\u95ED" : "\u5DF2\u4E0D\u5B58\u5728"}\uFF0C\u5DF2\u81EA\u52A8\u91CD\u7F6E\u5E76\u65B0\u5EFA Orca \u4F1A\u8BDD\u3002`,
+          "info"
+        );
       } catch (error) {
         if (this.turnCancelled(item, control)) return;
         this.logActive(`\u5220\u9664\u5931\u6548\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
@@ -147135,6 +147183,7 @@ var Bridge = class {
         item,
         body,
         baseline,
+        turnStartedAt: sentAt,
         // A timed-out card is updated to "done" when the late reply lands, but
         // only after `deliverAsyncReply` re-checks stopped/switch/policy.
         completeProgress: progress ? async () => {
@@ -147182,7 +147231,7 @@ var Bridge = class {
     const meta = config.replyCardMetaFooter ? {
       enabled: true,
       botName: watch.bot,
-      elapsedMs: Math.max(0, this.now() - watch.startedAt)
+      elapsedMs: Math.max(0, this.now() - (watch.turnStartedAt ?? watch.startedAt))
     } : void 0;
     if (hasText) {
       const cleanBody = withFiles.text.replace(/^(?:[ \t\u00A0\u3000]*(?:\r\n|\r|\n))+/, "");

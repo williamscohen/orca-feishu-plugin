@@ -27,6 +27,7 @@ import {
   scrubCardMentions,
   type RawReferenceItem
 } from './reference'
+import { isPairControlText } from './route'
 
 /** One page is all we ever ask for, and Feishu caps it at 50. */
 export const GROUP_CONTEXT_MAX_MESSAGES = 50
@@ -88,15 +89,22 @@ export function neutralizeGroupBoundary(text: string): string {
  * Matches isolated zero-token control commands in group history (with optional
  * leading `@...` mention tokens) so administrative noise never crowds out real
  * conversation context. `/new <prompt>` and `/help <prompt>` stay intact; any
- * `/pair ...` line is filtered too so a pairing code never enters a prompt.
+ * `/pair ...` shape recognized by `route.ts` is filtered too so a pairing code
+ * never enters `GROUP_CONTEXT`.
  */
-const ISOLATED_CONTROL_COMMAND = /^(?:@\S+\s+)*\/(?:status|help|bots|items|new|pair)$/i
-const PAIR_CONTROL_COMMAND = /^(?:@\S+\s+)*\/pair(?:\s+[\s\S]*)?$/i
+const BARE_CONTROL_COMMAND = /^\/(?:status|help|bots|items|new|pair)$/i
 
 export function isIsolatedGroupControlCommand(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed) return false
-  return ISOLATED_CONTROL_COMMAND.test(trimmed) || PAIR_CONTROL_COMMAND.test(trimmed)
+  if (isPairControlText(trimmed)) return true
+  let rest = trimmed
+  while (rest.startsWith('@')) {
+    const space = rest.search(/\s/)
+    if (space < 0) return false
+    rest = rest.slice(space).trimStart()
+  }
+  return BARE_CONTROL_COMMAND.test(rest)
 }
 
 function createTimeOf(item: RawReferenceItem): number {

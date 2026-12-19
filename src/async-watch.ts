@@ -49,6 +49,11 @@ export interface AsyncWatchRegistration {
   /** The transcript fingerprint taken before the handoff was sent. */
   baseline: TranscriptSnapshot
   /**
+   * When the original foreground turn sent its handoff. Used only for elapsed
+   * time display in `replyCardMetaFooter`; watch TTL always uses `startedAt`.
+   */
+  turnStartedAt?: number
+  /**
    * Marks the turn's timed-out progress card as completed after the late reply
    * is delivered. Called only after the stopped/switch/policy re-checks.
    */
