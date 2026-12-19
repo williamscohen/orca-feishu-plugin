@@ -9,7 +9,9 @@ import type {
 import { describeError, frameApi, request } from './api'
 import { Alert, EmptyState, Modal } from './components'
 import type { Notify } from './console-props'
+import { monogramFor, safeAvatarDataUri } from './format'
 import type { Translate } from './i18n'
+import { Icon } from './icons'
 import { mergeGroupIds, RequestGeneration, type DraftConfig } from './state'
 
 const EMPTY_PAIRING: PairingView = { active: false }
@@ -20,6 +22,36 @@ export function countdownLabel(expiresAt: number | undefined, now: number): stri
   const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1000))
   const minutes = Math.floor(seconds / 60)
   return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+/** 32×32 circular group avatar with strict data-URI validation and monogram fallback. */
+function GroupAvatar({
+  name,
+  dataUri
+}: {
+  name: string
+  dataUri?: string
+}): JSX.Element {
+  const safe = safeAvatarDataUri(dataUri)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    setFailed(false)
+  }, [safe])
+  return (
+    <span class="group-picker-avatar" aria-hidden="true">
+      {safe && !failed ? (
+        <img
+          class="group-picker-avatar-img"
+          src={safe}
+          alt=""
+          draggable={false}
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <span class="group-picker-avatar-monogram">{monogramFor(name)}</span>
+      )}
+    </span>
+  )
 }
 
 /**
@@ -43,18 +75,58 @@ export function GroupPickerModal({
   tr: Translate
 }): JSX.Element | null {
   const [chats, setChats] = useState<ChatSummaryView[]>([])
+  const [manualChats, setManualChats] = useState<ChatSummaryView[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
+  const [manualInput, setManualInput] = useState('')
+  const [manualError, setManualError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const requestGate = useRef(new RequestGeneration()).current
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      requestGate.invalidate()
+    }
+  }, [requestGate])
+
+  const loadChats = useCallback(async (): Promise<void> => {
+    const seq = requestGate.next()
+    setError(null)
+    setLoading(true)
+    try {
+      const result = await request(
+        'chats.list',
+        configId ? { profileId: configId } : undefined
+      )
+      if (!mountedRef.current || !requestGate.isCurrent(seq)) return
+      if (!result.ok) {
+        setChats([])
+        setError(result.error ?? tr('pickGroupsLoadFailed'))
+        return
+      }
+      setChats(result.chats)
+    } catch (failure) {
+      if (!mountedRef.current || !requestGate.isCurrent(seq)) return
+      setChats([])
+      setError(describeError(failure, tr('pickGroupsLoadFailed')))
+    } finally {
+      if (mountedRef.current && requestGate.isCurrent(seq)) setLoading(false)
+    }
+  }, [configId, requestGate, tr])
 
   useEffect(() => {
     requestGate.invalidate()
     setChats([])
+    setManualChats([])
     setError(null)
     setLoading(false)
     setQuery('')
+    setManualInput('')
+    setManualError(null)
     setSelected(new Set())
   }, [configId, requestGate])
 
@@ -63,33 +135,13 @@ export function GroupPickerModal({
       requestGate.invalidate()
       return
     }
-    const seq = requestGate.next()
     setQuery('')
+    setManualInput('')
+    setManualError(null)
+    setManualChats([])
     setSelected(new Set())
-    setError(null)
-    setLoading(true)
-    void (async () => {
-      try {
-        const result = await request(
-          'chats.list',
-          configId ? { profileId: configId } : undefined
-        )
-        if (!requestGate.isCurrent(seq)) return
-        if (!result.ok) {
-          setChats([])
-          setError(result.error ?? tr('pickGroupsLoadFailed'))
-          return
-        }
-        setChats(result.chats)
-      } catch (failure) {
-        if (!requestGate.isCurrent(seq)) return
-        setChats([])
-        setError(describeError(failure, tr('pickGroupsLoadFailed')))
-      } finally {
-        if (requestGate.isCurrent(seq)) setLoading(false)
-      }
-    })()
-  }, [open, configId, requestGate, tr])
+    void loadChats()
+  }, [open, configId, requestGate, loadChats])
 
   if (!open) return null
 
@@ -99,12 +151,18 @@ export function GroupPickerModal({
       .map((line) => line.trim())
       .filter((line) => line && !line.startsWith('#'))
   )
+  const mergedChats: ChatSummaryView[] = [
+    ...manualChats.filter((entry) => !chats.some((chat) => chat.id === entry.id)),
+    ...chats
+  ]
+  const manualIds = new Set(manualChats.map((entry) => entry.id))
   const needle = query.trim().toLowerCase()
-  const visibleChats = chats.filter(
+  const visibleChats = mergedChats.filter(
     (chat) =>
       !needle ||
       chat.id.toLowerCase().includes(needle) ||
-      (chat.name ?? '').toLowerCase().includes(needle)
+      (chat.name ?? '').toLowerCase().includes(needle) ||
+      (chat.description ?? '').toLowerCase().includes(needle)
   )
 
   const toggleSelected = (id: string, checked: boolean): void => {
@@ -112,6 +170,28 @@ export function GroupPickerModal({
       const next = new Set(current)
       if (checked) next.add(id)
       else next.delete(id)
+      return next
+    })
+  }
+
+  const addManualGroup = (): void => {
+    const id = manualInput.trim()
+    if (!id.startsWith('oc_') || id.length <= 3 || /\s/.test(id)) {
+      setManualError(tr('pickGroupsManualInvalid'))
+      return
+    }
+    if (savedGroups.has(id)) {
+      setManualError(tr('pickGroupsAlreadySaved'))
+      return
+    }
+    setManualError(null)
+    setManualInput('')
+    setManualChats((current) =>
+      current.some((item) => item.id === id) ? current : [{ id }, ...current]
+    )
+    setSelected((current) => {
+      const next = new Set(current)
+      next.add(id)
       return next
     })
   }
@@ -143,20 +223,60 @@ export function GroupPickerModal({
       onConfirm={confirmPicker}
     >
       <p class="field-hint">{tr('pickGroupsSelectHint')}</p>
-      <div class="search-wrap">
-        <input
-          class="input"
-          type="search"
-          value={query}
-          placeholder={tr('pickGroupsSearchPlaceholder')}
+      <div class="group-picker-toolbar">
+        <div class="search-wrap">
+          <input
+            class="input"
+            type="search"
+            value={query}
+            placeholder={tr('pickGroupsSearchPlaceholder')}
+            aria-label={tr('pickGroupsSearchPlaceholder')}
+            disabled={loading}
+            onInput={(event) => setQuery(event.currentTarget.value)}
+          />
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm"
           disabled={loading}
-          onInput={(event) => setQuery(event.currentTarget.value)}
-        />
+          onClick={() => void loadChats()}
+        >
+          <Icon name="refresh" size={13} />
+          <span>{loading ? tr('refreshing') : tr('pickGroupsRefresh')}</span>
+        </button>
       </div>
+      <div class="group-picker-manual">
+        <input
+          class="input mono"
+          type="text"
+          value={manualInput}
+          placeholder={tr('pickGroupsManualPlaceholder')}
+          aria-label={tr('pickGroupsManualLabel')}
+          onInput={(event) => {
+            setManualInput(event.currentTarget.value)
+            if (manualError) setManualError(null)
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              addManualGroup()
+            }
+          }}
+        />
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={manualInput.trim() === ''}
+          onClick={addManualGroup}
+        >
+          {tr('pickGroupsManualAdd')}
+        </button>
+      </div>
+      {manualError ? <p class="field-hint group-picker-manual-error">{manualError}</p> : null}
       {error ? <Alert tone="warning">{error}</Alert> : null}
       {loading ? (
         <p class="field-hint">{tr('pickGroupsLoading')}</p>
-      ) : chats.length === 0 && !error ? (
+      ) : mergedChats.length === 0 && !error ? (
         <EmptyState title={tr('pickGroupsEmptyTitle')} hint={tr('pickGroupsEmptyHint')} />
       ) : (
         <div class="check-list modal-picker-list">
@@ -165,21 +285,32 @@ export function GroupPickerModal({
           ) : (
             visibleChats.map((chat) => {
               const present = savedGroups.has(chat.id)
+              const displayName = chat.name || chat.id
+              const isManual = !chats.some((entry) => entry.id === chat.id) && manualIds.has(chat.id)
               return (
-                <label class="check-row" key={chat.id}>
+                <label class="check-row group-picker-row" key={chat.id}>
                   <input
                     type="checkbox"
                     checked={selected.has(chat.id)}
                     disabled={present}
                     onChange={(event) => toggleSelected(chat.id, event.currentTarget.checked)}
                   />
-                  <span class="check-label">{chat.name || chat.id}</span>
-                  <span class="field-hint mono">
-                    {chat.name
-                      ? `${chat.id}${present ? ` · ${tr('pickGroupsAlreadySaved')}` : ''}`
-                      : present
-                        ? tr('pickGroupsAlreadySaved')
-                        : ''}
+                  <GroupAvatar name={displayName} dataUri={chat.avatarDataUri} />
+                  <span class="group-picker-info">
+                    <span class="group-picker-title-row">
+                      <span class="check-label group-picker-name">{displayName}</span>
+                      {present ? (
+                        <span class="badge">{tr('pickGroupsAlreadySaved')}</span>
+                      ) : isManual ? (
+                        <span class="badge badge-primary">{tr('pickGroupsManualAdded')}</span>
+                      ) : null}
+                    </span>
+                    {chat.description ? (
+                      <span class="group-picker-desc" title={chat.description}>
+                        {chat.description}
+                      </span>
+                    ) : null}
+                    <span class="group-picker-id mono">{chat.id}</span>
                   </span>
                 </label>
               )

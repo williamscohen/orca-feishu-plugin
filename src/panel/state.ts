@@ -1076,3 +1076,30 @@ export function isSafeExternalUrl(url: unknown): boolean {
     return false
   }
 }
+
+const SAFE_RELEASE_PATH_RE =
+  /^\/williamscohen\/orca-feishu-plugin\/releases\/tag\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+
+/**
+ * Validates that a release page URL points strictly to this repository's
+ * GitHub stable-semver tag page over HTTPS on the default port with no
+ * credentials, query string or fragment.
+ */
+export function isSafeReleaseUrl(url: unknown): boolean {
+  if (typeof url !== 'string') return false
+  if (/[\u0000-\u001f\u007f]/.test(url)) return false
+  const trimmed = url.trim()
+  if (!trimmed || /[\s?#]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.port !== '') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.search !== '' || parsed.hash !== '') return false
+    if (parsed.hostname.toLowerCase() !== 'github.com') return false
+    if (!SAFE_RELEASE_PATH_RE.test(parsed.pathname)) return false
+    return parsed.href.toLowerCase() === trimmed.toLowerCase()
+  } catch {
+    return false
+  }
+}

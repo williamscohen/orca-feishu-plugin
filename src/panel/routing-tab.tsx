@@ -49,6 +49,7 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
   const botList = bots.length > 0 ? bots : draft.botName ? [{ id: 'current', name: draft.botName, agent: '', paused: false }] : []
   const groupCount = countAllowlistIds(draft.groupAllowlist)
   const groupMemberCount = countAllowlistIds(draft.groupSenderAllowlist)
+  const isClassicCard = draft.replyCardMode === 'classic'
 
   return (
     <>
@@ -184,6 +185,23 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
             )
           })}
         </div>
+        <div class="setting-group">
+          <Switch
+            checked={draft.streamingReplyEnabled}
+            onChange={(checked) => props.onAutoSave({ streamingReplyEnabled: checked })}
+            disabled={busy || isClassicCard}
+            label={tr('capStreamingReply')}
+            hint={tr('capStreamingReplyHint')}
+          />
+          <Switch
+            checked={draft.replyCardMetaFooter}
+            onChange={(checked) => props.onAutoSave({ replyCardMetaFooter: checked })}
+            disabled={busy || isClassicCard}
+            label={tr('capReplyMetaFooter')}
+            hint={tr('capReplyMetaFooterHint')}
+          />
+        </div>
+        {isClassicCard ? <p class="field-hint">{tr('cardEnhancementsClassicHint')}</p> : null}
       </section>
 
       <section class="fb-card">

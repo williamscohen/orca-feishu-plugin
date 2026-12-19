@@ -166,3 +166,31 @@ test('text draft save copy covers every text draft, not just allowlists', () => 
   assert.ok(I18N.zh.routingFootnote.includes('异步'))
   assert.ok(I18N.en.routingFootnote.toLowerCase().includes('async'))
 })
+
+test('v0.8.0 console copy covers version label, updates, CardKit streaming, group picker and session send', () => {
+  assert.equal(I18N.zh.brandSub, 'v0.8.0 控制台')
+  assert.equal(I18N.en.brandSub, 'v0.8.0 Console')
+  for (const lang of LANGS) {
+    assert.ok(I18N[lang].permDesc.includes('cardkit:card:write'), `${lang}.permDesc cardkit`)
+    for (const key of [
+      'updateTitle',
+      'updateCheckBtn',
+      'updateUpToDate',
+      'updateAvailableRange',
+      'updateViewRelease',
+      'updateCopyLink',
+      'capStreamingReply',
+      'capReplyMetaFooter',
+      'cardEnhancementsClassicHint',
+      'pickGroupsRefresh',
+      'pickGroupsManualAdd',
+      'bindingPreviewShow',
+      'bindingPreviewHide',
+      'bindingSend',
+      'bindingSendOfflineTip',
+      'bindingSendSubmit'
+    ]) {
+      assert.ok(I18N[lang][key]?.trim().length > 0, `${lang}.${key}`)
+    }
+  }
+})

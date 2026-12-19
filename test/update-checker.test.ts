@@ -259,7 +259,7 @@ test('parseLatestReleasePayload rejects draft, prerelease, mismatched html_url a
 })
 
 test('readInstalledPluginVersion reads manifest version and handles invalid manifests safely', () => {
-  assert.equal(readInstalledPluginVersion(), '0.7.1')
+  assert.equal(readInstalledPluginVersion(), '0.8.0')
 
   const dir = mkdtempSync(join(tmpdir(), 'feishu-update-manifest-'))
   try {

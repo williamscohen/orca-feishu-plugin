@@ -1,6 +1,6 @@
-# Community listing materials — 0.7.1
+# Community listing materials — 0.8.0
 
-Store-listing copy and visual assets for Feishu Bridge 0.7.1. The icon,
+Store-listing copy and visual assets for Feishu Bridge 0.8.0. The icon,
 cover and six console screenshots are original works committed under
 `assets/`; the screenshots are rendered from the real built panel
 (`dist/panel.html` + `dist/panel.js` + `dist/panel.css`) with synthetic
@@ -55,6 +55,40 @@ Feishu or Lark.
   default-deny allowlists, pending items).
 - **Unofficial**: no Feishu/Lark trademark or Orca trust badge; the app name
   created during onboarding is `Feishu Bridge`.
+
+## What's new in 0.8.0
+
+- **CardKit 2.0 streaming replies & minimal metadata footer**: incremental
+  in-place CardKit 2.0 streaming replies (`streamingReplyEnabled`, default on)
+  that upgrade cleanly to the final Card 2.0 reply on completion, plus an
+  optional minimal metadata footer (`Bot · Xs`, `replyCardMetaFooter`, default
+  off, compatible with `owner-dm` jump links). New QR onboarding requests
+  `cardkit:card:write`; legacy apps missing the scope silently degrade per
+  connection to standard Card 2.0 without blocking replies. Both controls live
+  under the Card 2.0 mode selector and disable cleanly in `classic` mode.
+- **Readable group history cards**: group recent context now extracts readable
+  plain-text summaries from Feishu interactive cards instead of opaque
+  placeholders.
+- **On-demand zero-telemetry update check**: Overview tab adds a "Version &
+  Updates" card that queries GitHub Releases only when clicked (never on mount,
+  5-minute worker memory cache, fixed headers, redirect/size/timeout guards,
+  strict `isSafeReleaseUrl` validation before `shell.openExternal`, with copy
+  fallback when the external browser cannot be opened).
+- **Upgraded group picker modal**: displays 32×32 circular group avatars
+  (validated `data:image/...;base64,...` or monogram fallback), single-line
+  truncated descriptions with tooltips, search across name/description/ID,
+  in-modal Refresh button, and lightweight manual `oc_...` quick-add input.
+- **Session binding previews & inline direct send**: each session binding
+  offers a default-collapsed redacted `lastAsked`/`lastSaid` preview toggle and
+  an inline direct-send composer (`mapping.send`, 2000-char counter,
+  `Ctrl/Cmd+Enter` shortcut, fresh `clientRequestId` per send, disabled with a
+  tooltip while offline).
+- **Console polish & screenshots**: aligned panel `MAX_AVATAR_DATA_URI_LENGTH`
+  to `700_000` (matching worker `AVATAR_MAX_DATA_URI_LENGTH`), preserved wide
+  (`1440×700`) and narrow (`390×700`) scroll/sticky invariants, and recaptured
+  all 6 store screenshots (`1440×960`, light/dark) from the real v0.8.0 panel.
+- **Least privilege unchanged**: `orca-plugin.json` capabilities remain
+  strictly `secrets:own` + `storage:own`; zero new npm dependencies.
 
 ## What's new in 0.7.1
 
