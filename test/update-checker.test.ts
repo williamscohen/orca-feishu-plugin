@@ -22,6 +22,7 @@ import {
   type UpdateHttpRequestFn,
   type UpdateHttpResponse
 } from '../src/update-checker'
+import { INSTALLED_PLUGIN_VERSION } from '../src/panel/state'
 
 interface MockResponseSpec {
   statusCode?: number
@@ -259,7 +260,8 @@ test('parseLatestReleasePayload rejects draft, prerelease, mismatched html_url a
 })
 
 test('readInstalledPluginVersion reads manifest version and handles invalid manifests safely', () => {
-  assert.equal(readInstalledPluginVersion(), '0.7.1')
+  assert.equal(readInstalledPluginVersion(), '0.8.0')
+  assert.equal(INSTALLED_PLUGIN_VERSION, readInstalledPluginVersion())
 
   const dir = mkdtempSync(join(tmpdir(), 'feishu-update-manifest-'))
   try {

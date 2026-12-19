@@ -1,6 +1,6 @@
-# Community listing materials — 0.7.1
+# Community listing materials — 0.8.0
 
-Store-listing copy and visual assets for Feishu Bridge 0.7.1. The icon,
+Store-listing copy and visual assets for Feishu Bridge 0.8.0. The icon,
 cover and six console screenshots are original works committed under
 `assets/`; the screenshots are rendered from the real built panel
 (`dist/panel.html` + `dist/panel.js` + `dist/panel.css`) with synthetic
@@ -55,6 +55,40 @@ Feishu or Lark.
   default-deny allowlists, pending items).
 - **Unofficial**: no Feishu/Lark trademark or Orca trust badge; the app name
   created during onboarding is `Feishu Bridge`.
+
+## What's new in 0.8.0
+
+- **CardKit 2.0 streaming replies & minimal metadata footer**: incremental
+  in-place CardKit 2.0 streaming replies (`streamingReplyEnabled`, default on)
+  that upgrade cleanly to the final Card 2.0 reply on completion, plus an
+  optional minimal metadata footer (`Bot · Xs`, `replyCardMetaFooter`, default
+  off, compatible with `owner-dm` jump links). New QR onboarding requests
+  `cardkit:card:write`; legacy apps missing the scope silently degrade per
+  connection to standard Card 2.0 without blocking replies. Both controls live
+  under the Card 2.0 mode selector and disable cleanly in `classic` mode.
+- **Readable group history cards**: group recent context now extracts readable
+  plain-text summaries from Feishu interactive cards instead of opaque
+  placeholders.
+- **On-demand zero-telemetry update check**: Overview tab adds a "Version &
+  Updates" card that queries GitHub Releases only when clicked (never on mount,
+  5-minute worker memory cache, fixed headers, redirect/size/timeout guards,
+  strict `isSafeReleaseUrl` validation before `shell.openExternal`, with copy
+  fallback when the external browser cannot be opened).
+- **Upgraded group picker modal**: displays 32×32 circular group avatars
+  (validated `data:image/...;base64,...` or monogram fallback), single-line
+  truncated descriptions with tooltips, search across name/description/ID,
+  in-modal Refresh button, and lightweight manual `oc_...` quick-add input.
+- **Session binding previews & inline direct send**: each session binding
+  offers a default-collapsed redacted `lastAsked`/`lastSaid` preview toggle and
+  an inline direct-send composer (`mapping.send`, 2000-char counter,
+  `Ctrl/Cmd+Enter` shortcut, fresh `clientRequestId` per send, disabled with a
+  tooltip while offline).
+- **Console polish & screenshots**: aligned panel `MAX_AVATAR_DATA_URI_LENGTH`
+  to `700_000` (matching worker `AVATAR_MAX_DATA_URI_LENGTH`), preserved wide
+  (`1440×700`) and narrow (`390×700`) scroll/sticky invariants, and recaptured
+  all 6 store screenshots (`1440×960`, light/dark) from the real v0.8.0 panel.
+- **Least privilege unchanged**: `orca-plugin.json` capabilities remain
+  strictly `secrets:own` + `storage:own`; zero new npm dependencies.
 
 ## What's new in 0.7.1
 
@@ -195,15 +229,15 @@ Feishu or Lark.
 | Asset | Requirement | Status |
 | --- | --- | --- |
 | Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 82 KB, full-bleed background |
-| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text updated for 0.7.0 |
-| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 108,594 bytes, theme `light` |
-| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 109,752 bytes, theme `dark` |
-| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 145,442 bytes, theme `light` |
-| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 147,536 bytes, theme `dark` |
-| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 87,051 bytes, theme `light` |
-| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 88,272 bytes, theme `dark` |
+| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text current for 0.8.0 |
+| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 110,967 bytes, theme `light` |
+| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 112,029 bytes, theme `dark` |
+| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 138,809 bytes, theme `light` |
+| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 140,575 bytes, theme `dark` |
+| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 88,959 bytes, theme `light` |
+| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 90,191 bytes, theme `dark` |
 
-Total screenshot size: **686,647 bytes (≈ 0.65 MiB)** across 6 PNG files,
+Total screenshot size: **681,530 bytes (≈ 0.65 MiB)** across 6 PNG files,
 within the 8 MB total limit. All six are registered in `orca-plugin.json`
 under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
@@ -215,41 +249,46 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
   The icon is an original orca mascot with chat bubbles; the cover states the
   zero-config / minimal-permission / enterprise-TLS advantages and the
   unofficial disclaimer.
-- `assets/screenshots/` contains 6 screenshots of the real built panel (all
-  native full-bleed 1440×960, no demo bar or layout switcher):
-  - **Overview** (`overview-light.png`, `overview-dark.png`): two synthetic
-    apps in the 228px rail (second app `ops-bot` disabled with switch off and
-    `已停用`), full-bleed avatar and ellipsized names, rail footer theme/lang
-    controls, detail head, four-item trust strip, KPI grid, `Needs you`
-    banner, recent task metadata list (including a `cancelled` task),
+- `assets/screenshots/` contains 6 screenshots of the real built v0.8.0 panel
+  (all native full-bleed 1440×960, no demo bar or layout switcher):
+  - **Overview** (`overview-light.png`, `overview-dark.png`): `v0.8.0 控制台`
+    brand subtitle, two synthetic apps in the 228px rail (second app `ops-bot`
+    disabled with switch off and `已停用`), full-bleed avatar and ellipsized
+    names, rail footer theme/lang controls, detail head, four-item trust strip,
+    KPI grid, `Needs you` banner, on-demand Version & Updates strip (`v0.8.0`,
+    `检查更新`), recent task metadata list (including a `cancelled` task), and
     onboarding command chips.
   - **Routing & replies** (`routing-light.png`, `routing-dark.png`): primary
     bot, `/BotName` routable bots, Card 2.0 four-mode picker with inline SVG
-    wireframes, capability switches, group and context settings.
+    wireframes, CardKit 2.0 streaming replies (`streamingReplyEnabled`, default
+    on) and optional minimal metadata footer (`replyCardMetaFooter`, shown
+    toggled on in the screenshot for demonstration; code default remains `false`),
+    plus capability switches.
   - **Diagnostic logs** (`logs-light.png`, `logs-dark.png`): current-app
     description, level filter pills, redacted badge, copy/refresh/clear
-    actions, redacted log rows including the worker `[WARN] [bridge]`
-    cloud-doc downgrade example.
+    actions, and redacted v0.8.0 log rows including the worker
+    `[WARN] [stream] cardkit:card:write missing on legacy app; degraded per connection to Card 2.0`
+    silent-degradation example.
 - Screenshot provenance: a temporary Node `http` server on `127.0.0.1`
   (outside the repo) served the final built `dist/panel.*` files plus a
   preview page injecting a mock `window.orca` frame API with synthetic data
-  and an inline synthetic PNG data-URI avatar; headless Chrome rendered the
+  and inline synthetic PNG data-URI avatars; headless Chrome rendered the
   six views. The harness was not committed and made no external requests and
   touched no real plugin storage or credentials.
-- `orca-plugin.json` description and cover alt text were refreshed for
-  0.7.0; capabilities remain exactly `secrets:own` + `storage:own`.
+- `orca-plugin.json` version is `0.8.0`; capabilities remain exactly
+  `secrets:own` + `storage:own`.
 - No mockup HTML is committed; `git ls-files | grep -i mockup` is empty.
 
 ## Screenshot list
 
 | File | Scene | Theme | Dimensions | Bytes | Caption |
 | --- | --- | --- | --- | --- | --- |
-| `assets/screenshots/overview-light.png` | Overview: KPI, Needs you and recent tasks | `light` | 1440 × 960 | 108,594 | 概览：KPI、Needs you 与最近任务 |
-| `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 109,752 | 概览（深色）：KPI、Needs you 与最近任务 |
-| `assets/screenshots/routing-light.png` | Routing: multi-bot and Card 2.0 modes | `light` | 1440 × 960 | 145,442 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 147,536 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 87,051 | 诊断日志：级别筛选与脱敏日志视图 |
-| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 88,272 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
+| `assets/screenshots/overview-light.png` | Overview: KPI, Needs you, Version & Updates and recent tasks | `light` | 1440 × 960 | 110,967 | 概览：KPI、Needs you 与最近任务 |
+| `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 112,029 | 概览（深色）：KPI、Needs you 与最近任务 |
+| `assets/screenshots/routing-light.png` | Routing: multi-bot, Card 2.0 modes and CardKit 2.0 streaming | `light` | 1440 × 960 | 138,809 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
+| `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 140,575 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
+| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 88,959 | 诊断日志：级别筛选与脱敏日志视图 |
+| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 90,191 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
 
 ## Checklist
 

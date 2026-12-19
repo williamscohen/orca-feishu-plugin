@@ -8,7 +8,7 @@ import type {
   StatusView
 } from '../protocol'
 
-export const MAX_AVATAR_DATA_URI_LENGTH = 512 * 1024
+export const MAX_AVATAR_DATA_URI_LENGTH = 700_000
 
 const AVATAR_DATA_URI_RE =
   /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/

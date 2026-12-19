@@ -23,6 +23,7 @@ import {
   isDiscreteDraftKey,
   isListTextDraftKey,
   isSafeExternalUrl,
+  isSafeReleaseUrl,
   isStringTextDraftKey,
   isTextDraftDirty,
   isUnconfiguredProfile,
@@ -996,6 +997,77 @@ test('only official Feishu/Lark https URLs may be opened externally', () => {
   assert.equal(isSafeExternalUrl('   '), false)
   assert.equal(isSafeExternalUrl(null), false)
   assert.equal(isSafeExternalUrl(42), false)
+})
+
+test('isSafeReleaseUrl accepts only exact stable-semver GitHub release tag URLs for this repo', () => {
+  // Valid stable-semver release tag URLs
+  assert.equal(
+    isSafeReleaseUrl('https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0'),
+    true
+  )
+  assert.equal(
+    isSafeReleaseUrl('  https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v1.2.3  '),
+    true
+  )
+  assert.equal(
+    isSafeReleaseUrl('https://GITHUB.COM/williamscohen/orca-feishu-plugin/releases/tag/v10.20.30'),
+    true
+  )
+  assert.equal(
+    isSafeReleaseUrl('https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.0.0'),
+    true
+  )
+
+  // Rejected URLs: http, wrong host, wrong path, query/hash/port/userinfo, prerelease, malformed
+  const rejected: unknown[] = [
+    'http://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://api.github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://github.com.evil.test/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://evil.github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://example.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://github.com/other/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://github.com/williamscohen/other-repo/releases/tag/v0.8.0',
+    'https://github.com/Williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/latest',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/0.8.0',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0/',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/../tag/v0.8.0',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0?ref=1',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0?',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0#notes',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0#',
+    'https://github.com:443/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://github.com:8443/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://user@github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://user:pass@github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://:@github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0-rc.1',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0-beta.2',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0+build.1',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v01.0.0',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.08.0',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0.1',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0\n',
+    'https://github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.\t8.0',
+    'javascript:alert(1)',
+    'file:///C:/Windows/System32/calc.exe',
+    '//github.com/williamscohen/orca-feishu-plugin/releases/tag/v0.8.0',
+    'not-a-url',
+    '',
+    '   ',
+    null,
+    undefined,
+    123,
+    {}
+  ]
+  for (const candidate of rejected) {
+    assert.equal(
+      isSafeReleaseUrl(candidate),
+      false,
+      `expected rejection for ${String(candidate)}`
+    )
+  }
 })
 
 test('an unconfigured profile needs both an empty App ID and no stored secret', () => {

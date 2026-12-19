@@ -23,6 +23,12 @@ import {
 
 export type PanelView = 'setup' | 'settings'
 
+/**
+ * Installed plugin version displayed by the panel before an on-demand update
+ * check completes. Tested against `orca-plugin.json` in `test/update-checker.test.ts`.
+ */
+export const INSTALLED_PLUGIN_VERSION = '0.8.0'
+
 /** Setup is the first-run view until an app id and a stored secret both exist. */
 export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>): PanelView {
   return config.appId.trim() !== '' && config.hasSecret ? 'settings' : 'setup'
@@ -1072,6 +1078,33 @@ export function isSafeExternalUrl(url: unknown): boolean {
     const parsed = new URL(url.trim())
     if (parsed.protocol !== 'https:') return false
     return OFFICIAL_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+const SAFE_RELEASE_PATH_RE =
+  /^\/williamscohen\/orca-feishu-plugin\/releases\/tag\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+
+/**
+ * Validates that a release page URL points strictly to this repository's
+ * GitHub stable-semver tag page over HTTPS on the default port with no
+ * credentials, query string or fragment.
+ */
+export function isSafeReleaseUrl(url: unknown): boolean {
+  if (typeof url !== 'string') return false
+  if (/[\u0000-\u001f\u007f]/.test(url)) return false
+  const trimmed = url.trim()
+  if (!trimmed || /[\s?#]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.port !== '') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.search !== '' || parsed.hash !== '') return false
+    if (parsed.hostname.toLowerCase() !== 'github.com') return false
+    if (!SAFE_RELEASE_PATH_RE.test(parsed.pathname)) return false
+    return parsed.href.toLowerCase() === trimmed.toLowerCase()
   } catch {
     return false
   }

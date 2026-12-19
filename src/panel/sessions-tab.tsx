@@ -51,13 +51,32 @@ function filterLabel(filter: BindingScopeFilter, count: number, tr: ConsoleProps
   return tr('filterTopicCount', { count })
 }
 
+const MAX_DIRECT_SEND_LENGTH = 2000
+
+interface SendState {
+  sending: boolean
+  error?: string
+  sent?: boolean
+}
+
+function newClientRequestId(): string {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID()
+    }
+  } catch {
+    // Fall through to a safe local fallback.
+  }
+  return `send_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+}
+
 /**
  * Per-app session bindings. The worker resolves scope, idleness and the live
- * Orca chat state; this view only renders them and issues rebind/reset
+ * Orca chat state; this view only renders them and issues rebind/reset/send
  * requests. It never receives or displays an App Secret.
  */
 export function SessionsTab(props: ConsoleProps): JSX.Element {
-  const { tr, config } = props
+  const { tr, config, profileStatus } = props
   const [sessions, setSessions] = useState<SessionBindingView[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -73,16 +92,28 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
   const [resetTarget, setResetTarget] = useState<SessionBindingView | null>(null)
   const [query, setQuery] = useState('')
   const [scopeFilter, setScopeFilter] = useState<BindingScopeFilter>('all')
+  const [expandedPreviews, setExpandedPreviews] = useState<Set<string>>(new Set())
+  const [openComposers, setOpenComposers] = useState<Set<string>>(new Set())
+  const [sendDrafts, setSendDrafts] = useState<Record<string, string>>({})
+  const [sendStates, setSendStates] = useState<Record<string, SendState>>({})
   const [now, setNow] = useState(() => Date.now())
   const gate = useRef(new RequestGeneration()).current
   const candidateGate = useRef(new RequestGeneration()).current
   const actionGate = useRef(new RequestGeneration()).current
+  const sendGates = useRef(new Map<string, RequestGeneration>()).current
   const mountedRef = useRef(true)
   const profileIdRef = useRef(config.id)
+  const trRef = useRef(tr)
+  trRef.current = tr
   const currentView = (): { mounted: boolean; profileId: string } => ({
     mounted: mountedRef.current,
     profileId: profileIdRef.current
   })
+
+  const invalidateSendGates = useCallback((): void => {
+    for (const keyGate of sendGates.values()) keyGate.invalidate()
+    sendGates.clear()
+  }, [sendGates])
 
   const load = useCallback(async (): Promise<void> => {
     const stamp = { mounted: mountedRef.current, profileId: config.id }
@@ -99,7 +130,7 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
       if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
       if (!result.ok) {
         setSessions([])
-        setError(result.error ?? tr('bindingsLoadFailed'))
+        setError(result.error ?? trRef.current('bindingsLoadFailed'))
         return
       }
       setSessions(result.sessions)
@@ -108,11 +139,11 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
     } catch (failure) {
       if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return
       setSessions([])
-      setError(describeError(failure, tr('bindingsLoadFailed')))
+      setError(describeError(failure, trRef.current('bindingsLoadFailed')))
     } finally {
       if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false)
     }
-  }, [config.id, gate, tr])
+  }, [config.id, gate])
 
   useEffect(() => {
     mountedRef.current = true
@@ -121,14 +152,16 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
       gate.invalidate()
       candidateGate.invalidate()
       actionGate.invalidate()
+      invalidateSendGates()
     }
-  }, [gate, candidateGate, actionGate])
+  }, [gate, candidateGate, actionGate, invalidateSendGates])
 
   useEffect(() => {
     profileIdRef.current = config.id
     gate.invalidate()
     candidateGate.invalidate()
     actionGate.invalidate()
+    invalidateSendGates()
     setSessions([])
     setLoading(false)
     setError(null)
@@ -144,8 +177,12 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
     setSelectedTarget('')
     setQuery('')
     setScopeFilter('all')
+    setExpandedPreviews(new Set())
+    setOpenComposers(new Set())
+    setSendDrafts({})
+    setSendStates({})
     void load()
-  }, [config.id, gate, candidateGate, actionGate, load])
+  }, [config.id, gate, candidateGate, actionGate, invalidateSendGates, load])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30_000)
@@ -258,9 +295,83 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
     })()
   }
 
+  const isConnected = profileStatus?.state === 'connected'
   const controlsDisabled = props.busyAny || actionBusy
   const counts = countBindingsByScope(sessions)
   const visible = filterBindings(sessions, query, scopeFilter)
+
+  const togglePreview = (key: string): void => {
+    setExpandedPreviews((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const toggleComposer = (key: string): void => {
+    setOpenComposers((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const sendDirectMessage = async (session: SessionBindingView): Promise<void> => {
+    if (!isConnected || props.busyAny) return
+    const key = session.key
+    const raw = sendDrafts[key] ?? ''
+    const text = raw.trim()
+    if (!text) return
+    if (text.length > MAX_DIRECT_SEND_LENGTH) {
+      setSendStates((current) => ({
+        ...current,
+        [key]: {
+          sending: false,
+          error: tr('bindingSendTooLong', { max: MAX_DIRECT_SEND_LENGTH })
+        }
+      }))
+      return
+    }
+    if (sendStates[key]?.sending) return
+
+    let keyGate = sendGates.get(key)
+    if (!keyGate) {
+      keyGate = new RequestGeneration()
+      sendGates.set(key, keyGate)
+    }
+    const stamp = { mounted: mountedRef.current, profileId: config.id }
+    const seq = startSessionRequest(keyGate, stamp, currentView())
+    if (seq === null) return
+
+    setSendStates((current) => ({ ...current, [key]: { sending: true } }))
+    try {
+      const result = await request('mapping.send', {
+        ...(config.id ? { profileId: config.id } : {}),
+        key,
+        text,
+        clientRequestId: newClientRequestId()
+      })
+      if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return
+      if (!result.ok) {
+        setSendStates((current) => ({
+          ...current,
+          [key]: { sending: false, error: result.error ?? tr('bindingSendFailed') }
+        }))
+        return
+      }
+      setSendDrafts((current) => ({ ...current, [key]: '' }))
+      setSendStates((current) => ({ ...current, [key]: { sending: false, sent: true } }))
+      props.notify(tr('bindingSendSuccess'), 'success')
+    } catch (failure) {
+      if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return
+      setSendStates((current) => ({
+        ...current,
+        [key]: { sending: false, error: describeError(failure, tr('bindingSendFailed')) }
+      }))
+    }
+  }
 
   return (
     <>
@@ -319,80 +430,193 @@ export function SessionsTab(props: ConsoleProps): JSX.Element {
           <EmptyState title={tr('bindingsNoMatchTitle')} hint={tr('bindingsNoMatchHint')} />
         ) : (
           <div class="binding-list">
-            {visible.map((session) => (
-              <article class="binding-card" key={session.key}>
-                <div class="binding-head">
-                  <div class="binding-source">
-                    <span class={`badge ${scopeBadgeClass(session.scope)}`}>
-                      {scopeLabel(session.scope, tr)}
+            {visible.map((session) => {
+              const previewOpen = expandedPreviews.has(session.key)
+              const composerOpen = openComposers.has(session.key)
+              const draftText = sendDrafts[session.key] ?? ''
+              const sendState = sendStates[session.key]
+              const sending = sendState?.sending === true
+              return (
+                <article class="binding-card" key={session.key}>
+                  <div class="binding-head">
+                    <div class="binding-source">
+                      <span class={`badge ${scopeBadgeClass(session.scope)}`}>
+                        {scopeLabel(session.scope, tr)}
+                      </span>
+                      <strong class="binding-title">
+                        {session.chatName || session.chatId}
+                      </strong>
+                      {session.busy ? (
+                        <span class="badge badge-amber">{tr('bindingBusy')}</span>
+                      ) : null}
+                    </div>
+                    <span
+                      class={`badge${
+                        !session.busy && session.status === 'open'
+                          ? ' badge-green'
+                          : !session.busy
+                            ? ' badge-amber'
+                            : ''
+                      }`}
+                    >
+                      {session.busy
+                        ? tr('bindingBusy')
+                        : bindingStatusLabel(session.status, tr)}
                     </span>
-                    <strong class="binding-title">
-                      {session.chatName || session.chatId}
-                    </strong>
-                    {session.busy ? (
-                      <span class="badge badge-amber">{tr('bindingBusy')}</span>
-                    ) : null}
                   </div>
-                  <span
-                    class={`badge${
-                      !session.busy && session.status === 'open'
-                        ? ' badge-green'
-                        : !session.busy
-                          ? ' badge-amber'
-                          : ''
-                    }`}
-                  >
-                    {session.busy
-                      ? tr('bindingBusy')
-                      : bindingStatusLabel(session.status, tr)}
-                  </span>
-                </div>
-                <div class="bridge-link-row">
-                  <span class="mono bridge-id">{session.chatId}</span>
-                  <span class="bridge-arrow" aria-hidden="true">
-                    ──→
-                  </span>
-                  <span>
-                    <strong>{session.botName || tr('botFallback')}</strong> ·{' '}
-                    {session.orcaChatTitle || session.orcaChatId}
-                  </span>
-                </div>
-                {session.threadKey ? (
-                  <div class="setting-hint">{tr('bindingThread', { thread: session.threadKey })}</div>
-                ) : null}
-                <div class="binding-foot">
-                  <span class="setting-hint">
-                    {tr('rebindLastActive', {
-                      time: formatRelativeTime(session.updatedAt, now, tr)
-                    })}
-                  </span>
-                  <div class="actions">
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={session.busy || controlsDisabled}
-                      onClick={() => openRebind(session)}
-                    >
-                      {tr('bindingRebind')}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={session.busy || controlsDisabled}
-                      onClick={() => {
-                        setActionError(null)
-                        setResetTarget(session)
-                      }}
-                    >
-                      {tr('bindingReset')}
-                    </button>
+                  <div class="bridge-link-row">
+                    <span class="mono bridge-id">{session.chatId}</span>
+                    <span class="bridge-arrow" aria-hidden="true">
+                      ──→
+                    </span>
+                    <span>
+                      <strong>{session.botName || tr('botFallback')}</strong> ·{' '}
+                      {session.orcaChatTitle || session.orcaChatId}
+                    </span>
                   </div>
-                </div>
-                {session.busy ? (
-                  <p class="field-hint">{tr('bindingBusyHint')}</p>
-                ) : null}
-              </article>
-            ))}
+                  {session.threadKey ? (
+                    <div class="setting-hint">
+                      {tr('bindingThread', { thread: session.threadKey })}
+                    </div>
+                  ) : null}
+                  <div class="binding-foot">
+                    <span class="setting-hint">
+                      {tr('rebindLastActive', {
+                        time: formatRelativeTime(session.updatedAt, now, tr)
+                      })}
+                    </span>
+                    <div class="actions">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        aria-expanded={previewOpen ? 'true' : 'false'}
+                        onClick={() => togglePreview(session.key)}
+                      >
+                        {previewOpen ? tr('bindingPreviewHide') : tr('bindingPreviewShow')}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        aria-expanded={composerOpen ? 'true' : 'false'}
+                        disabled={!isConnected || controlsDisabled}
+                        title={!isConnected ? tr('bindingSendOfflineTip') : undefined}
+                        onClick={() => toggleComposer(session.key)}
+                      >
+                        {tr('bindingSend')}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={session.busy || controlsDisabled}
+                        onClick={() => openRebind(session)}
+                      >
+                        {tr('bindingRebind')}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={session.busy || controlsDisabled}
+                        onClick={() => {
+                          setActionError(null)
+                          setResetTarget(session)
+                        }}
+                      >
+                        {tr('bindingReset')}
+                      </button>
+                    </div>
+                  </div>
+                  {previewOpen ? (
+                    <div class="binding-preview">
+                      {session.lastAsked || session.lastSaid ? (
+                        <>
+                          {session.lastAsked ? (
+                            <div class="binding-preview-row">
+                              <span class="binding-preview-label">
+                                {tr('bindingPreviewAsked')}
+                              </span>
+                              <span class="binding-preview-text">{session.lastAsked}</span>
+                            </div>
+                          ) : null}
+                          {session.lastSaid ? (
+                            <div class="binding-preview-row">
+                              <span class="binding-preview-label">
+                                {tr('bindingPreviewSaid')}
+                              </span>
+                              <span class="binding-preview-text">{session.lastSaid}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <span class="setting-hint">{tr('bindingPreviewEmpty')}</span>
+                      )}
+                    </div>
+                  ) : null}
+                  {composerOpen ? (
+                    <div class="binding-composer">
+                      <textarea
+                        class="textarea binding-composer-input"
+                        rows={2}
+                        maxLength={MAX_DIRECT_SEND_LENGTH}
+                        value={draftText}
+                        placeholder={tr('bindingSendPlaceholder')}
+                        aria-label={tr('bindingSend')}
+                        disabled={!isConnected || sending || props.busyAny}
+                        onInput={(event) => {
+                          const value = event.currentTarget.value
+                          setSendDrafts((current) => ({ ...current, [session.key]: value }))
+                          if (sendState?.sent || sendState?.error) {
+                            setSendStates((current) => ({
+                              ...current,
+                              [session.key]: { sending: false }
+                            }))
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                            event.preventDefault()
+                            void sendDirectMessage(session)
+                          }
+                        }}
+                      />
+                      <div class="binding-composer-foot">
+                        <span class="setting-hint mono">
+                          {draftText.length}/{MAX_DIRECT_SEND_LENGTH} · {tr('bindingSendShortcut')}
+                        </span>
+                        <div class="actions">
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={sending}
+                            onClick={() => toggleComposer(session.key)}
+                          >
+                            {tr('cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            disabled={
+                              !isConnected || sending || props.busyAny || draftText.trim() === ''
+                            }
+                            onClick={() => void sendDirectMessage(session)}
+                          >
+                            {sending ? tr('bindingSending') : tr('bindingSendSubmit')}
+                          </button>
+                        </div>
+                      </div>
+                      {sendState?.error ? <Alert tone="danger">{sendState.error}</Alert> : null}
+                      {sendState?.sent ? (
+                        <div class="binding-send-ok" role="status">
+                          {tr('bindingSendSuccess')}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {session.busy ? (
+                    <p class="field-hint">{tr('bindingBusyHint')}</p>
+                  ) : null}
+                </article>
+              )
+            })}
           </div>
         )}
         <p class="field-hint">{tr('bindingsFootHint')}</p>

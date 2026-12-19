@@ -537,6 +537,7 @@
   }
 
   // src/panel/state.ts
+  var INSTALLED_PLUGIN_VERSION = "0.8.0";
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
   }
@@ -1173,6 +1174,25 @@ ${value}` : value;
       return false;
     }
   }
+  var SAFE_RELEASE_PATH_RE = /^\/williamscohen\/orca-feishu-plugin\/releases\/tag\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+  function isSafeReleaseUrl(url) {
+    if (typeof url !== "string") return false;
+    if (/[\u0000-\u001f\u007f]/.test(url)) return false;
+    const trimmed = url.trim();
+    if (!trimmed || /[\s?#]/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:") return false;
+      if (parsed.port !== "") return false;
+      if (parsed.username !== "" || parsed.password !== "") return false;
+      if (parsed.search !== "" || parsed.hash !== "") return false;
+      if (parsed.hostname.toLowerCase() !== "github.com") return false;
+      if (!SAFE_RELEASE_PATH_RE.test(parsed.pathname)) return false;
+      return parsed.href.toLowerCase() === trimmed.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
 
   // src/panel/api.ts
   var NO_FRAME_MESSAGE = "\u8FD9\u4E2A\u9762\u677F\u9700\u8981\u5728 Orca \u684C\u9762\u5E94\u7528\u4E2D\u6253\u5F00\uFF1A\u5F53\u524D\u73AF\u5883\u6CA1\u6709 window.orca\uFF0C\u65E0\u6CD5\u8FDE\u63A5\u63D2\u4EF6 worker\u3002";
@@ -1198,9 +1218,21 @@ ${value}` : value;
     const result = await shell.openExternal(url);
     return result.opened;
   }
+  async function openReleaseUrl(url) {
+    const trimmed = typeof url === "string" ? url.trim() : "";
+    if (!isSafeReleaseUrl(trimmed)) return false;
+    const shell = frameApi()?.shell;
+    if (!shell) return false;
+    try {
+      const result = await shell.openExternal(trimmed);
+      return result.opened === true;
+    } catch {
+      return false;
+    }
+  }
 
   // src/panel/format.ts
-  var MAX_AVATAR_DATA_URI_LENGTH = 512 * 1024;
+  var MAX_AVATAR_DATA_URI_LENGTH = 7e5;
   var AVATAR_DATA_URI_RE = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
   function safeAvatarDataUri(value) {
     if (typeof value !== "string") return void 0;
@@ -1620,7 +1652,7 @@ ${value}` : value;
   var I18N = {
     zh: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v0.7.1 \u63A7\u5236\u53F0",
+      brandSub: "v0.8.0 \u63A7\u5236\u53F0",
       railApps: "\u98DE\u4E66\u5E94\u7528\uFF08{count}\uFF09",
       railAppsEmpty: "\u6682\u65E0\u5E94\u7528",
       addApp: "\u63A5\u5165\u98DE\u4E66\u5E94\u7528",
@@ -1725,6 +1757,21 @@ ${value}` : value;
       boardStep3: "\u8981\u5728\u7FA4\u91CC @\u673A\u5668\u4EBA\uFF0C\u8BF7\u5148\u5728\u300C\u5B89\u5168\u4E0E\u8BBF\u95EE\u300D\u5F00\u542F\u7FA4\u804A\u5E76\u914D\u7F6E\u53CC\u5C42\u767D\u540D\u5355\u3002",
       copiedCmd: "\u5DF2\u590D\u5236 {cmd}",
       copyCmd: "\u590D\u5236 {cmd}",
+      updateTitle: "\u7248\u672C\u4E0E\u66F4\u65B0",
+      updateDesc: "\u4EC5\u5728\u4F60\u624B\u52A8\u70B9\u51FB\u65F6\u68C0\u67E5 GitHub Releases\uFF0C\u4E0D\u540E\u53F0\u81EA\u52A8\u8054\u7F51\uFF0C\u96F6\u9065\u6D4B\u3002",
+      updateCheckBtn: "\u68C0\u67E5\u66F4\u65B0",
+      updateChecking: "\u68C0\u67E5\u4E2D\u2026",
+      updateUpToDate: "\u5DF2\u662F\u6700\u65B0",
+      updateUpToDateMeta: "\u5F53\u524D\u5DF2\u662F\u6700\u65B0\u7248\u672C v{version} \xB7 \u68C0\u67E5\u4E8E {time}",
+      updateAvailableTitle: "\u53D1\u73B0\u65B0\u7248\u672C",
+      updateAvailableRange: "v{current} \u2192 v{latest}",
+      updatePublishedAt: "\u53D1\u5E03\u4E8E {date}",
+      updateViewRelease: "\u67E5\u770B\u53D1\u5E03\u9875",
+      updateCopyLink: "\u590D\u5236\u53D1\u5E03\u9875\u94FE\u63A5",
+      updateLinkCopied: "\u5DF2\u590D\u5236\u53D1\u5E03\u9875\u94FE\u63A5\uFF0C\u8BF7\u5728\u6D4F\u89C8\u5668\u4E2D\u6253\u5F00\u3002",
+      updateOpenFallbackCopied: "\u65E0\u6CD5\u76F4\u63A5\u62C9\u8D77\u5916\u90E8\u6D4F\u89C8\u5668\uFF0C\u5DF2\u81EA\u52A8\u590D\u5236\u53D1\u5E03\u9875\u94FE\u63A5\u3002",
+      updateOpenFallbackManual: "\u65E0\u6CD5\u76F4\u63A5\u62C9\u8D77\u5916\u90E8\u6D4F\u89C8\u5668\uFF0C\u8BF7\u70B9\u51FB\u590D\u5236\u53D1\u5E03\u9875\u94FE\u63A5\u624B\u52A8\u6253\u5F00\u3002",
+      updateCheckFailed: "\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5\u3002",
       credTitle: "\u51ED\u636E\u3001\u8FDE\u63A5\u4E0E\u914D\u7F6E\u5907\u4EFD",
       credBadgeSaved: "App Secret \u5DF2\u4FDD\u5B58\u5230\u7CFB\u7EDF\u5BC6\u94A5\u5E93",
       credBadgeMissing: "App Secret \u672A\u4FDD\u5B58",
@@ -1758,7 +1805,7 @@ ${value}` : value;
       exportManualTitle: "\u590D\u5236\u914D\u7F6E JSON",
       close: "\u5173\u95ED",
       permTitle: "\u6743\u9650\u8BF4\u660E",
-      permDesc: "\u4E00\u952E\u6388\u6743\u4F7F\u7528 preset: false \u7684\u6700\u5C0F\u6743\u9650\u6A21\u677F\uFF0C\u53EA\u58F0\u660E\uFF1Aim:message\u3001im:message:send_as_bot\u3001im:message.p2p_msg:readonly\u3001im:message.group_at_msg:readonly\u3001im:message.reactions:write_only\u3001im:chat:readonly\u3001im:chat.members:read\u3001im:resource\uFF1B\u4E8B\u4EF6 im.message.receive_v1 \u4E0E im.message.recalled_v1\uFF08\u6D88\u606F\u64A4\u56DE\u53D6\u6D88\u590D\u7528\u65E2\u6709 im:message \u6743\u9650\uFF0C\u65E0\u9700\u65B0\u589E scope\uFF09\u3002\u4EC5\u5728\u5F00\u542F\u56FE\u7247\u4F20\u8F93\u65F6\u901A\u8FC7 im:resource \u4E0B\u8F7D\u76F4\u53D1/\u5BCC\u6587\u672C\u5165\u7AD9\u56FE\u7247\uFF1B\u5F15\u7528\u4E0E\u5408\u5E76\u8F6C\u53D1\u4E2D\u7684\u975E\u6587\u672C\u6761\u76EE\u4ECD\u4E0D\u4E0B\u8F7D\u3002",
+      permDesc: "\u4E00\u952E\u6388\u6743\u4F7F\u7528 preset: false \u7684\u6700\u5C0F\u6743\u9650\u6A21\u677F\uFF0C\u53EA\u58F0\u660E\uFF1Aim:message\u3001im:message:send_as_bot\u3001im:message.p2p_msg:readonly\u3001im:message.group_at_msg:readonly\u3001im:message.reactions:write_only\u3001im:chat:readonly\u3001im:chat.members:read\u3001im:resource\u3001cardkit:card:write\uFF1B\u4E8B\u4EF6 im.message.receive_v1 \u4E0E im.message.recalled_v1\uFF08\u6D88\u606F\u64A4\u56DE\u53D6\u6D88\u590D\u7528\u65E2\u6709 im:message \u6743\u9650\uFF0C\u65E0\u9700\u65B0\u589E scope\uFF1B\u65E7\u5E94\u7528\u7F3A\u5931 cardkit:card:write \u65F6\u6D41\u5F0F\u56DE\u590D\u4F1A\u6309\u8FDE\u63A5\u9759\u9ED8\u964D\u7EA7\u4E3A\u6807\u51C6 Card 2.0\uFF09\u3002\u4EC5\u5728\u5F00\u542F\u56FE\u7247\u4F20\u8F93\u65F6\u901A\u8FC7 im:resource \u4E0B\u8F7D\u76F4\u53D1/\u5BCC\u6587\u672C\u5165\u7AD9\u56FE\u7247\uFF1B\u5F15\u7528\u4E0E\u5408\u5E76\u8F6C\u53D1\u4E2D\u7684\u975E\u6587\u672C\u6761\u76EE\u4ECD\u4E0D\u4E0B\u8F7D\u3002",
       permWarning: "\u9884\u586B\u7684 addons \u4F9D\u8D56\u5E73\u53F0\u7070\u5EA6\uFF1B\u672A\u5F00\u542F\u65F6\u4F1A\u88AB\u9759\u9ED8\u5FFD\u7565\u3002\u521B\u5EFA\u540E\u8BF7\u5728\u5F00\u653E\u5E73\u53F0\u6838\u5BF9\u6743\u9650\u3001\u4E8B\u4EF6\u8BA2\u9605\u65B9\u5F0F\uFF08\u9009\u62E9\u300C\u4F7F\u7528\u957F\u8FDE\u63A5\u63A5\u6536\u4E8B\u4EF6\u300D\uFF09\u7B49\u914D\u7F6E\u3002",
       credentialsTitleAccess: "\u51ED\u636E\u4E0E\u63A5\u5165",
       secretInputPlaceholder: "\u8F93\u5165\u65B0\u7684 App Secret",
@@ -1808,6 +1855,11 @@ ${value}` : value;
       modeExpandedDesc: "\u59CB\u7EC8\u5B8C\u6574\u5C55\u793A\u5168\u90E8\u56DE\u590D\uFF0C\u9002\u5408\u77ED\u6D88\u606F\u6216\u5BA1\u9605\u3002",
       modeClassic: "\u7ECF\u5178\u6C14\u6CE1",
       modeClassicDesc: "\u4E0D\u4F7F\u7528 Card 2.0 \u5361\u7247\uFF0C\u6CBF\u7528\u5206\u6BB5 Markdown \u6587\u672C\u3002",
+      capStreamingReply: "CardKit 2.0 \u6D41\u5F0F\u56DE\u590D",
+      capStreamingReplyHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u8FB9\u751F\u6210\u8FB9\u539F\u5730\u66F4\u65B0\u5361\u7247\uFF0C\u5B8C\u6210\u540E\u5347\u7EA7\u4E3A\u6700\u7EC8 Card 2.0\uFF1B\u65E7\u5E94\u7528\u7F3A\u5931 cardkit:card:write \u65F6\u6309\u8FDE\u63A5\u9759\u9ED8\u964D\u7EA7\u4E3A\u6807\u51C6 Card 2.0\uFF0C\u4E0D\u963B\u585E\u56DE\u590D\u3002",
+      capReplyMetaFooter: "\u6781\u7B80\u5143\u4FE1\u606F\u9875\u811A\uFF08Bot \u540D \xB7 \u7528\u65F6 Xs\uFF09",
+      capReplyMetaFooterHint: "\u9ED8\u8BA4\u5173\u95ED\u3002\u5728\u6700\u7EC8 Card 2.0 \u56DE\u590D\u5E95\u90E8\u9644\u4E00\u884C\u6781\u7B80\u5143\u4FE1\u606F\uFF08Bot \u540D \xB7 \u7528\u65F6 Xs\uFF09\uFF0C\u4E0E\u7FA4\u804A\u79C1\u804A\u6A21\u5F0F\u56DE\u7FA4\u94FE\u63A5\u517C\u5BB9\u3002",
+      cardEnhancementsClassicHint: "\u5F53\u524D\u4E3A\u300C\u7ECF\u5178\u6C14\u6CE1\u300D\u6A21\u5F0F\uFF0C\u6D41\u5F0F\u56DE\u590D\u4E0E\u5143\u4FE1\u606F\u9875\u811A\u4EC5\u5728 Card 2.0 \u6A21\u5F0F\u4E0B\u751F\u6548\u3002",
       capabilitiesTitle: "\u4EA4\u4E92\u4F53\u9A8C\u4E0E\u4F20\u8F93\u80FD\u529B",
       capabilitiesDesc: "\u5F00\u5173\u5373\u65F6\u81EA\u52A8\u4FDD\u5B58\uFF0C\u4E0D\u9700\u8981\u91CD\u65B0\u8FDE\u63A5\u3002",
       capOnIt: "\u5904\u7406\u72B6\u6001\u8868\u60C5\uFF08OnIt\uFF09",
@@ -1852,7 +1904,13 @@ ${value}` : value;
       pickGroups: "\u4ECE\u5DF2\u52A0\u5165\u7FA4\u4E2D\u9009\u62E9",
       pickGroupsHint: "\u52FE\u9009\u673A\u5668\u4EBA\u5DF2\u52A0\u5165\u7684\u7FA4\u804A\u540E\u5E76\u5165\u8349\u7A3F\uFF1B\u4ECD\u8981\u4FDD\u5B58\u767D\u540D\u5355\u624D\u4F1A\u751F\u6548\u3002",
       pickGroupsTitle: "\u4ECE\u5DF2\u52A0\u5165\u7684\u7FA4\u4E2D\u9009\u62E9",
-      pickGroupsSearchPlaceholder: "\u641C\u7D22\u7FA4\u540D\u79F0\u6216 chat_id",
+      pickGroupsSearchPlaceholder: "\u641C\u7D22\u7FA4\u540D\u79F0\u3001\u7B80\u4ECB\u6216 chat_id",
+      pickGroupsRefresh: "\u5237\u65B0",
+      pickGroupsManualLabel: "\u624B\u52A8\u6DFB\u52A0\u7FA4 chat_id",
+      pickGroupsManualPlaceholder: "\u8F93\u5165 oc_ \u5F00\u5934\u7684\u7FA4 chat_id",
+      pickGroupsManualAdd: "\u52A0\u5165",
+      pickGroupsManualInvalid: "\u8BF7\u8F93\u5165\u4EE5 oc_ \u5F00\u5934\u7684\u6709\u6548\u7FA4 chat_id\u3002",
+      pickGroupsManualAdded: "\u624B\u52A8\u8F93\u5165",
       pickGroupsEmptyTitle: "\u6CA1\u6709\u53EF\u9009\u7684\u7FA4",
       pickGroupsEmptyHint: "\u673A\u5668\u4EBA\u5C1A\u672A\u52A0\u5165\u4EFB\u4F55\u7FA4\uFF0C\u6216\u98DE\u4E66\u5E94\u7528\u7F3A\u5C11 im:chat:readonly \u6743\u9650\u3002",
       pickGroupsNoMatch: "\u6CA1\u6709\u5339\u914D\u7684\u7FA4\u3002",
@@ -1948,6 +2006,20 @@ ${value}` : value;
       bindingThread: "\u8BDD\u9898 {thread}",
       bindingRebind: "\u6539\u7ED1",
       bindingReset: "\u91CD\u7F6E",
+      bindingPreviewShow: "\u5C55\u5F00\u9884\u89C8",
+      bindingPreviewHide: "\u6536\u8D77\u9884\u89C8",
+      bindingPreviewAsked: "\u6700\u8FD1\u63D0\u95EE",
+      bindingPreviewSaid: "\u6700\u8FD1\u56DE\u590D",
+      bindingPreviewEmpty: "\u6682\u65E0\u6700\u8FD1\u5BF9\u8BDD\u9884\u89C8\uFF08\u4EC5\u5C55\u793A\u8131\u654F\u6458\u8981\uFF09\u3002",
+      bindingSend: "\u53D1\u6D88\u606F",
+      bindingSendOfflineTip: "\u5E94\u7528\u672A\u8FDE\u63A5\uFF0C\u8FDE\u63A5\u540E\u53EF\u76F4\u63A5\u5411\u6B64\u98DE\u4E66\u4F1A\u8BDD\u53D1\u6D88\u606F\u3002",
+      bindingSendPlaceholder: "\u8F93\u5165\u8981\u76F4\u63A5\u53D1\u5F80\u6B64\u98DE\u4E66\u4F1A\u8BDD\u7684\u6D88\u606F\uFF08Ctrl/Cmd+Enter \u53D1\u9001\uFF09",
+      bindingSendSubmit: "\u53D1\u9001",
+      bindingSending: "\u53D1\u9001\u4E2D\u2026",
+      bindingSendSuccess: "\u6D88\u606F\u5DF2\u53D1\u9001\u3002",
+      bindingSendFailed: "\u53D1\u9001\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+      bindingSendTooLong: "\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u8D85\u8FC7 {max} \u4E2A\u5B57\u7B26\u3002",
+      bindingSendShortcut: "Ctrl/Cmd+Enter \u53D1\u9001",
       rebindTitle: "\u6539\u7ED1\u5230\u5DF2\u6709 Orca \u4F1A\u8BDD",
       rebindHint: "\u9009\u62E9\u540C\u4E00 Bot \u4E0B\u6253\u5F00\u4E14\u672A\u88AB\u5176\u5B83\u7ED1\u5B9A\u5360\u7528\u7684 Orca \u4F1A\u8BDD\uFF1A",
       rebindConfirm: "\u786E\u8BA4\u6539\u7ED1",
@@ -2119,7 +2191,7 @@ ${value}` : value;
     },
     en: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v0.7.1 Console",
+      brandSub: "v0.8.0 Console",
       railApps: "Feishu Apps ({count})",
       railAppsEmpty: "No apps yet",
       addApp: "Add Feishu app",
@@ -2224,6 +2296,21 @@ ${value}` : value;
       boardStep3: "Before @mentioning the bot in groups, enable group chats and both allowlists in Security & Access.",
       copiedCmd: "Copied {cmd}",
       copyCmd: "Copy {cmd}",
+      updateTitle: "Version & Updates",
+      updateDesc: "Checks GitHub Releases only when clicked; no background requests, zero telemetry.",
+      updateCheckBtn: "Check for updates",
+      updateChecking: "Checking\u2026",
+      updateUpToDate: "Up to date",
+      updateUpToDateMeta: "You are on the latest version v{version} \xB7 Checked at {time}",
+      updateAvailableTitle: "New version available",
+      updateAvailableRange: "v{current} \u2192 v{latest}",
+      updatePublishedAt: "Published {date}",
+      updateViewRelease: "View Release",
+      updateCopyLink: "Copy release link",
+      updateLinkCopied: "Release link copied; open it in your browser.",
+      updateOpenFallbackCopied: "Could not open the external browser; the release link has been copied.",
+      updateOpenFallbackManual: "Could not open the external browser; use Copy release link to open it manually.",
+      updateCheckFailed: "Could not check for updates; check your network and try again.",
       credTitle: "Credentials, Connection & Backup",
       credBadgeSaved: "App Secret stored in OS keychain",
       credBadgeMissing: "App Secret not saved",
@@ -2257,7 +2344,7 @@ ${value}` : value;
       exportManualTitle: "Copy configuration JSON",
       close: "Close",
       permTitle: "Permissions",
-      permDesc: "One-click authorization uses a preset: false least-privilege template declaring only im:message, im:message:send_as_bot, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read, im:resource, and the im.message.receive_v1 and im.message.recalled_v1 events (recall cancellation reuses the existing im:message scope; no new scope is added). Inbound direct/rich-text images download through im:resource only when image transfer is enabled; non-text items in quotes and merged forwards are still not downloaded.",
+      permDesc: "One-click authorization uses a preset: false least-privilege template declaring only im:message, im:message:send_as_bot, im:message.p2p_msg:readonly, im:message.group_at_msg:readonly, im:message.reactions:write_only, im:chat:readonly, im:chat.members:read, im:resource, cardkit:card:write, and the im.message.receive_v1 and im.message.recalled_v1 events (recall cancellation reuses the existing im:message scope; older apps missing cardkit:card:write silently degrade streaming replies per connection to standard Card 2.0). Inbound direct/rich-text images download through im:resource only when image transfer is enabled; non-text items in quotes and merged forwards are still not downloaded.",
       permWarning: "Prefilled addons depend on a platform rollout and are silently ignored when unavailable. After creating the app, verify permissions and event subscription mode (choose \u201CUse long connection to receive events\u201D) in the open platform.",
       credentialsTitleAccess: "Credentials & Access",
       secretInputPlaceholder: "Enter a new App Secret",
@@ -2307,6 +2394,11 @@ ${value}` : value;
       modeExpandedDesc: "Always shows the full reply inline; good for short replies or review.",
       modeClassic: "Classic bubbles",
       modeClassicDesc: "No Card 2.0 frame; sends chunked Markdown bubbles.",
+      capStreamingReply: "CardKit 2.0 streaming replies",
+      capStreamingReplyHint: "On by default. Streams incremental text into a CardKit 2.0 card and upgrades in place on completion; older apps missing cardkit:card:write silently degrade per connection to standard Card 2.0.",
+      capReplyMetaFooter: "Minimal metadata footer (Bot \xB7 Xs)",
+      capReplyMetaFooterHint: "Off by default. Appends a minimal metadata line (Bot \xB7 Xs) to final Card 2.0 replies; coexists with the group owner-DM jump link.",
+      cardEnhancementsClassicHint: "Classic bubbles mode is selected; streaming replies and the metadata footer apply only to Card 2.0 modes.",
       capabilitiesTitle: "Interaction & Transfer Capabilities",
       capabilitiesDesc: "Toggles auto-save instantly without reconnecting.",
       capOnIt: "Working reaction (OnIt)",
@@ -2351,7 +2443,13 @@ ${value}` : value;
       pickGroups: "Pick joined groups",
       pickGroupsHint: "Tick joined group chats to merge into the draft; the allowlist still needs to be saved to take effect.",
       pickGroupsTitle: "Pick Joined Groups",
-      pickGroupsSearchPlaceholder: "Search group name or chat_id",
+      pickGroupsSearchPlaceholder: "Search group name, description or chat_id",
+      pickGroupsRefresh: "Refresh",
+      pickGroupsManualLabel: "Add group chat_id manually",
+      pickGroupsManualPlaceholder: "Enter a group chat_id starting with oc_",
+      pickGroupsManualAdd: "Add",
+      pickGroupsManualInvalid: "Enter a valid group chat_id starting with oc_.",
+      pickGroupsManualAdded: "Manual",
       pickGroupsEmptyTitle: "No groups to pick",
       pickGroupsEmptyHint: "The bot has not joined any group, or the Feishu app lacks im:chat:readonly.",
       pickGroupsNoMatch: "No matching groups.",
@@ -2447,6 +2545,20 @@ ${value}` : value;
       bindingThread: "Thread {thread}",
       bindingRebind: "Rebind",
       bindingReset: "Reset",
+      bindingPreviewShow: "Show preview",
+      bindingPreviewHide: "Hide preview",
+      bindingPreviewAsked: "Last prompt",
+      bindingPreviewSaid: "Last reply",
+      bindingPreviewEmpty: "No recent preview yet (redacted summary only).",
+      bindingSend: "Send message",
+      bindingSendOfflineTip: "App is offline; connect before sending messages to this Feishu chat.",
+      bindingSendPlaceholder: "Type a message to send to this Feishu chat (Ctrl/Cmd+Enter to send)",
+      bindingSendSubmit: "Send",
+      bindingSending: "Sending\u2026",
+      bindingSendSuccess: "Message sent.",
+      bindingSendFailed: "Could not send message; try again.",
+      bindingSendTooLong: "Message cannot exceed {max} characters.",
+      bindingSendShortcut: "Ctrl/Cmd+Enter to send",
       rebindTitle: "Rebind to an Existing Orca Chat",
       rebindHint: "Pick an open Orca chat under the same Bot that is not occupied by another binding:",
       rebindConfirm: "Confirm rebind",
@@ -2657,13 +2769,130 @@ ${value}` : value;
     writeStoredChoice(LANG_STORAGE_KEY, lang, storage);
   }
 
+  // src/panel/icons.tsx
+  function Icon({
+    name,
+    size = 14
+  }) {
+    const common = {
+      width: size,
+      height: size,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 2,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": true
+    };
+    switch (name) {
+      case "plus":
+        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 5v14M5 12h14" }) });
+      case "refresh":
+        return /* @__PURE__ */ u3("svg", { ...common, children: [
+          /* @__PURE__ */ u3("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }),
+          /* @__PURE__ */ u3("path", { d: "M21 3v6h-6" })
+        ] });
+      case "shield":
+        return /* @__PURE__ */ u3("svg", { ...common, "stroke-width": 2.2, children: /* @__PURE__ */ u3("path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }) });
+      case "lock":
+        return /* @__PURE__ */ u3("svg", { ...common, "stroke-width": 2.2, children: [
+          /* @__PURE__ */ u3("rect", { width: "18", height: "11", x: "3", y: "11", rx: "2" }),
+          /* @__PURE__ */ u3("path", { d: "M7 11V7a5 5 0 0 1 10 0v4" })
+        ] });
+      case "copy":
+        return /* @__PURE__ */ u3("svg", { ...common, children: [
+          /* @__PURE__ */ u3("rect", { width: "12", height: "12", x: "9", y: "9", rx: "2" }),
+          /* @__PURE__ */ u3("path", { d: "M5 15V5a2 2 0 0 1 2-2h10" })
+        ] });
+      case "trash":
+        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" }) });
+      case "spark":
+        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" }) });
+      case "terminal":
+        return /* @__PURE__ */ u3("svg", { ...common, children: [
+          /* @__PURE__ */ u3("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
+          /* @__PURE__ */ u3("path", { d: "m7 9 3 3-3 3M13 15h4" })
+        ] });
+      case "chevron":
+        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "m9 6 6 6-6 6" }) });
+      case "search":
+        return /* @__PURE__ */ u3("svg", { ...common, children: [
+          /* @__PURE__ */ u3("circle", { cx: "11", cy: "11", r: "7" }),
+          /* @__PURE__ */ u3("path", { d: "m20 20-3.5-3.5" })
+        ] });
+      case "download":
+        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 4v11m0 0 4-4m-4 4-4-4M4 20h16" }) });
+      case "upload":
+        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 20V9m0 0 4 4m-4-4-4 4M4 4h16" }) });
+    }
+  }
+  function ModeWireframe({ mode }) {
+    if (mode === "smart") {
+      return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
+        /* @__PURE__ */ u3("rect", { x: "2", y: "2", width: "84", height: "38", rx: "5", stroke: "currentColor", "stroke-opacity": "0.28" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "7", width: "38", height: "4", rx: "2", fill: "currentColor", "fill-opacity": "0.72" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "14", width: "70", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.28" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "19", width: "56", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.28" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "26", width: "72", height: "9", rx: "3", fill: "currentColor", "fill-opacity": "0.1" }),
+        /* @__PURE__ */ u3("rect", { x: "12", y: "29", width: "28", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" })
+      ] });
+    }
+    if (mode === "compact") {
+      return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
+        /* @__PURE__ */ u3("rect", { x: "2", y: "2", width: "84", height: "38", rx: "5", stroke: "currentColor", "stroke-opacity": "0.28" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "8", width: "46", height: "4", rx: "2", fill: "currentColor", "fill-opacity": "0.72" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "15", width: "72", height: "19", rx: "4", fill: "currentColor", "fill-opacity": "0.1" }),
+        /* @__PURE__ */ u3("rect", { x: "13", y: "20", width: "36", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" }),
+        /* @__PURE__ */ u3("rect", { x: "13", y: "26", width: "52", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.25" })
+      ] });
+    }
+    if (mode === "expanded") {
+      return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
+        /* @__PURE__ */ u3("rect", { x: "2", y: "2", width: "84", height: "38", rx: "5", stroke: "currentColor", "stroke-opacity": "0.28" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "7", width: "40", height: "4", rx: "2", fill: "currentColor", "fill-opacity": "0.72" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "14", width: "72", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "20", width: "66", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "26", width: "70", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" }),
+        /* @__PURE__ */ u3("rect", { x: "8", y: "32", width: "48", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" })
+      ] });
+    }
+    return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
+      /* @__PURE__ */ u3("rect", { x: "6", y: "5", width: "64", height: "13", rx: "5", fill: "currentColor", "fill-opacity": "0.1" }),
+      /* @__PURE__ */ u3("rect", { x: "12", y: "10", width: "44", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" }),
+      /* @__PURE__ */ u3("rect", { x: "6", y: "22", width: "74", height: "14", rx: "5", fill: "currentColor", "fill-opacity": "0.1" }),
+      /* @__PURE__ */ u3("rect", { x: "12", y: "27", width: "56", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" })
+    ] });
+  }
+
   // src/panel/tabs-shared.tsx
   var EMPTY_PAIRING = { active: false };
+  var MANUAL_GROUP_ID_RE = /^oc_[A-Za-z0-9_-]{1,120}$/;
   function countdownLabel(expiresAt, now) {
     if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return "--:--";
     const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1e3));
     const minutes = Math.floor(seconds / 60);
     return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+  }
+  function GroupAvatar({
+    name,
+    dataUri
+  }) {
+    const safe = safeAvatarDataUri(dataUri);
+    const [failed, setFailed] = d2(false);
+    h2(() => {
+      setFailed(false);
+    }, [safe]);
+    return /* @__PURE__ */ u3("span", { class: "group-picker-avatar", "aria-hidden": "true", children: safe && !failed ? /* @__PURE__ */ u3(
+      "img",
+      {
+        class: "group-picker-avatar-img",
+        src: safe,
+        alt: "",
+        draggable: false,
+        onError: () => setFailed(true)
+      }
+    ) : /* @__PURE__ */ u3("span", { class: "group-picker-avatar-monogram", children: monogramFor(name) }) });
   }
   function GroupPickerModal({
     open,
@@ -2674,17 +2903,57 @@ ${value}` : value;
     tr
   }) {
     const [chats, setChats] = d2([]);
+    const [manualChats, setManualChats] = d2([]);
     const [loading, setLoading] = d2(false);
     const [error, setError] = d2(null);
     const [query, setQuery] = d2("");
+    const [manualInput, setManualInput] = d2("");
+    const [manualError, setManualError] = d2(null);
     const [selected, setSelected] = d2(/* @__PURE__ */ new Set());
     const requestGate = A2(new RequestGeneration()).current;
+    const mountedRef = A2(true);
+    const trRef = A2(tr);
+    trRef.current = tr;
+    h2(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        requestGate.invalidate();
+      };
+    }, [requestGate]);
+    const loadChats = q2(async () => {
+      const seq = requestGate.next();
+      setError(null);
+      setLoading(true);
+      try {
+        const result = await request(
+          "chats.list",
+          configId ? { profileId: configId } : void 0
+        );
+        if (!mountedRef.current || !requestGate.isCurrent(seq)) return;
+        if (!result.ok) {
+          setChats([]);
+          setError(result.error ?? trRef.current("pickGroupsLoadFailed"));
+          return;
+        }
+        setChats(result.chats);
+      } catch (failure) {
+        if (!mountedRef.current || !requestGate.isCurrent(seq)) return;
+        setChats([]);
+        setError(describeError(failure, trRef.current("pickGroupsLoadFailed")));
+      } finally {
+        if (mountedRef.current && requestGate.isCurrent(seq)) setLoading(false);
+      }
+    }, [configId, requestGate]);
     h2(() => {
       requestGate.invalidate();
       setChats([]);
+      setManualChats([]);
       setError(null);
       setLoading(false);
       setQuery("");
+      setManualInput("");
+      setManualError(null);
       setSelected(/* @__PURE__ */ new Set());
     }, [configId, requestGate]);
     h2(() => {
@@ -2692,46 +2961,52 @@ ${value}` : value;
         requestGate.invalidate();
         return;
       }
-      const seq = requestGate.next();
       setQuery("");
+      setManualInput("");
+      setManualError(null);
+      setManualChats([]);
       setSelected(/* @__PURE__ */ new Set());
-      setError(null);
-      setLoading(true);
-      void (async () => {
-        try {
-          const result = await request(
-            "chats.list",
-            configId ? { profileId: configId } : void 0
-          );
-          if (!requestGate.isCurrent(seq)) return;
-          if (!result.ok) {
-            setChats([]);
-            setError(result.error ?? tr("pickGroupsLoadFailed"));
-            return;
-          }
-          setChats(result.chats);
-        } catch (failure) {
-          if (!requestGate.isCurrent(seq)) return;
-          setChats([]);
-          setError(describeError(failure, tr("pickGroupsLoadFailed")));
-        } finally {
-          if (requestGate.isCurrent(seq)) setLoading(false);
-        }
-      })();
-    }, [open, configId, requestGate, tr]);
+      void loadChats();
+    }, [open, configId, requestGate, loadChats]);
     if (!open) return null;
     const savedGroups = new Set(
       draft.groupAllowlist.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("#"))
     );
+    const mergedChats = [
+      ...manualChats.filter((entry) => !chats.some((chat) => chat.id === entry.id)),
+      ...chats
+    ];
+    const manualIds = new Set(manualChats.map((entry) => entry.id));
     const needle = query.trim().toLowerCase();
-    const visibleChats = chats.filter(
-      (chat) => !needle || chat.id.toLowerCase().includes(needle) || (chat.name ?? "").toLowerCase().includes(needle)
+    const visibleChats = mergedChats.filter(
+      (chat) => !needle || chat.id.toLowerCase().includes(needle) || (chat.name ?? "").toLowerCase().includes(needle) || (chat.description ?? "").toLowerCase().includes(needle)
     );
     const toggleSelected = (id, checked) => {
       setSelected((current) => {
         const next = new Set(current);
         if (checked) next.add(id);
         else next.delete(id);
+        return next;
+      });
+    };
+    const addManualGroup = () => {
+      const id = manualInput.trim();
+      if (!MANUAL_GROUP_ID_RE.test(id)) {
+        setManualError(tr("pickGroupsManualInvalid"));
+        return;
+      }
+      if (savedGroups.has(id)) {
+        setManualError(tr("pickGroupsAlreadySaved"));
+        return;
+      }
+      setManualError(null);
+      setManualInput("");
+      setManualChats(
+        (current) => current.some((item) => item.id === id) ? current : [{ id }, ...current]
+      );
+      setSelected((current) => {
+        const next = new Set(current);
+        next.add(id);
         return next;
       });
     };
@@ -2754,21 +3029,73 @@ ${value}` : value;
         onConfirm: confirmPicker,
         children: [
           /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("pickGroupsSelectHint") }),
-          /* @__PURE__ */ u3("div", { class: "search-wrap", children: /* @__PURE__ */ u3(
-            "input",
-            {
-              class: "input",
-              type: "search",
-              value: query,
-              placeholder: tr("pickGroupsSearchPlaceholder"),
-              disabled: loading,
-              onInput: (event) => setQuery(event.currentTarget.value)
-            }
-          ) }),
+          /* @__PURE__ */ u3("div", { class: "group-picker-toolbar", children: [
+            /* @__PURE__ */ u3("div", { class: "search-wrap", children: /* @__PURE__ */ u3(
+              "input",
+              {
+                class: "input",
+                type: "search",
+                value: query,
+                placeholder: tr("pickGroupsSearchPlaceholder"),
+                "aria-label": tr("pickGroupsSearchPlaceholder"),
+                disabled: loading,
+                onInput: (event) => setQuery(event.currentTarget.value)
+              }
+            ) }),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm",
+                disabled: loading,
+                onClick: () => void loadChats(),
+                children: [
+                  /* @__PURE__ */ u3(Icon, { name: "refresh", size: 13 }),
+                  /* @__PURE__ */ u3("span", { children: loading ? tr("refreshing") : tr("pickGroupsRefresh") })
+                ]
+              }
+            )
+          ] }),
+          /* @__PURE__ */ u3("div", { class: "group-picker-manual", children: [
+            /* @__PURE__ */ u3(
+              "input",
+              {
+                class: "input mono",
+                type: "text",
+                value: manualInput,
+                placeholder: tr("pickGroupsManualPlaceholder"),
+                "aria-label": tr("pickGroupsManualLabel"),
+                onInput: (event) => {
+                  setManualInput(event.currentTarget.value);
+                  if (manualError) setManualError(null);
+                },
+                onKeyDown: (event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    if (manualInput.trim() === "") return;
+                    addManualGroup();
+                  }
+                }
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm",
+                disabled: manualInput.trim() === "",
+                onClick: addManualGroup,
+                children: tr("pickGroupsManualAdd")
+              }
+            )
+          ] }),
+          manualError ? /* @__PURE__ */ u3("p", { class: "field-hint group-picker-manual-error", children: manualError }) : null,
           error ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: error }) : null,
-          loading ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("pickGroupsLoading") }) : chats.length === 0 && !error ? /* @__PURE__ */ u3(EmptyState, { title: tr("pickGroupsEmptyTitle"), hint: tr("pickGroupsEmptyHint") }) : /* @__PURE__ */ u3("div", { class: "check-list modal-picker-list", children: visibleChats.length === 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("pickGroupsNoMatch") }) : visibleChats.map((chat) => {
+          loading ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("pickGroupsLoading") }) : mergedChats.length === 0 && !error ? /* @__PURE__ */ u3(EmptyState, { title: tr("pickGroupsEmptyTitle"), hint: tr("pickGroupsEmptyHint") }) : /* @__PURE__ */ u3("div", { class: "check-list modal-picker-list", children: visibleChats.length === 0 ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("pickGroupsNoMatch") }) : visibleChats.map((chat) => {
             const present = savedGroups.has(chat.id);
-            return /* @__PURE__ */ u3("label", { class: "check-row", children: [
+            const displayName = chat.name || chat.id;
+            const isManual = !chats.some((entry) => entry.id === chat.id) && manualIds.has(chat.id);
+            return /* @__PURE__ */ u3("label", { class: "check-row group-picker-row", children: [
               /* @__PURE__ */ u3(
                 "input",
                 {
@@ -2778,8 +3105,15 @@ ${value}` : value;
                   onChange: (event) => toggleSelected(chat.id, event.currentTarget.checked)
                 }
               ),
-              /* @__PURE__ */ u3("span", { class: "check-label", children: chat.name || chat.id }),
-              /* @__PURE__ */ u3("span", { class: "field-hint mono", children: chat.name ? `${chat.id}${present ? ` \xB7 ${tr("pickGroupsAlreadySaved")}` : ""}` : present ? tr("pickGroupsAlreadySaved") : "" })
+              /* @__PURE__ */ u3(GroupAvatar, { name: displayName, dataUri: chat.avatarDataUri }),
+              /* @__PURE__ */ u3("span", { class: "group-picker-info", children: [
+                /* @__PURE__ */ u3("span", { class: "group-picker-title-row", children: [
+                  /* @__PURE__ */ u3("span", { class: "check-label group-picker-name", children: displayName }),
+                  present ? /* @__PURE__ */ u3("span", { class: "badge", children: tr("pickGroupsAlreadySaved") }) : isManual ? /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("pickGroupsManualAdded") }) : null
+                ] }),
+                chat.description ? /* @__PURE__ */ u3("span", { class: "group-picker-desc", title: chat.description, children: chat.description }) : null,
+                /* @__PURE__ */ u3("span", { class: "group-picker-id mono", children: chat.id })
+              ] })
             ] }, chat.id);
           }) })
         ]
@@ -3338,102 +3672,6 @@ ${value}` : value;
     }
   }
 
-  // src/panel/icons.tsx
-  function Icon({
-    name,
-    size = 14
-  }) {
-    const common = {
-      width: size,
-      height: size,
-      viewBox: "0 0 24 24",
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": 2,
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": true
-    };
-    switch (name) {
-      case "plus":
-        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 5v14M5 12h14" }) });
-      case "refresh":
-        return /* @__PURE__ */ u3("svg", { ...common, children: [
-          /* @__PURE__ */ u3("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }),
-          /* @__PURE__ */ u3("path", { d: "M21 3v6h-6" })
-        ] });
-      case "shield":
-        return /* @__PURE__ */ u3("svg", { ...common, "stroke-width": 2.2, children: /* @__PURE__ */ u3("path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }) });
-      case "lock":
-        return /* @__PURE__ */ u3("svg", { ...common, "stroke-width": 2.2, children: [
-          /* @__PURE__ */ u3("rect", { width: "18", height: "11", x: "3", y: "11", rx: "2" }),
-          /* @__PURE__ */ u3("path", { d: "M7 11V7a5 5 0 0 1 10 0v4" })
-        ] });
-      case "copy":
-        return /* @__PURE__ */ u3("svg", { ...common, children: [
-          /* @__PURE__ */ u3("rect", { width: "12", height: "12", x: "9", y: "9", rx: "2" }),
-          /* @__PURE__ */ u3("path", { d: "M5 15V5a2 2 0 0 1 2-2h10" })
-        ] });
-      case "trash":
-        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" }) });
-      case "spark":
-        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" }) });
-      case "terminal":
-        return /* @__PURE__ */ u3("svg", { ...common, children: [
-          /* @__PURE__ */ u3("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
-          /* @__PURE__ */ u3("path", { d: "m7 9 3 3-3 3M13 15h4" })
-        ] });
-      case "chevron":
-        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "m9 6 6 6-6 6" }) });
-      case "search":
-        return /* @__PURE__ */ u3("svg", { ...common, children: [
-          /* @__PURE__ */ u3("circle", { cx: "11", cy: "11", r: "7" }),
-          /* @__PURE__ */ u3("path", { d: "m20 20-3.5-3.5" })
-        ] });
-      case "download":
-        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 4v11m0 0 4-4m-4 4-4-4M4 20h16" }) });
-      case "upload":
-        return /* @__PURE__ */ u3("svg", { ...common, children: /* @__PURE__ */ u3("path", { d: "M12 20V9m0 0 4 4m-4-4-4 4M4 4h16" }) });
-    }
-  }
-  function ModeWireframe({ mode }) {
-    if (mode === "smart") {
-      return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
-        /* @__PURE__ */ u3("rect", { x: "2", y: "2", width: "84", height: "38", rx: "5", stroke: "currentColor", "stroke-opacity": "0.28" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "7", width: "38", height: "4", rx: "2", fill: "currentColor", "fill-opacity": "0.72" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "14", width: "70", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.28" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "19", width: "56", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.28" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "26", width: "72", height: "9", rx: "3", fill: "currentColor", "fill-opacity": "0.1" }),
-        /* @__PURE__ */ u3("rect", { x: "12", y: "29", width: "28", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" })
-      ] });
-    }
-    if (mode === "compact") {
-      return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
-        /* @__PURE__ */ u3("rect", { x: "2", y: "2", width: "84", height: "38", rx: "5", stroke: "currentColor", "stroke-opacity": "0.28" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "8", width: "46", height: "4", rx: "2", fill: "currentColor", "fill-opacity": "0.72" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "15", width: "72", height: "19", rx: "4", fill: "currentColor", "fill-opacity": "0.1" }),
-        /* @__PURE__ */ u3("rect", { x: "13", y: "20", width: "36", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" }),
-        /* @__PURE__ */ u3("rect", { x: "13", y: "26", width: "52", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.25" })
-      ] });
-    }
-    if (mode === "expanded") {
-      return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
-        /* @__PURE__ */ u3("rect", { x: "2", y: "2", width: "84", height: "38", rx: "5", stroke: "currentColor", "stroke-opacity": "0.28" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "7", width: "40", height: "4", rx: "2", fill: "currentColor", "fill-opacity": "0.72" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "14", width: "72", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "20", width: "66", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "26", width: "70", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" }),
-        /* @__PURE__ */ u3("rect", { x: "8", y: "32", width: "48", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.32" })
-      ] });
-    }
-    return /* @__PURE__ */ u3("svg", { width: "88", height: "42", viewBox: "0 0 88 42", fill: "none", "aria-hidden": "true", children: [
-      /* @__PURE__ */ u3("rect", { x: "6", y: "5", width: "64", height: "13", rx: "5", fill: "currentColor", "fill-opacity": "0.1" }),
-      /* @__PURE__ */ u3("rect", { x: "12", y: "10", width: "44", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" }),
-      /* @__PURE__ */ u3("rect", { x: "6", y: "22", width: "74", height: "14", rx: "5", fill: "currentColor", "fill-opacity": "0.1" }),
-      /* @__PURE__ */ u3("rect", { x: "12", y: "27", width: "56", height: "3", rx: "1.5", fill: "currentColor", "fill-opacity": "0.45" })
-    ] });
-  }
-
   // src/panel/logs-tab.tsx
   var STATUS_REFRESH_THROTTLE_MS = 1500;
   function levelLabel(level, tr) {
@@ -3640,6 +3878,11 @@ ${value}` : value;
   }
 
   // src/panel/overview-tab.tsx
+  function formatReleaseDate(iso) {
+    if (typeof iso !== "string") return null;
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(iso);
+    return match ? match[1] : null;
+  }
   var MODE_LABEL_KEYS = {
     smart: "modeSmart",
     compact: "modeCompact",
@@ -3701,10 +3944,74 @@ ${value}` : value;
     const [importText, setImportText] = d2("");
     const [fileError, setFileError] = d2(null);
     const [now, setNow] = d2(() => Date.now());
+    const [updateChecking, setUpdateChecking] = d2(false);
+    const [updateResult, setUpdateResult] = d2(null);
+    const [updateError, setUpdateError] = d2(null);
+    const [releaseOpenFallback, setReleaseOpenFallback] = d2(false);
+    const hasCheckedUpdateRef = A2(false);
+    const updateGate = A2(new RequestGeneration()).current;
+    const mountedRef = A2(true);
+    h2(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        updateGate.invalidate();
+      };
+    }, [updateGate]);
     h2(() => {
       const timer = setInterval(() => setNow(Date.now()), 3e4);
       return () => clearInterval(timer);
     }, []);
+    const checkForUpdates = async () => {
+      const seq = updateGate.next();
+      const force = hasCheckedUpdateRef.current;
+      hasCheckedUpdateRef.current = true;
+      setUpdateChecking(true);
+      setUpdateError(null);
+      setReleaseOpenFallback(false);
+      try {
+        const result = await request("update.check", { force });
+        if (!mountedRef.current || !updateGate.isCurrent(seq)) return;
+        if (!result.ok) {
+          setUpdateResult(result.currentVersion ? result : null);
+          setUpdateError(result.error ?? tr("updateCheckFailed"));
+          return;
+        }
+        setUpdateResult(result);
+        setUpdateError(null);
+      } catch (failure) {
+        if (!mountedRef.current || !updateGate.isCurrent(seq)) return;
+        setUpdateResult(null);
+        setUpdateError(describeError(failure, tr("updateCheckFailed")));
+      } finally {
+        if (mountedRef.current && updateGate.isCurrent(seq)) {
+          setUpdateChecking(false);
+        }
+      }
+    };
+    const currentVersion = updateResult?.currentVersion || INSTALLED_PLUGIN_VERSION;
+    const safeReleaseUrl = updateResult?.releaseUrl && isSafeReleaseUrl(updateResult.releaseUrl) ? updateResult.releaseUrl.trim() : null;
+    const releaseDate = formatReleaseDate(updateResult?.publishedAt);
+    const handleViewRelease = async () => {
+      if (!safeReleaseUrl) return;
+      const opened = await openReleaseUrl(safeReleaseUrl);
+      if (!mountedRef.current) return;
+      if (!opened) {
+        setReleaseOpenFallback(true);
+        const copied = await copyText(safeReleaseUrl);
+        if (!mountedRef.current) return;
+        notify(
+          copied ? tr("updateOpenFallbackCopied") : tr("updateOpenFallbackManual"),
+          "info"
+        );
+      }
+    };
+    const handleCopyReleaseLink = async () => {
+      if (!safeReleaseUrl) return;
+      const copied = await copyText(safeReleaseUrl);
+      if (!mountedRef.current) return;
+      notify(copied ? tr("updateLinkCopied") : tr("copyFailed"), copied ? "success" : "danger");
+    };
     const state = profileStatus?.state ?? "disconnected";
     const metrics = profileStatus?.metrics;
     const messagesToday = metricCount(metrics?.messagesToday);
@@ -3787,6 +4094,71 @@ ${value}` : value;
           }
         )
       ] }) : null,
+      /* @__PURE__ */ u3("section", { class: "fb-card update-card", children: [
+        /* @__PURE__ */ u3("div", { class: "update-row", children: [
+          /* @__PURE__ */ u3("div", { class: "update-info", children: [
+            /* @__PURE__ */ u3("div", { class: "update-title-line", children: [
+              /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("updateTitle") }),
+              /* @__PURE__ */ u3("span", { class: "badge mono", children: [
+                "v",
+                currentVersion
+              ] }),
+              updateResult && updateResult.ok && !updateResult.hasUpdate && !updateChecking ? /* @__PURE__ */ u3("span", { class: "badge badge-green", children: tr("updateUpToDate") }) : null,
+              updateResult && updateResult.ok && updateResult.hasUpdate && !updateChecking ? /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("updateAvailableTitle") }) : null
+            ] }),
+            /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: updateResult && updateResult.ok && !updateResult.hasUpdate && !updateChecking ? tr("updateUpToDateMeta", {
+              version: currentVersion,
+              time: formatLocalTime(updateResult.checkedAt)
+            }) : tr("updateDesc") })
+          ] }),
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: updateChecking,
+              onClick: () => void checkForUpdates(),
+              children: [
+                /* @__PURE__ */ u3(Icon, { name: "refresh", size: 13 }),
+                /* @__PURE__ */ u3("span", { children: updateChecking ? tr("updateChecking") : tr("updateCheckBtn") })
+              ]
+            }
+          )
+        ] }),
+        updateResult && updateResult.ok && updateResult.hasUpdate && updateResult.latestVersion ? /* @__PURE__ */ u3("div", { class: "update-banner", role: "status", children: [
+          /* @__PURE__ */ u3("div", { class: "update-banner-text", children: [
+            /* @__PURE__ */ u3("div", { class: "update-banner-title", children: tr("updateAvailableRange", {
+              current: currentVersion,
+              latest: updateResult.latestVersion
+            }) }),
+            releaseDate ? /* @__PURE__ */ u3("div", { class: "setting-hint", children: tr("updatePublishedAt", { date: releaseDate }) }) : null
+          ] }),
+          safeReleaseUrl ? /* @__PURE__ */ u3("div", { class: "actions", children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-primary btn-sm",
+                onClick: () => void handleViewRelease(),
+                children: tr("updateViewRelease")
+              }
+            ),
+            releaseOpenFallback ? /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm",
+                onClick: () => void handleCopyReleaseLink(),
+                children: [
+                  /* @__PURE__ */ u3(Icon, { name: "copy", size: 13 }),
+                  /* @__PURE__ */ u3("span", { children: tr("updateCopyLink") })
+                ]
+              }
+            ) : null
+          ] }) : null
+        ] }) : null,
+        updateError ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: updateError }) : null
+      ] }),
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
           /* @__PURE__ */ u3("div", { children: /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("recentTasks") }) }),
@@ -4070,6 +4442,7 @@ ${value}` : value;
     const botList = bots.length > 0 ? bots : draft.botName ? [{ id: "current", name: draft.botName, agent: "", paused: false }] : [];
     const groupCount = countAllowlistIds(draft.groupAllowlist);
     const groupMemberCount = countAllowlistIds(draft.groupSenderAllowlist);
+    const isClassicCard = draft.replyCardMode === "classic";
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
@@ -4182,7 +4555,30 @@ ${value}` : value;
             },
             mode
           );
-        }) })
+        }) }),
+        /* @__PURE__ */ u3("div", { class: "setting-group", children: [
+          /* @__PURE__ */ u3(
+            Switch,
+            {
+              checked: draft.streamingReplyEnabled,
+              onChange: (checked) => props.onAutoSave({ streamingReplyEnabled: checked }),
+              disabled: busy || isClassicCard,
+              label: tr("capStreamingReply"),
+              hint: tr("capStreamingReplyHint")
+            }
+          ),
+          /* @__PURE__ */ u3(
+            Switch,
+            {
+              checked: draft.replyCardMetaFooter,
+              onChange: (checked) => props.onAutoSave({ replyCardMetaFooter: checked }),
+              disabled: busy || isClassicCard,
+              label: tr("capReplyMetaFooter"),
+              hint: tr("capReplyMetaFooterHint")
+            }
+          )
+        ] }),
+        isClassicCard ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("cardEnhancementsClassicHint") }) : null
       ] }),
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: /* @__PURE__ */ u3("div", { children: [
@@ -4523,8 +4919,18 @@ ${value}` : value;
     if (filter === "group") return tr("filterGroupCount", { count });
     return tr("filterTopicCount", { count });
   }
+  var MAX_DIRECT_SEND_LENGTH = 2e3;
+  function newClientRequestId() {
+    try {
+      if (typeof globalThis.crypto?.randomUUID === "function") {
+        return globalThis.crypto.randomUUID();
+      }
+    } catch {
+    }
+    return `send_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
   function SessionsTab(props) {
-    const { tr, config } = props;
+    const { tr, config, profileStatus } = props;
     const [sessions, setSessions] = d2([]);
     const [loading, setLoading] = d2(false);
     const [error, setError] = d2(null);
@@ -4540,16 +4946,27 @@ ${value}` : value;
     const [resetTarget, setResetTarget] = d2(null);
     const [query, setQuery] = d2("");
     const [scopeFilter, setScopeFilter] = d2("all");
+    const [expandedPreviews, setExpandedPreviews] = d2(/* @__PURE__ */ new Set());
+    const [openComposers, setOpenComposers] = d2(/* @__PURE__ */ new Set());
+    const [sendDrafts, setSendDrafts] = d2({});
+    const [sendStates, setSendStates] = d2({});
     const [now, setNow] = d2(() => Date.now());
     const gate = A2(new RequestGeneration()).current;
     const candidateGate = A2(new RequestGeneration()).current;
     const actionGate = A2(new RequestGeneration()).current;
+    const sendGates = A2(/* @__PURE__ */ new Map()).current;
     const mountedRef = A2(true);
     const profileIdRef = A2(config.id);
+    const trRef = A2(tr);
+    trRef.current = tr;
     const currentView = () => ({
       mounted: mountedRef.current,
       profileId: profileIdRef.current
     });
+    const invalidateSendGates = q2(() => {
+      for (const keyGate of sendGates.values()) keyGate.invalidate();
+      sendGates.clear();
+    }, [sendGates]);
     const load = q2(async () => {
       const stamp = { mounted: mountedRef.current, profileId: config.id };
       const seq = startSessionRequest(gate, stamp, currentView());
@@ -4565,7 +4982,7 @@ ${value}` : value;
         if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return;
         if (!result.ok) {
           setSessions([]);
-          setError(result.error ?? tr("bindingsLoadFailed"));
+          setError(result.error ?? trRef.current("bindingsLoadFailed"));
           return;
         }
         setSessions(result.sessions);
@@ -4574,11 +4991,11 @@ ${value}` : value;
       } catch (failure) {
         if (!sessionResponseIsCurrent(gate, seq, stamp, currentView())) return;
         setSessions([]);
-        setError(describeError(failure, tr("bindingsLoadFailed")));
+        setError(describeError(failure, trRef.current("bindingsLoadFailed")));
       } finally {
         if (sessionResponseIsCurrent(gate, seq, stamp, currentView())) setLoading(false);
       }
-    }, [config.id, gate, tr]);
+    }, [config.id, gate]);
     h2(() => {
       mountedRef.current = true;
       return () => {
@@ -4586,13 +5003,15 @@ ${value}` : value;
         gate.invalidate();
         candidateGate.invalidate();
         actionGate.invalidate();
+        invalidateSendGates();
       };
-    }, [gate, candidateGate, actionGate]);
+    }, [gate, candidateGate, actionGate, invalidateSendGates]);
     h2(() => {
       profileIdRef.current = config.id;
       gate.invalidate();
       candidateGate.invalidate();
       actionGate.invalidate();
+      invalidateSendGates();
       setSessions([]);
       setLoading(false);
       setError(null);
@@ -4608,8 +5027,12 @@ ${value}` : value;
       setSelectedTarget("");
       setQuery("");
       setScopeFilter("all");
+      setExpandedPreviews(/* @__PURE__ */ new Set());
+      setOpenComposers(/* @__PURE__ */ new Set());
+      setSendDrafts({});
+      setSendStates({});
       void load();
-    }, [config.id, gate, candidateGate, actionGate, load]);
+    }, [config.id, gate, candidateGate, actionGate, invalidateSendGates, load]);
     h2(() => {
       const timer = setInterval(() => setNow(Date.now()), 3e4);
       return () => clearInterval(timer);
@@ -4716,9 +5139,78 @@ ${value}` : value;
         }
       })();
     };
+    const isConnected = profileStatus?.state === "connected";
     const controlsDisabled = props.busyAny || actionBusy;
     const counts = countBindingsByScope(sessions);
     const visible = filterBindings(sessions, query, scopeFilter);
+    const togglePreview = (key) => {
+      setExpandedPreviews((current) => {
+        const next = new Set(current);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+    };
+    const toggleComposer = (key) => {
+      setOpenComposers((current) => {
+        const next = new Set(current);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+    };
+    const sendDirectMessage = async (session) => {
+      if (!isConnected || props.busyAny) return;
+      const key = session.key;
+      const raw = sendDrafts[key] ?? "";
+      const text = raw.trim();
+      if (!text) return;
+      if (text.length > MAX_DIRECT_SEND_LENGTH) {
+        setSendStates((current) => ({
+          ...current,
+          [key]: {
+            sending: false,
+            error: tr("bindingSendTooLong", { max: MAX_DIRECT_SEND_LENGTH })
+          }
+        }));
+        return;
+      }
+      if (sendStates[key]?.sending) return;
+      let keyGate = sendGates.get(key);
+      if (!keyGate) {
+        keyGate = new RequestGeneration();
+        sendGates.set(key, keyGate);
+      }
+      const stamp = { mounted: mountedRef.current, profileId: config.id };
+      const seq = startSessionRequest(keyGate, stamp, currentView());
+      if (seq === null) return;
+      setSendStates((current) => ({ ...current, [key]: { sending: true } }));
+      try {
+        const result = await request("mapping.send", {
+          ...config.id ? { profileId: config.id } : {},
+          key,
+          text,
+          clientRequestId: newClientRequestId()
+        });
+        if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
+        if (!result.ok) {
+          setSendStates((current) => ({
+            ...current,
+            [key]: { sending: false, error: result.error ?? tr("bindingSendFailed") }
+          }));
+          return;
+        }
+        setSendDrafts((current) => ({ ...current, [key]: "" }));
+        setSendStates((current) => ({ ...current, [key]: { sending: false, sent: true } }));
+        props.notify(tr("bindingSendSuccess"), "success");
+      } catch (failure) {
+        if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
+        setSendStates((current) => ({
+          ...current,
+          [key]: { sending: false, error: describeError(failure, tr("bindingSendFailed")) }
+        }));
+      }
+    };
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
@@ -4765,64 +5257,166 @@ ${value}` : value;
         botErrors.map((message) => /* @__PURE__ */ u3(Alert, { tone: "warning", children: message }, message)),
         notice ? /* @__PURE__ */ u3(Alert, { tone: "info", children: notice }) : null,
         actionError && !rebind && !resetTarget ? /* @__PURE__ */ u3(Alert, { children: actionError }) : null,
-        sessions.length === 0 && !loading && !error ? /* @__PURE__ */ u3(EmptyState, { title: tr("bindingsEmptyTitle"), hint: tr("bindingsEmptyHint") }) : visible.length === 0 && sessions.length > 0 ? /* @__PURE__ */ u3(EmptyState, { title: tr("bindingsNoMatchTitle"), hint: tr("bindingsNoMatchHint") }) : /* @__PURE__ */ u3("div", { class: "binding-list", children: visible.map((session) => /* @__PURE__ */ u3("article", { class: "binding-card", children: [
-          /* @__PURE__ */ u3("div", { class: "binding-head", children: [
-            /* @__PURE__ */ u3("div", { class: "binding-source", children: [
-              /* @__PURE__ */ u3("span", { class: `badge ${scopeBadgeClass(session.scope)}`, children: scopeLabel2(session.scope, tr) }),
-              /* @__PURE__ */ u3("strong", { class: "binding-title", children: session.chatName || session.chatId }),
-              session.busy ? /* @__PURE__ */ u3("span", { class: "badge badge-amber", children: tr("bindingBusy") }) : null
-            ] }),
-            /* @__PURE__ */ u3(
-              "span",
-              {
-                class: `badge${!session.busy && session.status === "open" ? " badge-green" : !session.busy ? " badge-amber" : ""}`,
-                children: session.busy ? tr("bindingBusy") : bindingStatusLabel(session.status, tr)
-              }
-            )
-          ] }),
-          /* @__PURE__ */ u3("div", { class: "bridge-link-row", children: [
-            /* @__PURE__ */ u3("span", { class: "mono bridge-id", children: session.chatId }),
-            /* @__PURE__ */ u3("span", { class: "bridge-arrow", "aria-hidden": "true", children: "\u2500\u2500\u2192" }),
-            /* @__PURE__ */ u3("span", { children: [
-              /* @__PURE__ */ u3("strong", { children: session.botName || tr("botFallback") }),
-              " \xB7",
-              " ",
-              session.orcaChatTitle || session.orcaChatId
-            ] })
-          ] }),
-          session.threadKey ? /* @__PURE__ */ u3("div", { class: "setting-hint", children: tr("bindingThread", { thread: session.threadKey }) }) : null,
-          /* @__PURE__ */ u3("div", { class: "binding-foot", children: [
-            /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("rebindLastActive", {
-              time: formatRelativeTime(session.updatedAt, now, tr)
-            }) }),
-            /* @__PURE__ */ u3("div", { class: "actions", children: [
+        sessions.length === 0 && !loading && !error ? /* @__PURE__ */ u3(EmptyState, { title: tr("bindingsEmptyTitle"), hint: tr("bindingsEmptyHint") }) : visible.length === 0 && sessions.length > 0 ? /* @__PURE__ */ u3(EmptyState, { title: tr("bindingsNoMatchTitle"), hint: tr("bindingsNoMatchHint") }) : /* @__PURE__ */ u3("div", { class: "binding-list", children: visible.map((session) => {
+          const previewOpen = expandedPreviews.has(session.key);
+          const composerOpen = openComposers.has(session.key);
+          const draftText = sendDrafts[session.key] ?? "";
+          const sendState = sendStates[session.key];
+          const sending = sendState?.sending === true;
+          return /* @__PURE__ */ u3("article", { class: "binding-card", children: [
+            /* @__PURE__ */ u3("div", { class: "binding-head", children: [
+              /* @__PURE__ */ u3("div", { class: "binding-source", children: [
+                /* @__PURE__ */ u3("span", { class: `badge ${scopeBadgeClass(session.scope)}`, children: scopeLabel2(session.scope, tr) }),
+                /* @__PURE__ */ u3("strong", { class: "binding-title", children: session.chatName || session.chatId }),
+                session.busy ? /* @__PURE__ */ u3("span", { class: "badge badge-amber", children: tr("bindingBusy") }) : null
+              ] }),
               /* @__PURE__ */ u3(
-                "button",
+                "span",
                 {
-                  type: "button",
-                  class: "btn btn-sm",
-                  disabled: session.busy || controlsDisabled,
-                  onClick: () => openRebind(session),
-                  children: tr("bindingRebind")
-                }
-              ),
-              /* @__PURE__ */ u3(
-                "button",
-                {
-                  type: "button",
-                  class: "btn btn-sm",
-                  disabled: session.busy || controlsDisabled,
-                  onClick: () => {
-                    setActionError(null);
-                    setResetTarget(session);
-                  },
-                  children: tr("bindingReset")
+                  class: `badge${!session.busy && session.status === "open" ? " badge-green" : !session.busy ? " badge-amber" : ""}`,
+                  children: session.busy ? tr("bindingBusy") : bindingStatusLabel(session.status, tr)
                 }
               )
-            ] })
-          ] }),
-          session.busy ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("bindingBusyHint") }) : null
-        ] }, session.key)) }),
+            ] }),
+            /* @__PURE__ */ u3("div", { class: "bridge-link-row", children: [
+              /* @__PURE__ */ u3("span", { class: "mono bridge-id", children: session.chatId }),
+              /* @__PURE__ */ u3("span", { class: "bridge-arrow", "aria-hidden": "true", children: "\u2500\u2500\u2192" }),
+              /* @__PURE__ */ u3("span", { children: [
+                /* @__PURE__ */ u3("strong", { children: session.botName || tr("botFallback") }),
+                " \xB7",
+                " ",
+                session.orcaChatTitle || session.orcaChatId
+              ] })
+            ] }),
+            session.threadKey ? /* @__PURE__ */ u3("div", { class: "setting-hint", children: tr("bindingThread", { thread: session.threadKey }) }) : null,
+            /* @__PURE__ */ u3("div", { class: "binding-foot", children: [
+              /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("rebindLastActive", {
+                time: formatRelativeTime(session.updatedAt, now, tr)
+              }) }),
+              /* @__PURE__ */ u3("div", { class: "actions", children: [
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    "aria-expanded": previewOpen ? "true" : "false",
+                    onClick: () => togglePreview(session.key),
+                    children: previewOpen ? tr("bindingPreviewHide") : tr("bindingPreviewShow")
+                  }
+                ),
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    "aria-expanded": composerOpen ? "true" : "false",
+                    disabled: !isConnected || controlsDisabled,
+                    title: !isConnected ? tr("bindingSendOfflineTip") : void 0,
+                    onClick: () => toggleComposer(session.key),
+                    children: tr("bindingSend")
+                  }
+                ),
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: session.busy || controlsDisabled,
+                    onClick: () => openRebind(session),
+                    children: tr("bindingRebind")
+                  }
+                ),
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: session.busy || controlsDisabled,
+                    onClick: () => {
+                      setActionError(null);
+                      setResetTarget(session);
+                    },
+                    children: tr("bindingReset")
+                  }
+                )
+              ] })
+            ] }),
+            previewOpen ? /* @__PURE__ */ u3("div", { class: "binding-preview", children: session.lastAsked || session.lastSaid ? /* @__PURE__ */ u3(S, { children: [
+              session.lastAsked ? /* @__PURE__ */ u3("div", { class: "binding-preview-row", children: [
+                /* @__PURE__ */ u3("span", { class: "binding-preview-label", children: tr("bindingPreviewAsked") }),
+                /* @__PURE__ */ u3("span", { class: "binding-preview-text", children: session.lastAsked })
+              ] }) : null,
+              session.lastSaid ? /* @__PURE__ */ u3("div", { class: "binding-preview-row", children: [
+                /* @__PURE__ */ u3("span", { class: "binding-preview-label", children: tr("bindingPreviewSaid") }),
+                /* @__PURE__ */ u3("span", { class: "binding-preview-text", children: session.lastSaid })
+              ] }) : null
+            ] }) : /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("bindingPreviewEmpty") }) }) : null,
+            composerOpen ? /* @__PURE__ */ u3("div", { class: "binding-composer", children: [
+              /* @__PURE__ */ u3(
+                "textarea",
+                {
+                  class: "textarea binding-composer-input",
+                  rows: 2,
+                  maxLength: MAX_DIRECT_SEND_LENGTH,
+                  value: draftText,
+                  placeholder: tr("bindingSendPlaceholder"),
+                  "aria-label": tr("bindingSend"),
+                  disabled: !isConnected || sending || props.busyAny,
+                  onInput: (event) => {
+                    const value = event.currentTarget.value;
+                    setSendDrafts((current) => ({ ...current, [session.key]: value }));
+                    if (sendState?.sent || sendState?.error) {
+                      setSendStates((current) => ({
+                        ...current,
+                        [session.key]: { sending: false }
+                      }));
+                    }
+                  },
+                  onKeyDown: (event) => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                      event.preventDefault();
+                      void sendDirectMessage(session);
+                    }
+                  }
+                }
+              ),
+              /* @__PURE__ */ u3("div", { class: "binding-composer-foot", children: [
+                /* @__PURE__ */ u3("span", { class: "setting-hint mono", children: [
+                  draftText.length,
+                  "/",
+                  MAX_DIRECT_SEND_LENGTH,
+                  " \xB7 ",
+                  tr("bindingSendShortcut")
+                ] }),
+                /* @__PURE__ */ u3("div", { class: "actions", children: [
+                  /* @__PURE__ */ u3(
+                    "button",
+                    {
+                      type: "button",
+                      class: "btn btn-sm",
+                      disabled: sending,
+                      onClick: () => toggleComposer(session.key),
+                      children: tr("cancel")
+                    }
+                  ),
+                  /* @__PURE__ */ u3(
+                    "button",
+                    {
+                      type: "button",
+                      class: "btn btn-primary btn-sm",
+                      disabled: !isConnected || sending || props.busyAny || draftText.trim() === "",
+                      onClick: () => void sendDirectMessage(session),
+                      children: sending ? tr("bindingSending") : tr("bindingSendSubmit")
+                    }
+                  )
+                ] })
+              ] }),
+              sendState?.error ? /* @__PURE__ */ u3(Alert, { tone: "danger", children: sendState.error }) : null,
+              sendState?.sent ? /* @__PURE__ */ u3("div", { class: "binding-send-ok", role: "status", children: tr("bindingSendSuccess") }) : null
+            ] }) : null,
+            session.busy ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("bindingBusyHint") }) : null
+          ] }, session.key);
+        }) }),
         /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("bindingsFootHint") })
       ] }),
       rebind ? /* @__PURE__ */ u3(

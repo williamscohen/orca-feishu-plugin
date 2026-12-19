@@ -1,13 +1,21 @@
 /** @jsxImportSource preact */
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import type { JSX } from 'preact'
-import type { TaskStatus } from '../protocol'
+import type { TaskStatus, UpdateCheckResult } from '../protocol'
+import { describeError, openReleaseUrl, request } from './api'
 import { copyText } from './clipboard'
 import { Alert, Switch } from './components'
 import type { ConsoleProps } from './console-props'
-import { formatDuration, formatRelativeTime, metricCount } from './format'
+import { formatDuration, formatLocalTime, formatRelativeTime, metricCount } from './format'
 import { Icon } from './icons'
+import { INSTALLED_PLUGIN_VERSION, isSafeReleaseUrl, RequestGeneration } from './state'
 import { DangerZone } from './tabs-shared'
+
+function formatReleaseDate(iso: string | undefined): string | null {
+  if (typeof iso !== 'string') return null
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(iso)
+  return match ? match[1] : null
+}
 
 const MODE_LABEL_KEYS: Record<string, string> = {
   smart: 'modeSmart',
@@ -75,11 +83,83 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
   const [importText, setImportText] = useState('')
   const [fileError, setFileError] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
+  const [updateError, setUpdateError] = useState<string | null>(null)
+  const [releaseOpenFallback, setReleaseOpenFallback] = useState(false)
+  const hasCheckedUpdateRef = useRef(false)
+  const updateGate = useRef(new RequestGeneration()).current
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      updateGate.invalidate()
+    }
+  }, [updateGate])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30_000)
     return () => clearInterval(timer)
   }, [])
+
+  const checkForUpdates = async (): Promise<void> => {
+    const seq = updateGate.next()
+    const force = hasCheckedUpdateRef.current
+    hasCheckedUpdateRef.current = true
+    setUpdateChecking(true)
+    setUpdateError(null)
+    setReleaseOpenFallback(false)
+    try {
+      const result = await request('update.check', { force })
+      if (!mountedRef.current || !updateGate.isCurrent(seq)) return
+      if (!result.ok) {
+        setUpdateResult(result.currentVersion ? result : null)
+        setUpdateError(result.error ?? tr('updateCheckFailed'))
+        return
+      }
+      setUpdateResult(result)
+      setUpdateError(null)
+    } catch (failure) {
+      if (!mountedRef.current || !updateGate.isCurrent(seq)) return
+      setUpdateResult(null)
+      setUpdateError(describeError(failure, tr('updateCheckFailed')))
+    } finally {
+      if (mountedRef.current && updateGate.isCurrent(seq)) {
+        setUpdateChecking(false)
+      }
+    }
+  }
+
+  const currentVersion = updateResult?.currentVersion || INSTALLED_PLUGIN_VERSION
+  const safeReleaseUrl =
+    updateResult?.releaseUrl && isSafeReleaseUrl(updateResult.releaseUrl)
+      ? updateResult.releaseUrl.trim()
+      : null
+  const releaseDate = formatReleaseDate(updateResult?.publishedAt)
+
+  const handleViewRelease = async (): Promise<void> => {
+    if (!safeReleaseUrl) return
+    const opened = await openReleaseUrl(safeReleaseUrl)
+    if (!mountedRef.current) return
+    if (!opened) {
+      setReleaseOpenFallback(true)
+      const copied = await copyText(safeReleaseUrl)
+      if (!mountedRef.current) return
+      notify(
+        copied ? tr('updateOpenFallbackCopied') : tr('updateOpenFallbackManual'),
+        'info'
+      )
+    }
+  }
+
+  const handleCopyReleaseLink = async (): Promise<void> => {
+    if (!safeReleaseUrl) return
+    const copied = await copyText(safeReleaseUrl)
+    if (!mountedRef.current) return
+    notify(copied ? tr('updateLinkCopied') : tr('copyFailed'), copied ? 'success' : 'danger')
+  }
 
   const state = profileStatus?.state ?? 'disconnected'
   const metrics = profileStatus?.metrics
@@ -181,6 +261,81 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
           </button>
         </div>
       ) : null}
+
+      <section class="fb-card update-card">
+        <div class="update-row">
+          <div class="update-info">
+            <div class="update-title-line">
+              <h3 class="fb-card-title">{tr('updateTitle')}</h3>
+              <span class="badge mono">v{currentVersion}</span>
+              {updateResult && updateResult.ok && !updateResult.hasUpdate && !updateChecking ? (
+                <span class="badge badge-green">{tr('updateUpToDate')}</span>
+              ) : null}
+              {updateResult && updateResult.ok && updateResult.hasUpdate && !updateChecking ? (
+                <span class="badge badge-primary">{tr('updateAvailableTitle')}</span>
+              ) : null}
+            </div>
+            <p class="fb-card-desc">
+              {updateResult && updateResult.ok && !updateResult.hasUpdate && !updateChecking
+                ? tr('updateUpToDateMeta', {
+                    version: currentVersion,
+                    time: formatLocalTime(updateResult.checkedAt)
+                  })
+                : tr('updateDesc')}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={updateChecking}
+            onClick={() => void checkForUpdates()}
+          >
+            <Icon name="refresh" size={13} />
+            <span>{updateChecking ? tr('updateChecking') : tr('updateCheckBtn')}</span>
+          </button>
+        </div>
+
+        {updateResult && updateResult.ok && updateResult.hasUpdate && updateResult.latestVersion ? (
+          <div class="update-banner" role="status">
+            <div class="update-banner-text">
+              <div class="update-banner-title">
+                {tr('updateAvailableRange', {
+                  current: currentVersion,
+                  latest: updateResult.latestVersion
+                })}
+              </div>
+              {releaseDate ? (
+                <div class="setting-hint">
+                  {tr('updatePublishedAt', { date: releaseDate })}
+                </div>
+              ) : null}
+            </div>
+            {safeReleaseUrl ? (
+              <div class="actions">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onClick={() => void handleViewRelease()}
+                >
+                  {tr('updateViewRelease')}
+                </button>
+                {releaseOpenFallback ? (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => void handleCopyReleaseLink()}
+                  >
+                    <Icon name="copy" size={13} />
+                    <span>{tr('updateCopyLink')}</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {updateError ? <Alert tone="warning">{updateError}</Alert> : null}
+      </section>
 
       <section class="fb-card">
         <div class="fb-card-head">

@@ -3,7 +3,7 @@
 import '../protocol'
 import type { PluginRequests } from 'orca'
 import type { OrcaFrameApi } from 'orca/frame'
-import { isSafeExternalUrl } from './state'
+import { isSafeExternalUrl, isSafeReleaseUrl } from './state'
 
 export const NO_FRAME_MESSAGE =
   '这个面板需要在 Orca 桌面应用中打开：当前环境没有 window.orca，无法连接插件 worker。'
@@ -49,4 +49,21 @@ export async function openExternal(url: string): Promise<boolean> {
   if (!shell) return false
   const result = await shell.openExternal(url)
   return result.opened
+}
+
+/**
+ * Opens a verified GitHub release tag URL in the OS browser; false when the
+ * URL fails the strict release allowlist or the frame shell is unavailable.
+ */
+export async function openReleaseUrl(url: string): Promise<boolean> {
+  const trimmed = typeof url === 'string' ? url.trim() : ''
+  if (!isSafeReleaseUrl(trimmed)) return false
+  const shell = frameApi()?.shell
+  if (!shell) return false
+  try {
+    const result = await shell.openExternal(trimmed)
+    return result.opened === true
+  } catch {
+    return false
+  }
 }

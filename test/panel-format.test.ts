@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { LogEntryView, SessionBindingView } from '../src/protocol'
+import { AVATAR_MAX_DATA_URI_LENGTH } from '../src/bot-avatar'
 import {
   BINDING_SCOPE_FILTERS,
   LOG_LEVEL_FILTERS,
@@ -57,6 +58,8 @@ test('safeAvatarDataUri rejects remote URLs, SVG and malformed payloads', () => 
 })
 
 test('safeAvatarDataUri rejects payloads above the length bound', () => {
+  assert.equal(MAX_AVATAR_DATA_URI_LENGTH, 700_000)
+  assert.equal(MAX_AVATAR_DATA_URI_LENGTH, AVATAR_MAX_DATA_URI_LENGTH)
   const prefix = 'data:image/png;base64,'
   const exact = prefix + 'A'.repeat(MAX_AVATAR_DATA_URI_LENGTH - prefix.length)
   assert.equal(safeAvatarDataUri(exact), exact)
