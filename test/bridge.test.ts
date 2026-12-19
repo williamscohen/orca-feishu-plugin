@@ -10,6 +10,7 @@ import {
   HANDOFF_STATIC_PREFIX,
   NOTIFY,
   buildSubject,
+  formatReplyCardFooter,
   groupAppLink,
   resolveAsyncReplyHeader,
   resolveAsyncWaitNotice,
@@ -71,6 +72,7 @@ interface SentRecord {
     | { markdown: string }
     | { text: string }
     | { card: object }
+    | { cardId: string }
     | { image: { source: Buffer } }
     | { file: { source: Buffer; fileName: string } }
   options?: { replyTo?: string; replyInThread?: boolean }
@@ -6885,5 +6887,542 @@ test('hidden async pushes still obey recall, stop, async push off and policy gat
     } finally {
       ctx.stateFile.cleanup()
     }
+  }
+})
+
+function mockCardKitRawClient(options: { failCreateError?: Error } = {}) {
+  const calls: Array<{
+    op: 'create' | 'content' | 'settings' | 'update'
+    cardId?: string
+    elementId?: string
+    content?: string
+    settings?: Record<string, unknown>
+    card?: Record<string, unknown>
+    sequence?: number
+  }> = []
+  let seqId = 0
+  const rawClient = {
+    cardkit: {
+      v1: {
+        card: {
+          async create(req: { data: { data: string } }) {
+            calls.push({ op: 'create', card: JSON.parse(req.data.data) })
+            if (options.failCreateError) throw options.failCreateError
+            seqId += 1
+            return { code: 0, data: { card_id: `ck_${seqId}` } }
+          },
+          async settings(req: { path: { card_id: string }; data: { settings: string; sequence: number } }) {
+            calls.push({
+              op: 'settings',
+              cardId: req.path.card_id,
+              settings: JSON.parse(req.data.settings),
+              sequence: req.data.sequence
+            })
+            return { code: 0 }
+          },
+          async update(req: { path: { card_id: string }; data: { card: { data: string }; sequence: number } }) {
+            calls.push({
+              op: 'update',
+              cardId: req.path.card_id,
+              card: JSON.parse(req.data.card.data),
+              sequence: req.data.sequence
+            })
+            return { code: 0 }
+          }
+        },
+        cardElement: {
+          async content(req: {
+            path: { card_id: string; element_id: string }
+            data: { content: string; sequence: number }
+          }) {
+            calls.push({
+              op: 'content',
+              cardId: req.path.card_id,
+              elementId: req.path.element_id,
+              content: req.data.content,
+              sequence: req.data.sequence
+            })
+            return { code: 0 }
+          }
+        }
+      }
+    }
+  }
+  return { rawClient, calls }
+}
+
+test('Bridge streams incremental anchored deltas via CardKit 2.0 and upgrades in place with meta + owner-dm footer', async () => {
+  const kit = mockCardKitRawClient()
+  let lastBody = ''
+  let poll = 0
+  const outcomes: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+    },
+    async sendHandoff(input) {
+      lastBody = input.body
+    },
+    async readReply() {
+      poll += 1
+      // Baseline read before handoff contains an older turn's reply.
+      if (poll === 1) {
+        return {
+          text: 'older reply',
+          state: 'idle',
+          entries: [
+            { kind: 'message', role: 'user', text: 'old turn' },
+            { kind: 'message', role: 'assistant', text: 'OLD_TURN_MUST_NOT_LEAK' }
+          ],
+          limited: false
+        }
+      }
+      // Poll 2: working, handoff not echoed yet -> must NOT leak OLD_TURN_MUST_NOT_LEAK.
+      if (poll === 2) {
+        return {
+          text: 'older reply',
+          state: 'working',
+          entries: [
+            { kind: 'message', role: 'user', text: 'old turn' },
+            { kind: 'message', role: 'assistant', text: 'OLD_TURN_MUST_NOT_LEAK' },
+            { kind: 'tool', name: 'read_file', state: 'running' }
+          ],
+          limited: false
+        }
+      }
+      // Poll 3: working, first delta anchored to this handoff.
+      if (poll === 3) {
+        return {
+          text: '第一段',
+          state: 'working',
+          entries: [
+            { kind: 'message', role: 'user', text: 'old turn' },
+            { kind: 'message', role: 'assistant', text: 'OLD_TURN_MUST_NOT_LEAK' },
+            { kind: 'message', role: 'user', text: `Envelope\n${lastBody}` },
+            { kind: 'message', role: 'assistant', text: '第一段' }
+          ],
+          limited: false
+        }
+      }
+      // Poll 4: working, second delta.
+      if (poll === 4) {
+        return {
+          text: '第一段\n第二段',
+          state: 'working',
+          entries: [
+            { kind: 'message', role: 'user', text: `Envelope\n${lastBody}` },
+            { kind: 'message', role: 'assistant', text: '第一段\n第二段' }
+          ],
+          limited: false
+        }
+      }
+      // Poll 5: settled final reply.
+      return {
+        text: '第一段\n第二段\n最终结论',
+        state: 'idle',
+        entries: [
+          { kind: 'message', role: 'user', text: `Envelope\n${lastBody}` },
+          { kind: 'message', role: 'assistant', text: '第一段\n第二段\n最终结论' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      channelOverrides: { rawClient: kit.rawClient },
+      config: {
+        replyCardMode: 'smart',
+        streamingReplyEnabled: true,
+        replyCardMetaFooter: true,
+        groupReplyMode: 'owner-dm'
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 5000 },
+      observer: {
+        taskStarted: () => ({
+          finish: (status) => outcomes.push(status)
+        })
+      }
+    }
+  )
+  try {
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(group('m_stream_1', 'ou_user')),
+      { allowed: true }
+    )
+    await settle(ctx.bridge)
+
+    // Never leaked the previous turn's text.
+    assert.equal(JSON.stringify(kit.calls).includes('OLD_TURN_MUST_NOT_LEAK'), false)
+    // Sent exactly one Feishu message (`{ cardId }`), no duplicate standard card.
+    assert.equal(ctx.sent.length, 1)
+    assert.equal(ctx.sent[0]!.chatId, 'ou_user')
+    assert.deepEqual(ctx.sent[0]!.input, { cardId: 'ck_1' })
+
+    // Verify lifecycle order & strict sequence: create -> content(1) -> settings(2) -> update(3).
+    assert.deepEqual(
+      kit.calls.map((c) => ({ op: c.op, seq: c.sequence })),
+      [
+        { op: 'create', seq: undefined },
+        { op: 'content', seq: 1 },
+        { op: 'settings', seq: 2 },
+        { op: 'update', seq: 3 }
+      ]
+    )
+    const updatedCard = JSON.stringify(kit.calls.at(-1)?.card)
+    assert.match(updatedCard, /最终结论/)
+    assert.match(updatedCard, /TestBot · 用时 \d+s/)
+    assert.match(updatedCard, /回到原群：https:\/\/applink\.feishu\.cn\/client\/chat\/open\?openChatId=oc_group/)
+    assert.deepEqual(outcomes, ['done'])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('Bridge caches cardkitUnsupported on permission error, degrades cleanly without double send, and skips CardKit on next turn', async () => {
+  const permErr = Object.assign(new Error('permission denied: cardkit:card:write'), { code: 99991672 })
+  const kit = mockCardKitRawClient({ failCreateError: permErr })
+  let lastBody = ''
+  let turnNumber = 0
+  let turnPoll = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+    },
+    async sendHandoff(input) {
+      lastBody = input.body
+      turnNumber += 1
+      turnPoll = 0
+    },
+    async readReply() {
+      if (!lastBody) return { text: null, state: 'idle', entries: [], limited: false }
+      turnPoll += 1
+      if (turnPoll === 1) {
+        return {
+          text: `部分内容 ${turnNumber}`,
+          state: 'working',
+          entries: [
+            { kind: 'message', role: 'user', text: lastBody },
+            { kind: 'message', role: 'assistant', text: `部分内容 ${turnNumber}` }
+          ],
+          limited: false
+        }
+      }
+      return {
+        text: `完整回复 ${turnNumber}`,
+        state: 'idle',
+        entries: [
+          { kind: 'message', role: 'user', text: lastBody },
+          { kind: 'message', role: 'assistant', text: `完整回复 ${turnNumber}` }
+        ],
+        limited: false
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: DM_MAPPING,
+      channelOverrides: { rawClient: kit.rawClient },
+      config: { replyCardMode: 'smart', streamingReplyEnabled: true },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 5000 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_perm_1', 'first')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(kit.calls.length, 1, 'first turn tries CardKit once')
+    assert.equal(ctx.sent.length, 1, 'falls back to single Card 2.0 reply with no duplicate')
+    assert.ok('card' in ctx.sent[0]!.input)
+    assert.match(JSON.stringify(ctx.sent[0]!.input), /完整回复/)
+
+    // Second turn on the same Bridge skips CardKit entirely thanks to cached cardkitUnsupported.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_perm_2', 'second')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(kit.calls.length, 1, 'second turn must not hit CardKit again')
+    assert.equal(ctx.sent.length, 2)
+    assert.ok('card' in ctx.sent[1]!.input)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('Bridge recall stops streaming updates immediately and best-effort closes streaming_mode', async () => {
+  const kit = mockCardKitRawClient()
+  let lastBody = ''
+  let releaseSecondPoll: () => void = () => {}
+  let firstDeltaSent: () => void = () => {}
+  const waitFirstDelta = new Promise<void>((resolve) => {
+    firstDeltaSent = resolve
+  })
+  let poll = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+    },
+    async sendHandoff(input) {
+      lastBody = input.body
+    },
+    async readReply() {
+      if (!lastBody) return { text: null, state: 'idle', entries: [], limited: false }
+      poll += 1
+      if (poll === 1) {
+        return {
+          text: '开始输出',
+          state: 'working',
+          entries: [
+            { kind: 'message', role: 'user', text: lastBody },
+            { kind: 'message', role: 'assistant', text: '开始输出' }
+          ],
+          limited: false
+        }
+      }
+      firstDeltaSent?.()
+      await new Promise<void>((resolve) => {
+        releaseSecondPoll = resolve
+      })
+      return {
+        text: '撤回后完成的回复',
+        state: 'idle',
+        entries: [
+          { kind: 'message', role: 'user', text: lastBody },
+          { kind: 'message', role: 'assistant', text: '撤回后完成的回复' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: DM_MAPPING,
+      channelOverrides: { rawClient: kit.rawClient },
+      config: { replyCardMode: 'smart', streamingReplyEnabled: true },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 5000 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_recall_stream')), { allowed: true })
+    await waitFirstDelta
+    await ctx.bridge.handleRecall('m_recall_stream', 'oc_dm_1')
+    releaseSecondPoll()
+    await settle(ctx.bridge)
+
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { cardId: 'ck_1' })
+    assert.deepEqual(
+      kit.calls.map((c) => c.op),
+      ['create', 'settings']
+    )
+    assert.deepEqual(kit.calls[1]!.settings, { config: { streaming_mode: false } })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('Bridge does not create an empty streaming card for a pure-image reply or when disabled/classic', async () => {
+  const png = makePng({ width: 4, height: 4, colorType: 6 })
+  for (const scenario of ['pureImage', 'disabled', 'classic'] as const) {
+    const kit = mockCardKitRawClient()
+    let lastBody = ''
+    let poll = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+      },
+      async sendHandoff(input) {
+        lastBody = input.body
+      },
+      async readReply() {
+        if (!lastBody) return { text: null, state: 'idle', entries: [], limited: false }
+        poll += 1
+        const text = scenario === 'pureImage' ? '![图](/tmp/out.png)' : '普通文字'
+        return {
+          text,
+          state: poll === 1 ? 'working' : 'idle',
+          entries: [
+            { kind: 'message', role: 'user', text: lastBody },
+            { kind: 'message', role: 'assistant', text }
+          ],
+          limited: false
+        }
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        mappings: DM_MAPPING,
+        channelOverrides: { rawClient: kit.rawClient },
+        outboundImages: {
+          async collect(text) {
+            if (text.includes('/tmp/out.png')) return { text: '', images: [{ source: png }] }
+            return { text, images: [] }
+          }
+        },
+        config: {
+          replyCardMode: scenario === 'classic' ? 'classic' : 'smart',
+          streamingReplyEnabled: scenario !== 'disabled'
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 5000 }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(`m_${scenario}`)), { allowed: true })
+      await settle(ctx.bridge)
+      assert.equal(kit.calls.length, 0, `${scenario} must not create a streaming card`)
+      assert.equal(ctx.sent.length, 1)
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('formatReplyCardFooter combines Bot meta and owner-dm link cleanly without overwriting either', () => {
+  assert.equal(formatReplyCardFooter({}), undefined)
+  assert.equal(
+    formatReplyCardFooter({ appendLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1' }),
+    '回到原群：https://applink.feishu.cn/client/chat/open?openChatId=oc_1'
+  )
+  assert.equal(
+    formatReplyCardFooter({ meta: { enabled: true, botName: 'Helper', elapsedMs: 3600 } }),
+    'Helper · 用时 4s'
+  )
+  assert.equal(
+    formatReplyCardFooter({
+      appendLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1',
+      meta: { enabled: true, botName: 'Helper', elapsedMs: 2100 }
+    }),
+    'Helper · 用时 2s\n回到原群：https://applink.feishu.cn/client/chat/open?openChatId=oc_1'
+  )
+})
+
+test('bound session auto-reset logs a clear info diagnostic when the mapped chat is closed or missing', async () => {
+  for (const kind of ['closed', 'missing'] as const) {
+    const logEntries: Array<{ level: string; message: string }> = []
+    let created = false
+    const gateway: BridgeGateway = {
+      async listChats() {
+        const list: BotChatView[] = []
+        if (kind === 'closed') {
+          list.push({ id: 'chat-stale', title: 'Old', lastActivityAt: 1, lastSaid: null, closed: true })
+        }
+        if (created) {
+          list.push({ id: 'chat-fresh', title: 'Feishu: user-1', lastActivityAt: 2, lastSaid: null, closed: false })
+        }
+        return list
+      },
+      async sendHandoff(input) {
+        if (input.chat === 'new') created = true
+      },
+      async readReply() {
+        return {
+          text: 'hi',
+          state: 'idle',
+          entries: [
+            { kind: 'message', role: 'user', text: '[Feishu DM] user-1: hello\n[ref: m_heal]' },
+            { kind: 'message', role: 'assistant', text: 'hi' }
+          ],
+          limited: false
+        }
+      }
+    }
+    const storage = memoryStorage({
+      mappings: { oc_dm_1: { orcaChatId: 'chat-stale', updatedAt: 1 } }
+    })
+    const mappings = new MappingStore(storage)
+    const bridge = new Bridge({
+      gateway,
+      channel: { async send() { return { messageId: 'out-1' } } },
+      mappings,
+      getConfig: () => ({
+        ...DEFAULT_CONFIG,
+        botName: 'TestBot',
+        dmAllowlist: ['ou_user'],
+        replyCardMode: 'classic'
+      }),
+      log: (message, level = 'info') => logEntries.push({ level, message }),
+      options: FAST
+    })
+    assert.deepEqual(await bridge.handleMessage(dm('m_heal', 'hello')), { allowed: true })
+    await settle(bridge)
+    const expectedText = kind === 'closed' ? '原绑定会话已关闭' : '原绑定会话已不存在'
+    assert.ok(
+      logEntries.some((entry) => entry.level === 'info' && entry.message.includes(expectedText)),
+      `expected info diagnostic mentioning "${expectedText}", got: ${JSON.stringify(logEntries)}`
+    )
+    assert.equal((await mappings.get('oc_dm_1'))?.orcaChatId, 'chat-fresh')
+  }
+})
+
+test('hidden async reply strips leading blank lines with CR, NBSP and full-width spaces while preserving indentation', async () => {
+  const turn = asyncTurnGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: DM_MAPPING,
+      options: { replyTimeoutMs: 30 },
+      config: { asyncReplyTitleMode: 'hidden', replyCardMode: 'classic' }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_nbsp')), { allowed: true })
+    await settle(ctx.bridge)
+    turn.answer('\u00A0 \u3000\r\n\t\r  indented first line\nsecond line')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const reply = ctx.sent.find((r) => 'markdown' in r.input && r.input.markdown.includes('indented first line'))
+    assert.ok(reply && 'markdown' in reply.input)
+    assert.equal(reply.input.markdown, '  indented first line\nsecond line')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('hidden pure-attachment async reply checks owner-dm back-link send result and does not mark progress done on failure', async () => {
+  const turn = asyncTurnGateway()
+  const png = makePng({ width: 2, height: 2, colorType: 6 })
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      progress: true,
+      failMarkdown: true,
+      failTextMatching: '回到原群：',
+      options: { replyTimeoutMs: 30 },
+      config: {
+        asyncReplyTitleMode: 'hidden',
+        groupReplyMode: 'owner-dm',
+        showProgress: true,
+        replyCardMode: 'classic'
+      },
+      outboundImages: {
+        async collect() {
+          return { text: '', images: [{ source: png }] }
+        }
+      }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m_link_fail', 'ou_user')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    turn.answer('![img](/tmp/a.png)')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.ok(ctx.logs.some((line) => line.includes('异步回推回群链接发送失败')))
+    assert.equal(
+      ctx.updates.some((update) => cardHeader(update.card).title.content.includes('已完成')),
+      false,
+      'timed-out progress card must not be marked completed when back-link fails'
+    )
+  } finally {
+    ctx.stateFile.cleanup()
   }
 })

@@ -124018,7 +124018,7 @@ var require_lib2 = __commonJS({
       const cleaned = text2.replace(/\s+/g, " ").trim();
       return cleaned.length <= max ? cleaned : cleaned.slice(0, max - 1) + "\u2026";
     }
-    function buildStreamingCard2(initialText) {
+    function buildStreamingCard3(initialText) {
       return {
         schema: "2.0",
         config: {
@@ -124108,7 +124108,7 @@ var require_lib2 = __commonJS({
             return;
           this.started = true;
           const initialText = (_a = this.sender.config.streamInitialText) !== null && _a !== void 0 ? _a : DEFAULT_INITIAL2;
-          const cardSpec = buildStreamingCard2(initialText || "...");
+          const cardSpec = buildStreamingCard3(initialText || "...");
           this.cardId = yield this.sender.createCardInstance(cardSpec);
           this._messageId = yield this.sender.sendCardByReference(this.to, this.idType, this.cardId, this.opts);
         });
@@ -124162,7 +124162,7 @@ var require_lib2 = __commonJS({
             yield this.sender.finishStreamingCard(this.cardId, ++this.sequence, truncateSummary2(head));
           } catch (_a) {
           }
-          const cardSpec = buildStreamingCard2(tail || "...");
+          const cardSpec = buildStreamingCard3(tail || "...");
           const newCardId = yield this.sender.createCardInstance(cardSpec);
           const newMessageId = yield this.sender.sendCardByReference(this.to, this.idType, newCardId, this.opts);
           this.cardId = newCardId;
@@ -138973,6 +138973,8 @@ var DEFAULT_CONFIG = {
   fileTransferEnabled: true,
   docReadingEnabled: true,
   replyCardMode: "smart",
+  streamingReplyEnabled: true,
+  replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: []
 };
@@ -139057,6 +139059,12 @@ function normalizeConfig(raw) {
     // An older config (field absent) or a damaged value reads as the
     // recommended `smart` mode; a plain setting change never reconnects.
     replyCardMode: normalizeReplyCardMode(value.replyCardMode),
+    // On by default: only an explicit `false` disables CardKit 2.0 streaming;
+    // older apps without the scope degrade silently per connection.
+    streamingReplyEnabled: value.streamingReplyEnabled !== false,
+    // Opt-in only: keep replies clean by default; only an explicit `true`
+    // appends the `Bot 名 · 用时 Xs` footer to final Card 2.0 replies.
+    replyCardMetaFooter: value.replyCardMetaFooter === true,
     // Off by default: an older config, or one without the field, never reads
     // group history. Only an explicit positive value enables it.
     groupRecentContextMessages: normalizeGroupRecentContextMessages(
@@ -139075,7 +139083,7 @@ function sanitizeAppName(value) {
   return truncateUtf16(cleaned, MAX_APP_NAME_LENGTH).trimEnd();
 }
 function isBlankAppProfile(app) {
-  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
+  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled && app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
 }
 function emptyAppProfile(id, name = "") {
   return {
@@ -139190,6 +139198,8 @@ var APP_FIELDS = [
   "fileTransferEnabled",
   "docReadingEnabled",
   "replyCardMode",
+  "streamingReplyEnabled",
+  "replyCardMetaFooter",
   "groupRecentContextMessages",
   "groupRecentContextOverrides"
 ];
@@ -139241,6 +139251,8 @@ function exportApp(app) {
     fileTransferEnabled: app.fileTransferEnabled,
     docReadingEnabled: app.docReadingEnabled,
     replyCardMode: app.replyCardMode,
+    streamingReplyEnabled: app.streamingReplyEnabled,
+    replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides]
   };
@@ -139954,7 +139966,7 @@ async function downloadAvatarImage(rawUrl, deps = {}) {
 }
 
 // src/bridge.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 
 // src/dedup.ts
 var Deduper = class {
@@ -140089,6 +140101,67 @@ function neutralizeReferenceBoundary(text2) {
   return text2.replace(/<<<REFERENCE_CONTEXT/gi, "[REFERENCE_CONTEXT_OPEN]").replace(/REFERENCE_CONTEXT>>>/gi, "[REFERENCE_CONTEXT_CLOSE]");
 }
 var CARD_TYPES = /* @__PURE__ */ new Set(["interactive", "card"]);
+var CARD_DOWNGRADE_PLACEHOLDERS = [
+  /^请升级至最新版本客户端[，,]?\s*以查看内容[。.]?$/,
+  /^\[Interactive Card\]$/i
+];
+function isCardDowngradePlaceholder(text2) {
+  const trimmed2 = text2.trim();
+  if (!trimmed2) return false;
+  return CARD_DOWNGRADE_PLACEHOLDERS.some((pattern) => pattern.test(trimmed2));
+}
+function unwrapCardEnvelope(raw) {
+  let card = raw;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (!isRecord2(card)) break;
+    if (isRecord2(card.card)) {
+      card = card.card;
+      continue;
+    }
+    if (typeof card.card === "string") {
+      card = parseJson(card.card);
+      continue;
+    }
+    if (isRecord2(card.json_card)) {
+      card = card.json_card;
+      continue;
+    }
+    if (typeof card.json_card === "string") {
+      card = parseJson(card.json_card);
+      continue;
+    }
+    break;
+  }
+  return isRecord2(card) ? card : null;
+}
+function isCardDowngradeContent(msgType, rawContent) {
+  const type = msgType.trim().toLowerCase();
+  if (type === "text") {
+    const parsed2 = parseJson(rawContent);
+    const value = parsed2 && typeof parsed2 === "object" ? parsed2.text : void 0;
+    return typeof value === "string" && isCardDowngradePlaceholder(sanitizeHandoffText(value));
+  }
+  if (!CARD_TYPES.has(type)) return false;
+  if (typeof rawContent === "string" && isCardDowngradePlaceholder(sanitizeHandoffText(rawContent))) {
+    return true;
+  }
+  const parsed = parseJson(rawContent);
+  if (extractCardText(parsed, 500) !== "") return false;
+  const card = unwrapCardEnvelope(parsed);
+  if (!card) return false;
+  const candidates = [];
+  const headerTitle = isRecord2(card.header) ? card.header.title : void 0;
+  pushTextNode(candidates, headerTitle ?? card.title, 0);
+  pushTextNode(candidates, card.text, 0);
+  const body = isRecord2(card.body) ? card.body : card;
+  const links = [];
+  const hasLink = /* @__PURE__ */ new Set();
+  collectCardElements(candidates, links, hasLink, body.elements, 0);
+  if (body !== card) collectCardElements(candidates, links, hasLink, card.elements, 0);
+  return candidates.some(
+    (entry) => sanitizeHandoffText(entry).replace(/\r\n?/g, "\n").split("\n").some((line) => isCardDowngradePlaceholder(line))
+  );
+}
 function referenceItemText(msgType, rawContent, maxLength) {
   const type = msgType.trim().toLowerCase();
   let text2 = "";
@@ -140297,42 +140370,32 @@ function collectLinks(texts, has, out) {
   }
 }
 function extractCardText(raw, maxLength) {
-  let card = raw;
-  for (let depth = 0; depth < 3; depth += 1) {
-    if (!isRecord2(card)) break;
-    if (isRecord2(card.card)) {
-      card = card.card;
-      continue;
-    }
-    if (typeof card.card === "string") {
-      card = parseJson(card.card);
-      continue;
-    }
-    break;
-  }
-  if (!isRecord2(card)) return "";
+  const card = unwrapCardEnvelope(raw);
+  if (!card) return "";
   const headerTitle = isRecord2(card.header) ? card.header.title : void 0;
   const titleNode = headerTitle ?? card.title;
   const titleOut = [];
   pushTextNode(titleOut, titleNode, 0);
-  const title = scrubCardMentions(
+  const rawTitle = scrubCardMentions(
     sanitizeHandoffText(titleOut.join(" ")).replace(/\s+/g, " ")
   ).trim();
+  const title = isCardDowngradePlaceholder(rawTitle) ? "" : rawTitle;
   const body = isRecord2(card.body) ? card.body : card;
   const texts = [];
   const links = [];
   const hasLink = /* @__PURE__ */ new Set();
   collectCardElements(texts, links, hasLink, body.elements, 0);
   if (body !== card) collectCardElements(texts, links, hasLink, card.elements, 0);
-  const bodyText = scrubCardMentions(
+  const bodyLines = scrubCardMentions(
     sanitizeHandoffText(texts.join("\n")).replace(/\r\n?/g, "\n")
-  ).trim();
-  collectLinks([title, ...texts], hasLink, links);
+  ).split("\n").filter((line) => !isCardDowngradePlaceholder(line));
+  const bodyText = bodyLines.join("\n").trim();
+  collectLinks([title, ...bodyLines], hasLink, links);
   const lines = [];
   lines.push(title ? `[\u5361\u7247] ${title}` : "[\u5361\u7247]");
   if (bodyText) lines.push(bodyText);
   if (links.length > 0) lines.push(`\u94FE\u63A5\uFF1A${links.join(" ")}`);
-  if (lines.length === 1) return "";
+  if (lines.length === 1 && !title) return "";
   return truncateUtf16(lines.join("\n"), maxLength);
 }
 function parseJson(raw) {
@@ -140587,6 +140650,13 @@ var EMPTY2 = {
 function neutralizeGroupBoundary(text2) {
   return neutralizeReferenceBoundary(text2).replace(/<<<GROUP_CONTEXT/gi, "[GROUP_CONTEXT_OPEN]").replace(/GROUP_CONTEXT>>>/gi, "[GROUP_CONTEXT_CLOSE]");
 }
+var ISOLATED_CONTROL_COMMAND = /^(?:@\S+\s+)*\/(?:status|help|bots|items|new|pair)$/i;
+var PAIR_CONTROL_COMMAND = /^(?:@\S+\s+)*\/pair(?:\s+[\s\S]*)?$/i;
+function isIsolatedGroupControlCommand(text2) {
+  const trimmed2 = text2.trim();
+  if (!trimmed2) return false;
+  return ISOLATED_CONTROL_COMMAND.test(trimmed2) || PAIR_CONTROL_COMMAND.test(trimmed2);
+}
 function createTimeOf(item) {
   const value = typeof item.create_time === "string" ? Number(item.create_time) : item.create_time;
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -140640,14 +140710,15 @@ function buildGroupContext(items, request2) {
     if (id && own(id)) continue;
     const type = typeof item.msg_type === "string" ? item.msg_type.trim().toLowerCase() : "";
     if (item.deleted !== true && type === "system") continue;
-    if (newestFirst.length >= limit) {
-      truncated = true;
-      break;
-    }
     if (item.deleted === true) {
+      if (newestFirst.length >= limit) {
+        truncated = true;
+        break;
+      }
       newestFirst.push({ label: labels.of(item), text: "[\u6D88\u606F\u5DF2\u64A4\u56DE]" });
       continue;
     }
+    if (isCardDowngradeContent(type, item.body?.content)) continue;
     const raw = scrubCardMentions(
       referenceItemText(
         type || "unknown",
@@ -140655,6 +140726,11 @@ function buildGroupContext(items, request2) {
         GROUP_CONTEXT_MAX_CHARS_PER_ITEM + 1
       )
     );
+    if (type === "text" && isIsolatedGroupControlCommand(raw)) continue;
+    if (newestFirst.length >= limit) {
+      truncated = true;
+      break;
+    }
     const itemTruncated = raw.length > GROUP_CONTEXT_MAX_CHARS_PER_ITEM;
     if (itemTruncated) truncated = true;
     newestFirst.push({
@@ -141474,7 +141550,7 @@ var Delivery = class {
     try {
       const result = await this.sendWithThreadFallback(target, input, optionsFor(options));
       const messageId = result && typeof result === "object" && typeof result.messageId === "string" ? result.messageId : void 0;
-      if ("card" in input && options?.recordOwnCard !== false) {
+      if (("card" in input || "cardId" in input) && options?.recordOwnCard !== false) {
         this.ownMessages?.add(messageId);
       }
       this.remember(dedupeKey);
@@ -143736,2294 +143812,99 @@ var RecallRegistry = class {
   }
 };
 
-// src/bridge.ts
-var REACTION_FALLBACKS = ["OnIt", "EYES", "THUMBSUP"];
-var DEFAULTS4 = {
-  pollIntervalMs: 2e3,
-  newChatTimeoutMs: 1e4,
-  newChatPollMs: 400,
-  chunkLimit: 4e3,
-  staleMs: 5 * 60 * 1e3,
-  queueLimit: 20,
-  queueNoticeIntervalMs: 3e4,
-  senderRateLimit: 10,
-  senderRateWindowMs: 6e4
-};
-var NOTIFY = {
-  noBot: "\u5C1A\u672A\u9009\u62E9 Orca Bot\u3002\u8BF7\u5728 Orca \u7684 Feishu \u9762\u677F\u4E2D\u9009\u62E9\u4E00\u4E2A Bot\u3002",
-  createFailed: "\u672A\u80FD\u5728 Orca \u4E2D\u521B\u5EFA Bot \u4F1A\u8BDD\u3002\u8BF7\u68C0\u67E5\u6240\u9009 Bot \u662F\u5426\u53EF\u7528\uFF0C\u7136\u540E\u91CD\u8BD5\u3002",
-  chatListFailed: "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6 Orca Bot \u4F1A\u8BDD\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
-  timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
-  asyncQueued: "\u23F1 \u7B49\u5F85\u8D85\u65F6\u3002\u4EFB\u52A1\u4ECD\u5728\u540E\u53F0\u8FD0\u884C\uFF0C\u5B8C\u6210\u540E\u4F1A\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8\u5230\u6B64\u4F1A\u8BDD\uFF0C\u65E0\u9700\u7559\u5728 Orca \u7B49\u5F85\u3002",
-  privacyDmOnly: "\u8BE5\u6307\u4EE4\u4EC5\u652F\u6301\u79C1\u804A\uFF0C\u8BF7\u5728\u4E0E\u673A\u5668\u4EBA\u7684\u79C1\u804A\u4E2D\u4F7F\u7528\u3002",
-  itemsUnavailable: "\u4E8B\u9879\u67E5\u8BE2\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
-  answerUsage: "\u8BF7\u4F7F\u7528 /answer <\u7F16\u53F7> <\u5185\u5BB9> \u56DE\u7B54\u5F85\u786E\u8BA4\u4E8B\u9879\u3002",
-  forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
-  queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
-  senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
-  bindingSwitching: "\u8BE5\u4F1A\u8BDD\u7684\u7ED1\u5B9A\u6B63\u5728\u5207\u6362\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
-  newChatStarted: "\u5DF2\u91CD\u7F6E\u5F53\u524D\u4F1A\u8BDD\u6620\u5C04\u3002\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u4E00\u4E2A Orca \u804A\u5929\u3002",
-  emptyRoutedRequest: "\u8BF7\u5728 /Bot \u540D\u79F0\u540E\u5199\u660E\u9700\u6C42\uFF0C\u4F8B\u5982 /BotName \u5E2E\u6211\u603B\u7ED3\u8FD9\u6BB5\u5185\u5BB9\u3002",
-  privateUnavailable: "\u65E0\u6CD5\u79C1\u804A\u539F\u6D88\u606F\u53D1\u9001\u8005\uFF08\u7F3A\u5C11 ou_ open_id\uFF09\uFF0C\u672C\u6B21\u7FA4\u804A\u89E6\u53D1\u4E0D\u56DE\u590D\u3002",
-  pairAlreadyAllowed: "\u4F60\u7684\u8D26\u53F7\u5DF2\u5728\u79C1\u804A\u5141\u8BB8\u540D\u5355\u4E2D\uFF0C\u65E0\u9700\u91CD\u590D\u914D\u5BF9\u3002",
-  pairSuccess: "\u914D\u5BF9\u6210\u529F\uFF01\u4F60\u7684\u8D26\u53F7\u5DF2\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\uFF0C\u73B0\u5728\u53EF\u4EE5\u76F4\u63A5\u53D1\u6D88\u606F\u7ED9 Bot\u3002",
-  /**
-   * The single failure text for every `/pair` outcome (no code, expired,
-   * wrong, exhausted). It deliberately reveals nothing about whether a code
-   * exists and never echoes the input.
-   */
-  pairFailed: "\u914D\u5BF9\u7801\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5728 Orca \u9762\u677F\u91CD\u65B0\u751F\u6210\u540E\u91CD\u8BD5\u3002",
-  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
-};
-function resolveAsyncWaitNotice(item, config) {
-  const custom = item.chatType === "group" && config.groupReplyMode !== "owner-dm" ? normalizeAsyncWaitNotice(config.asyncWaitNoticeGroup) : normalizeAsyncWaitNotice(config.asyncWaitNoticeDm);
-  return custom || NOTIFY.asyncQueued;
-}
-function resolveAsyncReplyHeader(config, botName) {
-  const safeBot = sanitizeLabel(botName, "Bot", 60);
-  const defaultTitle = `\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08${safeBot}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09`;
-  const mode = normalizeAsyncReplyTitleMode(config.asyncReplyTitleMode);
-  if (mode === "hidden") return "";
-  if (mode === "custom") {
-    const custom = normalizeAsyncReplyTitleCustom(config.asyncReplyTitleCustom);
-    if (custom) {
-      const expanded = custom.replace(/\{bot\}/g, () => safeBot).trim();
-      if (expanded) return expanded;
-    }
-  }
-  return defaultTitle;
-}
-function groupAppLink(chatId, domain) {
-  const host = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
-  return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`;
-}
-function sanitizeLabel(raw, fallback, maxLength = 60) {
-  const cleaned = collapseInlineUnrenderable(stripAnsiSequences(raw ?? "")).trim();
-  return truncateUtf16(cleaned, maxLength).trimEnd() || fallback;
-}
-var SUBJECT_LABEL_MAX = 48;
-function buildSubject(message) {
-  return `Feishu: ${sanitizeLabel(
-    message.senderName || message.chatName,
-    "message",
-    SUBJECT_LABEL_MAX
-  )}`;
-}
-function isTrustedDetailSender(message, config) {
-  const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
-  if (!senderId.startsWith("ou_")) return false;
-  return config.dmAllowlist.includes(senderId);
-}
-function buildBody(message, requestText = message.content, reference = null, attachment = "", groupContext = "", docContext = "") {
-  const sender = sanitizeLabel(message.senderName, "\u7528\u6237");
-  const text2 = sanitizeHandoffText(requestText ?? "").trim();
-  const headline = message.chatType === "p2p" ? `[Feishu DM] ${sender}: ${text2}` : `[Feishu group] ${sanitizeLabel(message.chatName, "\u7FA4\u804A")} / ${sender}: ${text2}`;
-  const readOnly = message.rawContentType === "merge_forward" && text2 === "" ? `
+// src/outbound-file.ts
+import { constants as constants2 } from "node:fs";
+import { open as open3, realpath as realpath2 } from "node:fs/promises";
+import { extname as extname3 } from "node:path";
 
-${NOTIFY.mergeForwardSummary}` : "";
-  const attachments = attachment.trim() ? `
-
-${sanitizeHandoffText(attachment).trim()}` : "";
-  const context = groupContext.trim() ? `
-
-${sanitizeHandoffText(groupContext).trim()}` : "";
-  const docs = docContext.trim() ? `
-
-${sanitizeHandoffText(docContext).trim()}` : "";
-  const references = reference && reference.text ? `
-
-${reference.text}` : "";
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${docs}${references}`;
-}
-function handoffRefFor(message) {
-  const id = typeof message.messageId === "string" ? message.messageId.replace(/[\r\n[\]]+/g, "").trim().slice(0, 120) : "";
-  return id || randomUUID3();
-}
-function detailContext(message) {
-  const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
-  const summary = sanitizeLabel(message.content, "\uFF08\u65E0\u6587\u672C\uFF09");
-  return `\u7FA4\uFF1A${group}
-\u539F\u6D88\u606F\uFF1A${summary}`;
-}
-var defaultSleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
-var Bridge = class {
-  gateway;
-  channel;
-  mappings;
-  getConfig;
-  log;
-  onRefused;
-  dedup;
-  pollIntervalMs;
-  /** An explicit test/dev wait; when absent, the saved config decides. */
-  replyTimeoutOverrideMs;
-  newChatTimeoutMs;
-  newChatPollMs;
-  chunkLimit;
-  staleMs;
-  queueLimit;
-  queueNoticeIntervalMs;
-  senderRateLimit;
-  senderRateWindowMs;
-  now;
-  sleep;
-  references;
-  items;
-  media;
-  outboundImages;
-  outboundFiles;
-  groupHistory;
-  switchGate;
-  ownMessages;
-  onPair;
-  observer;
-  /** Running observed tasks; `stop()` finishes every one as cancelled. */
-  runningTasks = /* @__PURE__ */ new Set();
-  /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
-  ownerActive;
-  /** Every outbound send goes through this one seam. */
-  delivery;
-  asyncWatches;
-  docReader;
-  /** Bounded in-memory recalled message ids (idempotency + out-of-order). */
-  recalls;
-  /** In-flight turn controls keyed by Feishu message id. */
-  controls = /* @__PURE__ */ new Map();
-  journal;
-  journalResolved;
-  queues = /* @__PURE__ */ new Map();
-  /**
-   * Session keys with an admitted-but-not-finished message, and keys whose
-   * foreground turn is running. The panel's binding switch consults both plus
-   * the async watch table before it may change a mapping.
-   */
-  pendingKeys = /* @__PURE__ */ new Map();
-  activeKeys = /* @__PURE__ */ new Set();
-  /** Per-sender token buckets; keyed by sender id. */
-  senderBuckets = /* @__PURE__ */ new Map();
-  /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
-  lastDropNoticeAt = /* @__PURE__ */ new Map();
-  idleWaiters = [];
-  stopped = false;
-  /** Logged once when topic isolation skips the whole-group recent context. */
-  threadContextSkipLogged = false;
-  constructor(deps) {
-    this.gateway = deps.gateway;
-    this.channel = deps.channel;
-    this.mappings = deps.mappings;
-    this.getConfig = deps.getConfig;
-    this.log = deps.log;
-    this.onRefused = deps.onRefused;
-    this.dedup = deps.dedup ?? new Deduper();
-    this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS4.pollIntervalMs;
-    this.replyTimeoutOverrideMs = deps.options?.replyTimeoutMs;
-    this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS4.newChatTimeoutMs;
-    this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS4.newChatPollMs;
-    this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS4.chunkLimit;
-    this.staleMs = deps.options?.staleMs ?? DEFAULTS4.staleMs;
-    this.queueLimit = deps.options?.queueLimit ?? DEFAULTS4.queueLimit;
-    this.queueNoticeIntervalMs = deps.options?.queueNoticeIntervalMs ?? DEFAULTS4.queueNoticeIntervalMs;
-    this.senderRateLimit = deps.options?.senderRateLimit ?? DEFAULTS4.senderRateLimit;
-    this.senderRateWindowMs = deps.options?.senderRateWindowMs ?? DEFAULTS4.senderRateWindowMs;
-    this.now = deps.now ?? Date.now;
-    this.sleep = deps.sleep ?? defaultSleep;
-    this.references = deps.references ?? null;
-    this.items = deps.items ?? null;
-    this.media = deps.media ?? null;
-    this.outboundImages = deps.outboundImages ?? null;
-    this.outboundFiles = deps.outboundFiles ?? null;
-    this.groupHistory = deps.groupHistory ?? null;
-    this.switchGate = deps.switchGate ?? new SessionSwitchGate();
-    this.ownMessages = deps.ownMessages ?? null;
-    this.onPair = deps.onPair;
-    this.observer = deps.observer ?? {};
-    this.ownerActive = deps.isActive ?? (() => true);
-    this.recalls = new RecallRegistry({ now: this.now });
-    this.docReader = deps.docReader ?? (deps.channel.rawClient !== void 0 ? new DocReader(createRawClientDocReaderClient(deps.channel.rawClient), {
-      now: this.now,
-      log: (message, level) => this.logActive(message, level)
-    }) : null);
-    this.delivery = new Delivery(deps.channel, {
-      isStopped: () => !this.active(),
-      ownMessages: deps.ownMessages,
-      log: (message, level) => this.logActive(message, level)
-    });
-    this.journal = deps.journal ?? null;
-    this.asyncWatches = new AsyncWatchRegistry({
-      readReply: (chatId) => this.gateway.readReply(chatId),
-      getConfig: this.getConfig,
-      now: this.now,
-      log: (message, level) => this.logActive(message, level),
-      onChange: () => {
-        try {
-          this.observer.asyncWatchChanged?.();
-        } catch {
-        }
-      },
-      onReply: (watch, text2) => this.deliverAsyncReply(watch, text2),
-      pollIntervalMs: deps.options?.asyncPollIntervalMs,
-      ttlMs: deps.options?.asyncTtlMs,
-      maxWatches: deps.options?.asyncMaxWatches,
-      autoStart: deps.options?.asyncAutoStart
-    });
-    this.journalResolved = deps.journal !== void 0;
-  }
-  /**
-   * The one synchronous gate before every outbound side effect. `stop()` is set
-   * synchronously by shutdown, reconnect and the delete commit; `ownerActive`
-   * additionally covers an owner that was retired without going through this
-   * object. Both are read at call time, never snapshotted, so a turn that
-   * waited on a mapping read, a handoff or a reply poll cannot send after the
-   * stop commits. Already-handed-to-the-network calls are not recalled.
-   */
-  active() {
-    return !this.stopped && this.ownerActive();
-  }
-  /** Writes a diagnostic only while this Bridge instance is still active. */
-  logActive(message, level = "info") {
-    if (this.active()) this.log(message, level);
-  }
-  /** Reports one mapping mutation to the optional observer (never throws). */
-  notifyMappingChanged() {
-    try {
-      this.observer.mappingChanged?.();
-    } catch {
-    }
-  }
-  /** Starts one observed task; a missing or throwing observer is a no-op. */
-  beginObservedTask(item, route, config, botName) {
-    let handle = null;
-    try {
-      handle = this.observer.taskStarted?.({
-        messageId: item.messageId,
-        scope: taskScopeOf(item, config),
-        botName,
-        commandKind: commandKindOfRoute(route),
-        // Only a real foreground turn counts as active; commands do not.
-        foreground: false
-      }) ?? null;
-    } catch {
-      handle = null;
-    }
-    let finished = false;
-    let foregroundSent = false;
-    const task = {
-      isFinished: () => finished,
-      markForeground: () => {
-        if (foregroundSent || finished) return;
-        foregroundSent = true;
-        try {
-          handle?.setForeground?.(true);
-        } catch {
-        }
-      },
-      finish: (outcome) => {
-        if (finished) return;
-        finished = true;
-        this.runningTasks.delete(task);
-        try {
-          handle?.finish(outcome);
-        } catch {
-        }
-      }
-    };
-    this.runningTasks.add(task);
-    return task;
-  }
-  /**
-   * Applies policy and dedup, then admits the message to its Feishu chat's
-   * queue. Returns the decision so callers and tests can see why a message was
-   * dropped, including when the queue is full or the sender is over its rate.
-   */
-  async handleMessage(message) {
-    if (!this.active()) return { allowed: false, reason: "stale" };
-    if (typeof message.messageId === "string" && this.recalls.has(message.messageId)) {
-      return { allowed: false, reason: "recalled" };
-    }
-    const decision = evaluatePolicy(message, this.getConfig(), {
-      now: this.now(),
-      staleMs: this.staleMs
-    });
-    if (!decision.allowed) {
-      if (decision.reason === "dm_not_allowed" && message.chatType === "p2p" && resolveRoute(message.content ?? "", "", []).kind === "pair") {
-        if (!this.dedup.first(message.messageId, this.now())) {
-          return { allowed: false, reason: "duplicate" };
-        }
-        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
-          return { allowed: false, reason: "rate_limited" };
-        }
-        await this.handlePairAttempt(message);
-        return { allowed: false, reason: "dm_not_allowed" };
-      }
-      if (isAllowlistRefusal(decision.reason)) {
-        const groupSenderRefused = decision.reason === "group_sender_not_allowed";
-        const refused = {
-          kind: message.chatType === "p2p" ? "dm" : groupSenderRefused ? "group-sender" : "group",
-          id: message.chatType === "p2p" || groupSenderRefused ? message.senderId : message.chatId,
-          at: this.now()
-        };
-        try {
-          await this.onRefused?.(refused);
-        } catch {
-        }
-      }
-      return decision;
-    }
-    if (!this.dedup.first(message.messageId, this.now())) {
-      return { allowed: false, reason: "duplicate" };
-    }
-    const admission = this.enqueue(message);
-    if (admission === "queued") {
-      try {
-        this.observer.admitted?.();
-      } catch {
-      }
-      return decision;
-    }
-    if (admission === "switching") {
-      await this.notify(message, NOTIFY.bindingSwitching, true);
-      return { allowed: false, reason: "switching" };
-    }
-    if (admission === "queue_full") {
-      await this.noticeDrop(message, NOTIFY.queueFull);
-      return { allowed: false, reason: "queue_full" };
-    }
-    await this.noticeDrop(message, NOTIFY.senderRateLimited);
-    return { allowed: false, reason: "rate_limited" };
-  }
-  /**
-   * Handles one `im.message.recalled_v1` event for a message id. Safe to call
-   * repeatedly and for unknown/already-finished messages:
-   * - a queued (not yet started) message is removed from its chat queue and
-   *   never handed to the agent;
-   * - an in-flight turn is flagged cancelled, its background watch removed,
-   *   its processing reaction removed and its progress card frozen;
-   * - the message id is remembered (bounded TTL) so a recall that arrives
-   *   before the message drops it on arrival.
-   * Mappings, session bindings, dedup and switch gates are never touched.
-   * Feishu messages already sent by the bot cannot be recalled here.
-   */
-  async handleRecall(messageId, chatId) {
-    if (!this.active()) return;
-    const id = typeof messageId === "string" ? messageId.trim() : "";
-    if (!id) return;
-    this.recalls.mark(id, typeof chatId === "string" ? chatId.trim() || void 0 : void 0);
-    let removedQueued = false;
-    for (const [queueChatId, queue] of [...this.queues]) {
-      const index = queue.items.findIndex((queued) => queued.message.messageId === id);
-      if (index < 0) continue;
-      const [removed] = queue.items.splice(index, 1);
-      if (removed) {
-        this.releasePending(removed.key);
-        removedQueued = true;
-      }
-      if (!queue.running && queue.items.length === 0) this.queues.delete(queueChatId);
-    }
-    let cancelledTurn = false;
-    const control = this.controls.get(id);
-    let reaction = null;
-    if (control) {
-      cancelledTurn = !control.cancelled;
-      control.cancelled = true;
-      const progress = control.progress;
-      control.progress = null;
-      progress?.dispose();
-      reaction = control.reaction;
-      control.reaction = null;
-    }
-    const cancelledWatch = this.asyncWatches.cancelMessage(id);
-    try {
-      if (reaction && this.active()) {
-        await this.endReaction({ messageId: id }, reaction);
-      }
-    } finally {
-      if (this.active()) {
-        if (removedQueued || cancelledTurn || cancelledWatch) {
-          this.log("\u6536\u5230\u6D88\u606F\u64A4\u56DE\u4E8B\u4EF6\uFF0C\u5DF2\u53D6\u6D88\u5BF9\u5E94\u5904\u7406\u3002");
-        }
-        this.settleIdle();
-      }
-    }
-  }
-  /** True once the turn's message was recalled, or its control is cancelled. */
-  turnCancelled(item, control) {
-    if (!this.active()) return true;
-    if (control?.cancelled) return true;
-    return this.recalls.has(item.messageId);
-  }
-  /** Best-effort reaction removal by the exact reaction id (no reads). */
-  async endReaction(item, reaction) {
-    if (!reaction) return;
-    const remove = this.channel.removeReaction;
-    if (typeof remove !== "function") return;
-    try {
-      await remove.call(this.channel, item.messageId, reaction.reactionId);
-    } catch {
-      this.logActive("\u79FB\u9664\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u5FFD\u7565\u3002", "warn");
-    }
-  }
-  /**
-   * Redeems one `/pair` attempt through the worker port and replies with the
-   * success or the one generic failure text. Neither the code nor the message
-   * text ever enters a log line.
-   */
-  async handlePairAttempt(message) {
-    let paired = false;
-    let cancelled = false;
-    try {
-      if (this.onPair) {
-        const outcome = await this.onPair(message);
-        if (outcome === "cancelled") cancelled = true;
-        else paired = outcome === true;
-      }
-    } catch (error) {
-      this.logActive(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-    }
-    if (!this.active() || cancelled) return;
-    await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true);
-  }
-  /** The background watches; exposed so tests can poll deterministically. */
-  get asyncWatcher() {
-    return this.asyncWatches;
-  }
-  stop() {
-    this.stopped = true;
-    for (const task of this.runningTasks) task.finish("cancelled");
-    this.runningTasks.clear();
-    try {
-      this.media?.invalidateActivity?.();
-    } catch {
-    }
-    try {
-      this.references?.invalidate?.();
-    } catch {
-    }
-    this.asyncWatches.stop();
-    for (const control of this.controls.values()) {
-      control.cancelled = true;
-      control.progress?.dispose();
-      control.progress = null;
-    }
-    this.controls.clear();
-    this.recalls.clear();
-    for (const queue of this.queues.values()) queue.items.length = 0;
-    this.queues.clear();
-    this.pendingKeys.clear();
-    this.activeKeys.clear();
-    this.senderBuckets.clear();
-    this.lastDropNoticeAt.clear();
-    this.delivery.clear();
-    if (this.journalResolved && this.journal) {
-      try {
-        this.journal.close();
-      } catch {
-      }
-    }
-    this.settleIdle();
-  }
-  /**
-   * True while one mapping may not be switched. A queued message, a running
-   * foreground turn and a background reply watch all count: rebinding under
-   * any of them would let the old turn write its discovered chat id back over
-   * the new binding, or deliver a late answer to the wrong conversation.
-   */
-  isSessionBusy(key) {
-    if (!key) return true;
-    return this.switchGate.isSwitching(key) || (this.pendingKeys.get(key) ?? 0) > 0 || this.activeKeys.has(key) || this.asyncWatches.has(key) || this.asyncWatches.isDelivering(key);
-  }
-  /** Resolves when every queue has drained. */
-  whenIdle() {
-    if ([...this.queues.values()].every((queue) => !queue.running && queue.items.length === 0)) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve2) => this.idleWaiters.push(resolve2));
-  }
-  /**
-   * Bounds a chat's backlog and each sender's burst rate before queueing:
-   * the cap protects memory and agent spend, the bucket stops one member from
-   * filling the queue instantly. A rejected message never reaches the queue.
-   */
-  enqueue(message) {
-    const key = this.admissionKey(message);
-    if (key && this.switchGate.isSwitching(key)) return "switching";
-    const queue = this.queues.get(message.chatId);
-    if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
-      return "queue_full";
-    }
-    if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
-      return "rate_limited";
-    }
-    let target = queue;
-    if (!target) {
-      target = { items: [], running: false };
-      this.queues.set(message.chatId, target);
-    }
-    if (key) this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1);
-    target.items.push({ message, key });
-    if (!target.running) void this.drain(message.chatId);
-    return "queued";
-  }
-  /**
-   * The mapping key a queued message will eventually write, resolved with the
-   * same route/bot rules `runTurn` uses. Commands that never touch a mapping
-   * return null. This is only a busy marker; the actual turn recomputes the
-   * key from the config it reads when it starts.
-   */
-  admissionKey(message) {
-    const config = this.getConfig();
-    const primary = config.botName.trim();
-    const route = resolveRoute(message.content ?? "", primary, config.routableBots);
-    let bot = "";
-    if (route.kind === "route") bot = route.bot;
-    else if (route.kind === "new") bot = route.bot ?? primary;
-    else if (route.kind === "message") bot = primary;
-    else return null;
-    if (!bot) return null;
-    return this.sessionKey(message, bot, primary, config);
-  }
-  /** Drops one queued-message busy marker, cleaning up empty counters. */
-  releasePending(key) {
-    if (!key) return;
-    const count = this.pendingKeys.get(key) ?? 0;
-    if (count <= 1) this.pendingKeys.delete(key);
-    else this.pendingKeys.set(key, count - 1);
-  }
-  /** Claims one busy marker for a key a queued turn was re-keyed onto. */
-  retainPending(key) {
-    if (!key) return;
-    this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1);
-  }
-  /**
-   * A token bucket per sender: `senderRateLimit` messages may burst, then the
-   * bucket refills evenly over `senderRateWindowMs`. A non-positive limit
-   * disables the check.
-   */
-  takeSenderToken(senderId, now) {
-    const capacity = this.senderRateLimit;
-    if (capacity <= 0) return true;
-    const windowMs = this.senderRateWindowMs > 0 ? this.senderRateWindowMs : 1;
-    let bucket = this.senderBuckets.get(senderId);
-    if (!bucket) {
-      bucket = { tokens: capacity, updatedAt: now };
-      if (this.senderBuckets.size >= 1e3) this.evictSenderBuckets(capacity);
-      this.senderBuckets.set(senderId, bucket);
-    } else {
-      const elapsed = Math.max(0, now - bucket.updatedAt);
-      bucket.tokens = Math.min(capacity, bucket.tokens + elapsed * capacity / windowMs);
-      bucket.updatedAt = now;
-    }
-    if (bucket.tokens < 1) return false;
-    bucket.tokens -= 1;
-    return true;
-  }
-  /** Keeps the bucket map bounded without resetting recently active senders. */
-  evictSenderBuckets(capacity) {
-    for (const [key, bucket] of this.senderBuckets) {
-      if (bucket.tokens >= capacity) this.senderBuckets.delete(key);
-    }
-    if (this.senderBuckets.size < 1e3) return;
-    let oldestKey = null;
-    let oldestAt = Number.POSITIVE_INFINITY;
-    for (const [key, bucket] of this.senderBuckets) {
-      if (bucket.updatedAt < oldestAt) {
-        oldestAt = bucket.updatedAt;
-        oldestKey = key;
-      }
-    }
-    if (oldestKey) this.senderBuckets.delete(oldestKey);
-  }
-  /** At most one drop notice per chat every `queueNoticeIntervalMs`. */
-  async noticeDrop(message, text2) {
-    const now = this.now();
-    const last = this.lastDropNoticeAt.get(message.chatId);
-    if (this.queueNoticeIntervalMs > 0 && last !== void 0 && now - last < this.queueNoticeIntervalMs) {
-      return;
-    }
-    this.lastDropNoticeAt.set(message.chatId, now);
-    await this.notify(message, text2, true);
-  }
-  async drain(chatId) {
-    const queue = this.queues.get(chatId);
-    if (!queue || queue.running) return;
-    queue.running = true;
-    try {
-      while (this.active() && queue.items.length > 0) {
-        const queued = queue.items.shift();
-        if (!queued) break;
-        if (this.recalls.has(queued.message.messageId)) {
-          this.releasePending(queued.key);
-          continue;
-        }
-        const control = {
-          messageId: queued.message.messageId,
-          cancelled: false,
-          reaction: null,
-          progress: null
-        };
-        this.controls.set(control.messageId, control);
-        try {
-          await this.process(queued, control);
-        } catch (error) {
-          this.logActive(`\u5904\u7406\u6D88\u606F\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-        } finally {
-          if (this.controls.get(control.messageId) === control) {
-            this.controls.delete(control.messageId);
-          }
-          this.releasePending(queued.key);
-        }
-      }
-    } finally {
-      queue.running = false;
-      if (queue.items.length === 0) this.queues.delete(chatId);
-      this.settleIdle();
-    }
-  }
-  async process(queued, control) {
-    const item = queued.message;
-    if (this.turnCancelled(item, control)) return;
-    const config = this.getConfig();
-    const primaryBot = config.botName.trim();
-    const route = resolveRoute(item.content ?? "", primaryBot, config.routableBots);
-    let targetBot = "";
-    if (route.kind === "route") targetBot = route.bot;
-    else if (route.kind === "new") targetBot = route.bot ?? primaryBot;
-    else if (route.kind === "status") targetBot = route.bot ?? primaryBot;
-    else if (route.kind === "message") targetBot = primaryBot;
-    const actualKey = targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
-    if (actualKey && this.switchGate.isSwitching(actualKey)) {
-      await this.notify(item, NOTIFY.bindingSwitching, true);
-      return;
-    }
-    if (queued.key !== actualKey) {
-      if (queued.key) this.releasePending(queued.key);
-      if (actualKey) this.retainPending(actualKey);
-      queued.key = actualKey;
-    }
-    let activeKey = null;
-    let resetLease = null;
-    if (actualKey) {
-      activeKey = actualKey;
-      this.activeKeys.add(actualKey);
-      if (route.kind === "new") {
-        resetLease = this.switchGate.tryBegin(actualKey);
-        if (!resetLease) {
-          this.activeKeys.delete(actualKey);
-          await this.notify(item, NOTIFY.bindingSwitching, true);
-          return;
-        }
-      }
-    }
-    const task = this.beginObservedTask(item, route, config, targetBot || primaryBot);
-    try {
-      if (route.kind === "pair") {
-        if (item.chatType === "group") {
-          await this.notify(item, NOTIFY.privacyDmOnly, false);
-        } else {
-          await this.notify(item, NOTIFY.pairAlreadyAllowed, false);
-        }
-        return;
-      }
-      if (route.kind === "status") {
-        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey);
-        return;
-      }
-      if (route.kind === "help") {
-        await this.reportHelp(item, config);
-        return;
-      }
-      if (route.kind === "bots") {
-        await this.reportBots(item, config);
-        return;
-      }
-      if (route.kind === "items") {
-        await this.reportItems(item, config, route.bot, route.requested);
-        return;
-      }
-      if (route.kind === "answer") {
-        await this.handleAnswer(item, route.text);
-        return;
-      }
-      if (route.kind === "message" && item.chatType === "p2p" && item.parentId && this.items && !textStartsWithSlash(route.text)) {
-        const card = this.items.cardFor(item.parentId);
-        if (card) {
-          const result = await this.items.answerFromCard(item.parentId, route.text);
-          await this.notify(item, result.message, true);
-          return;
-        }
-      }
-      let bot = primaryBot;
-      let requestText = route.kind === "message" ? route.text : "";
-      if (route.kind === "new") {
-        bot = route.bot ?? primaryBot;
-        if (!bot) {
-          await this.notify(item, NOTIFY.noBot, false);
-          return;
-        }
-        if (this.turnCancelled(item, control)) return;
-        await this.resetMappingByKey(item, actualKey);
-        resetLease?.release();
-        resetLease = null;
-        if (this.turnCancelled(item, control)) return;
-        if (!route.text) {
-          await this.notify(item, NOTIFY.newChatStarted, false);
-          return;
-        }
-        requestText = route.text;
-      } else if (route.kind === "route") {
-        bot = route.bot;
-        requestText = route.text;
-      }
-      if (!bot) {
-        await this.notify(item, NOTIFY.noBot, false);
-        return;
-      }
-      const mergeForward = item.rawContentType === "merge_forward";
-      const imageResources = imageResourcesOf(item);
-      const fileResources = fileResourcesOf(item);
-      if (!requestText.trim() && !mergeForward && imageResources.length === 0 && fileResources.length === 0) {
-        await this.notify(
-          item,
-          route.kind === "route" ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
-          false
-        );
-        return;
-      }
-      const turnText = !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled ? "[\u56FE\u7247]" : requestText;
-      const reaction = await this.beginReaction(item, config, () => control.cancelled);
-      if (this.turnCancelled(item, control)) {
-        if (reaction) await this.endReaction(item, reaction);
-        return;
-      }
-      control.reaction = reaction;
-      try {
-        task.markForeground();
-        await this.runTurn(
-          item,
-          bot,
-          primaryBot,
-          turnText,
-          config,
-          actualKey,
-          control,
-          task
-        );
-      } finally {
-        const remaining = control.reaction;
-        control.reaction = null;
-        await this.endReaction(item, remaining);
-      }
-    } catch (error) {
-      task.finish("error");
-      throw error;
-    } finally {
-      if (!task.isFinished()) {
-        task.finish(this.turnCancelled(item, control) ? "cancelled" : "done");
-      }
-      resetLease?.release();
-      if (activeKey) this.activeKeys.delete(activeKey);
-    }
-  }
-  /** One handoff turn: mapping, reference expansion, handoff, wait, forward. */
-  async runTurn(item, bot, primaryBot, requestText, config, key, control, task) {
-    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key, control, task);
-  }
-  async runTurnForSession(item, bot, primaryBot, requestText, config, key, control, task) {
-    const mediaState = { paths: [], handoffStarted: false };
-    try {
-      await this.runTurnFlow(
-        item,
-        bot,
-        primaryBot,
-        requestText,
-        config,
-        key,
-        mediaState,
-        control,
-        task
-      );
-    } finally {
-      if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
-        try {
-          await this.media?.discard?.(mediaState.paths);
-        } catch {
-        }
-      }
-    }
-  }
-  async runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState, control, task) {
-    if (this.turnCancelled(item, control)) return;
-    if (this.switchGate.isSwitching(key)) {
-      await this.notify(item, NOTIFY.bindingSwitching, true);
-      task.finish("cancelled");
-      return;
-    }
-    this.asyncWatches.cancel(key);
-    const mapping = await this.mappings.get(key);
-    if (this.turnCancelled(item, control)) return;
-    if (this.switchGate.isSwitching(key)) {
-      await this.notify(item, NOTIFY.bindingSwitching, true);
-      task.finish("cancelled");
-      return;
-    }
-    let chats;
-    try {
-      chats = await this.listChats(bot);
-    } catch (error) {
-      if (this.turnCancelled(item, control)) return;
-      this.logActive(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-      await this.noticeDrop(item, NOTIFY.chatListFailed);
-      task.finish("error");
-      return;
-    }
-    if (this.turnCancelled(item, control)) return;
-    let orcaChatId = mapping?.orcaChatId ?? null;
-    if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
-      try {
-        await this.mappings.remove(key);
-        this.notifyMappingChanged();
-      } catch (error) {
-        if (this.turnCancelled(item, control)) return;
-        this.logActive(`\u5220\u9664\u5931\u6548\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-      }
-      if (this.turnCancelled(item, control)) return;
-      orcaChatId = null;
-    }
-    const rawSubject = buildSubject(item);
-    const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
-    let reference = null;
-    if (this.references) {
-      if (this.turnCancelled(item, control)) return;
-      try {
-        reference = await this.references.expand({
-          messageId: item.messageId,
-          parentId: item.parentId,
-          mergeForward: item.rawContentType === "merge_forward",
-          senderId: item.senderId
-        });
-      } catch (error) {
-        if (this.turnCancelled(item, control)) return;
-        this.logActive(`\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`, "warn");
-      }
-      if (this.turnCancelled(item, control)) return;
-      if (reference?.timedOut) this.logActive("\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
-      if (reference?.failed) this.logActive("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
-    }
-    const attachmentParts = [];
-    if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
-      if (this.turnCancelled(item, control)) return;
-      try {
-        const prepared = await this.media.prepare(item.messageId, item.resources);
-        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths);
-        if (this.turnCancelled(item, control)) return;
-        if (prepared.text) attachmentParts.push(prepared.text);
-      } catch (error) {
-        if (this.turnCancelled(item, control)) return;
-        this.logActive(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`, "warn");
-      }
-    }
-    if (this.turnCancelled(item, control)) return;
-    if (config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
-      if (this.turnCancelled(item, control)) return;
-      try {
-        const prepared = await this.media.prepareFiles(item.messageId, item.resources);
-        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths);
-        if (this.turnCancelled(item, control)) return;
-        if (prepared.text) attachmentParts.push(prepared.text);
-      } catch (error) {
-        if (this.turnCancelled(item, control)) return;
-        this.logActive(`\u6587\u4EF6\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`, "warn");
-      }
-    }
-    const attachment = attachmentParts.join("\n\n");
-    if (this.turnCancelled(item, control)) return;
-    let groupContext = "";
-    if (item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
-      if (!this.threadContextSkipLogged) {
-        this.threadContextSkipLogged = true;
-        this.logActive("\u7FA4\u8BDD\u9898\u6A21\u5F0F\u5DF2\u8DF3\u8FC7\u6574\u7FA4\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF0C\u4EE5\u907F\u514D\u8DE8\u8BDD\u9898\u6CC4\u6F0F\uFF08\u5DF2\u77E5\u9650\u5236\uFF09\u3002", "warn");
-      }
-    } else if (item.chatType === "group" && this.groupHistory) {
-      const limit = groupRecentContextLimit(config, item.chatId);
-      if (limit > 0) {
-        const result = await loadGroupContext(this.groupHistory, {
-          chatId: item.chatId,
-          messageId: item.messageId,
-          senderId: item.senderId,
-          limit,
-          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
-        });
-        if (this.turnCancelled(item, control)) return;
-        if (result.failed) {
-          this.logActive("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u65E0\u4E0A\u4E0B\u6587\u3002", "warn");
-        } else {
-          groupContext = result.text;
-        }
-      }
-    }
-    let docContext = "";
-    const messageText = [item.content ?? "", reference?.text ?? ""].filter(Boolean).join("\n");
-    if (config.docReadingEnabled === true && this.docReader && extractDocLinks(messageText, 1).length > 0) {
-      if (this.turnCancelled(item, control)) return;
-      try {
-        const docs = await this.docReader.read({
-          text: messageText,
-          isActive: () => !this.turnCancelled(item, control)
-        });
-        if (this.turnCancelled(item, control)) return;
-        docContext = docs.text;
-        if (docs.timedOut) this.logActive("\u4E91\u6587\u6863\u76F4\u8BFB\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
-        if (docs.failed) this.logActive("\u4E91\u6587\u6863\u76F4\u8BFB\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
-      } catch {
-        if (this.turnCancelled(item, control)) return;
-        this.logActive("\u4E91\u6587\u6863\u76F4\u8BFB\u5F02\u5E38\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
-      }
-      if (this.turnCancelled(item, control)) return;
-    }
-    const imagePlaceholder = imageResourcesOf(item).length > 0;
-    const filePlaceholder = fileResourcesOf(item).length > 0;
-    const turnRequestText = !requestText.trim() && !attachment ? imagePlaceholder && filePlaceholder ? "[\u56FE\u7247][\u6587\u4EF6]" : imagePlaceholder ? "[\u56FE\u7247]" : filePlaceholder ? "[\u6587\u4EF6]" : requestText : requestText;
-    const body = appendHandoffRef(
-      buildBody(item, turnRequestText, reference, attachment, groupContext, docContext),
-      handoffRefFor(item)
-    );
-    let baseline = emptyTranscriptSnapshot();
-    let sentAt;
-    if (!orcaChatId) {
-      const beforeIds = new Set(chats.map((chat) => chat.id));
-      if (this.turnCancelled(item, control)) return;
-      sentAt = this.now();
-      mediaState.handoffStarted = true;
-      await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
-      if (this.turnCancelled(item, control)) return;
-      const discovered = await discoverNewChat({
-        listChats: () => this.listChats(bot),
-        beforeIds,
-        subject,
-        timeoutMs: this.newChatTimeoutMs,
-        intervalMs: this.newChatPollMs,
-        now: this.now,
-        sleep: this.sleep
-      });
-      if (this.turnCancelled(item, control)) return;
-      if (!discovered) {
-        this.logActive("\u65B0\u5EFA Bot \u4F1A\u8BDD\u540E\u6CA1\u6709\u627E\u5230\u65B0\u7684\u4F1A\u8BDD id", "error");
-        await this.notify(item, NOTIFY.createFailed, false);
-        task.finish("error");
-        return;
-      }
-      orcaChatId = discovered.id;
-      const scope = { chatType: item.chatType, botName: bot };
-      const chatName = sanitizeLabel(item.chatName, "", 60);
-      if (chatName) scope.chatName = chatName;
-      const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
-      if (thread) scope.threadKey = thread;
-      const written = await this.mappings.set(key, orcaChatId, this.now(), scope);
-      if (written.ok) this.notifyMappingChanged();
-      if (this.turnCancelled(item, control)) return;
-      if (!written.ok) {
-        if (written.reason === "conflict") {
-          this.logActive("\u65B0\u5EFA Bot \u4F1A\u8BDD\u5DF2\u88AB\u5176\u4ED6\u98DE\u4E66\u4F1A\u8BDD\u7ED1\u5B9A\uFF0C\u5DF2\u653E\u5F03\u5199\u5165\u6620\u5C04\u3002", "error");
-          await this.notify(item, NOTIFY.createFailed, false);
-        }
-        task.finish("error");
-        return;
-      }
-    } else {
-      baseline = await this.readSnapshot(orcaChatId);
-      if (this.turnCancelled(item, control)) return;
-      sentAt = this.now();
-      mediaState.handoffStarted = true;
-      await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
-    }
-    if (this.turnCancelled(item, control)) return;
-    const progress = await this.startProgressCard(
-      item,
-      bot,
-      sentAt,
-      config,
-      () => this.turnCancelled(item, control)
-    );
-    control.progress = progress;
-    if (this.turnCancelled(item, control)) {
-      control.progress = null;
-      progress?.dispose();
-      return;
-    }
-    let lastBasic = { steps: [] };
-    let lastDetail = null;
-    const reply = await this.waitForReply(
-      bot,
-      orcaChatId,
-      baseline,
-      sentAt,
-      body,
-      progress ? (basic, detail) => {
-        if (this.turnCancelled(item, control)) return;
-        lastBasic = basic;
-        lastDetail = detail;
-        void progress.update(basic, detail, "working");
-      } : void 0,
-      progress ? progress.needsDetail : false,
-      () => this.turnCancelled(item, control)
-    );
-    if (this.turnCancelled(item, control)) {
-      control.progress = null;
-      progress?.dispose();
-      return;
-    }
-    if (reply) {
-      const forwarded = await this.forward(
-        item,
-        reply.text,
-        config,
-        () => this.turnCancelled(item, control)
-      );
-      if (this.turnCancelled(item, control)) {
-        control.progress = null;
-        progress?.dispose();
-        return;
-      }
-      if (progress) {
-        const finished = await progress.finish(
-          forwarded ? "done" : "failed",
-          reply.basic,
-          reply.detail
-        );
-        control.progress = null;
-        if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
-      } else if (!forwarded) {
-        await this.notify(item, NOTIFY.forwardFailed, false);
-      }
-      task.finish(forwarded ? "done" : "error");
-      return;
-    }
-    const timeoutNotice = config.asyncPushEnabled ? resolveAsyncWaitNotice(item, config) : NOTIFY.timedOut;
-    if (progress) {
-      const finished = await progress.finish("timeout", lastBasic, lastDetail);
-      control.progress = null;
-      if (!finished && !this.turnCancelled(item, control)) {
-        await this.notify(item, timeoutNotice, true);
-      }
-    } else if (!this.turnCancelled(item, control)) {
-      await this.notify(item, timeoutNotice, true);
-    }
-    if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
-      this.asyncWatches.register({
-        key,
-        bot,
-        orcaChatId,
-        item,
-        body,
-        baseline,
-        // A timed-out card is updated to "done" when the late reply lands, but
-        // only after `deliverAsyncReply` re-checks stopped/switch/policy.
-        completeProgress: progress ? async () => {
-          await progress.complete(lastBasic, lastDetail);
-        } : void 0
-      });
-    }
-    task.finish("timeout");
-  }
-  /**
-   * The session key for one message. `groupThreadMode` adds the Feishu topic
-   * dimension only for group messages; DMs and the default mode keep exactly
-   * the legacy per-chat key.
-   */
-  sessionKey(item, bot, primaryBot, config) {
-    const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
-    return mappingKey(item.chatId, bot, primaryBot, thread);
-  }
-  /** Cancels the background watch for one conversation (and topic) and bot. */
-  cancelAsyncWatch(item, bot, primaryBot, config) {
-    this.asyncWatches.cancel(this.sessionKey(item, bot, primaryBot, config));
-  }
-  /** Pushes a late reply after re-checking the *current* access policy. */
-  async deliverAsyncReply(watch, reply) {
-    const config = this.getConfig();
-    const blocked = () => !this.active() || this.recalls.has(watch.item.messageId);
-    if (blocked() || !config.asyncPushEnabled) return;
-    if (!asyncPushStillAllowed(watch.item, config, this.now())) {
-      this.logActive("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
-      return;
-    }
-    const target = this.replyTarget(watch.item, config);
-    if (!target.chatId) {
-      this.logActive(NOTIFY.privateUnavailable, "warn");
-      return;
-    }
-    const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    if (blocked()) return;
-    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
-    if (blocked()) return;
-    const hasText = withFiles.text.trim() !== "";
-    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return;
-    const mode = normalizeReplyCardMode(config.replyCardMode);
-    const header = resolveAsyncReplyHeader(config, watch.bot);
-    if (hasText) {
-      const cleanBody = withFiles.text.replace(/^(?:[ \t]*\r?\n)+/, "");
-      const text2 = header !== "" ? `${header}
-
-${cleanBody}` : cleanBody;
-      if (!await this.sendReplyText(target, text2, mode, blocked)) {
-        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
-        return;
-      }
-      if (blocked()) return;
-      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
-      if (blocked()) return;
-      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
-    } else if (header !== "") {
-      if (!await this.sendReplyText(target, header, mode, blocked)) {
-        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
-        return;
-      }
-      if (blocked()) return;
-      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
-      if (blocked()) return;
-      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
-    } else {
-      const imagesOk = await this.sendImages(
-        target,
-        prepared.images,
-        `async:${watch.item.messageId}`,
-        blocked
-      );
-      if (blocked()) return;
-      const filesOk = await this.sendFiles(
-        target,
-        withFiles.files,
-        `async:${watch.item.messageId}`,
-        blocked
-      );
-      if (blocked()) return;
-      if (target.appendLink) {
-        await this.sendWithFallback(
-          target.chatId,
-          `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
-          target.replyTo,
-          target.replyInThread
-        );
-      }
-      if (blocked()) return;
-      if (!imagesOk || !filesOk) {
-        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
-        return;
-      }
-    }
-    if (blocked()) return;
-    if (watch.completeProgress) {
-      try {
-        await watch.completeProgress();
-      } catch (error) {
-        this.logActive(`\u66F4\u65B0\u8D85\u65F6\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
-      }
-    }
-  }
-  /**
-   * Forgets one (Feishu chat, bot[, topic]) session mapping by the exact key
-   * frozen when the `/new` turn started; never recomputed after an await.
-   */
-  async resetMappingByKey(item, key) {
-    this.asyncWatches.cancel(key);
-    if (!this.active()) return;
-    try {
-      await this.mappings.remove(key);
-      this.notifyMappingChanged();
-    } catch (error) {
-      this.logActive(`\u91CD\u7F6E\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-    }
-  }
-  /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
-  async reportHelp(item, config) {
-    const bots = configuredBots(config);
-    const lines = [
-      "Feishu Bridge \u6307\u4EE4",
-      "/help  \u67E5\u770B\u672C\u9875\u6307\u4EE4",
-      "/bots  \u672C\u5E94\u7528\u7684 Bot \u4E0E\u72B6\u6001",
-      "/items [Bot]  \u672A\u5173\u95ED\u4E8B\u9879\uFF08\u4EC5\u79C1\u804A\uFF09",
-      "/answer <\u7F16\u53F7> <\u5185\u5BB9>  \u56DE\u7B54\u5F85\u786E\u8BA4\u4E8B\u9879\uFF08\u4EC5\u79C1\u804A\uFF09",
-      "/new [Bot] [\u5185\u5BB9]  \u65B0\u5EFA Orca \u4F1A\u8BDD\u6620\u5C04",
-      "/status [Bot]  \u67E5\u770B\u8FDE\u63A5\u4E0E\u7ED1\u5B9A\u72B6\u6001",
-      `\u672C\u5E94\u7528 Bot\uFF1A${bots.length > 0 ? bots.join("\u3001") : "\u672A\u914D\u7F6E"}`
-    ];
-    await this.notify(item, lines.join("\n"), false);
-  }
-  /** `/bots`: only configured bots; never another app's or an unlisted bot. */
-  async reportBots(item, config) {
-    const bots = configuredBots(config);
-    if (bots.length === 0) {
-      await this.notify(item, "\u672C\u5E94\u7528\u5C1A\u672A\u914D\u7F6E Bot\u3002", false);
-      return;
-    }
-    let infos = [];
-    try {
-      infos = await this.gateway.listBots?.() ?? [];
-    } catch {
-      infos = [];
-    }
-    const lines = bots.map((name) => {
-      const info = infos.find((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
-      if (!info) return `${name}`;
-      const agent = sanitizeCliText(info.agent, 40) || "Bot";
-      return `${name}\uFF08${agent}${info.paused ? "\uFF0C\u5DF2\u6682\u505C" : ""}\uFF09`;
-    });
-    await this.notify(item, ["\u672C\u5E94\u7528\u7684 Bot\uFF1A", ...lines].join("\n"), false);
-  }
-  /**
-   * `/items [Bot]`: open items of configured bots, grouped by status. Private
-   * chats only: item titles/context are owner-facing and must never land in a
-   * group. Every value is sanitized again before it is shown.
-   */
-  async reportItems(item, config, requestedBot, requestedToken) {
-    if (item.chatType !== "p2p") {
-      await this.notify(item, NOTIFY.privacyDmOnly, false);
-      return;
-    }
-    if (!this.items) {
-      await this.notify(item, NOTIFY.itemsUnavailable, false);
-      return;
-    }
-    if (requestedToken && !requestedBot) {
-      await this.notify(item, `\u672A\u914D\u7F6E Bot\uFF1A${sanitizeCliText(requestedToken, 40)}\u3002`, false);
-      return;
-    }
-    const bots = requestedBot ? [requestedBot] : configuredBots(config);
-    if (bots.length === 0) {
-      await this.notify(item, NOTIFY.noBot, false);
-      return;
-    }
-    const status = "needs-you,in-progress,waiting,planned";
-    const allowed = configuredBots(config);
-    const collected = [];
-    for (const bot of bots) {
-      try {
-        const items = await this.items.listItems(bot, { status, limit: 15 });
-        for (const entry of items) {
-          if (collected.length >= 15) break;
-          const owner = owningConfiguredBot(entry, allowed);
-          if (!owner) continue;
-          if (requestedBot && owner.toLowerCase() !== requestedBot.toLowerCase()) continue;
-          collected.push({ bot: owner, item: entry });
-        }
-      } catch (error) {
-        this.logActive(`\u8BFB\u53D6\u4E8B\u9879\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-      }
-    }
-    if (collected.length === 0) {
-      await this.notify(item, "\u6682\u65E0\u672A\u5173\u95ED\u4E8B\u9879\u3002", false);
-      return;
-    }
-    const groups = /* @__PURE__ */ new Map();
-    for (const { bot, item: entry } of collected) {
-      const statusKey = normalizeItemStatus(entry.status);
-      const list = groups.get(statusKey) ?? [];
-      const title = sanitizeCliText(redactSecrets(entry.title), 60) || "\uFF08\u65E0\u6807\u9898\uFF09";
-      const who = bots.length > 1 ? ` \xB7 ${sanitizeCliText(bot, 40)}` : "";
-      list.push(`#${entry.number} ${title}${who}`);
-      groups.set(statusKey, list);
-    }
-    const order = ["needs_you", "in_progress", "waiting", "planned"];
-    const labels = {
-      needs_you: "\u5F85\u786E\u8BA4",
-      in_progress: "\u8FDB\u884C\u4E2D",
-      waiting: "\u7B49\u5F85\u4E2D",
-      planned: "\u8BA1\u5212\u4E2D"
-    };
-    const lines = [];
-    for (const key of order) {
-      const list = groups.get(key);
-      if (!list || list.length === 0) continue;
-      lines.push(`${labels[key] ?? key}\uFF1A`, ...list.map((line) => `  ${line}`));
-    }
-    for (const [key, list] of groups) {
-      if (order.includes(key)) continue;
-      lines.push(`${sanitizeCliText(key, 20)}\uFF1A`, ...list.map((line) => `  ${line}`));
-    }
-    if (groups.has("needs_you")) {
-      lines.push("", "\u56DE\u590D\u5F85\u786E\u8BA4\u9879\uFF1A/answer <\u7F16\u53F7> <\u5185\u5BB9>");
-    }
-    await this.notify(item, lines.join("\n"), false);
-  }
-  /** `/answer <编号> <内容>`: DM only, re-validated by the item service. */
-  async handleAnswer(item, text2) {
-    if (item.chatType !== "p2p") {
-      await this.notify(item, NOTIFY.privacyDmOnly, false);
-      return;
-    }
-    if (!this.items) {
-      await this.notify(item, NOTIFY.itemsUnavailable, false);
-      return;
-    }
-    const match = /^(\d+)\s+([\s\S]+)$/.exec(text2.trim());
-    if (!match) {
-      await this.notify(item, NOTIFY.answerUsage, false);
-      return;
-    }
-    const result = await this.items.answerByNumber(Number(match[1]), match[2].trim());
-    await this.notify(item, result.message, true);
-  }
-  /**
-   * `/status`: the bound bot, the connection and the mapping state. Never
-   * includes the App Secret or an allowlist id.
-   */
-  async reportStatus(item, bot, config, key) {
-    if (!bot) {
-      await this.notify(item, NOTIFY.noBot, false);
-      return;
-    }
-    let mapped = false;
-    if (key) {
-      try {
-        mapped = await this.mappings.get(key) !== null;
-      } catch {
-        mapped = false;
-      }
-    }
-    if (this.recalls.has(item.messageId)) return;
-    const target = this.replyTarget(item, config);
-    if (!target.chatId) {
-      this.logActive(NOTIFY.privateUnavailable, "warn");
-      return;
-    }
-    const routable = config.routableBots.length ? config.routableBots.map((name) => `/${name}`).join("\u3001") : "\u672A\u542F\u7528";
-    const text2 = [
-      "Feishu Bridge \u72B6\u6001",
-      `Bot\uFF1A${bot}`,
-      "\u8FDE\u63A5\uFF1A\u5DF2\u8FDE\u63A5",
-      `\u4F1A\u8BDD\uFF1A${mapped ? "\u5DF2\u7ED1\u5B9A\uFF0C\u7EE7\u7EED\u73B0\u6709 Orca \u804A\u5929" : "\u672A\u7ED1\u5B9A\uFF0C\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u804A\u5929"}`,
-      `\u7FA4\u804A\u56DE\u590D\uFF1A${config.groupReplyMode === "owner-dm" ? "\u79C1\u804A\u53D1\u9001\u8005" : "\u7FA4\u5185\u56DE\u590D"}`,
-      `\u56DE\u590D\u9605\u8BFB\u6A21\u5F0F\uFF1A${REPLY_CARD_MODE_LABELS[normalizeReplyCardMode(config.replyCardMode)]}`,
-      `\u53EF\u8DEF\u7531 Bot\uFF1A${routable}`
-    ].join("\n");
-    await this.sendToTarget(target, { text: text2 });
-  }
-  /**
-   * Adds the "processing" reaction. The tenant may not accept OnIt, so the
-   * documented fallbacks are tried in order; each failure is silent and the
-   * turn continues either way.
-   *
-   * The SDK returns the reaction id. Keeping it lets `endReaction` call the
-   * delete API directly, which is covered by `im:message.reactions:write_only`
-   * and cannot remove a same-emoji reaction added by another app.
-   */
-  async beginReaction(item, config, isCancelled) {
-    if (!this.active() || isCancelled?.()) return null;
-    if (!config.onItReaction) return null;
-    if (item.chatType === "group" && config.groupReplyMode === "owner-dm") return null;
-    const add = this.channel.addReaction;
-    if (typeof add !== "function") return null;
-    for (const emoji of REACTION_FALLBACKS) {
-      if (!this.active() || isCancelled?.()) return null;
-      try {
-        const added = await add.call(this.channel, item.messageId, emoji);
-        const reactionId = typeof added === "string" ? added.trim() : "";
-        if (reactionId) return { emoji, reactionId };
-        this.logActive("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u672A\u8FD4\u56DE reaction id\uFF0C\u8DF3\u8FC7\u79FB\u9664\u3002", "warn");
-        return null;
-      } catch {
-      }
-    }
-    this.logActive("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u7EE7\u7EED\u5904\u7406\u6D88\u606F\u3002", "warn");
-    return null;
-  }
-  /**
-   * Posts the "processing" card(s) once. Returns null when progress is disabled,
-   * the channel cannot update cards, or every send failed — callers then fall
-   * back to the existing text notices.
-   *
-   * A DM gets a single detail card in the already-private chat. A group always
-   * gets the basic card; a trusted sender (`open_id` in the DM allowlist) also
-   * gets a detail card by DM. The two cards update, finish and recall
-   * independently, and a failed DM send silently degrades to the basic card.
-   */
-  async startProgressCard(item, bot, startedAt, config, isCancelled) {
-    if (!this.active() || isCancelled?.()) return null;
-    if (!config.showProgress) return null;
-    if (typeof this.channel.updateCard !== "function") return null;
-    const bindings = [];
-    const target = this.replyTarget(item, config);
-    if (target.privateMode) {
-      if (!target.chatId) {
-        this.logActive(NOTIFY.privateUnavailable, "warn");
-        return null;
-      }
-      const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
-        detail: true,
-        context: detailContext(item),
-        label: "\u79C1\u804A\u7EC6\u8282\u5361",
-        dedupeKey: `progress:${item.messageId}:private`,
-        isCancelled
-      });
-      if (detail) bindings.push({ card: detail, level: "detail", primary: true });
-      return bindings.length > 0 ? new ProgressCards(bindings) : null;
-    }
-    if (item.chatType === "p2p") {
-      const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
-        detail: true,
-        replyTo: item.messageId,
-        dedupeKey: `progress:${item.messageId}:dm`,
-        isCancelled
-      });
-      if (card) bindings.push({ card, level: "detail", primary: true });
-      return bindings.length > 0 ? new ProgressCards(bindings) : null;
-    }
-    const base = await this.sendProgressCard(item.chatId, bot, startedAt, {
-      detail: false,
-      replyTo: item.messageId,
-      replyInThread: config.groupThreadMode === true,
-      dedupeKey: `progress:${item.messageId}:group`,
-      isCancelled
-    });
-    if (base) bindings.push({ card: base, level: "basic", primary: true });
-    if (isTrustedDetailSender(item, config) && !isCancelled?.()) {
-      const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
-        detail: true,
-        context: detailContext(item),
-        label: "\u79C1\u804A\u7EC6\u8282\u5361",
-        dedupeKey: `progress:${item.messageId}:detail`,
-        isCancelled
-      });
-      if (detail) bindings.push({ card: detail, level: "detail" });
-    }
-    return bindings.length > 0 ? new ProgressCards(bindings) : null;
-  }
-  /** Posts one card and returns its updater; logs and returns null on failure. */
-  async sendProgressCard(chatId, bot, startedAt, options) {
-    if (!this.active() || options.isCancelled?.()) return null;
-    try {
-      const result = await this.delivery.send(
-        chatId,
-        {
-          card: buildProgressCard({
-            status: "working",
-            botName: bot,
-            startedAt,
-            now: this.now(),
-            view: { steps: [] },
-            detail: options.detail,
-            context: options.context
-          })
-        },
-        {
-          replyTo: options.replyTo,
-          replyInThread: options.replyInThread,
-          dedupeKey: options.dedupeKey
-        }
-      );
-      if (!result.delivered) {
-        const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
-        this.logActive(`${label}\u53D1\u9001\u5931\u8D25\u3002`, "error");
-        if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
-          this.logActive("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002", "warn");
-        }
-        return null;
-      }
-      const messageId = result.messageId;
-      if (typeof messageId !== "string" || !messageId) {
-        this.logActive("\u8FDB\u5EA6\u5361\u7247\u5DF2\u53D1\u9001\u4F46\u6CA1\u6709\u8FD4\u56DE messageId\uFF0C\u8DF3\u8FC7\u8FDB\u5EA6\u540C\u6B65\u3002", "warn");
-        return null;
-      }
-      return new ProgressCard(this.channel, messageId, (message, level) => this.logActive(message, level), {
-        botName: bot,
-        startedAt,
-        now: this.now,
-        detail: options.detail,
-        context: options.context,
-        // Queued updates and the late async `complete` reach `updateCard`
-        // through this card, so it owns the same synchronous bridge gate.
-        isActive: () => this.active() && !options.isCancelled?.()
-      });
-    } catch (error) {
-      const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
-      this.logActive(`${label}\u53D1\u9001\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-      if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
-        this.logActive("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002", "warn");
-      }
-      return null;
-    }
-  }
-  /**
-   * The wait for one turn. An explicit option wins (tests, development);
-   * otherwise the saved config decides. It is snapshotted once per turn, so a
-   * config change while waiting affects the next message, not this one.
-   */
-  resolveReplyTimeoutMs() {
-    if (this.replyTimeoutOverrideMs !== void 0) return this.replyTimeoutOverrideMs;
-    return normalizeReplyTimeoutMinutes(this.getConfig().replyTimeoutMinutes) * 6e4;
-  }
-  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false, isCancelled) {
-    const stopped = () => !this.active() || isCancelled?.() === true;
-    const deadline = this.now() + this.resolveReplyTimeoutMs();
-    let warned = false;
-    while (!stopped() && this.now() < deadline) {
-      let chatClosed = false;
-      try {
-        const chats = await this.gateway.listChats(bot);
-        if (stopped()) return null;
-        chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed);
-      } catch {
-        if (stopped()) return null;
-      }
-      let reply = null;
-      try {
-        reply = await this.gateway.readReply(orcaChatId);
-      } catch (error) {
-        if (!stopped() && !warned) {
-          this.logActive(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
-          warned = true;
-        }
-      }
-      if (stopped()) return null;
-      if (reply) {
-        let basic = { steps: [] };
-        let detail = null;
-        if (onProgress) {
-          basic = progressView(reply.entries, 8, false);
-          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries);
-          onProgress(basic, detail, reply.state);
-        }
-        if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
-          const text2 = handoffReplyText(reply.entries, body);
-          if (typeof text2 === "string" && text2.trim()) return { text: text2, basic, detail };
-        }
-      }
-      await this.sleep(this.pollIntervalMs);
-      if (stopped()) return null;
-    }
-    return null;
-  }
-  /**
-   * Reads the chat list and treats a malformed response as a failed read, so a
-   * gateway bug can never produce an empty or partial discovery baseline.
-   */
-  async listChats(bot) {
-    const chats = await this.gateway.listChats(bot);
-    if (!Array.isArray(chats)) throw new Error("Bot \u4F1A\u8BDD\u5217\u8868\u683C\u5F0F\u5F02\u5E38");
-    return chats;
-  }
-  /** The transcript fingerprint to diff against; empty when it cannot be read. */
-  async readSnapshot(orcaChatId) {
-    try {
-      const reply = await this.gateway.readReply(orcaChatId);
-      return transcriptSnapshot(reply.entries);
-    } catch (error) {
-      this.logActive(`\u53D1\u9001\u524D\u8BFB\u53D6\u804A\u5929\u8BB0\u5F55\u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u57FA\u7EBF\uFF1A${describeError3(error)}`, "warn");
-      return emptyTranscriptSnapshot();
-    }
-  }
-  /**
-   * The full detail view: the transcript's current turn, pending/error text and
-   * the local journal's thinking/tool arguments merged in. Only called when a
-   * detail card exists, so a group's basic card never reads the journal.
-   */
-  progressFor(orcaChatId, entries) {
-    const base = progressView(entries, 8, true);
-    const journal = this.getJournal();
-    if (!journal) return base;
-    let rich = null;
-    try {
-      rich = journal.read(orcaChatId);
-    } catch {
-      rich = null;
-    }
-    if (!rich || rich.steps.length === 0 && !rich.thinking) return base;
-    const view = { steps: rich.steps };
-    if (base.pending) view.pending = base.pending;
-    if (base.error) view.error = base.error;
-    if (rich.thinking) view.thinking = rich.thinking;
-    return view;
-  }
-  /** Lazily creates the journal reader so plugins without a log incur nothing. */
-  getJournal() {
-    if (!this.journalResolved) {
-      this.journalResolved = true;
-      try {
-        this.journal = new JournalProgressReader({
-          log: (message, level) => this.logActive(message, level),
-          userDataPath: process.env.ORCA_USER_DATA_PATH
-        });
-      } catch {
-        this.journal = null;
-      }
-    }
-    return this.journal;
-  }
-  /** Forwards the reply in chunks to the turn's reply target. */
-  async forward(item, reply, config, isCancelled) {
-    const blocked = () => !this.active() || isCancelled?.() === true;
-    if (blocked()) return false;
-    const target = this.replyTarget(item, config);
-    if (!target.chatId) {
-      this.logActive(NOTIFY.privateUnavailable, "warn");
-      return false;
-    }
-    const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    if (blocked()) return false;
-    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
-    if (blocked()) return false;
-    const hasText = withFiles.text.trim() !== "";
-    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return false;
-    const mode = normalizeReplyCardMode(config.replyCardMode);
-    const textOk = hasText ? await this.sendReplyText(target, withFiles.text, mode, blocked) : true;
-    if (blocked()) return false;
-    const imagesOk = await this.sendImages(
-      target,
-      prepared.images,
-      `forward:${item.messageId}`,
-      blocked
-    );
-    if (blocked()) return false;
-    const filesOk = await this.sendFiles(
-      target,
-      withFiles.files,
-      `forward:${item.messageId}`,
-      blocked
-    );
-    if (blocked()) return false;
-    if (!hasText && (prepared.images.length > 0 || withFiles.files.length > 0) && target.appendLink && !blocked()) {
-      await this.sendWithFallback(
-        target.chatId,
-        `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
-        target.replyTo,
-        target.replyInThread
-      );
-    }
-    return hasText ? textOk : imagesOk && filesOk;
-  }
-  /**
-   * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
-   * mode). The owner-dm AppLink is a footer outside the fold, so it never
-   * disappears inside a collapsible panel.
-   */
-  async sendReplyText(target, text2, mode, isCancelled) {
-    if (isCancelled?.()) return false;
-    if (!target.chatId) {
-      this.logActive(NOTIFY.privateUnavailable, "warn");
-      return false;
-    }
-    const footer = target.appendLink ? `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : void 0;
-    if (usesReplyCard(mode, text2)) {
-      return this.delivery.sendReply(target.chatId, text2, {
-        replyTo: target.replyTo,
-        replyInThread: target.replyInThread,
-        mode,
-        footer,
-        chunkLimit: this.chunkLimit
-      });
-    }
-    const chunks = chunkText(text2, this.chunkLimit);
-    for (let index = 0; index < chunks.length; index += 1) {
-      if (isCancelled?.()) return false;
-      const suffix = target.appendLink && index === chunks.length - 1 ? `
-
-\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : "";
-      if (!await this.sendWithFallback(
-        target.chatId,
-        chunks[index] + suffix,
-        target.replyTo,
-        target.replyInThread
-      )) {
-        return false;
-      }
-    }
-    return true;
-  }
-  /** Extracts and reads local image Markdown; any failure keeps the text. */
-  async prepareOutboundImages(text2) {
-    if (!this.outboundImages) return { text: text2, images: [] };
-    try {
-      const collected = await this.outboundImages.collect(text2);
-      return {
-        text: collected.text,
-        images: collected.images.map((image) => image.source)
-      };
-    } catch (error) {
-      this.logActive(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`, "warn");
-      return { text: text2, images: [] };
-    }
-  }
-  /** Extracts and reads local file links; any failure keeps the text. */
-  async prepareOutboundFiles(text2) {
-    if (!this.outboundFiles) return { text: text2, files: [] };
-    try {
-      const collected = await this.outboundFiles.collect(text2);
-      return { text: collected.text, files: collected.files };
-    } catch (error) {
-      this.logActive(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u6587\u4EF6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`, "warn");
-      return { text: text2, files: [] };
-    }
-  }
-  /** Uploads up to four already-validated images; each failure is isolated. */
-  async sendImages(target, images, dedupeBase, isCancelled) {
-    let allSent = true;
-    let permissionDenied = false;
-    for (let index = 0; index < images.length; index += 1) {
-      if (isCancelled?.()) break;
-      const result = await this.delivery.send(
-        target.chatId,
-        { image: { source: images[index] } },
-        {
-          replyTo: target.replyTo,
-          replyInThread: target.replyInThread,
-          dedupeKey: `${dedupeBase}:image:${index + 1}`
-        }
-      );
-      if (!result.delivered) {
-        allSent = false;
-        permissionDenied ||= result.permissionDenied === true;
-        this.logActive("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002", "warn");
-      }
-    }
-    if (!allSent && this.active() && !isCancelled?.()) {
-      const hint = permissionDenied ? "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
-      await this.delivery.send(target.chatId, { text: hint }, {
-        replyTo: target.replyTo,
-        replyInThread: target.replyInThread,
-        dedupeKey: `${dedupeBase}:image-failed`
-      });
-    }
-    return allSent;
-  }
-  /** Uploads up to three already-validated files; each failure is isolated. */
-  async sendFiles(target, files, dedupeBase, isCancelled) {
-    let allSent = true;
-    let permissionDenied = false;
-    for (let index = 0; index < files.length; index += 1) {
-      if (isCancelled?.()) break;
-      const result = await this.delivery.send(
-        target.chatId,
-        { file: { source: files[index].source, fileName: files[index].fileName } },
-        {
-          replyTo: target.replyTo,
-          replyInThread: target.replyInThread,
-          dedupeKey: `${dedupeBase}:file:${index + 1}`
-        }
-      );
-      if (!result.delivered) {
-        allSent = false;
-        permissionDenied ||= result.permissionDenied === true;
-        this.logActive("\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002", "warn");
-      }
-    }
-    if (!allSent && this.active() && !isCancelled?.()) {
-      const hint = permissionDenied ? "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
-      await this.delivery.send(target.chatId, { text: hint }, {
-        replyTo: target.replyTo,
-        replyInThread: target.replyInThread,
-        dedupeKey: `${dedupeBase}:file-failed`
-      });
-    }
-    return allSent;
-  }
-  async sendWithFallback(chatId, text2, replyTo, replyInThread) {
-    return this.delivery.sendWithFallback(chatId, text2, { replyTo, replyInThread });
-  }
-  /** Sends one already-built message to an explicit target (status replies). */
-  async sendToTarget(target, input) {
-    if (!target.chatId) {
-      this.logActive(NOTIFY.privateUnavailable, "warn");
-      return false;
-    }
-    const withLink = target.appendLink && "text" in input ? { text: `${input.text}
-
-\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` } : input;
-    const result = await this.delivery.send(target.chatId, withLink, {
-      replyTo: target.replyTo,
-      replyInThread: target.replyInThread
-    });
-    return result.delivered;
-  }
-  async notify(item, text2, replyTo) {
-    if (!this.active()) return;
-    if (typeof item.messageId === "string" && this.recalls.has(item.messageId)) return;
-    const target = this.replyTarget(item, this.getConfig());
-    if (!target.chatId) {
-      this.logActive(NOTIFY.privateUnavailable, "warn");
-      return;
-    }
-    const body = target.appendLink ? `${text2}
-
-\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : text2;
-    const quote = target.replyInThread === true ? target.replyTo : replyTo ? target.replyTo : void 0;
-    await this.delivery.send(target.chatId, { text: body }, {
-      replyTo: quote,
-      replyInThread: target.replyInThread
-    });
-  }
-  /**
-   * `owner-dm` group mode sends every part of the turn privately to the
-   * triggering sender, with an AppLink back to the group. The private chat is
-   * addressed by the sender's `ou_` open_id; when the event did not include
-   * one, nothing is sent to the group (fail closed for privacy).
-   */
-  replyTarget(item, config) {
-    if (item.chatType === "group" && config.groupReplyMode === "owner-dm") {
-      const sender = typeof item.senderId === "string" ? item.senderId.trim() : "";
-      if (!sender.startsWith("ou_")) {
-        return { chatId: "", appendLink: "", privateMode: true };
-      }
-      return {
-        chatId: sender,
-        appendLink: groupAppLink(item.chatId, config.domain),
-        privateMode: true
-      };
-    }
-    return {
-      chatId: item.chatId,
-      replyTo: item.messageId,
-      // Topic groups get a native in-place thread reply; every other mode is
-      // byte-identical to the pre-`groupThreadMode` behavior.
-      replyInThread: item.chatType === "group" && config.groupThreadMode === true,
-      appendLink: "",
-      privateMode: false
-    };
-  }
-  settleIdle() {
-    if (![...this.queues.values()].every((queue) => !queue.running && queue.items.length === 0)) {
-      return;
-    }
-    const waiters = this.idleWaiters.splice(0);
-    for (const resolve2 of waiters) resolve2();
-  }
-};
-function textStartsWithSlash(value) {
-  return value.trimStart().startsWith("/");
-}
-function describeError3(error) {
-  if (error instanceof Error) return sanitizeCliText(error.message);
-  return sanitizeCliText(String(error));
-}
-
-// src/redact.ts
-var MIN_REDACTABLE_SECRET_LENGTH = 4;
-var REDACTED_PLACEHOLDER = "[\u5DF2\u9690\u85CF]";
-function redactSecrets2(text2, secrets) {
-  if (!text2) return text2;
-  let redacted = text2;
-  for (const secret of secrets) {
-    if (typeof secret !== "string" || secret.length < MIN_REDACTABLE_SECRET_LENGTH) continue;
-    if (!redacted.includes(secret)) continue;
-    redacted = redacted.split(secret).join(REDACTED_PLACEHOLDER);
-  }
-  return redacted;
-}
-
-// src/chat-error.ts
-function describeFailure(error) {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-function describeChatListError(error, secrets = []) {
-  const code = error?.code;
-  switch (code) {
-    case "permission_denied":
-      return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11\u8BFB\u53D6\u7FA4\u4FE1\u606F\u7684\u6743\u9650\uFF08im:chat:readonly\uFF09\uFF0C\u8BF7\u5728\u5F00\u53D1\u8005\u540E\u53F0\u6DFB\u52A0\u6743\u9650\u5E76\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002";
-    case "rate_limited":
-      return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
-    case "not_connected":
-    case "send_timeout":
-      return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A\u7F51\u7EDC\u6216\u957F\u8FDE\u63A5\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
-    default:
-      break;
-  }
-  const detail = sanitizeCliText(redactSecrets2(describeFailure(error), secrets), 200);
-  return detail ? `\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A${detail}` : "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
-}
-
-// src/logger.ts
-var REDACTED = "[redacted]";
-var DEFAULT_MAX_LENGTH = 500;
-var MAX_DEPTH = 4;
-function isObject(value) {
-  return typeof value === "object" && value !== null;
-}
-function readField(value, key) {
-  try {
-    return value[key];
-  } catch {
-    return void 0;
-  }
-}
-function scrubSecrets(text2, secrets) {
-  let result = text2;
-  for (const secret of secrets) {
-    if (secret.length === 0) continue;
-    result = result.split(secret).join(REDACTED);
-  }
-  return result.replace(
-    /("?(?:app_secret|appSecret|tenant_access_token)"?\s*[:=]\s*)("[^"]*"|[^\s,;}]+)/gi,
-    `$1${REDACTED}`
-  ).replace(
-    /("?authorization"?\s*[:=]\s*)("[^"]*"|(?:Bearer\s+)?[^\s,;}]+)/gi,
-    `$1${REDACTED}`
-  );
-}
-function sanitizeString(value, secrets, maxLength) {
-  const scrubbed = scrubSecrets(value, secrets);
-  return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}\u2026` : scrubbed;
-}
-function sanitizePrimitive(value, secrets, maxLength) {
-  if (typeof value === "string") return sanitizeString(value, secrets, maxLength);
-  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
-  if (typeof value === "boolean") return value;
-  if (typeof value === "bigint") return value.toString();
-  if (typeof value === "symbol") return value.toString();
-  if (value === null || value === void 0) return value;
-  return void 0;
-}
-function safeFieldsOf(value, secrets, maxLength) {
-  const safe = {};
-  const name = readField(value, "name");
-  if (typeof name === "string") safe.name = sanitizeString(name, secrets, maxLength);
-  const message = readField(value, "message");
-  if (typeof message === "string") safe.message = sanitizeString(message, secrets, maxLength);
-  const code = readField(value, "code");
-  if (typeof code === "string") safe.code = sanitizeString(code, secrets, maxLength);
-  else if (typeof code === "number" && Number.isFinite(code)) safe.code = code;
-  const ownStatus = readField(value, "status");
-  if (typeof ownStatus === "number" && Number.isFinite(ownStatus)) safe.status = ownStatus;
-  const ownStatusText = readField(value, "statusText");
-  if (typeof ownStatusText === "string") safe.statusText = sanitizeString(ownStatusText, secrets, maxLength);
-  const response = readField(value, "response");
-  if (isObject(response)) {
-    const status = readField(response, "status");
-    if (typeof status === "number" && Number.isFinite(status)) safe.status = status;
-    const statusText = readField(response, "statusText");
-    if (typeof statusText === "string") safe.statusText = sanitizeString(statusText, secrets, maxLength);
-  }
-  return safe;
-}
-function redactLogValue(value, options = {}, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
-  const secrets = [...options.secrets ?? []].filter((secret) => typeof secret === "string" && secret.length > 0);
-  const maxLength = options.maxLength && options.maxLength > 0 ? options.maxLength : DEFAULT_MAX_LENGTH;
-  return redact(value, secrets, maxLength, depth, seen);
-}
-function redact(value, secrets, maxLength, depth, seen) {
-  const primitive = sanitizePrimitive(value, secrets, maxLength);
-  if (primitive !== void 0 || value === void 0 || value === null) return primitive;
-  if (typeof value === "function") return "[function]";
-  if (!isObject(value)) return String(value);
-  if (seen.has(value)) return "[circular]";
-  if (depth >= MAX_DEPTH) return Array.isArray(value) ? "[array]" : "[object]";
-  seen.add(value);
-  try {
-    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-      return `[binary ${value.byteLength} bytes]`;
-    }
-    if (Array.isArray(value)) {
-      return value.map((item) => redact(item, secrets, maxLength, depth + 1, seen));
-    }
-    const fields = safeFieldsOf(value, secrets, maxLength);
-    return Object.keys(fields).length > 0 ? fields : "[object]";
-  } finally {
-    seen.delete(value);
-  }
-}
-function stringifySafe(value) {
-  if (typeof value === "string") return value;
-  try {
-    const json = JSON.stringify(value);
-    return json === void 0 ? String(value) : json;
-  } catch {
-    return "[unserializable]";
-  }
-}
-function redactLogArgs(args, options = {}) {
-  return args.map((arg) => stringifySafe(redactLogValue(arg, options))).join(" ").trim();
-}
-function redactLogLine(text2, secrets = [], maxLength = 500) {
-  const secretList = [...secrets].filter(
-    (secret) => typeof secret === "string" && secret.length > 0
-  );
-  const source = typeof text2 === "string" ? text2 : String(text2 ?? "");
-  const scrubbed = scrubSecrets(source, secretList);
-  const single = scrubbed.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
-  const limit = typeof maxLength === "number" && maxLength > 0 ? Math.trunc(maxLength) : DEFAULT_MAX_LENGTH;
-  return single.length > limit ? single.slice(0, limit) : single;
-}
-function createRedactingLogger(options = {}) {
-  const sink = options.sink ?? console;
-  const redaction = { secrets: options.secrets, maxLength: options.maxLength };
-  const emit = (level, args) => {
-    try {
-      const write = sink[level];
-      if (typeof write === "function") write.call(sink, `[${level}] ${redactLogArgs(args, redaction)}`);
-    } catch {
+// src/code-mask.ts
+function maskCodeSpans(text2) {
+  const masked = text2.split("");
+  const blank = (start, end) => {
+    for (let index = start; index < end && index < masked.length; index += 1) {
+      if (masked[index] !== "\n" && masked[index] !== "\r") masked[index] = " ";
     }
   };
-  return {
-    error: (...msg) => emit("error", msg),
-    warn: (...msg) => emit("warn", msg),
-    info: (...msg) => emit("info", msg),
-    debug: (...msg) => emit("debug", msg),
-    trace: (...msg) => emit("trace", msg)
-  };
+  const lines = text2.split("\n");
+  const lineMask = Array.from({ length: lines.length }, () => false);
+  let fence = null;
+  let indented = false;
+  let previousBlank = true;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const syntax = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (fence) {
+      lineMask[index] = true;
+      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+        indented = false;
+        previousBlank = true;
+      } else {
+        previousBlank = false;
+      }
+      continue;
+    }
+    const open4 = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(syntax);
+    if (open4 && !(open4[1][0] === "`" && open4[2].includes("`"))) {
+      fence = { char: open4[1][0], length: open4[1].length };
+      lineMask[index] = true;
+      indented = false;
+      previousBlank = false;
+      continue;
+    }
+    if (line.trim() === "") {
+      previousBlank = true;
+      continue;
+    }
+    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
+      indented = false;
+      previousBlank = true;
+      continue;
+    }
+    const startsIndented = /^(?: {4}|[ \t]*\t)/.test(line);
+    if (startsIndented && (indented || previousBlank)) {
+      indented = true;
+      lineMask[index] = true;
+    } else {
+      indented = false;
+    }
+    previousBlank = false;
+  }
+  let offset = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (lineMask[index]) blank(offset, offset + line.length);
+    offset += line.length + 1;
+  }
+  const runs = [...masked.join("").matchAll(/`+/g)].map((match) => ({
+    start: match.index ?? 0,
+    length: match[0].length
+  }));
+  for (let index = 0; index < runs.length; index += 1) {
+    const opener = runs[index];
+    if (masked[opener.start] !== "`") continue;
+    let close = index + 1;
+    while (close < runs.length && (runs[close].length !== opener.length || masked[runs[close].start] !== "`")) {
+      close += 1;
+    }
+    if (close >= runs.length) continue;
+    const closer = runs[close];
+    blank(opener.start, closer.start + closer.length);
+    index = close;
+  }
+  return masked.join("");
 }
 
-// src/mapping.ts
-var SCOPE_TEXT_MAX = 120;
-function scopeText(value) {
-  if (typeof value !== "string") return "";
-  return value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, SCOPE_TEXT_MAX);
-}
-function normalizeMappingScope(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
-  const value = raw;
-  if (value.chatType !== "p2p" && value.chatType !== "group") return void 0;
-  const scope = { chatType: value.chatType };
-  const chatName = scopeText(value.chatName);
-  if (chatName) scope.chatName = chatName;
-  const botName = scopeText(value.botName);
-  if (botName) scope.botName = botName;
-  const threadKey = scopeText(value.threadKey);
-  if (threadKey) scope.threadKey = threadKey;
-  return scope;
-}
-var KeyedStorage = class {
-  constructor(storage) {
-    this.storage = storage;
-  }
-  storage;
-  tails = /* @__PURE__ */ new Map();
-  get(key) {
-    return this.withKey(key, () => this.storage.get(key));
-  }
-  set(key, value) {
-    return this.withKey(key, () => this.storage.set(key, value));
-  }
-  async delete(key) {
-    await this.withKey(key, async () => {
-      await this.storage.delete?.(key);
-    });
-  }
-  withKey(key, run) {
-    const previous = this.tails.get(key) ?? Promise.resolve();
-    const next = previous.then(run, run);
-    const settled = next.then(
-      () => void 0,
-      () => void 0
-    );
-    this.tails.set(key, settled);
-    void settled.then(() => {
-      if (this.tails.get(key) === settled) this.tails.delete(key);
-    });
-    return next;
-  }
-};
-var MAX_MAPPINGS = 500;
-function normalizeMappings(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const entries = [];
-  for (const [feishuChatId, value] of Object.entries(raw)) {
-    if (isReservedObjectKey(feishuChatId)) continue;
-    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-    if (!Object.hasOwn(value, "orcaChatId")) continue;
-    const entry = value;
-    if (typeof entry.orcaChatId !== "string" || !entry.orcaChatId) continue;
-    const updatedAt = typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
-    const scope = normalizeMappingScope(Object.hasOwn(entry, "scope") ? entry.scope : void 0);
-    entries.push([
-      feishuChatId,
-      scope ? { orcaChatId: entry.orcaChatId, updatedAt, scope } : { orcaChatId: entry.orcaChatId, updatedAt }
-    ]);
-  }
-  return Object.fromEntries(entries);
-}
-function findMapping(all, key) {
-  if (isReservedObjectKey(key) || !Object.hasOwn(all, key)) return null;
-  return all[key] ?? null;
-}
-function sameMapping(left, right) {
-  if (left.orcaChatId !== right.orcaChatId || left.updatedAt !== right.updatedAt) return false;
-  const leftScope = normalizeMappingScope(left.scope);
-  const rightScope = normalizeMappingScope(right.scope);
-  return JSON.stringify(leftScope ?? null) === JSON.stringify(rightScope ?? null);
-}
-function rejectedKeyError() {
-  return new Error("\u65E0\u6548\u7684\u4F1A\u8BDD\u6620\u5C04\u952E\u3002");
-}
-var TARGET_CONFLICT_ERROR = "\u76EE\u6807 Orca \u4F1A\u8BDD\u5DF2\u7ED1\u5B9A\u5230\u5176\u5B83\u98DE\u4E66\u4F1A\u8BDD\uFF0C\u8BF7\u9009\u62E9\u5176\u4ED6\u4F1A\u8BDD\u3002";
-function targetOwner(all, key, orcaChatId) {
-  for (const [otherKey, other] of Object.entries(all)) {
-    if (otherKey === key) continue;
-    if (other.orcaChatId === orcaChatId) return otherKey;
-  }
-  return null;
-}
-var MappingStore = class {
-  constructor(storage, key = STORAGE_KEYS.mappings) {
-    this.storage = storage;
-    this.key = key;
-  }
-  storage;
-  key;
-  /**
-   * `set`/`remove` persist the whole mapping table. Different Feishu chats are
-   * not serialized by the Bridge, so two overlapping read-modify-write calls
-   * could otherwise both load the same snapshot and one would erase the other.
-   * This queue is per store instance (per profile); it never spans workers or
-   * processes, and failures do not poison the next mutation.
-   */
-  mutationChain = Promise.resolve();
-  /** Set synchronously by the delete commit before its key delete is queued. */
-  retired = false;
-  /** Permanently stops this store from writing; its profile is being deleted. */
-  retire() {
-    this.retired = true;
-  }
-  async load() {
-    if (this.retired) return {};
-    return normalizeMappings(await this.storage.get(this.key));
-  }
-  async get(feishuChatId) {
-    if (isReservedObjectKey(feishuChatId)) return null;
-    const all = await this.load();
-    return findMapping(all, feishuChatId);
-  }
-  async set(feishuChatId, orcaChatId, now = Date.now(), scope) {
-    if (isReservedObjectKey(feishuChatId)) throw rejectedKeyError();
-    if (this.retired) {
-      return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-    }
-    return this.withMutation(async () => {
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      const all = await this.load();
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      if (targetOwner(all, feishuChatId, orcaChatId)) {
-        return { ok: false, reason: "conflict", error: TARGET_CONFLICT_ERROR };
-      }
-      const normalized = normalizeMappingScope(scope);
-      const next = normalized ? { orcaChatId, updatedAt: now, scope: normalized } : { orcaChatId, updatedAt: now };
-      const table = Object.fromEntries(
-        [
-          ...Object.entries(all).filter(([key]) => key !== feishuChatId),
-          [feishuChatId, next]
-        ]
-      );
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      await this.storage.set(this.key, prune(table));
-      return { ok: true, mapping: next };
-    });
-  }
-  async remove(feishuChatId) {
-    if (isReservedObjectKey(feishuChatId)) throw rejectedKeyError();
-    if (this.retired) return;
-    await this.withMutation(async () => {
-      if (this.retired) return;
-      const all = await this.load();
-      if (this.retired) return;
-      const table = Object.fromEntries(
-        Object.entries(all).filter(([key]) => key !== feishuChatId)
-      );
-      if (this.retired) return;
-      await this.storage.set(this.key, table);
-    });
-  }
-  /**
-   * Conditionally rewrites one existing mapping inside the same mutation queue
-   * as every other write. The snapshot must still match the stored value, the
-   * owning bot must still be current, and the target Orca chat must not be
-   * bound to another Feishu conversation in this profile.
-   */
-  async conditionalRebind(input) {
-    if (isReservedObjectKey(input.key)) {
-      return { ok: false, reason: "reserved", error: "\u4F1A\u8BDD\u6620\u5C04\u65E0\u6548\u3002" };
-    }
-    if (this.retired) return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-    return this.withMutation(async () => {
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      const all = await this.load();
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      const current = findMapping(all, input.key);
-      if (!current || !sameMapping(current, input.expected)) {
-        return { ok: false, reason: "changed", error: "\u6620\u5C04\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5\u3002" };
-      }
-      const currentBot = input.botOf(current).trim();
-      if (!currentBot || currentBot.toLowerCase() !== input.expectedBot.trim().toLowerCase() || !input.isBotConfigured(currentBot)) {
-        return {
-          ok: false,
-          reason: "bot",
-          error: "\u8BE5\u6620\u5C04\u7684\u76EE\u6807 Bot \u5DF2\u4E0D\u5728\u5F53\u524D\u5E94\u7528\u914D\u7F6E\u4E2D\uFF0C\u65E0\u6CD5\u4FEE\u6539\u3002"
-        };
-      }
-      if (targetOwner(all, input.key, input.targetChatId)) {
-        return {
-          ok: false,
-          reason: "conflict",
-          error: TARGET_CONFLICT_ERROR
-        };
-      }
-      const normalized = normalizeMappingScope(input.scope);
-      const updated = normalized ? { orcaChatId: input.targetChatId, updatedAt: input.now, scope: normalized } : { orcaChatId: input.targetChatId, updatedAt: input.now };
-      const table = Object.fromEntries(
-        [
-          ...Object.entries(all).filter(([key]) => key !== input.key),
-          [input.key, updated]
-        ]
-      );
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      await this.storage.set(this.key, prune(table));
-      return { ok: true, mapping: updated };
-    });
-  }
-  /** Removes one mapping only if its stored value still matches the snapshot. */
-  async removeIfUnchanged(feishuChatId, expected) {
-    if (isReservedObjectKey(feishuChatId)) {
-      return { ok: false, reason: "reserved", error: "\u4F1A\u8BDD\u6620\u5C04\u65E0\u6548\u3002" };
-    }
-    if (this.retired) return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-    return this.withMutation(async () => {
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      const all = await this.load();
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      const current = findMapping(all, feishuChatId);
-      if (!current || !sameMapping(current, expected)) {
-        return { ok: false, reason: "changed", error: "\u6620\u5C04\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5\u3002" };
-      }
-      const table = Object.fromEntries(
-        Object.entries(all).filter(([key]) => key !== feishuChatId)
-      );
-      if (this.retired) {
-        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
-      }
-      await this.storage.set(this.key, table);
-      return { ok: true };
-    });
-  }
-  withMutation(run) {
-    const next = this.mutationChain.then(run, run);
-    this.mutationChain = next.then(
-      () => void 0,
-      () => void 0
-    );
-    return next;
-  }
-};
-function prune(all) {
-  const entries = Object.entries(all).filter(([key]) => !isReservedObjectKey(key));
-  if (entries.length <= MAX_MAPPINGS) return Object.fromEntries(entries);
-  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-  return Object.fromEntries(entries.slice(0, MAX_MAPPINGS));
-}
+// src/outbound-image.ts
+import { constants } from "node:fs";
+import { lstat as lstat2, open as open2, readdir as readdir2, realpath } from "node:fs/promises";
+import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
+import { extname as extname2, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/media.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import {
   chmod,
@@ -146615,13 +144496,13 @@ var MediaStore = class {
       await ensurePrivateDirectory(this.dir);
     } catch (error) {
       if (!active()) return { ...EMPTY_ATTACHMENT };
-      this.log(`\u521B\u5EFA\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`, "warn", connection);
+      this.log(`\u521B\u5EFA\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
       return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] };
     }
     const paths = [];
     const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
-    const nonce = randomUUID4().replace(/-/g, "").slice(0, 8);
+    const nonce = randomUUID3().replace(/-/g, "").slice(0, 8);
     for (const [index, resource] of unique.entries()) {
       if (!active()) {
         await this.discardPaths(paths);
@@ -146704,7 +144585,7 @@ var MediaStore = class {
         }
         if (isPermissionFailure2(error)) notes.push(MISSING_SCOPE_NOTE);
         else notes.push(DOWNLOAD_FAILED_NOTE);
-        this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`, "warn", connection);
+        this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
       }
     }
     if (!active()) {
@@ -146751,7 +144632,7 @@ var MediaStore = class {
       await ensurePrivateDirectory(this.dir);
     } catch (error) {
       if (!active()) return { ...EMPTY_ATTACHMENT };
-      this.log(`\u521B\u5EFA\u6587\u4EF6\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`, "warn", connection);
+      this.log(`\u521B\u5EFA\u6587\u4EF6\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
       return {
         text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], /* @__PURE__ */ new Map(), FILE_BLOCK_HEADER),
         paths: [],
@@ -146761,7 +144642,7 @@ var MediaStore = class {
     const paths = [];
     const labels = /* @__PURE__ */ new Map();
     const base = safeMessageId(messageId);
-    const nonce = randomUUID4().replace(/-/g, "").slice(0, 8);
+    const nonce = randomUUID3().replace(/-/g, "").slice(0, 8);
     for (const [index, resource] of selected.entries()) {
       if (!active()) {
         await this.discardPaths(paths);
@@ -146820,7 +144701,7 @@ var MediaStore = class {
           await this.discardPaths(paths);
           return { ...EMPTY_ATTACHMENT };
         }
-        const shortId = randomUUID4().replace(/-/g, "").slice(0, 8);
+        const shortId = randomUUID3().replace(/-/g, "").slice(0, 8);
         const finalPath = join3(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`);
         await this.beforeIo("rename", finalPath);
         await rename(downloaded, finalPath);
@@ -146843,7 +144724,7 @@ var MediaStore = class {
         }
         if (isPermissionFailure2(error)) notes.push(FILE_MISSING_SCOPE_NOTE);
         else notes.push(FILE_DOWNLOAD_FAILED_NOTE);
-        this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure2(error)}`, "warn", connection);
+        this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
       }
     }
     if (!active()) {
@@ -146890,7 +144771,7 @@ var MediaStore = class {
         );
       }
     } catch (error) {
-      if (active()) this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure2(error)}`, "warn", connection);
+      if (active()) this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
       for (const slicePath of paths) await removeQuiet(slicePath);
       return null;
     }
@@ -146934,7 +144815,7 @@ var MediaStore = class {
     try {
       await rm(this.dir, { recursive: true, force: true });
     } catch (error) {
-      this.log(`\u6E05\u7406\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure2(error)}`, "warn");
+      this.log(`\u6E05\u7406\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn");
     }
   }
   async listCachedFiles() {
@@ -146994,7 +144875,7 @@ function isPermissionFailure2(error) {
   const message = error instanceof Error ? error.message : "";
   return /permission|scope|im:resource|forbidden/i.test(message);
 }
-function describeFailure2(error) {
+function describeFailure(error) {
   if (error instanceof Error) return error.message.slice(0, 200);
   return String(error).slice(0, 200);
 }
@@ -147004,92 +144885,6 @@ function mediaLogAllowed(isCurrent, channelConnected, connection, currentConnect
 }
 
 // src/outbound-image.ts
-import { constants } from "node:fs";
-import { lstat as lstat2, open as open2, readdir as readdir2, realpath } from "node:fs/promises";
-import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
-import { extname as extname2, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
-
-// src/code-mask.ts
-function maskCodeSpans(text2) {
-  const masked = text2.split("");
-  const blank = (start, end) => {
-    for (let index = start; index < end && index < masked.length; index += 1) {
-      if (masked[index] !== "\n" && masked[index] !== "\r") masked[index] = " ";
-    }
-  };
-  const lines = text2.split("\n");
-  const lineMask = Array.from({ length: lines.length }, () => false);
-  let fence = null;
-  let indented = false;
-  let previousBlank = true;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const syntax = line.endsWith("\r") ? line.slice(0, -1) : line;
-    if (fence) {
-      lineMask[index] = true;
-      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
-        fence = null;
-        indented = false;
-        previousBlank = true;
-      } else {
-        previousBlank = false;
-      }
-      continue;
-    }
-    const open4 = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(syntax);
-    if (open4 && !(open4[1][0] === "`" && open4[2].includes("`"))) {
-      fence = { char: open4[1][0], length: open4[1].length };
-      lineMask[index] = true;
-      indented = false;
-      previousBlank = false;
-      continue;
-    }
-    if (line.trim() === "") {
-      previousBlank = true;
-      continue;
-    }
-    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
-      indented = false;
-      previousBlank = true;
-      continue;
-    }
-    const startsIndented = /^(?: {4}|[ \t]*\t)/.test(line);
-    if (startsIndented && (indented || previousBlank)) {
-      indented = true;
-      lineMask[index] = true;
-    } else {
-      indented = false;
-    }
-    previousBlank = false;
-  }
-  let offset = 0;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (lineMask[index]) blank(offset, offset + line.length);
-    offset += line.length + 1;
-  }
-  const runs = [...masked.join("").matchAll(/`+/g)].map((match) => ({
-    start: match.index ?? 0,
-    length: match[0].length
-  }));
-  for (let index = 0; index < runs.length; index += 1) {
-    const opener = runs[index];
-    if (masked[opener.start] !== "`") continue;
-    let close = index + 1;
-    while (close < runs.length && (runs[close].length !== opener.length || masked[runs[close].start] !== "`")) {
-      close += 1;
-    }
-    if (close >= runs.length) continue;
-    const closer = runs[close];
-    blank(opener.start, closer.start + closer.length);
-    index = close;
-  }
-  return masked.join("");
-}
-
-// src/outbound-image.ts
-import { fileURLToPath } from "node:url";
 var OUTBOUND_MAX_IMAGES = 4;
 var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 var REJECT_TEXT = {
@@ -147331,9 +145126,6 @@ function tidyText(text2) {
 }
 
 // src/outbound-file.ts
-import { constants as constants2 } from "node:fs";
-import { open as open3, realpath as realpath2 } from "node:fs/promises";
-import { extname as extname3 } from "node:path";
 var OUTBOUND_MAX_FILES = 3;
 var OUTBOUND_MAX_FILE_BYTES = 20 * 1024 * 1024;
 var OUTBOUND_FILE_NAME_MAX = 120;
@@ -147564,6 +145356,2917 @@ var OutboundFileCollector = class {
   }
 };
 
+// src/streaming-card.ts
+var STREAMING_ELEMENT_ID = "reply_body";
+var STREAMING_THROTTLE_MS = 350;
+var STREAMING_MAX_BYTES = 24e3;
+var STREAMING_TRUNCATE_SUFFIX = "\n\n\u2026";
+var UTF8_ENCODER = new TextEncoder();
+function isRecord6(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function makeUuid(prefix, cardId, sequence) {
+  const safeId = cardId.slice(0, 36);
+  return `${prefix}_${safeId}_${sequence}`;
+}
+function checkRawResponse(response, action) {
+  if (!isRecord6(response)) return {};
+  const code = response.code;
+  if (code !== void 0 && code !== null && code !== 0 && code !== "0") {
+    const msg = typeof response.msg === "string" && response.msg.trim() ? response.msg.trim() : `${action} failed`;
+    const error = new Error(msg);
+    error.code = code;
+    throw error;
+  }
+  return response;
+}
+function resolveCardKitClient(channel) {
+  const raw = isRecord6(channel.rawClient) ? channel.rawClient : null;
+  const cardkit = raw && isRecord6(raw.cardkit) ? raw.cardkit : null;
+  const v1 = cardkit && isRecord6(cardkit.v1) ? cardkit.v1 : null;
+  const cardApi = v1 && isRecord6(v1.card) ? v1.card : null;
+  const elementApi = v1 && isRecord6(v1.cardElement) ? v1.cardElement : null;
+  const rawCreate = cardApi && typeof cardApi.create === "function" ? cardApi.create.bind(cardApi) : null;
+  const rawSettings = cardApi && typeof cardApi.settings === "function" ? cardApi.settings.bind(cardApi) : null;
+  const rawUpdate = cardApi && typeof cardApi.update === "function" ? cardApi.update.bind(cardApi) : null;
+  const rawContent = elementApi && typeof elementApi.content === "function" ? elementApi.content.bind(elementApi) : null;
+  const channelCreate = typeof channel.createCard === "function" ? channel.createCard.bind(channel) : null;
+  const channelUpdateById = typeof channel.updateCardById === "function" ? channel.updateCardById.bind(channel) : null;
+  if (!channelCreate && !rawCreate || !rawContent || !rawSettings || !channelUpdateById && !rawUpdate) {
+    return null;
+  }
+  return {
+    async createCard(cardJson) {
+      if (channelCreate) {
+        const result = await channelCreate(cardJson);
+        const cardId2 = typeof result?.cardId === "string" ? result.cardId.trim() : "";
+        if (!cardId2) throw new Error("cardkit.card.create returned no card_id");
+        return cardId2;
+      }
+      const response = checkRawResponse(
+        await rawCreate({
+          data: {
+            type: "card_json",
+            data: JSON.stringify(cardJson)
+          }
+        }),
+        "cardkit.card.create"
+      );
+      const data = isRecord6(response.data) ? response.data : null;
+      const cardId = typeof data?.card_id === "string" ? data.card_id.trim() : "";
+      if (!cardId) throw new Error("cardkit.card.create returned no card_id");
+      return cardId;
+    },
+    async updateElementContent(cardId, elementId, content, sequence) {
+      const response = await rawContent({
+        path: { card_id: cardId, element_id: elementId },
+        data: {
+          content,
+          sequence,
+          uuid: makeUuid("c", cardId, sequence)
+        }
+      });
+      checkRawResponse(response, "cardkit.cardElement.content");
+    },
+    async closeStreaming(cardId, sequence, summary) {
+      const config = { streaming_mode: false };
+      if (summary !== void 0) config.summary = { content: summary };
+      const response = await rawSettings({
+        path: { card_id: cardId },
+        data: {
+          settings: JSON.stringify({ config }),
+          sequence,
+          uuid: makeUuid("s", cardId, sequence)
+        }
+      });
+      checkRawResponse(response, "cardkit.card.settings");
+    },
+    async updateCard(cardId, cardJson, sequence) {
+      if (channelUpdateById) {
+        await channelUpdateById(cardId, cardJson, sequence);
+        return;
+      }
+      const response = await rawUpdate({
+        path: { card_id: cardId },
+        data: {
+          card: {
+            type: "card_json",
+            data: JSON.stringify(cardJson)
+          },
+          sequence,
+          uuid: makeUuid("u", cardId, sequence)
+        }
+      });
+      checkRawResponse(response, "cardkit.card.update");
+    }
+  };
+}
+var UNSUPPORTED_NUMERIC_CODES = /* @__PURE__ */ new Set([403, 404, 501, 99991672, 99991679]);
+var UNSUPPORTED_STRING_CODES = /* @__PURE__ */ new Set([
+  "403",
+  "404",
+  "501",
+  "99991672",
+  "99991679",
+  "permission_denied",
+  "not_supported",
+  "unsupported"
+]);
+var UNSUPPORTED_MESSAGE_PATTERN = /permission|forbidden|99991672|99991679|cardkit:card:write|\bscope\b|not.?supported|unsupported|no.?permission|access.?denied|权限/i;
+function inspectUnsupported(value, depth) {
+  if (depth > 3 || value == null) return false;
+  if (typeof value === "string") return UNSUPPORTED_MESSAGE_PATTERN.test(value);
+  if (!isRecord6(value)) return false;
+  for (const key of ["code", "status", "statusCode"]) {
+    const candidate = value[key];
+    if (typeof candidate === "number" && UNSUPPORTED_NUMERIC_CODES.has(candidate)) return true;
+    if (typeof candidate === "string" && UNSUPPORTED_STRING_CODES.has(candidate.toLowerCase())) {
+      return true;
+    }
+  }
+  for (const key of ["message", "msg", "description"]) {
+    const candidate = value[key];
+    if (typeof candidate === "string" && UNSUPPORTED_MESSAGE_PATTERN.test(candidate)) return true;
+  }
+  if (value.cause !== void 0 && inspectUnsupported(value.cause, depth + 1)) return true;
+  if (value.data !== void 0 && inspectUnsupported(value.data, depth + 1)) return true;
+  if (value.response !== void 0 && inspectUnsupported(value.response, depth + 1)) return true;
+  return false;
+}
+function isCardKitUnsupportedError(error) {
+  return inspectUnsupported(error, 0);
+}
+function utf8ByteLength(text2) {
+  return UTF8_ENCODER.encode(text2).length;
+}
+function truncateUtf8(text2, maxBytes) {
+  if (maxBytes <= 0 || !text2) return "";
+  if (utf8ByteLength(text2) <= maxBytes) return text2;
+  const suffixBytes = utf8ByteLength(STREAMING_TRUNCATE_SUFFIX);
+  const useSuffix = maxBytes > suffixBytes + 4;
+  const budget = useSuffix ? maxBytes - suffixBytes : maxBytes;
+  let low = 0;
+  let high = text2.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (utf8ByteLength(text2.slice(0, mid)) <= budget) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let cut = low;
+  if (cut > 0) {
+    const code = text2.charCodeAt(cut - 1);
+    if (code >= 55296 && code <= 56319) cut -= 1;
+  }
+  const head = text2.slice(0, cut).trimEnd();
+  if (!head) return "";
+  return useSuffix ? `${head}${STREAMING_TRUNCATE_SUFFIX}` : head;
+}
+function endsInUnclosedFence(text2) {
+  let open4 = null;
+  for (const line of text2.split("\n")) {
+    if (!open4) {
+      const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (match) open4 = { marker: match[1][0], length: match[1].length };
+    } else {
+      const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (close && close[1][0] === open4.marker && close[1].length >= open4.length) {
+        open4 = null;
+      }
+    }
+  }
+  return open4 !== null;
+}
+function stripOffsets(text2, ranges) {
+  if (ranges.length === 0) return text2;
+  const sorted = [...ranges].sort((left, right) => right.start - left.start);
+  let out = text2;
+  for (const range of sorted) {
+    out = out.slice(0, range.start) + out.slice(range.end);
+  }
+  return out;
+}
+function sanitizeStreamingText(raw, options = {}) {
+  const maxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? Math.trunc(options.maxBytes) : STREAMING_MAX_BYTES;
+  let text2 = stripAnsi(typeof raw === "string" ? raw : "").replace(/\r\n?/g, "\n");
+  if (!text2.trim()) return "";
+  if (options.stripLocalImages !== false) {
+    const refs = extractLocalImageRefs(text2);
+    if (refs.length > 0) text2 = stripOffsets(text2, refs);
+  }
+  if (options.stripLocalFiles !== false) {
+    const refs = extractLocalFileRefs(text2);
+    if (refs.length > 0) text2 = stripOffsets(text2, refs);
+  }
+  if (!endsInUnclosedFence(text2)) {
+    if (options.stripLocalImages !== false) {
+      text2 = text2.replace(/!\[[^\n]*$/, "");
+    }
+    if (options.stripLocalFiles !== false) {
+      text2 = text2.replace(/(?<!!)\[[^\]\n]*\]\((?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/, "");
+    }
+  }
+  const cleaned = tidyText(text2);
+  if (!cleaned) return "";
+  return truncateUtf8(cleaned, maxBytes);
+}
+function streamingSummary(text2) {
+  for (const line of text2.split("\n")) {
+    const cleaned = line.replace(/^\s{0,3}#{1,6}\s+/, "").replace(/^\s*(?:[-*+]|\d{1,9}[.)])\s+/, "").replace(/[`*_~>|]/g, "").trim();
+    if (cleaned) return cleaned.length > 60 ? `${cleaned.slice(0, 60)}\u2026` : cleaned;
+  }
+  return "\u6B63\u5728\u56DE\u590D\u2026";
+}
+function buildStreamingCard2(content, summary) {
+  const preview = summary?.trim() || streamingSummary(content);
+  return {
+    schema: "2.0",
+    config: {
+      streaming_mode: true,
+      wide_screen_mode: true,
+      summary: { content: preview },
+      streaming_config: {
+        print_frequency_ms: { default: 70 },
+        print_step: { default: 1 },
+        print_strategy: "fast"
+      }
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 12px 12px",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: STREAMING_ELEMENT_ID,
+          content
+        }
+      ]
+    }
+  };
+}
+var StreamingReplyController = class {
+  client;
+  delivery;
+  target;
+  dedupeKey;
+  stripLocalImages;
+  stripLocalFiles;
+  throttleMs;
+  maxBytes;
+  now;
+  isCancelled;
+  onUnsupported;
+  log;
+  cardId = null;
+  messageId = null;
+  sent = false;
+  streamingClosed = false;
+  cancelled = false;
+  pushDisabled = false;
+  sequence = 0;
+  lastSentContent = "";
+  lastPushAt = Number.NEGATIVE_INFINITY;
+  chain = Promise.resolve();
+  constructor(options) {
+    this.client = options.client;
+    this.delivery = options.delivery;
+    this.target = options.target;
+    this.dedupeKey = options.dedupeKey;
+    this.stripLocalImages = options.stripLocalImages !== false;
+    this.stripLocalFiles = options.stripLocalFiles !== false;
+    this.throttleMs = typeof options.throttleMs === "number" && Number.isFinite(options.throttleMs) && options.throttleMs >= 0 ? options.throttleMs : STREAMING_THROTTLE_MS;
+    this.maxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? Math.trunc(options.maxBytes) : STREAMING_MAX_BYTES;
+    this.now = options.now ?? Date.now;
+    this.isCancelled = options.isCancelled ?? (() => false);
+    this.onUnsupported = options.onUnsupported;
+    this.log = options.log ?? (() => void 0);
+  }
+  /** True once a Feishu message referencing this streaming card has been sent. */
+  hasSentMessage() {
+    return this.sent;
+  }
+  getCardId() {
+    return this.cardId;
+  }
+  getMessageId() {
+    return this.messageId;
+  }
+  stopped() {
+    return this.cancelled || this.isCancelled();
+  }
+  nextSequence() {
+    this.sequence += 1;
+    return this.sequence;
+  }
+  enqueue(work) {
+    const next = this.chain.then(work, work);
+    this.chain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  /**
+   * Feeds the latest partial assistant text. Creates+sends the streaming card
+   * lazily on the first non-empty sanitized delta, then throttles subsequent
+   * `cardElement.content` updates to >= `throttleMs`.
+   */
+  push(rawText) {
+    if (this.pushDisabled || this.streamingClosed || this.stopped()) {
+      return Promise.resolve();
+    }
+    const content = sanitizeStreamingText(rawText, {
+      stripLocalImages: this.stripLocalImages,
+      stripLocalFiles: this.stripLocalFiles,
+      maxBytes: this.maxBytes
+    });
+    if (!content) return Promise.resolve();
+    if (content === this.lastSentContent) return Promise.resolve();
+    if (this.cardId !== null && this.now() - this.lastPushAt < this.throttleMs) {
+      return Promise.resolve();
+    }
+    return this.enqueue(async () => {
+      if (this.pushDisabled || this.streamingClosed || this.stopped()) {
+        if (this.stopped()) await this.bestEffortCloseStreaming();
+        return;
+      }
+      if (content === this.lastSentContent) return;
+      if (this.cardId !== null && this.now() - this.lastPushAt < this.throttleMs) return;
+      if (this.cardId === null) {
+        let createdId;
+        try {
+          createdId = await this.client.createCard(buildStreamingCard2(content));
+        } catch (error) {
+          this.handleCardKitError(error, "\u521B\u5EFA\u6D41\u5F0F\u56DE\u590D\u5361\u7247\u5931\u8D25");
+          return;
+        }
+        this.cardId = createdId;
+        if (this.stopped()) {
+          await this.bestEffortCloseStreaming();
+          return;
+        }
+        const result = await this.delivery.send(
+          this.target.chatId,
+          { cardId: createdId },
+          {
+            replyTo: this.target.replyTo,
+            replyInThread: this.target.replyInThread,
+            dedupeKey: this.dedupeKey,
+            recordOwnCard: false
+          }
+        );
+        if (!result.delivered) {
+          this.pushDisabled = true;
+          if (result.permissionDenied) this.onUnsupported?.();
+          await this.bestEffortCloseStreaming();
+          return;
+        }
+        this.sent = true;
+        this.messageId = result.messageId ?? null;
+        this.lastSentContent = content;
+        this.lastPushAt = this.now();
+        if (this.stopped()) {
+          await this.bestEffortCloseStreaming();
+        }
+        return;
+      }
+      if (!this.sent) return;
+      try {
+        await this.client.updateElementContent(
+          this.cardId,
+          STREAMING_ELEMENT_ID,
+          content,
+          this.nextSequence()
+        );
+        this.lastSentContent = content;
+        this.lastPushAt = this.now();
+      } catch (error) {
+        this.handleCardKitError(error, "\u66F4\u65B0\u6D41\u5F0F\u56DE\u590D\u5361\u7247\u5931\u8D25");
+        return;
+      }
+      if (this.stopped()) {
+        await this.bestEffortCloseStreaming();
+      }
+    });
+  }
+  /**
+   * Stops further streaming updates immediately and best-effort turns off
+   * `streaming_mode` on any card entity already created.
+   */
+  cancel() {
+    this.cancelled = true;
+    return this.enqueue(async () => {
+      await this.bestEffortCloseStreaming();
+    });
+  }
+  /**
+   * Closes streaming mode and upgrades the streaming card in place to the final
+   * block-safe Card 2.0 generated by `planReplyCards`. Overflow cards (card 2+)
+   * are sent sequentially via `Delivery.send`.
+   *
+   * Returns `{ handled: false, delivered: false }` when no streaming message
+   * was ever sent, so the caller can fall back cleanly to `sendReplyText`
+   * without duplicating messages.
+   */
+  finalize(finalText, options) {
+    return this.enqueue(async () => {
+      if (!this.sent || !this.cardId) {
+        if (this.cardId && !this.streamingClosed) {
+          await this.bestEffortCloseStreaming();
+        }
+        return { handled: false, delivered: false };
+      }
+      if (this.stopped()) {
+        await this.bestEffortCloseStreaming();
+        return { handled: true, delivered: false };
+      }
+      const trimmed2 = finalText.trim();
+      if (!trimmed2) {
+        await this.bestEffortCloseStreaming();
+        return { handled: true, delivered: true };
+      }
+      const plan = planReplyCards(finalText, {
+        mode: options.mode,
+        footer: options.footer,
+        summary: options.summary
+      });
+      const summary = options.summary?.trim() || streamingSummary(finalText);
+      if (plan.cards.length === 0) {
+        await this.bestEffortCloseStreaming(summary);
+        return { handled: true, delivered: true };
+      }
+      if (!this.streamingClosed) {
+        try {
+          await this.client.closeStreaming(this.cardId, this.nextSequence(), summary);
+          this.streamingClosed = true;
+        } catch (error) {
+          if (isCardKitUnsupportedError(error)) this.onUnsupported?.();
+          this.log("\u5173\u95ED\u6D41\u5F0F\u56DE\u590D\u72B6\u6001\u5931\u8D25\uFF0C\u5C1D\u8BD5\u7EE7\u7EED\u66F4\u65B0\u6700\u7EC8\u5361\u7247\u3002", "warn");
+        }
+      }
+      if (this.stopped()) return { handled: true, delivered: false };
+      try {
+        await this.client.updateCard(this.cardId, plan.cards[0], this.nextSequence());
+      } catch (error) {
+        if (isCardKitUnsupportedError(error)) this.onUnsupported?.();
+        this.log("\u66F4\u65B0\u6D41\u5F0F\u56DE\u590D\u6700\u7EC8\u5361\u7247\u5931\u8D25\u3002", "error");
+        return { handled: true, delivered: false };
+      }
+      if (this.stopped()) return { handled: true, delivered: false };
+      for (let index = 1; index < plan.cards.length; index += 1) {
+        if (this.stopped()) return { handled: true, delivered: false };
+        const result = await this.delivery.send(
+          this.target.chatId,
+          { card: plan.cards[index] },
+          {
+            replyTo: this.target.replyTo,
+            replyInThread: this.target.replyInThread,
+            dedupeKey: this.dedupeKey ? `${this.dedupeKey}:card:${index + 1}` : void 0,
+            recordOwnCard: false
+          }
+        );
+        if (!result.delivered) {
+          this.log("\u56DE\u590D\u5361\u7247\u90E8\u5206\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u5361\u7247\u3002", "error");
+          return { handled: true, delivered: false };
+        }
+      }
+      return { handled: true, delivered: true };
+    });
+  }
+  handleCardKitError(error, label) {
+    this.pushDisabled = true;
+    if (isCardKitUnsupportedError(error)) {
+      this.onUnsupported?.();
+      return;
+    }
+    this.log(`${label}\uFF0C\u672C\u8F6E\u5C06\u964D\u7EA7\u5904\u7406\u3002`, "warn");
+  }
+  async bestEffortCloseStreaming(summary) {
+    if (!this.cardId || this.streamingClosed) return;
+    this.streamingClosed = true;
+    try {
+      await this.client.closeStreaming(this.cardId, this.nextSequence(), summary);
+    } catch {
+    }
+  }
+};
+
+// src/bridge.ts
+var REACTION_FALLBACKS = ["OnIt", "EYES", "THUMBSUP"];
+var DEFAULTS4 = {
+  pollIntervalMs: 2e3,
+  newChatTimeoutMs: 1e4,
+  newChatPollMs: 400,
+  chunkLimit: 4e3,
+  staleMs: 5 * 60 * 1e3,
+  queueLimit: 20,
+  queueNoticeIntervalMs: 3e4,
+  senderRateLimit: 10,
+  senderRateWindowMs: 6e4
+};
+var NOTIFY = {
+  noBot: "\u5C1A\u672A\u9009\u62E9 Orca Bot\u3002\u8BF7\u5728 Orca \u7684 Feishu \u9762\u677F\u4E2D\u9009\u62E9\u4E00\u4E2A Bot\u3002",
+  createFailed: "\u672A\u80FD\u5728 Orca \u4E2D\u521B\u5EFA Bot \u4F1A\u8BDD\u3002\u8BF7\u68C0\u67E5\u6240\u9009 Bot \u662F\u5426\u53EF\u7528\uFF0C\u7136\u540E\u91CD\u8BD5\u3002",
+  chatListFailed: "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6 Orca Bot \u4F1A\u8BDD\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+  timedOut: "\u23F1 \u7B49\u5F85\u673A\u5668\u4EBA\u56DE\u590D\u8D85\u65F6\u3002\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u7ED3\u679C\u3002",
+  asyncQueued: "\u23F1 \u7B49\u5F85\u8D85\u65F6\u3002\u4EFB\u52A1\u4ECD\u5728\u540E\u53F0\u8FD0\u884C\uFF0C\u5B8C\u6210\u540E\u4F1A\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8\u5230\u6B64\u4F1A\u8BDD\uFF0C\u65E0\u9700\u7559\u5728 Orca \u7B49\u5F85\u3002",
+  privacyDmOnly: "\u8BE5\u6307\u4EE4\u4EC5\u652F\u6301\u79C1\u804A\uFF0C\u8BF7\u5728\u4E0E\u673A\u5668\u4EBA\u7684\u79C1\u804A\u4E2D\u4F7F\u7528\u3002",
+  itemsUnavailable: "\u4E8B\u9879\u67E5\u8BE2\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+  answerUsage: "\u8BF7\u4F7F\u7528 /answer <\u7F16\u53F7> <\u5185\u5BB9> \u56DE\u7B54\u5F85\u786E\u8BA4\u4E8B\u9879\u3002",
+  forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
+  queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
+  senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
+  bindingSwitching: "\u8BE5\u4F1A\u8BDD\u7684\u7ED1\u5B9A\u6B63\u5728\u5207\u6362\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
+  newChatStarted: "\u5DF2\u91CD\u7F6E\u5F53\u524D\u4F1A\u8BDD\u6620\u5C04\u3002\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u4E00\u4E2A Orca \u804A\u5929\u3002",
+  emptyRoutedRequest: "\u8BF7\u5728 /Bot \u540D\u79F0\u540E\u5199\u660E\u9700\u6C42\uFF0C\u4F8B\u5982 /BotName \u5E2E\u6211\u603B\u7ED3\u8FD9\u6BB5\u5185\u5BB9\u3002",
+  privateUnavailable: "\u65E0\u6CD5\u79C1\u804A\u539F\u6D88\u606F\u53D1\u9001\u8005\uFF08\u7F3A\u5C11 ou_ open_id\uFF09\uFF0C\u672C\u6B21\u7FA4\u804A\u89E6\u53D1\u4E0D\u56DE\u590D\u3002",
+  pairAlreadyAllowed: "\u4F60\u7684\u8D26\u53F7\u5DF2\u5728\u79C1\u804A\u5141\u8BB8\u540D\u5355\u4E2D\uFF0C\u65E0\u9700\u91CD\u590D\u914D\u5BF9\u3002",
+  pairSuccess: "\u914D\u5BF9\u6210\u529F\uFF01\u4F60\u7684\u8D26\u53F7\u5DF2\u52A0\u5165\u79C1\u804A\u5141\u8BB8\u540D\u5355\uFF0C\u73B0\u5728\u53EF\u4EE5\u76F4\u63A5\u53D1\u6D88\u606F\u7ED9 Bot\u3002",
+  /**
+   * The single failure text for every `/pair` outcome (no code, expired,
+   * wrong, exhausted). It deliberately reveals nothing about whether a code
+   * exists and never echoes the input.
+   */
+  pairFailed: "\u914D\u5BF9\u7801\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5728 Orca \u9762\u677F\u91CD\u65B0\u751F\u6210\u540E\u91CD\u8BD5\u3002",
+  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
+};
+function resolveAsyncWaitNotice(item, config) {
+  const custom = item.chatType === "group" && config.groupReplyMode !== "owner-dm" ? normalizeAsyncWaitNotice(config.asyncWaitNoticeGroup) : normalizeAsyncWaitNotice(config.asyncWaitNoticeDm);
+  return custom || NOTIFY.asyncQueued;
+}
+function resolveAsyncReplyHeader(config, botName) {
+  const safeBot = sanitizeLabel(botName, "Bot", 60);
+  const defaultTitle = `\u{1F4EC} \u5F02\u6B65\u56DE\u63A8\uFF08${safeBot}\uFF0C\u4EFB\u52A1\u5DF2\u5B8C\u6210\uFF09`;
+  const mode = normalizeAsyncReplyTitleMode(config.asyncReplyTitleMode);
+  if (mode === "hidden") return "";
+  if (mode === "custom") {
+    const custom = normalizeAsyncReplyTitleCustom(config.asyncReplyTitleCustom);
+    if (custom) {
+      const expanded = custom.replace(/\{bot\}/g, () => safeBot).trim();
+      if (expanded) return expanded;
+    }
+  }
+  return defaultTitle;
+}
+function formatReplyCardFooter(options) {
+  const parts = [];
+  if (options.meta?.enabled === true) {
+    const safeBot = sanitizeLabel(options.meta.botName, "Bot", 60);
+    const elapsed = typeof options.meta.elapsedMs === "number" && Number.isFinite(options.meta.elapsedMs) ? Math.max(0, Math.round(options.meta.elapsedMs / 1e3)) : 0;
+    parts.push(`${safeBot} \xB7 \u7528\u65F6 ${elapsed}s`);
+  }
+  const link = typeof options.appendLink === "string" ? options.appendLink.trim() : "";
+  if (link) parts.push(`\u56DE\u5230\u539F\u7FA4\uFF1A${link}`);
+  return parts.length > 0 ? parts.join("\n") : void 0;
+}
+function groupAppLink(chatId, domain) {
+  const host = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+  return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`;
+}
+function sanitizeLabel(raw, fallback, maxLength = 60) {
+  const cleaned = collapseInlineUnrenderable(stripAnsiSequences(raw ?? "")).trim();
+  return truncateUtf16(cleaned, maxLength).trimEnd() || fallback;
+}
+var SUBJECT_LABEL_MAX = 48;
+function buildSubject(message) {
+  return `Feishu: ${sanitizeLabel(
+    message.senderName || message.chatName,
+    "message",
+    SUBJECT_LABEL_MAX
+  )}`;
+}
+function isTrustedDetailSender(message, config) {
+  const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
+  if (!senderId.startsWith("ou_")) return false;
+  return config.dmAllowlist.includes(senderId);
+}
+function buildBody(message, requestText = message.content, reference = null, attachment = "", groupContext = "", docContext = "") {
+  const sender = sanitizeLabel(message.senderName, "\u7528\u6237");
+  const text2 = sanitizeHandoffText(requestText ?? "").trim();
+  const headline = message.chatType === "p2p" ? `[Feishu DM] ${sender}: ${text2}` : `[Feishu group] ${sanitizeLabel(message.chatName, "\u7FA4\u804A")} / ${sender}: ${text2}`;
+  const readOnly = message.rawContentType === "merge_forward" && text2 === "" ? `
+
+${NOTIFY.mergeForwardSummary}` : "";
+  const attachments = attachment.trim() ? `
+
+${sanitizeHandoffText(attachment).trim()}` : "";
+  const context = groupContext.trim() ? `
+
+${sanitizeHandoffText(groupContext).trim()}` : "";
+  const docs = docContext.trim() ? `
+
+${sanitizeHandoffText(docContext).trim()}` : "";
+  const references = reference && reference.text ? `
+
+${reference.text}` : "";
+  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${docs}${references}`;
+}
+function handoffRefFor(message) {
+  const id = typeof message.messageId === "string" ? message.messageId.replace(/[\r\n[\]]+/g, "").trim().slice(0, 120) : "";
+  return id || randomUUID4();
+}
+function detailContext(message) {
+  const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
+  const summary = sanitizeLabel(message.content, "\uFF08\u65E0\u6587\u672C\uFF09");
+  return `\u7FA4\uFF1A${group}
+\u539F\u6D88\u606F\uFF1A${summary}`;
+}
+var defaultSleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+var Bridge = class {
+  gateway;
+  channel;
+  mappings;
+  getConfig;
+  log;
+  onRefused;
+  dedup;
+  pollIntervalMs;
+  /** An explicit test/dev wait; when absent, the saved config decides. */
+  replyTimeoutOverrideMs;
+  newChatTimeoutMs;
+  newChatPollMs;
+  chunkLimit;
+  staleMs;
+  queueLimit;
+  queueNoticeIntervalMs;
+  senderRateLimit;
+  senderRateWindowMs;
+  now;
+  sleep;
+  references;
+  items;
+  media;
+  outboundImages;
+  outboundFiles;
+  groupHistory;
+  switchGate;
+  ownMessages;
+  onPair;
+  observer;
+  /** Running observed tasks; `stop()` finishes every one as cancelled. */
+  runningTasks = /* @__PURE__ */ new Set();
+  /** Instance-validity gate supplied by the owner; see `BridgeDeps.isActive`. */
+  ownerActive;
+  /** Every outbound send goes through this one seam. */
+  delivery;
+  asyncWatches;
+  docReader;
+  /** Bounded in-memory recalled message ids (idempotency + out-of-order). */
+  recalls;
+  /** CardKit 2.0 streaming client resolved from channel/rawClient; null if unavailable. */
+  cardKitClient;
+  /** Cached per connection instance once CardKit returns a permission/unsupported error. */
+  cardkitUnsupported = false;
+  /** In-flight turn controls keyed by Feishu message id. */
+  controls = /* @__PURE__ */ new Map();
+  journal;
+  journalResolved;
+  queues = /* @__PURE__ */ new Map();
+  /**
+   * Session keys with an admitted-but-not-finished message, and keys whose
+   * foreground turn is running. The panel's binding switch consults both plus
+   * the async watch table before it may change a mapping.
+   */
+  pendingKeys = /* @__PURE__ */ new Map();
+  activeKeys = /* @__PURE__ */ new Set();
+  /** Per-sender token buckets; keyed by sender id. */
+  senderBuckets = /* @__PURE__ */ new Map();
+  /** Last drop notice per Feishu chat, so a flood cannot also flood notices. */
+  lastDropNoticeAt = /* @__PURE__ */ new Map();
+  idleWaiters = [];
+  stopped = false;
+  /** Logged once when topic isolation skips the whole-group recent context. */
+  threadContextSkipLogged = false;
+  constructor(deps) {
+    this.gateway = deps.gateway;
+    this.channel = deps.channel;
+    this.mappings = deps.mappings;
+    this.getConfig = deps.getConfig;
+    this.log = deps.log;
+    this.onRefused = deps.onRefused;
+    this.dedup = deps.dedup ?? new Deduper();
+    this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS4.pollIntervalMs;
+    this.replyTimeoutOverrideMs = deps.options?.replyTimeoutMs;
+    this.newChatTimeoutMs = deps.options?.newChatTimeoutMs ?? DEFAULTS4.newChatTimeoutMs;
+    this.newChatPollMs = deps.options?.newChatPollMs ?? DEFAULTS4.newChatPollMs;
+    this.chunkLimit = deps.options?.chunkLimit ?? DEFAULTS4.chunkLimit;
+    this.staleMs = deps.options?.staleMs ?? DEFAULTS4.staleMs;
+    this.queueLimit = deps.options?.queueLimit ?? DEFAULTS4.queueLimit;
+    this.queueNoticeIntervalMs = deps.options?.queueNoticeIntervalMs ?? DEFAULTS4.queueNoticeIntervalMs;
+    this.senderRateLimit = deps.options?.senderRateLimit ?? DEFAULTS4.senderRateLimit;
+    this.senderRateWindowMs = deps.options?.senderRateWindowMs ?? DEFAULTS4.senderRateWindowMs;
+    this.now = deps.now ?? Date.now;
+    this.sleep = deps.sleep ?? defaultSleep;
+    this.references = deps.references ?? null;
+    this.items = deps.items ?? null;
+    this.media = deps.media ?? null;
+    this.outboundImages = deps.outboundImages ?? null;
+    this.outboundFiles = deps.outboundFiles ?? null;
+    this.groupHistory = deps.groupHistory ?? null;
+    this.switchGate = deps.switchGate ?? new SessionSwitchGate();
+    this.ownMessages = deps.ownMessages ?? null;
+    this.onPair = deps.onPair;
+    this.observer = deps.observer ?? {};
+    this.ownerActive = deps.isActive ?? (() => true);
+    this.recalls = new RecallRegistry({ now: this.now });
+    this.cardKitClient = resolveCardKitClient(deps.channel);
+    this.docReader = deps.docReader ?? (deps.channel.rawClient !== void 0 ? new DocReader(createRawClientDocReaderClient(deps.channel.rawClient), {
+      now: this.now,
+      log: (message, level) => this.logActive(message, level)
+    }) : null);
+    this.delivery = new Delivery(deps.channel, {
+      isStopped: () => !this.active(),
+      ownMessages: deps.ownMessages,
+      log: (message, level) => this.logActive(message, level)
+    });
+    this.journal = deps.journal ?? null;
+    this.asyncWatches = new AsyncWatchRegistry({
+      readReply: (chatId) => this.gateway.readReply(chatId),
+      getConfig: this.getConfig,
+      now: this.now,
+      log: (message, level) => this.logActive(message, level),
+      onChange: () => {
+        try {
+          this.observer.asyncWatchChanged?.();
+        } catch {
+        }
+      },
+      onReply: (watch, text2) => this.deliverAsyncReply(watch, text2),
+      pollIntervalMs: deps.options?.asyncPollIntervalMs,
+      ttlMs: deps.options?.asyncTtlMs,
+      maxWatches: deps.options?.asyncMaxWatches,
+      autoStart: deps.options?.asyncAutoStart
+    });
+    this.journalResolved = deps.journal !== void 0;
+  }
+  /**
+   * The one synchronous gate before every outbound side effect. `stop()` is set
+   * synchronously by shutdown, reconnect and the delete commit; `ownerActive`
+   * additionally covers an owner that was retired without going through this
+   * object. Both are read at call time, never snapshotted, so a turn that
+   * waited on a mapping read, a handoff or a reply poll cannot send after the
+   * stop commits. Already-handed-to-the-network calls are not recalled.
+   */
+  active() {
+    return !this.stopped && this.ownerActive();
+  }
+  /** Caches CardKit unavailability on this connection instance (logged once). */
+  markCardKitUnsupported() {
+    if (this.cardkitUnsupported) return;
+    this.cardkitUnsupported = true;
+    this.logActive(
+      "CardKit 2.0 \u6D41\u5F0F\u56DE\u590D\u4E0D\u53EF\u7528\uFF08\u7F3A\u5C11 cardkit:card:write \u6743\u9650\u6216\u63A5\u53E3\u4E0D\u652F\u6301\uFF09\uFF0C\u5F53\u524D\u8FDE\u63A5\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u6807\u51C6 Card 2.0 \u56DE\u590D\u3002",
+      "warn"
+    );
+  }
+  /** Writes a diagnostic only while this Bridge instance is still active. */
+  logActive(message, level = "info") {
+    if (this.active()) this.log(message, level);
+  }
+  /** Reports one mapping mutation to the optional observer (never throws). */
+  notifyMappingChanged() {
+    try {
+      this.observer.mappingChanged?.();
+    } catch {
+    }
+  }
+  /** Starts one observed task; a missing or throwing observer is a no-op. */
+  beginObservedTask(item, route, config, botName) {
+    let handle = null;
+    try {
+      handle = this.observer.taskStarted?.({
+        messageId: item.messageId,
+        scope: taskScopeOf(item, config),
+        botName,
+        commandKind: commandKindOfRoute(route),
+        // Only a real foreground turn counts as active; commands do not.
+        foreground: false
+      }) ?? null;
+    } catch {
+      handle = null;
+    }
+    let finished = false;
+    let foregroundSent = false;
+    const task = {
+      isFinished: () => finished,
+      markForeground: () => {
+        if (foregroundSent || finished) return;
+        foregroundSent = true;
+        try {
+          handle?.setForeground?.(true);
+        } catch {
+        }
+      },
+      finish: (outcome) => {
+        if (finished) return;
+        finished = true;
+        this.runningTasks.delete(task);
+        try {
+          handle?.finish(outcome);
+        } catch {
+        }
+      }
+    };
+    this.runningTasks.add(task);
+    return task;
+  }
+  /**
+   * Applies policy and dedup, then admits the message to its Feishu chat's
+   * queue. Returns the decision so callers and tests can see why a message was
+   * dropped, including when the queue is full or the sender is over its rate.
+   */
+  async handleMessage(message) {
+    if (!this.active()) return { allowed: false, reason: "stale" };
+    if (typeof message.messageId === "string" && this.recalls.has(message.messageId)) {
+      return { allowed: false, reason: "recalled" };
+    }
+    const decision = evaluatePolicy(message, this.getConfig(), {
+      now: this.now(),
+      staleMs: this.staleMs
+    });
+    if (!decision.allowed) {
+      if (decision.reason === "dm_not_allowed" && message.chatType === "p2p" && resolveRoute(message.content ?? "", "", []).kind === "pair") {
+        if (!this.dedup.first(message.messageId, this.now())) {
+          return { allowed: false, reason: "duplicate" };
+        }
+        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+          return { allowed: false, reason: "rate_limited" };
+        }
+        await this.handlePairAttempt(message);
+        return { allowed: false, reason: "dm_not_allowed" };
+      }
+      if (isAllowlistRefusal(decision.reason)) {
+        const groupSenderRefused = decision.reason === "group_sender_not_allowed";
+        const refused = {
+          kind: message.chatType === "p2p" ? "dm" : groupSenderRefused ? "group-sender" : "group",
+          id: message.chatType === "p2p" || groupSenderRefused ? message.senderId : message.chatId,
+          at: this.now()
+        };
+        try {
+          await this.onRefused?.(refused);
+        } catch {
+        }
+      }
+      return decision;
+    }
+    if (!this.dedup.first(message.messageId, this.now())) {
+      return { allowed: false, reason: "duplicate" };
+    }
+    const admission = this.enqueue(message);
+    if (admission === "queued") {
+      try {
+        this.observer.admitted?.();
+      } catch {
+      }
+      return decision;
+    }
+    if (admission === "switching") {
+      await this.notify(message, NOTIFY.bindingSwitching, true);
+      return { allowed: false, reason: "switching" };
+    }
+    if (admission === "queue_full") {
+      await this.noticeDrop(message, NOTIFY.queueFull);
+      return { allowed: false, reason: "queue_full" };
+    }
+    await this.noticeDrop(message, NOTIFY.senderRateLimited);
+    return { allowed: false, reason: "rate_limited" };
+  }
+  /**
+   * Handles one `im.message.recalled_v1` event for a message id. Safe to call
+   * repeatedly and for unknown/already-finished messages:
+   * - a queued (not yet started) message is removed from its chat queue and
+   *   never handed to the agent;
+   * - an in-flight turn is flagged cancelled, its background watch removed,
+   *   its processing reaction removed and its progress card frozen;
+   * - the message id is remembered (bounded TTL) so a recall that arrives
+   *   before the message drops it on arrival.
+   * Mappings, session bindings, dedup and switch gates are never touched.
+   * Feishu messages already sent by the bot cannot be recalled here.
+   */
+  async handleRecall(messageId, chatId) {
+    if (!this.active()) return;
+    const id = typeof messageId === "string" ? messageId.trim() : "";
+    if (!id) return;
+    this.recalls.mark(id, typeof chatId === "string" ? chatId.trim() || void 0 : void 0);
+    let removedQueued = false;
+    for (const [queueChatId, queue] of [...this.queues]) {
+      const index = queue.items.findIndex((queued) => queued.message.messageId === id);
+      if (index < 0) continue;
+      const [removed] = queue.items.splice(index, 1);
+      if (removed) {
+        this.releasePending(removed.key);
+        removedQueued = true;
+      }
+      if (!queue.running && queue.items.length === 0) this.queues.delete(queueChatId);
+    }
+    let cancelledTurn = false;
+    const control = this.controls.get(id);
+    let reaction = null;
+    let streaming = null;
+    if (control) {
+      cancelledTurn = !control.cancelled;
+      control.cancelled = true;
+      const progress = control.progress;
+      control.progress = null;
+      progress?.dispose();
+      streaming = control.streaming;
+      control.streaming = null;
+      reaction = control.reaction;
+      control.reaction = null;
+    }
+    const cancelStreaming = streaming ? streaming.cancel() : null;
+    const cancelledWatch = this.asyncWatches.cancelMessage(id);
+    try {
+      if (cancelStreaming) await cancelStreaming;
+      if (reaction && this.active()) {
+        await this.endReaction({ messageId: id }, reaction);
+      }
+    } finally {
+      if (this.active()) {
+        if (removedQueued || cancelledTurn || cancelledWatch) {
+          this.log("\u6536\u5230\u6D88\u606F\u64A4\u56DE\u4E8B\u4EF6\uFF0C\u5DF2\u53D6\u6D88\u5BF9\u5E94\u5904\u7406\u3002");
+        }
+        this.settleIdle();
+      }
+    }
+  }
+  /** True once the turn's message was recalled, or its control is cancelled. */
+  turnCancelled(item, control) {
+    if (!this.active()) return true;
+    if (control?.cancelled) return true;
+    return this.recalls.has(item.messageId);
+  }
+  /** Best-effort reaction removal by the exact reaction id (no reads). */
+  async endReaction(item, reaction) {
+    if (!reaction) return;
+    const remove = this.channel.removeReaction;
+    if (typeof remove !== "function") return;
+    try {
+      await remove.call(this.channel, item.messageId, reaction.reactionId);
+    } catch {
+      this.logActive("\u79FB\u9664\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u5FFD\u7565\u3002", "warn");
+    }
+  }
+  /**
+   * Redeems one `/pair` attempt through the worker port and replies with the
+   * success or the one generic failure text. Neither the code nor the message
+   * text ever enters a log line.
+   */
+  async handlePairAttempt(message) {
+    let paired = false;
+    let cancelled = false;
+    try {
+      if (this.onPair) {
+        const outcome = await this.onPair(message);
+        if (outcome === "cancelled") cancelled = true;
+        else paired = outcome === true;
+      }
+    } catch (error) {
+      this.logActive(`\u914D\u5BF9\u5904\u7406\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+    }
+    if (!this.active() || cancelled) return;
+    await this.notify(message, paired ? NOTIFY.pairSuccess : NOTIFY.pairFailed, true);
+  }
+  /** The background watches; exposed so tests can poll deterministically. */
+  get asyncWatcher() {
+    return this.asyncWatches;
+  }
+  stop() {
+    this.stopped = true;
+    for (const task of this.runningTasks) task.finish("cancelled");
+    this.runningTasks.clear();
+    try {
+      this.media?.invalidateActivity?.();
+    } catch {
+    }
+    try {
+      this.references?.invalidate?.();
+    } catch {
+    }
+    this.asyncWatches.stop();
+    for (const control of this.controls.values()) {
+      control.cancelled = true;
+      control.progress?.dispose();
+      control.progress = null;
+      const streaming = control.streaming;
+      control.streaming = null;
+      if (streaming) void streaming.cancel();
+    }
+    this.controls.clear();
+    this.recalls.clear();
+    for (const queue of this.queues.values()) queue.items.length = 0;
+    this.queues.clear();
+    this.pendingKeys.clear();
+    this.activeKeys.clear();
+    this.senderBuckets.clear();
+    this.lastDropNoticeAt.clear();
+    this.delivery.clear();
+    if (this.journalResolved && this.journal) {
+      try {
+        this.journal.close();
+      } catch {
+      }
+    }
+    this.settleIdle();
+  }
+  /**
+   * True while one mapping may not be switched. A queued message, a running
+   * foreground turn and a background reply watch all count: rebinding under
+   * any of them would let the old turn write its discovered chat id back over
+   * the new binding, or deliver a late answer to the wrong conversation.
+   */
+  isSessionBusy(key) {
+    if (!key) return true;
+    return this.switchGate.isSwitching(key) || (this.pendingKeys.get(key) ?? 0) > 0 || this.activeKeys.has(key) || this.asyncWatches.has(key) || this.asyncWatches.isDelivering(key);
+  }
+  /** Resolves when every queue has drained. */
+  whenIdle() {
+    if ([...this.queues.values()].every((queue) => !queue.running && queue.items.length === 0)) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve2) => this.idleWaiters.push(resolve2));
+  }
+  /**
+   * Bounds a chat's backlog and each sender's burst rate before queueing:
+   * the cap protects memory and agent spend, the bucket stops one member from
+   * filling the queue instantly. A rejected message never reaches the queue.
+   */
+  enqueue(message) {
+    const key = this.admissionKey(message);
+    if (key && this.switchGate.isSwitching(key)) return "switching";
+    const queue = this.queues.get(message.chatId);
+    if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
+      return "queue_full";
+    }
+    if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+      return "rate_limited";
+    }
+    let target = queue;
+    if (!target) {
+      target = { items: [], running: false };
+      this.queues.set(message.chatId, target);
+    }
+    if (key) this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1);
+    target.items.push({ message, key });
+    if (!target.running) void this.drain(message.chatId);
+    return "queued";
+  }
+  /**
+   * The mapping key a queued message will eventually write, resolved with the
+   * same route/bot rules `runTurn` uses. Commands that never touch a mapping
+   * return null. This is only a busy marker; the actual turn recomputes the
+   * key from the config it reads when it starts.
+   */
+  admissionKey(message) {
+    const config = this.getConfig();
+    const primary = config.botName.trim();
+    const route = resolveRoute(message.content ?? "", primary, config.routableBots);
+    let bot = "";
+    if (route.kind === "route") bot = route.bot;
+    else if (route.kind === "new") bot = route.bot ?? primary;
+    else if (route.kind === "message") bot = primary;
+    else return null;
+    if (!bot) return null;
+    return this.sessionKey(message, bot, primary, config);
+  }
+  /** Drops one queued-message busy marker, cleaning up empty counters. */
+  releasePending(key) {
+    if (!key) return;
+    const count = this.pendingKeys.get(key) ?? 0;
+    if (count <= 1) this.pendingKeys.delete(key);
+    else this.pendingKeys.set(key, count - 1);
+  }
+  /** Claims one busy marker for a key a queued turn was re-keyed onto. */
+  retainPending(key) {
+    if (!key) return;
+    this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1);
+  }
+  /**
+   * A token bucket per sender: `senderRateLimit` messages may burst, then the
+   * bucket refills evenly over `senderRateWindowMs`. A non-positive limit
+   * disables the check.
+   */
+  takeSenderToken(senderId, now) {
+    const capacity = this.senderRateLimit;
+    if (capacity <= 0) return true;
+    const windowMs = this.senderRateWindowMs > 0 ? this.senderRateWindowMs : 1;
+    let bucket = this.senderBuckets.get(senderId);
+    if (!bucket) {
+      bucket = { tokens: capacity, updatedAt: now };
+      if (this.senderBuckets.size >= 1e3) this.evictSenderBuckets(capacity);
+      this.senderBuckets.set(senderId, bucket);
+    } else {
+      const elapsed = Math.max(0, now - bucket.updatedAt);
+      bucket.tokens = Math.min(capacity, bucket.tokens + elapsed * capacity / windowMs);
+      bucket.updatedAt = now;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+  /** Keeps the bucket map bounded without resetting recently active senders. */
+  evictSenderBuckets(capacity) {
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.tokens >= capacity) this.senderBuckets.delete(key);
+    }
+    if (this.senderBuckets.size < 1e3) return;
+    let oldestKey = null;
+    let oldestAt = Number.POSITIVE_INFINITY;
+    for (const [key, bucket] of this.senderBuckets) {
+      if (bucket.updatedAt < oldestAt) {
+        oldestAt = bucket.updatedAt;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey) this.senderBuckets.delete(oldestKey);
+  }
+  /** At most one drop notice per chat every `queueNoticeIntervalMs`. */
+  async noticeDrop(message, text2) {
+    const now = this.now();
+    const last = this.lastDropNoticeAt.get(message.chatId);
+    if (this.queueNoticeIntervalMs > 0 && last !== void 0 && now - last < this.queueNoticeIntervalMs) {
+      return;
+    }
+    this.lastDropNoticeAt.set(message.chatId, now);
+    await this.notify(message, text2, true);
+  }
+  async drain(chatId) {
+    const queue = this.queues.get(chatId);
+    if (!queue || queue.running) return;
+    queue.running = true;
+    try {
+      while (this.active() && queue.items.length > 0) {
+        const queued = queue.items.shift();
+        if (!queued) break;
+        if (this.recalls.has(queued.message.messageId)) {
+          this.releasePending(queued.key);
+          continue;
+        }
+        const control = {
+          messageId: queued.message.messageId,
+          cancelled: false,
+          reaction: null,
+          progress: null,
+          streaming: null
+        };
+        this.controls.set(control.messageId, control);
+        try {
+          await this.process(queued, control);
+        } catch (error) {
+          this.logActive(`\u5904\u7406\u6D88\u606F\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+        } finally {
+          if (this.controls.get(control.messageId) === control) {
+            this.controls.delete(control.messageId);
+          }
+          this.releasePending(queued.key);
+        }
+      }
+    } finally {
+      queue.running = false;
+      if (queue.items.length === 0) this.queues.delete(chatId);
+      this.settleIdle();
+    }
+  }
+  async process(queued, control) {
+    const item = queued.message;
+    if (this.turnCancelled(item, control)) return;
+    const config = this.getConfig();
+    const primaryBot = config.botName.trim();
+    const route = resolveRoute(item.content ?? "", primaryBot, config.routableBots);
+    let targetBot = "";
+    if (route.kind === "route") targetBot = route.bot;
+    else if (route.kind === "new") targetBot = route.bot ?? primaryBot;
+    else if (route.kind === "status") targetBot = route.bot ?? primaryBot;
+    else if (route.kind === "message") targetBot = primaryBot;
+    const actualKey = targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
+    if (actualKey && this.switchGate.isSwitching(actualKey)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true);
+      return;
+    }
+    if (queued.key !== actualKey) {
+      if (queued.key) this.releasePending(queued.key);
+      if (actualKey) this.retainPending(actualKey);
+      queued.key = actualKey;
+    }
+    let activeKey = null;
+    let resetLease = null;
+    if (actualKey) {
+      activeKey = actualKey;
+      this.activeKeys.add(actualKey);
+      if (route.kind === "new") {
+        resetLease = this.switchGate.tryBegin(actualKey);
+        if (!resetLease) {
+          this.activeKeys.delete(actualKey);
+          await this.notify(item, NOTIFY.bindingSwitching, true);
+          return;
+        }
+      }
+    }
+    const task = this.beginObservedTask(item, route, config, targetBot || primaryBot);
+    try {
+      if (route.kind === "pair") {
+        if (item.chatType === "group") {
+          await this.notify(item, NOTIFY.privacyDmOnly, false);
+        } else {
+          await this.notify(item, NOTIFY.pairAlreadyAllowed, false);
+        }
+        return;
+      }
+      if (route.kind === "status") {
+        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey);
+        return;
+      }
+      if (route.kind === "help") {
+        await this.reportHelp(item, config);
+        return;
+      }
+      if (route.kind === "bots") {
+        await this.reportBots(item, config);
+        return;
+      }
+      if (route.kind === "items") {
+        await this.reportItems(item, config, route.bot, route.requested);
+        return;
+      }
+      if (route.kind === "answer") {
+        await this.handleAnswer(item, route.text);
+        return;
+      }
+      if (route.kind === "message" && item.chatType === "p2p" && item.parentId && this.items && !textStartsWithSlash(route.text)) {
+        const card = this.items.cardFor(item.parentId);
+        if (card) {
+          const result = await this.items.answerFromCard(item.parentId, route.text);
+          await this.notify(item, result.message, true);
+          return;
+        }
+      }
+      let bot = primaryBot;
+      let requestText = route.kind === "message" ? route.text : "";
+      if (route.kind === "new") {
+        bot = route.bot ?? primaryBot;
+        if (!bot) {
+          await this.notify(item, NOTIFY.noBot, false);
+          return;
+        }
+        if (this.turnCancelled(item, control)) return;
+        await this.resetMappingByKey(item, actualKey);
+        resetLease?.release();
+        resetLease = null;
+        if (this.turnCancelled(item, control)) return;
+        if (!route.text) {
+          await this.notify(item, NOTIFY.newChatStarted, false);
+          return;
+        }
+        requestText = route.text;
+      } else if (route.kind === "route") {
+        bot = route.bot;
+        requestText = route.text;
+      }
+      if (!bot) {
+        await this.notify(item, NOTIFY.noBot, false);
+        return;
+      }
+      const mergeForward = item.rawContentType === "merge_forward";
+      const imageResources = imageResourcesOf(item);
+      const fileResources = fileResourcesOf(item);
+      if (!requestText.trim() && !mergeForward && imageResources.length === 0 && fileResources.length === 0) {
+        await this.notify(
+          item,
+          route.kind === "route" ? NOTIFY.emptyRoutedRequest : NOTIFY.noBot,
+          false
+        );
+        return;
+      }
+      const turnText = !requestText.trim() && imageResources.length > 0 && !config.imageTransferEnabled ? "[\u56FE\u7247]" : requestText;
+      const reaction = await this.beginReaction(item, config, () => control.cancelled);
+      if (this.turnCancelled(item, control)) {
+        if (reaction) await this.endReaction(item, reaction);
+        return;
+      }
+      control.reaction = reaction;
+      try {
+        task.markForeground();
+        await this.runTurn(
+          item,
+          bot,
+          primaryBot,
+          turnText,
+          config,
+          actualKey,
+          control,
+          task
+        );
+      } finally {
+        const remaining = control.reaction;
+        control.reaction = null;
+        await this.endReaction(item, remaining);
+      }
+    } catch (error) {
+      task.finish("error");
+      throw error;
+    } finally {
+      if (!task.isFinished()) {
+        task.finish(this.turnCancelled(item, control) ? "cancelled" : "done");
+      }
+      resetLease?.release();
+      if (activeKey) this.activeKeys.delete(activeKey);
+    }
+  }
+  /** One handoff turn: mapping, reference expansion, handoff, wait, forward. */
+  async runTurn(item, bot, primaryBot, requestText, config, key, control, task) {
+    await this.runTurnForSession(item, bot, primaryBot, requestText, config, key, control, task);
+  }
+  async runTurnForSession(item, bot, primaryBot, requestText, config, key, control, task) {
+    const mediaState = { paths: [], handoffStarted: false };
+    try {
+      await this.runTurnFlow(
+        item,
+        bot,
+        primaryBot,
+        requestText,
+        config,
+        key,
+        mediaState,
+        control,
+        task
+      );
+    } finally {
+      if (!mediaState.handoffStarted && mediaState.paths.length > 0) {
+        try {
+          await this.media?.discard?.(mediaState.paths);
+        } catch {
+        }
+      }
+    }
+  }
+  async runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState, control, task) {
+    if (this.turnCancelled(item, control)) return;
+    if (this.switchGate.isSwitching(key)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true);
+      task.finish("cancelled");
+      return;
+    }
+    this.asyncWatches.cancel(key);
+    const mapping = await this.mappings.get(key);
+    if (this.turnCancelled(item, control)) return;
+    if (this.switchGate.isSwitching(key)) {
+      await this.notify(item, NOTIFY.bindingSwitching, true);
+      task.finish("cancelled");
+      return;
+    }
+    let chats;
+    try {
+      chats = await this.listChats(bot);
+    } catch (error) {
+      if (this.turnCancelled(item, control)) return;
+      this.logActive(`\u8BFB\u53D6 Bot \u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+      await this.noticeDrop(item, NOTIFY.chatListFailed);
+      task.finish("error");
+      return;
+    }
+    if (this.turnCancelled(item, control)) return;
+    let orcaChatId = mapping?.orcaChatId ?? null;
+    if (orcaChatId && !chats.some((chat) => chat.id === orcaChatId && !chat.closed)) {
+      const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true);
+      this.logActive(
+        `\u539F\u7ED1\u5B9A\u4F1A\u8BDD${closed ? "\u5DF2\u5173\u95ED" : "\u5DF2\u4E0D\u5B58\u5728"}\uFF0C\u5DF2\u81EA\u52A8\u91CD\u7F6E\u5E76\u65B0\u5EFA Orca \u4F1A\u8BDD\u3002`,
+        "info"
+      );
+      try {
+        await this.mappings.remove(key);
+        this.notifyMappingChanged();
+      } catch (error) {
+        if (this.turnCancelled(item, control)) return;
+        this.logActive(`\u5220\u9664\u5931\u6548\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+      }
+      if (this.turnCancelled(item, control)) return;
+      orcaChatId = null;
+    }
+    const rawSubject = buildSubject(item);
+    const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
+    let reference = null;
+    if (this.references) {
+      if (this.turnCancelled(item, control)) return;
+      try {
+        reference = await this.references.expand({
+          messageId: item.messageId,
+          parentId: item.parentId,
+          mergeForward: item.rawContentType === "merge_forward",
+          senderId: item.senderId
+        });
+      } catch (error) {
+        if (this.turnCancelled(item, control)) return;
+        this.logActive(`\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`, "warn");
+      }
+      if (this.turnCancelled(item, control)) return;
+      if (reference?.timedOut) this.logActive("\u5F15\u7528\u5185\u5BB9\u5C55\u5F00\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
+      if (reference?.failed) this.logActive("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
+    }
+    const attachmentParts = [];
+    if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
+      if (this.turnCancelled(item, control)) return;
+      try {
+        const prepared = await this.media.prepare(item.messageId, item.resources);
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths);
+        if (this.turnCancelled(item, control)) return;
+        if (prepared.text) attachmentParts.push(prepared.text);
+      } catch (error) {
+        if (this.turnCancelled(item, control)) return;
+        this.logActive(`\u56FE\u7247\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`, "warn");
+      }
+    }
+    if (this.turnCancelled(item, control)) return;
+    if (config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
+      if (this.turnCancelled(item, control)) return;
+      try {
+        const prepared = await this.media.prepareFiles(item.messageId, item.resources);
+        if (prepared.paths?.length) mediaState.paths.push(...prepared.paths);
+        if (this.turnCancelled(item, control)) return;
+        if (prepared.text) attachmentParts.push(prepared.text);
+      } catch (error) {
+        if (this.turnCancelled(item, control)) return;
+        this.logActive(`\u6587\u4EF6\u9644\u4EF6\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\uFF1A${describeError3(error)}`, "warn");
+      }
+    }
+    const attachment = attachmentParts.join("\n\n");
+    if (this.turnCancelled(item, control)) return;
+    let groupContext = "";
+    if (item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
+      if (!this.threadContextSkipLogged) {
+        this.threadContextSkipLogged = true;
+        this.logActive("\u7FA4\u8BDD\u9898\u6A21\u5F0F\u5DF2\u8DF3\u8FC7\u6574\u7FA4\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF0C\u4EE5\u907F\u514D\u8DE8\u8BDD\u9898\u6CC4\u6F0F\uFF08\u5DF2\u77E5\u9650\u5236\uFF09\u3002", "warn");
+      }
+    } else if (item.chatType === "group" && this.groupHistory) {
+      const limit = groupRecentContextLimit(config, item.chatId);
+      if (limit > 0) {
+        const result = await loadGroupContext(this.groupHistory, {
+          chatId: item.chatId,
+          messageId: item.messageId,
+          senderId: item.senderId,
+          limit,
+          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
+        });
+        if (this.turnCancelled(item, control)) return;
+        if (result.failed) {
+          this.logActive("\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u65E0\u4E0A\u4E0B\u6587\u3002", "warn");
+        } else {
+          groupContext = result.text;
+        }
+      }
+    }
+    let docContext = "";
+    const messageText = [item.content ?? "", reference?.text ?? ""].filter(Boolean).join("\n");
+    if (config.docReadingEnabled === true && this.docReader && extractDocLinks(messageText, 1).length > 0) {
+      if (this.turnCancelled(item, control)) return;
+      try {
+        const docs = await this.docReader.read({
+          text: messageText,
+          isActive: () => !this.turnCancelled(item, control)
+        });
+        if (this.turnCancelled(item, control)) return;
+        docContext = docs.text;
+        if (docs.timedOut) this.logActive("\u4E91\u6587\u6863\u76F4\u8BFB\u8D85\u65F6\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
+        if (docs.failed) this.logActive("\u4E91\u6587\u6863\u76F4\u8BFB\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
+      } catch {
+        if (this.turnCancelled(item, control)) return;
+        this.logActive("\u4E91\u6587\u6863\u76F4\u8BFB\u5F02\u5E38\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
+      }
+      if (this.turnCancelled(item, control)) return;
+    }
+    const imagePlaceholder = imageResourcesOf(item).length > 0;
+    const filePlaceholder = fileResourcesOf(item).length > 0;
+    const turnRequestText = !requestText.trim() && !attachment ? imagePlaceholder && filePlaceholder ? "[\u56FE\u7247][\u6587\u4EF6]" : imagePlaceholder ? "[\u56FE\u7247]" : filePlaceholder ? "[\u6587\u4EF6]" : requestText : requestText;
+    const body = appendHandoffRef(
+      buildBody(item, turnRequestText, reference, attachment, groupContext, docContext),
+      handoffRefFor(item)
+    );
+    let baseline = emptyTranscriptSnapshot();
+    let sentAt;
+    if (!orcaChatId) {
+      const beforeIds = new Set(chats.map((chat) => chat.id));
+      if (this.turnCancelled(item, control)) return;
+      sentAt = this.now();
+      mediaState.handoffStarted = true;
+      await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
+      if (this.turnCancelled(item, control)) return;
+      const discovered = await discoverNewChat({
+        listChats: () => this.listChats(bot),
+        beforeIds,
+        subject,
+        timeoutMs: this.newChatTimeoutMs,
+        intervalMs: this.newChatPollMs,
+        now: this.now,
+        sleep: this.sleep
+      });
+      if (this.turnCancelled(item, control)) return;
+      if (!discovered) {
+        this.logActive("\u65B0\u5EFA Bot \u4F1A\u8BDD\u540E\u6CA1\u6709\u627E\u5230\u65B0\u7684\u4F1A\u8BDD id", "error");
+        await this.notify(item, NOTIFY.createFailed, false);
+        task.finish("error");
+        return;
+      }
+      orcaChatId = discovered.id;
+      const scope = { chatType: item.chatType, botName: bot };
+      const chatName = sanitizeLabel(item.chatName, "", 60);
+      if (chatName) scope.chatName = chatName;
+      const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
+      if (thread) scope.threadKey = thread;
+      const written = await this.mappings.set(key, orcaChatId, this.now(), scope);
+      if (written.ok) this.notifyMappingChanged();
+      if (this.turnCancelled(item, control)) return;
+      if (!written.ok) {
+        if (written.reason === "conflict") {
+          this.logActive("\u65B0\u5EFA Bot \u4F1A\u8BDD\u5DF2\u88AB\u5176\u4ED6\u98DE\u4E66\u4F1A\u8BDD\u7ED1\u5B9A\uFF0C\u5DF2\u653E\u5F03\u5199\u5165\u6620\u5C04\u3002", "error");
+          await this.notify(item, NOTIFY.createFailed, false);
+        }
+        task.finish("error");
+        return;
+      }
+    } else {
+      baseline = await this.readSnapshot(orcaChatId);
+      if (this.turnCancelled(item, control)) return;
+      sentAt = this.now();
+      mediaState.handoffStarted = true;
+      await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
+    }
+    if (this.turnCancelled(item, control)) return;
+    const progress = await this.startProgressCard(
+      item,
+      bot,
+      sentAt,
+      config,
+      () => this.turnCancelled(item, control)
+    );
+    control.progress = progress;
+    if (this.turnCancelled(item, control)) {
+      control.progress = null;
+      progress?.dispose();
+      return;
+    }
+    let lastBasic = { steps: [] };
+    let lastDetail = null;
+    const streamingTarget = this.replyTarget(item, config);
+    const streamingMode = normalizeReplyCardMode(config.replyCardMode);
+    const streaming = config.streamingReplyEnabled === true && streamingMode !== "classic" && !this.cardkitUnsupported && this.cardKitClient !== null && streamingTarget.chatId !== "" ? new StreamingReplyController({
+      client: this.cardKitClient,
+      delivery: this.delivery,
+      target: streamingTarget,
+      dedupeKey: `stream:${item.messageId}`,
+      stripLocalImages: config.imageTransferEnabled,
+      stripLocalFiles: config.fileTransferEnabled,
+      now: this.now,
+      isCancelled: () => this.turnCancelled(item, control),
+      onUnsupported: () => this.markCardKitUnsupported(),
+      log: (message, level) => this.logActive(message, level)
+    }) : null;
+    control.streaming = streaming;
+    let reply = null;
+    try {
+      reply = await this.waitForReply(
+        bot,
+        orcaChatId,
+        baseline,
+        sentAt,
+        body,
+        progress ? (basic, detail) => {
+          if (this.turnCancelled(item, control)) return;
+          lastBasic = basic;
+          lastDetail = detail;
+          void progress.update(basic, detail, "working");
+        } : void 0,
+        progress ? progress.needsDetail : false,
+        () => this.turnCancelled(item, control),
+        streaming ? async (partialText) => {
+          if (this.turnCancelled(item, control)) return;
+          await streaming.push(partialText);
+        } : void 0
+      );
+      if (this.turnCancelled(item, control)) {
+        control.progress = null;
+        progress?.dispose();
+        if (control.streaming === streaming) control.streaming = null;
+        if (streaming) await streaming.cancel();
+        return;
+      }
+      if (reply) {
+        const meta = config.replyCardMetaFooter ? {
+          enabled: true,
+          botName: bot,
+          elapsedMs: Math.max(0, this.now() - sentAt)
+        } : void 0;
+        const forwarded = await this.forward(
+          item,
+          reply.text,
+          config,
+          () => this.turnCancelled(item, control),
+          streaming,
+          meta
+        );
+        if (control.streaming === streaming) control.streaming = null;
+        if (this.turnCancelled(item, control)) {
+          control.progress = null;
+          progress?.dispose();
+          return;
+        }
+        if (progress) {
+          const finished = await progress.finish(
+            forwarded ? "done" : "failed",
+            reply.basic,
+            reply.detail
+          );
+          control.progress = null;
+          if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
+        } else if (!forwarded) {
+          await this.notify(item, NOTIFY.forwardFailed, false);
+        }
+        task.finish(forwarded ? "done" : "error");
+        return;
+      }
+      if (control.streaming === streaming) control.streaming = null;
+      if (streaming) await streaming.cancel();
+    } finally {
+      if (control.streaming === streaming) {
+        control.streaming = null;
+        if (streaming) void streaming.cancel();
+      }
+    }
+    const timeoutNotice = config.asyncPushEnabled ? resolveAsyncWaitNotice(item, config) : NOTIFY.timedOut;
+    if (progress) {
+      const finished = await progress.finish("timeout", lastBasic, lastDetail);
+      control.progress = null;
+      if (!finished && !this.turnCancelled(item, control)) {
+        await this.notify(item, timeoutNotice, true);
+      }
+    } else if (!this.turnCancelled(item, control)) {
+      await this.notify(item, timeoutNotice, true);
+    }
+    if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
+      this.asyncWatches.register({
+        key,
+        bot,
+        orcaChatId,
+        item,
+        body,
+        baseline,
+        // A timed-out card is updated to "done" when the late reply lands, but
+        // only after `deliverAsyncReply` re-checks stopped/switch/policy.
+        completeProgress: progress ? async () => {
+          await progress.complete(lastBasic, lastDetail);
+        } : void 0
+      });
+    }
+    task.finish("timeout");
+  }
+  /**
+   * The session key for one message. `groupThreadMode` adds the Feishu topic
+   * dimension only for group messages; DMs and the default mode keep exactly
+   * the legacy per-chat key.
+   */
+  sessionKey(item, bot, primaryBot, config) {
+    const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
+    return mappingKey(item.chatId, bot, primaryBot, thread);
+  }
+  /** Cancels the background watch for one conversation (and topic) and bot. */
+  cancelAsyncWatch(item, bot, primaryBot, config) {
+    this.asyncWatches.cancel(this.sessionKey(item, bot, primaryBot, config));
+  }
+  /** Pushes a late reply after re-checking the *current* access policy. */
+  async deliverAsyncReply(watch, reply) {
+    const config = this.getConfig();
+    const blocked = () => !this.active() || this.recalls.has(watch.item.messageId);
+    if (blocked() || !config.asyncPushEnabled) return;
+    if (!asyncPushStillAllowed(watch.item, config, this.now())) {
+      this.logActive("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
+      return;
+    }
+    const target = this.replyTarget(watch.item, config);
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      return;
+    }
+    const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
+    if (blocked()) return;
+    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
+    if (blocked()) return;
+    const hasText = withFiles.text.trim() !== "";
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return;
+    const mode = normalizeReplyCardMode(config.replyCardMode);
+    const header = resolveAsyncReplyHeader(config, watch.bot);
+    const meta = config.replyCardMetaFooter ? {
+      enabled: true,
+      botName: watch.bot,
+      elapsedMs: Math.max(0, this.now() - watch.startedAt)
+    } : void 0;
+    if (hasText) {
+      const cleanBody = withFiles.text.replace(/^(?:[ \t\u00A0\u3000]*(?:\r\n|\r|\n))+/, "");
+      const text2 = header !== "" ? `${header}
+
+${cleanBody}` : cleanBody;
+      if (!await this.sendReplyText(target, text2, mode, blocked, meta)) {
+        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        return;
+      }
+      if (blocked()) return;
+      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
+      if (blocked()) return;
+      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
+    } else if (header !== "") {
+      if (!await this.sendReplyText(target, header, mode, blocked, meta)) {
+        if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        return;
+      }
+      if (blocked()) return;
+      await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
+      if (blocked()) return;
+      await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
+    } else {
+      const imagesOk = await this.sendImages(
+        target,
+        prepared.images,
+        `async:${watch.item.messageId}`,
+        blocked
+      );
+      if (blocked()) return;
+      const filesOk = await this.sendFiles(
+        target,
+        withFiles.files,
+        `async:${watch.item.messageId}`,
+        blocked
+      );
+      if (blocked()) return;
+      let linkOk = true;
+      if (target.appendLink) {
+        linkOk = await this.sendWithFallback(
+          target.chatId,
+          `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
+          target.replyTo,
+          target.replyInThread
+        );
+      }
+      if (blocked()) return;
+      if (!imagesOk || !filesOk || !linkOk) {
+        if (!blocked()) {
+          this.logActive(
+            !linkOk && imagesOk && filesOk ? "\u5F02\u6B65\u56DE\u63A8\u56DE\u7FA4\u94FE\u63A5\u53D1\u9001\u5931\u8D25\u3002" : "\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002",
+            "error"
+          );
+        }
+        return;
+      }
+    }
+    if (blocked()) return;
+    if (watch.completeProgress) {
+      try {
+        await watch.completeProgress();
+      } catch (error) {
+        this.logActive(`\u66F4\u65B0\u8D85\u65F6\u8FDB\u5EA6\u5361\u7247\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
+      }
+    }
+  }
+  /**
+   * Forgets one (Feishu chat, bot[, topic]) session mapping by the exact key
+   * frozen when the `/new` turn started; never recomputed after an await.
+   */
+  async resetMappingByKey(item, key) {
+    this.asyncWatches.cancel(key);
+    if (!this.active()) return;
+    try {
+      await this.mappings.remove(key);
+      this.notifyMappingChanged();
+    } catch (error) {
+      this.logActive(`\u91CD\u7F6E\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+    }
+  }
+  /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
+  async reportHelp(item, config) {
+    const bots = configuredBots(config);
+    const lines = [
+      "Feishu Bridge \u6307\u4EE4",
+      "/help  \u67E5\u770B\u672C\u9875\u6307\u4EE4",
+      "/bots  \u672C\u5E94\u7528\u7684 Bot \u4E0E\u72B6\u6001",
+      "/items [Bot]  \u672A\u5173\u95ED\u4E8B\u9879\uFF08\u4EC5\u79C1\u804A\uFF09",
+      "/answer <\u7F16\u53F7> <\u5185\u5BB9>  \u56DE\u7B54\u5F85\u786E\u8BA4\u4E8B\u9879\uFF08\u4EC5\u79C1\u804A\uFF09",
+      "/new [Bot] [\u5185\u5BB9]  \u65B0\u5EFA Orca \u4F1A\u8BDD\u6620\u5C04",
+      "/status [Bot]  \u67E5\u770B\u8FDE\u63A5\u4E0E\u7ED1\u5B9A\u72B6\u6001",
+      `\u672C\u5E94\u7528 Bot\uFF1A${bots.length > 0 ? bots.join("\u3001") : "\u672A\u914D\u7F6E"}`
+    ];
+    await this.notify(item, lines.join("\n"), false);
+  }
+  /** `/bots`: only configured bots; never another app's or an unlisted bot. */
+  async reportBots(item, config) {
+    const bots = configuredBots(config);
+    if (bots.length === 0) {
+      await this.notify(item, "\u672C\u5E94\u7528\u5C1A\u672A\u914D\u7F6E Bot\u3002", false);
+      return;
+    }
+    let infos = [];
+    try {
+      infos = await this.gateway.listBots?.() ?? [];
+    } catch {
+      infos = [];
+    }
+    const lines = bots.map((name) => {
+      const info = infos.find((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
+      if (!info) return `${name}`;
+      const agent = sanitizeCliText(info.agent, 40) || "Bot";
+      return `${name}\uFF08${agent}${info.paused ? "\uFF0C\u5DF2\u6682\u505C" : ""}\uFF09`;
+    });
+    await this.notify(item, ["\u672C\u5E94\u7528\u7684 Bot\uFF1A", ...lines].join("\n"), false);
+  }
+  /**
+   * `/items [Bot]`: open items of configured bots, grouped by status. Private
+   * chats only: item titles/context are owner-facing and must never land in a
+   * group. Every value is sanitized again before it is shown.
+   */
+  async reportItems(item, config, requestedBot, requestedToken) {
+    if (item.chatType !== "p2p") {
+      await this.notify(item, NOTIFY.privacyDmOnly, false);
+      return;
+    }
+    if (!this.items) {
+      await this.notify(item, NOTIFY.itemsUnavailable, false);
+      return;
+    }
+    if (requestedToken && !requestedBot) {
+      await this.notify(item, `\u672A\u914D\u7F6E Bot\uFF1A${sanitizeCliText(requestedToken, 40)}\u3002`, false);
+      return;
+    }
+    const bots = requestedBot ? [requestedBot] : configuredBots(config);
+    if (bots.length === 0) {
+      await this.notify(item, NOTIFY.noBot, false);
+      return;
+    }
+    const status = "needs-you,in-progress,waiting,planned";
+    const allowed = configuredBots(config);
+    const collected = [];
+    for (const bot of bots) {
+      try {
+        const items = await this.items.listItems(bot, { status, limit: 15 });
+        for (const entry of items) {
+          if (collected.length >= 15) break;
+          const owner = owningConfiguredBot(entry, allowed);
+          if (!owner) continue;
+          if (requestedBot && owner.toLowerCase() !== requestedBot.toLowerCase()) continue;
+          collected.push({ bot: owner, item: entry });
+        }
+      } catch (error) {
+        this.logActive(`\u8BFB\u53D6\u4E8B\u9879\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+      }
+    }
+    if (collected.length === 0) {
+      await this.notify(item, "\u6682\u65E0\u672A\u5173\u95ED\u4E8B\u9879\u3002", false);
+      return;
+    }
+    const groups = /* @__PURE__ */ new Map();
+    for (const { bot, item: entry } of collected) {
+      const statusKey = normalizeItemStatus(entry.status);
+      const list = groups.get(statusKey) ?? [];
+      const title = sanitizeCliText(redactSecrets(entry.title), 60) || "\uFF08\u65E0\u6807\u9898\uFF09";
+      const who = bots.length > 1 ? ` \xB7 ${sanitizeCliText(bot, 40)}` : "";
+      list.push(`#${entry.number} ${title}${who}`);
+      groups.set(statusKey, list);
+    }
+    const order = ["needs_you", "in_progress", "waiting", "planned"];
+    const labels = {
+      needs_you: "\u5F85\u786E\u8BA4",
+      in_progress: "\u8FDB\u884C\u4E2D",
+      waiting: "\u7B49\u5F85\u4E2D",
+      planned: "\u8BA1\u5212\u4E2D"
+    };
+    const lines = [];
+    for (const key of order) {
+      const list = groups.get(key);
+      if (!list || list.length === 0) continue;
+      lines.push(`${labels[key] ?? key}\uFF1A`, ...list.map((line) => `  ${line}`));
+    }
+    for (const [key, list] of groups) {
+      if (order.includes(key)) continue;
+      lines.push(`${sanitizeCliText(key, 20)}\uFF1A`, ...list.map((line) => `  ${line}`));
+    }
+    if (groups.has("needs_you")) {
+      lines.push("", "\u56DE\u590D\u5F85\u786E\u8BA4\u9879\uFF1A/answer <\u7F16\u53F7> <\u5185\u5BB9>");
+    }
+    await this.notify(item, lines.join("\n"), false);
+  }
+  /** `/answer <编号> <内容>`: DM only, re-validated by the item service. */
+  async handleAnswer(item, text2) {
+    if (item.chatType !== "p2p") {
+      await this.notify(item, NOTIFY.privacyDmOnly, false);
+      return;
+    }
+    if (!this.items) {
+      await this.notify(item, NOTIFY.itemsUnavailable, false);
+      return;
+    }
+    const match = /^(\d+)\s+([\s\S]+)$/.exec(text2.trim());
+    if (!match) {
+      await this.notify(item, NOTIFY.answerUsage, false);
+      return;
+    }
+    const result = await this.items.answerByNumber(Number(match[1]), match[2].trim());
+    await this.notify(item, result.message, true);
+  }
+  /**
+   * `/status`: the bound bot, the connection and the mapping state. Never
+   * includes the App Secret or an allowlist id.
+   */
+  async reportStatus(item, bot, config, key) {
+    if (!bot) {
+      await this.notify(item, NOTIFY.noBot, false);
+      return;
+    }
+    let mapped = false;
+    if (key) {
+      try {
+        mapped = await this.mappings.get(key) !== null;
+      } catch {
+        mapped = false;
+      }
+    }
+    if (this.recalls.has(item.messageId)) return;
+    const target = this.replyTarget(item, config);
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      return;
+    }
+    const routable = config.routableBots.length ? config.routableBots.map((name) => `/${name}`).join("\u3001") : "\u672A\u542F\u7528";
+    const text2 = [
+      "Feishu Bridge \u72B6\u6001",
+      `Bot\uFF1A${bot}`,
+      "\u8FDE\u63A5\uFF1A\u5DF2\u8FDE\u63A5",
+      `\u4F1A\u8BDD\uFF1A${mapped ? "\u5DF2\u7ED1\u5B9A\uFF0C\u7EE7\u7EED\u73B0\u6709 Orca \u804A\u5929" : "\u672A\u7ED1\u5B9A\uFF0C\u4E0B\u4E00\u6761\u6D88\u606F\u4F1A\u65B0\u5EFA\u804A\u5929"}`,
+      `\u7FA4\u804A\u56DE\u590D\uFF1A${config.groupReplyMode === "owner-dm" ? "\u79C1\u804A\u53D1\u9001\u8005" : "\u7FA4\u5185\u56DE\u590D"}`,
+      `\u56DE\u590D\u9605\u8BFB\u6A21\u5F0F\uFF1A${REPLY_CARD_MODE_LABELS[normalizeReplyCardMode(config.replyCardMode)]}`,
+      `\u53EF\u8DEF\u7531 Bot\uFF1A${routable}`
+    ].join("\n");
+    await this.sendToTarget(target, { text: text2 });
+  }
+  /**
+   * Adds the "processing" reaction. The tenant may not accept OnIt, so the
+   * documented fallbacks are tried in order; each failure is silent and the
+   * turn continues either way.
+   *
+   * The SDK returns the reaction id. Keeping it lets `endReaction` call the
+   * delete API directly, which is covered by `im:message.reactions:write_only`
+   * and cannot remove a same-emoji reaction added by another app.
+   */
+  async beginReaction(item, config, isCancelled) {
+    if (!this.active() || isCancelled?.()) return null;
+    if (!config.onItReaction) return null;
+    if (item.chatType === "group" && config.groupReplyMode === "owner-dm") return null;
+    const add = this.channel.addReaction;
+    if (typeof add !== "function") return null;
+    for (const emoji of REACTION_FALLBACKS) {
+      if (!this.active() || isCancelled?.()) return null;
+      try {
+        const added = await add.call(this.channel, item.messageId, emoji);
+        const reactionId = typeof added === "string" ? added.trim() : "";
+        if (reactionId) return { emoji, reactionId };
+        this.logActive("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u672A\u8FD4\u56DE reaction id\uFF0C\u8DF3\u8FC7\u79FB\u9664\u3002", "warn");
+        return null;
+      } catch {
+      }
+    }
+    this.logActive("\u6DFB\u52A0\u5904\u7406\u4E2D\u8868\u60C5\u5931\u8D25\uFF0C\u7EE7\u7EED\u5904\u7406\u6D88\u606F\u3002", "warn");
+    return null;
+  }
+  /**
+   * Posts the "processing" card(s) once. Returns null when progress is disabled,
+   * the channel cannot update cards, or every send failed — callers then fall
+   * back to the existing text notices.
+   *
+   * A DM gets a single detail card in the already-private chat. A group always
+   * gets the basic card; a trusted sender (`open_id` in the DM allowlist) also
+   * gets a detail card by DM. The two cards update, finish and recall
+   * independently, and a failed DM send silently degrades to the basic card.
+   */
+  async startProgressCard(item, bot, startedAt, config, isCancelled) {
+    if (!this.active() || isCancelled?.()) return null;
+    if (!config.showProgress) return null;
+    if (typeof this.channel.updateCard !== "function") return null;
+    const bindings = [];
+    const target = this.replyTarget(item, config);
+    if (target.privateMode) {
+      if (!target.chatId) {
+        this.logActive(NOTIFY.privateUnavailable, "warn");
+        return null;
+      }
+      const detail = await this.sendProgressCard(target.chatId, bot, startedAt, {
+        detail: true,
+        context: detailContext(item),
+        label: "\u79C1\u804A\u7EC6\u8282\u5361",
+        dedupeKey: `progress:${item.messageId}:private`,
+        isCancelled
+      });
+      if (detail) bindings.push({ card: detail, level: "detail", primary: true });
+      return bindings.length > 0 ? new ProgressCards(bindings) : null;
+    }
+    if (item.chatType === "p2p") {
+      const card = await this.sendProgressCard(item.chatId, bot, startedAt, {
+        detail: true,
+        replyTo: item.messageId,
+        dedupeKey: `progress:${item.messageId}:dm`,
+        isCancelled
+      });
+      if (card) bindings.push({ card, level: "detail", primary: true });
+      return bindings.length > 0 ? new ProgressCards(bindings) : null;
+    }
+    const base = await this.sendProgressCard(item.chatId, bot, startedAt, {
+      detail: false,
+      replyTo: item.messageId,
+      replyInThread: config.groupThreadMode === true,
+      dedupeKey: `progress:${item.messageId}:group`,
+      isCancelled
+    });
+    if (base) bindings.push({ card: base, level: "basic", primary: true });
+    if (isTrustedDetailSender(item, config) && !isCancelled?.()) {
+      const detail = await this.sendProgressCard(item.senderId, bot, startedAt, {
+        detail: true,
+        context: detailContext(item),
+        label: "\u79C1\u804A\u7EC6\u8282\u5361",
+        dedupeKey: `progress:${item.messageId}:detail`,
+        isCancelled
+      });
+      if (detail) bindings.push({ card: detail, level: "detail" });
+    }
+    return bindings.length > 0 ? new ProgressCards(bindings) : null;
+  }
+  /** Posts one card and returns its updater; logs and returns null on failure. */
+  async sendProgressCard(chatId, bot, startedAt, options) {
+    if (!this.active() || options.isCancelled?.()) return null;
+    try {
+      const result = await this.delivery.send(
+        chatId,
+        {
+          card: buildProgressCard({
+            status: "working",
+            botName: bot,
+            startedAt,
+            now: this.now(),
+            view: { steps: [] },
+            detail: options.detail,
+            context: options.context
+          })
+        },
+        {
+          replyTo: options.replyTo,
+          replyInThread: options.replyInThread,
+          dedupeKey: options.dedupeKey
+        }
+      );
+      if (!result.delivered) {
+        const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
+        this.logActive(`${label}\u53D1\u9001\u5931\u8D25\u3002`, "error");
+        if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
+          this.logActive("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002", "warn");
+        }
+        return null;
+      }
+      const messageId = result.messageId;
+      if (typeof messageId !== "string" || !messageId) {
+        this.logActive("\u8FDB\u5EA6\u5361\u7247\u5DF2\u53D1\u9001\u4F46\u6CA1\u6709\u8FD4\u56DE messageId\uFF0C\u8DF3\u8FC7\u8FDB\u5EA6\u540C\u6B65\u3002", "warn");
+        return null;
+      }
+      return new ProgressCard(this.channel, messageId, (message, level) => this.logActive(message, level), {
+        botName: bot,
+        startedAt,
+        now: this.now,
+        detail: options.detail,
+        context: options.context,
+        // Queued updates and the late async `complete` reach `updateCard`
+        // through this card, so it owns the same synchronous bridge gate.
+        isActive: () => this.active() && !options.isCancelled?.()
+      });
+    } catch (error) {
+      const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
+      this.logActive(`${label}\u53D1\u9001\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+      if (label === "\u79C1\u804A\u7EC6\u8282\u5361") {
+        this.logActive("\u79C1\u804A\u7EC6\u8282\u5361\u4E0D\u53EF\u7528\uFF0C\u4EC5\u4FDD\u7559\u7FA4\u57FA\u7840\u5361\u3002", "warn");
+      }
+      return null;
+    }
+  }
+  /**
+   * The wait for one turn. An explicit option wins (tests, development);
+   * otherwise the saved config decides. It is snapshotted once per turn, so a
+   * config change while waiting affects the next message, not this one.
+   */
+  resolveReplyTimeoutMs() {
+    if (this.replyTimeoutOverrideMs !== void 0) return this.replyTimeoutOverrideMs;
+    return normalizeReplyTimeoutMinutes(this.getConfig().replyTimeoutMinutes) * 6e4;
+  }
+  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false, isCancelled, onPartialReply) {
+    const stopped = () => !this.active() || isCancelled?.() === true;
+    const deadline = this.now() + this.resolveReplyTimeoutMs();
+    let warned = false;
+    while (!stopped() && this.now() < deadline) {
+      let chatClosed = false;
+      try {
+        const chats = await this.gateway.listChats(bot);
+        if (stopped()) return null;
+        chatClosed = !chats.some((candidate) => candidate.id === orcaChatId && !candidate.closed);
+      } catch {
+        if (stopped()) return null;
+      }
+      let reply = null;
+      try {
+        reply = await this.gateway.readReply(orcaChatId);
+      } catch (error) {
+        if (!stopped() && !warned) {
+          this.logActive(`\u8F6E\u8BE2 Bot \u56DE\u590D\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
+          warned = true;
+        }
+      }
+      if (stopped()) return null;
+      if (reply) {
+        let basic = { steps: [] };
+        let detail = null;
+        if (onProgress) {
+          basic = progressView(reply.entries, 8, false);
+          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries);
+          onProgress(basic, detail, reply.state);
+        }
+        if (!chatClosed && reply.state === "working" && onPartialReply && transcriptChanged(baseline, reply.entries)) {
+          const partial = handoffReplyText(reply.entries, body);
+          if (typeof partial === "string" && partial.trim() && !stopped()) {
+            await onPartialReply(partial);
+            if (stopped()) return null;
+          }
+        }
+        if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
+          const text2 = handoffReplyText(reply.entries, body);
+          if (typeof text2 === "string" && text2.trim()) return { text: text2, basic, detail };
+        }
+      }
+      await this.sleep(this.pollIntervalMs);
+      if (stopped()) return null;
+    }
+    return null;
+  }
+  /**
+   * Reads the chat list and treats a malformed response as a failed read, so a
+   * gateway bug can never produce an empty or partial discovery baseline.
+   */
+  async listChats(bot) {
+    const chats = await this.gateway.listChats(bot);
+    if (!Array.isArray(chats)) throw new Error("Bot \u4F1A\u8BDD\u5217\u8868\u683C\u5F0F\u5F02\u5E38");
+    return chats;
+  }
+  /** The transcript fingerprint to diff against; empty when it cannot be read. */
+  async readSnapshot(orcaChatId) {
+    try {
+      const reply = await this.gateway.readReply(orcaChatId);
+      return transcriptSnapshot(reply.entries);
+    } catch (error) {
+      this.logActive(`\u53D1\u9001\u524D\u8BFB\u53D6\u804A\u5929\u8BB0\u5F55\u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u57FA\u7EBF\uFF1A${describeError3(error)}`, "warn");
+      return emptyTranscriptSnapshot();
+    }
+  }
+  /**
+   * The full detail view: the transcript's current turn, pending/error text and
+   * the local journal's thinking/tool arguments merged in. Only called when a
+   * detail card exists, so a group's basic card never reads the journal.
+   */
+  progressFor(orcaChatId, entries) {
+    const base = progressView(entries, 8, true);
+    const journal = this.getJournal();
+    if (!journal) return base;
+    let rich = null;
+    try {
+      rich = journal.read(orcaChatId);
+    } catch {
+      rich = null;
+    }
+    if (!rich || rich.steps.length === 0 && !rich.thinking) return base;
+    const view = { steps: rich.steps };
+    if (base.pending) view.pending = base.pending;
+    if (base.error) view.error = base.error;
+    if (rich.thinking) view.thinking = rich.thinking;
+    return view;
+  }
+  /** Lazily creates the journal reader so plugins without a log incur nothing. */
+  getJournal() {
+    if (!this.journalResolved) {
+      this.journalResolved = true;
+      try {
+        this.journal = new JournalProgressReader({
+          log: (message, level) => this.logActive(message, level),
+          userDataPath: process.env.ORCA_USER_DATA_PATH
+        });
+      } catch {
+        this.journal = null;
+      }
+    }
+    return this.journal;
+  }
+  /** Forwards the reply in chunks to the turn's reply target. */
+  async forward(item, reply, config, isCancelled, streaming = null, meta) {
+    const blocked = () => !this.active() || isCancelled?.() === true;
+    if (blocked()) {
+      if (streaming) await streaming.cancel();
+      return false;
+    }
+    const target = this.replyTarget(item, config);
+    if (!target.chatId) {
+      if (streaming) await streaming.cancel();
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      return false;
+    }
+    const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
+    if (blocked()) {
+      if (streaming) await streaming.cancel();
+      return false;
+    }
+    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
+    if (blocked()) {
+      if (streaming) await streaming.cancel();
+      return false;
+    }
+    const hasText = withFiles.text.trim() !== "";
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
+      if (streaming) await streaming.cancel();
+      return false;
+    }
+    const mode = normalizeReplyCardMode(config.replyCardMode);
+    const cardFooter = formatReplyCardFooter({ appendLink: target.appendLink, meta });
+    let textOk = true;
+    if (hasText) {
+      if (streaming && streaming.hasSentMessage()) {
+        const finalized = await streaming.finalize(withFiles.text, {
+          mode,
+          footer: cardFooter
+        });
+        textOk = finalized.handled ? finalized.delivered : await this.sendReplyText(target, withFiles.text, mode, blocked, meta);
+      } else {
+        if (streaming) await streaming.cancel();
+        textOk = await this.sendReplyText(target, withFiles.text, mode, blocked, meta);
+      }
+    } else if (streaming) {
+      if (streaming.hasSentMessage()) {
+        await streaming.finalize("", { mode, footer: cardFooter });
+      } else {
+        await streaming.cancel();
+      }
+    }
+    if (blocked()) return false;
+    const imagesOk = await this.sendImages(
+      target,
+      prepared.images,
+      `forward:${item.messageId}`,
+      blocked
+    );
+    if (blocked()) return false;
+    const filesOk = await this.sendFiles(
+      target,
+      withFiles.files,
+      `forward:${item.messageId}`,
+      blocked
+    );
+    if (blocked()) return false;
+    if (!hasText && (prepared.images.length > 0 || withFiles.files.length > 0) && target.appendLink && !blocked()) {
+      await this.sendWithFallback(
+        target.chatId,
+        `\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}`,
+        target.replyTo,
+        target.replyInThread
+      );
+    }
+    return hasText ? textOk : imagesOk && filesOk;
+  }
+  /**
+   * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
+   * mode). The owner-dm AppLink and opt-in metadata line sit in the outer
+   * footer outside the fold, so they never disappear inside a collapsible panel.
+   */
+  async sendReplyText(target, text2, mode, isCancelled, meta) {
+    if (isCancelled?.()) return false;
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      return false;
+    }
+    const footer = formatReplyCardFooter({ appendLink: target.appendLink, meta });
+    if (usesReplyCard(mode, text2)) {
+      return this.delivery.sendReply(target.chatId, text2, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        mode,
+        footer,
+        chunkLimit: this.chunkLimit
+      });
+    }
+    const chunks = chunkText(text2, this.chunkLimit);
+    for (let index = 0; index < chunks.length; index += 1) {
+      if (isCancelled?.()) return false;
+      const suffix = target.appendLink && index === chunks.length - 1 ? `
+
+\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : "";
+      if (!await this.sendWithFallback(
+        target.chatId,
+        chunks[index] + suffix,
+        target.replyTo,
+        target.replyInThread
+      )) {
+        return false;
+      }
+    }
+    return true;
+  }
+  /** Extracts and reads local image Markdown; any failure keeps the text. */
+  async prepareOutboundImages(text2) {
+    if (!this.outboundImages) return { text: text2, images: [] };
+    try {
+      const collected = await this.outboundImages.collect(text2);
+      return {
+        text: collected.text,
+        images: collected.images.map((image) => image.source)
+      };
+    } catch (error) {
+      this.logActive(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u56FE\u7247\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`, "warn");
+      return { text: text2, images: [] };
+    }
+  }
+  /** Extracts and reads local file links; any failure keeps the text. */
+  async prepareOutboundFiles(text2) {
+    if (!this.outboundFiles) return { text: text2, files: [] };
+    try {
+      const collected = await this.outboundFiles.collect(text2);
+      return { text: collected.text, files: collected.files };
+    } catch (error) {
+      this.logActive(`\u89E3\u6790\u56DE\u590D\u4E2D\u7684\u672C\u5730\u6587\u4EF6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u7EAF\u6587\u5B57\uFF1A${describeError3(error)}`, "warn");
+      return { text: text2, files: [] };
+    }
+  }
+  /** Uploads up to four already-validated images; each failure is isolated. */
+  async sendImages(target, images, dedupeBase, isCancelled) {
+    let allSent = true;
+    let permissionDenied = false;
+    for (let index = 0; index < images.length; index += 1) {
+      if (isCancelled?.()) break;
+      const result = await this.delivery.send(
+        target.chatId,
+        { image: { source: images[index] } },
+        {
+          replyTo: target.replyTo,
+          replyInThread: target.replyInThread,
+          dedupeKey: `${dedupeBase}:image:${index + 1}`
+        }
+      );
+      if (!result.delivered) {
+        allSent = false;
+        permissionDenied ||= result.permissionDenied === true;
+        this.logActive("\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002", "warn");
+      }
+    }
+    if (!allSent && this.active() && !isCancelled?.()) {
+      const hint = permissionDenied ? "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u56FE\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:image-failed`
+      });
+    }
+    return allSent;
+  }
+  /** Uploads up to three already-validated files; each failure is isolated. */
+  async sendFiles(target, files, dedupeBase, isCancelled) {
+    let allSent = true;
+    let permissionDenied = false;
+    for (let index = 0; index < files.length; index += 1) {
+      if (isCancelled?.()) break;
+      const result = await this.delivery.send(
+        target.chatId,
+        { file: { source: files[index].source, fileName: files[index].fileName } },
+        {
+          replyTo: target.replyTo,
+          replyInThread: target.replyInThread,
+          dedupeKey: `${dedupeBase}:file:${index + 1}`
+        }
+      );
+      if (!result.delivered) {
+        allSent = false;
+        permissionDenied ||= result.permissionDenied === true;
+        this.logActive("\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002", "warn");
+      }
+    }
+    if (!allSent && this.active() && !isCancelled?.()) {
+      const hint = permissionDenied ? "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u540E\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002" : "\u6587\u4EF6\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u6587\u5B57\u56DE\u590D\u3002\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+      await this.delivery.send(target.chatId, { text: hint }, {
+        replyTo: target.replyTo,
+        replyInThread: target.replyInThread,
+        dedupeKey: `${dedupeBase}:file-failed`
+      });
+    }
+    return allSent;
+  }
+  async sendWithFallback(chatId, text2, replyTo, replyInThread) {
+    return this.delivery.sendWithFallback(chatId, text2, { replyTo, replyInThread });
+  }
+  /** Sends one already-built message to an explicit target (status replies). */
+  async sendToTarget(target, input) {
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      return false;
+    }
+    const withLink = target.appendLink && "text" in input ? { text: `${input.text}
+
+\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` } : input;
+    const result = await this.delivery.send(target.chatId, withLink, {
+      replyTo: target.replyTo,
+      replyInThread: target.replyInThread
+    });
+    return result.delivered;
+  }
+  async notify(item, text2, replyTo) {
+    if (!this.active()) return;
+    if (typeof item.messageId === "string" && this.recalls.has(item.messageId)) return;
+    const target = this.replyTarget(item, this.getConfig());
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      return;
+    }
+    const body = target.appendLink ? `${text2}
+
+\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : text2;
+    const quote = target.replyInThread === true ? target.replyTo : replyTo ? target.replyTo : void 0;
+    await this.delivery.send(target.chatId, { text: body }, {
+      replyTo: quote,
+      replyInThread: target.replyInThread
+    });
+  }
+  /**
+   * `owner-dm` group mode sends every part of the turn privately to the
+   * triggering sender, with an AppLink back to the group. The private chat is
+   * addressed by the sender's `ou_` open_id; when the event did not include
+   * one, nothing is sent to the group (fail closed for privacy).
+   */
+  replyTarget(item, config) {
+    if (item.chatType === "group" && config.groupReplyMode === "owner-dm") {
+      const sender = typeof item.senderId === "string" ? item.senderId.trim() : "";
+      if (!sender.startsWith("ou_")) {
+        return { chatId: "", appendLink: "", privateMode: true };
+      }
+      return {
+        chatId: sender,
+        appendLink: groupAppLink(item.chatId, config.domain),
+        privateMode: true
+      };
+    }
+    return {
+      chatId: item.chatId,
+      replyTo: item.messageId,
+      // Topic groups get a native in-place thread reply; every other mode is
+      // byte-identical to the pre-`groupThreadMode` behavior.
+      replyInThread: item.chatType === "group" && config.groupThreadMode === true,
+      appendLink: "",
+      privateMode: false
+    };
+  }
+  settleIdle() {
+    if (![...this.queues.values()].every((queue) => !queue.running && queue.items.length === 0)) {
+      return;
+    }
+    const waiters = this.idleWaiters.splice(0);
+    for (const resolve2 of waiters) resolve2();
+  }
+};
+function textStartsWithSlash(value) {
+  return value.trimStart().startsWith("/");
+}
+function describeError3(error) {
+  if (error instanceof Error) return sanitizeCliText(error.message);
+  return sanitizeCliText(String(error));
+}
+
+// src/redact.ts
+var MIN_REDACTABLE_SECRET_LENGTH = 4;
+var REDACTED_PLACEHOLDER = "[\u5DF2\u9690\u85CF]";
+function redactSecrets2(text2, secrets) {
+  if (!text2) return text2;
+  let redacted = text2;
+  for (const secret of secrets) {
+    if (typeof secret !== "string" || secret.length < MIN_REDACTABLE_SECRET_LENGTH) continue;
+    if (!redacted.includes(secret)) continue;
+    redacted = redacted.split(secret).join(REDACTED_PLACEHOLDER);
+  }
+  return redacted;
+}
+
+// src/chat-error.ts
+function describeFailure2(error) {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+function describeChatListError(error, secrets = []) {
+  const code = error?.code;
+  switch (code) {
+    case "permission_denied":
+      return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11\u8BFB\u53D6\u7FA4\u4FE1\u606F\u7684\u6743\u9650\uFF08im:chat:readonly\uFF09\uFF0C\u8BF7\u5728\u5F00\u53D1\u8005\u540E\u53F0\u6DFB\u52A0\u6743\u9650\u5E76\u91CD\u65B0\u53D1\u5E03\u5E94\u7528\u3002";
+    case "rate_limited":
+      return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    case "not_connected":
+    case "send_timeout":
+      return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A\u7F51\u7EDC\u6216\u957F\u8FDE\u63A5\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    default:
+      break;
+  }
+  const detail = sanitizeCliText(redactSecrets2(describeFailure2(error), secrets), 200);
+  return detail ? `\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A${detail}` : "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+}
+
+// src/logger.ts
+var REDACTED = "[redacted]";
+var DEFAULT_MAX_LENGTH = 500;
+var MAX_DEPTH = 4;
+function isObject(value) {
+  return typeof value === "object" && value !== null;
+}
+function readField(value, key) {
+  try {
+    return value[key];
+  } catch {
+    return void 0;
+  }
+}
+function scrubSecrets(text2, secrets) {
+  let result = text2;
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    result = result.split(secret).join(REDACTED);
+  }
+  return result.replace(
+    /("?(?:app_secret|appSecret|tenant_access_token)"?\s*[:=]\s*)("[^"]*"|[^\s,;}]+)/gi,
+    `$1${REDACTED}`
+  ).replace(
+    /("?authorization"?\s*[:=]\s*)("[^"]*"|(?:Bearer\s+)?[^\s,;}]+)/gi,
+    `$1${REDACTED}`
+  );
+}
+function sanitizeString(value, secrets, maxLength) {
+  const scrubbed = scrubSecrets(value, secrets);
+  return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}\u2026` : scrubbed;
+}
+function sanitizePrimitive(value, secrets, maxLength) {
+  if (typeof value === "string") return sanitizeString(value, secrets, maxLength);
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (typeof value === "boolean") return value;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "symbol") return value.toString();
+  if (value === null || value === void 0) return value;
+  return void 0;
+}
+function safeFieldsOf(value, secrets, maxLength) {
+  const safe = {};
+  const name = readField(value, "name");
+  if (typeof name === "string") safe.name = sanitizeString(name, secrets, maxLength);
+  const message = readField(value, "message");
+  if (typeof message === "string") safe.message = sanitizeString(message, secrets, maxLength);
+  const code = readField(value, "code");
+  if (typeof code === "string") safe.code = sanitizeString(code, secrets, maxLength);
+  else if (typeof code === "number" && Number.isFinite(code)) safe.code = code;
+  const ownStatus = readField(value, "status");
+  if (typeof ownStatus === "number" && Number.isFinite(ownStatus)) safe.status = ownStatus;
+  const ownStatusText = readField(value, "statusText");
+  if (typeof ownStatusText === "string") safe.statusText = sanitizeString(ownStatusText, secrets, maxLength);
+  const response = readField(value, "response");
+  if (isObject(response)) {
+    const status = readField(response, "status");
+    if (typeof status === "number" && Number.isFinite(status)) safe.status = status;
+    const statusText = readField(response, "statusText");
+    if (typeof statusText === "string") safe.statusText = sanitizeString(statusText, secrets, maxLength);
+  }
+  return safe;
+}
+function redactLogValue(value, options = {}, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
+  const secrets = [...options.secrets ?? []].filter((secret) => typeof secret === "string" && secret.length > 0);
+  const maxLength = options.maxLength && options.maxLength > 0 ? options.maxLength : DEFAULT_MAX_LENGTH;
+  return redact(value, secrets, maxLength, depth, seen);
+}
+function redact(value, secrets, maxLength, depth, seen) {
+  const primitive = sanitizePrimitive(value, secrets, maxLength);
+  if (primitive !== void 0 || value === void 0 || value === null) return primitive;
+  if (typeof value === "function") return "[function]";
+  if (!isObject(value)) return String(value);
+  if (seen.has(value)) return "[circular]";
+  if (depth >= MAX_DEPTH) return Array.isArray(value) ? "[array]" : "[object]";
+  seen.add(value);
+  try {
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      return `[binary ${value.byteLength} bytes]`;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => redact(item, secrets, maxLength, depth + 1, seen));
+    }
+    const fields = safeFieldsOf(value, secrets, maxLength);
+    return Object.keys(fields).length > 0 ? fields : "[object]";
+  } finally {
+    seen.delete(value);
+  }
+}
+function stringifySafe(value) {
+  if (typeof value === "string") return value;
+  try {
+    const json = JSON.stringify(value);
+    return json === void 0 ? String(value) : json;
+  } catch {
+    return "[unserializable]";
+  }
+}
+function redactLogArgs(args, options = {}) {
+  return args.map((arg) => stringifySafe(redactLogValue(arg, options))).join(" ").trim();
+}
+function redactLogLine(text2, secrets = [], maxLength = 500) {
+  const secretList = [...secrets].filter(
+    (secret) => typeof secret === "string" && secret.length > 0
+  );
+  const source = typeof text2 === "string" ? text2 : String(text2 ?? "");
+  const scrubbed = scrubSecrets(source, secretList);
+  const single = scrubbed.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  const limit = typeof maxLength === "number" && maxLength > 0 ? Math.trunc(maxLength) : DEFAULT_MAX_LENGTH;
+  return single.length > limit ? single.slice(0, limit) : single;
+}
+function createRedactingLogger(options = {}) {
+  const sink = options.sink ?? console;
+  const redaction = { secrets: options.secrets, maxLength: options.maxLength };
+  const emit = (level, args) => {
+    try {
+      const write = sink[level];
+      if (typeof write === "function") write.call(sink, `[${level}] ${redactLogArgs(args, redaction)}`);
+    } catch {
+    }
+  };
+  return {
+    error: (...msg) => emit("error", msg),
+    warn: (...msg) => emit("warn", msg),
+    info: (...msg) => emit("info", msg),
+    debug: (...msg) => emit("debug", msg),
+    trace: (...msg) => emit("trace", msg)
+  };
+}
+
+// src/mapping.ts
+var SCOPE_TEXT_MAX = 120;
+function scopeText(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, SCOPE_TEXT_MAX);
+}
+function normalizeMappingScope(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const value = raw;
+  if (value.chatType !== "p2p" && value.chatType !== "group") return void 0;
+  const scope = { chatType: value.chatType };
+  const chatName = scopeText(value.chatName);
+  if (chatName) scope.chatName = chatName;
+  const botName = scopeText(value.botName);
+  if (botName) scope.botName = botName;
+  const threadKey = scopeText(value.threadKey);
+  if (threadKey) scope.threadKey = threadKey;
+  return scope;
+}
+var KeyedStorage = class {
+  constructor(storage) {
+    this.storage = storage;
+  }
+  storage;
+  tails = /* @__PURE__ */ new Map();
+  get(key) {
+    return this.withKey(key, () => this.storage.get(key));
+  }
+  set(key, value) {
+    return this.withKey(key, () => this.storage.set(key, value));
+  }
+  async delete(key) {
+    await this.withKey(key, async () => {
+      await this.storage.delete?.(key);
+    });
+  }
+  withKey(key, run) {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.then(
+      () => void 0,
+      () => void 0
+    );
+    this.tails.set(key, settled);
+    void settled.then(() => {
+      if (this.tails.get(key) === settled) this.tails.delete(key);
+    });
+    return next;
+  }
+};
+var MAX_MAPPINGS = 500;
+function normalizeMappings(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [feishuChatId, value] of Object.entries(raw)) {
+    if (isReservedObjectKey(feishuChatId)) continue;
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    if (!Object.hasOwn(value, "orcaChatId")) continue;
+    const entry = value;
+    if (typeof entry.orcaChatId !== "string" || !entry.orcaChatId) continue;
+    const updatedAt = typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+    const scope = normalizeMappingScope(Object.hasOwn(entry, "scope") ? entry.scope : void 0);
+    entries.push([
+      feishuChatId,
+      scope ? { orcaChatId: entry.orcaChatId, updatedAt, scope } : { orcaChatId: entry.orcaChatId, updatedAt }
+    ]);
+  }
+  return Object.fromEntries(entries);
+}
+function findMapping(all, key) {
+  if (isReservedObjectKey(key) || !Object.hasOwn(all, key)) return null;
+  return all[key] ?? null;
+}
+function sameMapping(left, right) {
+  if (left.orcaChatId !== right.orcaChatId || left.updatedAt !== right.updatedAt) return false;
+  const leftScope = normalizeMappingScope(left.scope);
+  const rightScope = normalizeMappingScope(right.scope);
+  return JSON.stringify(leftScope ?? null) === JSON.stringify(rightScope ?? null);
+}
+function rejectedKeyError() {
+  return new Error("\u65E0\u6548\u7684\u4F1A\u8BDD\u6620\u5C04\u952E\u3002");
+}
+var TARGET_CONFLICT_ERROR = "\u76EE\u6807 Orca \u4F1A\u8BDD\u5DF2\u7ED1\u5B9A\u5230\u5176\u5B83\u98DE\u4E66\u4F1A\u8BDD\uFF0C\u8BF7\u9009\u62E9\u5176\u4ED6\u4F1A\u8BDD\u3002";
+function targetOwner(all, key, orcaChatId) {
+  for (const [otherKey, other] of Object.entries(all)) {
+    if (otherKey === key) continue;
+    if (other.orcaChatId === orcaChatId) return otherKey;
+  }
+  return null;
+}
+var MappingStore = class {
+  constructor(storage, key = STORAGE_KEYS.mappings) {
+    this.storage = storage;
+    this.key = key;
+  }
+  storage;
+  key;
+  /**
+   * `set`/`remove` persist the whole mapping table. Different Feishu chats are
+   * not serialized by the Bridge, so two overlapping read-modify-write calls
+   * could otherwise both load the same snapshot and one would erase the other.
+   * This queue is per store instance (per profile); it never spans workers or
+   * processes, and failures do not poison the next mutation.
+   */
+  mutationChain = Promise.resolve();
+  /** Set synchronously by the delete commit before its key delete is queued. */
+  retired = false;
+  /** Permanently stops this store from writing; its profile is being deleted. */
+  retire() {
+    this.retired = true;
+  }
+  async load() {
+    if (this.retired) return {};
+    return normalizeMappings(await this.storage.get(this.key));
+  }
+  async get(feishuChatId) {
+    if (isReservedObjectKey(feishuChatId)) return null;
+    const all = await this.load();
+    return findMapping(all, feishuChatId);
+  }
+  async set(feishuChatId, orcaChatId, now = Date.now(), scope) {
+    if (isReservedObjectKey(feishuChatId)) throw rejectedKeyError();
+    if (this.retired) {
+      return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+    }
+    return this.withMutation(async () => {
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      const all = await this.load();
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      if (targetOwner(all, feishuChatId, orcaChatId)) {
+        return { ok: false, reason: "conflict", error: TARGET_CONFLICT_ERROR };
+      }
+      const normalized = normalizeMappingScope(scope);
+      const next = normalized ? { orcaChatId, updatedAt: now, scope: normalized } : { orcaChatId, updatedAt: now };
+      const table = Object.fromEntries(
+        [
+          ...Object.entries(all).filter(([key]) => key !== feishuChatId),
+          [feishuChatId, next]
+        ]
+      );
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      await this.storage.set(this.key, prune(table));
+      return { ok: true, mapping: next };
+    });
+  }
+  async remove(feishuChatId) {
+    if (isReservedObjectKey(feishuChatId)) throw rejectedKeyError();
+    if (this.retired) return;
+    await this.withMutation(async () => {
+      if (this.retired) return;
+      const all = await this.load();
+      if (this.retired) return;
+      const table = Object.fromEntries(
+        Object.entries(all).filter(([key]) => key !== feishuChatId)
+      );
+      if (this.retired) return;
+      await this.storage.set(this.key, table);
+    });
+  }
+  /**
+   * Conditionally rewrites one existing mapping inside the same mutation queue
+   * as every other write. The snapshot must still match the stored value, the
+   * owning bot must still be current, and the target Orca chat must not be
+   * bound to another Feishu conversation in this profile.
+   */
+  async conditionalRebind(input) {
+    if (isReservedObjectKey(input.key)) {
+      return { ok: false, reason: "reserved", error: "\u4F1A\u8BDD\u6620\u5C04\u65E0\u6548\u3002" };
+    }
+    if (this.retired) return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+    return this.withMutation(async () => {
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      const all = await this.load();
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      const current = findMapping(all, input.key);
+      if (!current || !sameMapping(current, input.expected)) {
+        return { ok: false, reason: "changed", error: "\u6620\u5C04\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5\u3002" };
+      }
+      const currentBot = input.botOf(current).trim();
+      if (!currentBot || currentBot.toLowerCase() !== input.expectedBot.trim().toLowerCase() || !input.isBotConfigured(currentBot)) {
+        return {
+          ok: false,
+          reason: "bot",
+          error: "\u8BE5\u6620\u5C04\u7684\u76EE\u6807 Bot \u5DF2\u4E0D\u5728\u5F53\u524D\u5E94\u7528\u914D\u7F6E\u4E2D\uFF0C\u65E0\u6CD5\u4FEE\u6539\u3002"
+        };
+      }
+      if (targetOwner(all, input.key, input.targetChatId)) {
+        return {
+          ok: false,
+          reason: "conflict",
+          error: TARGET_CONFLICT_ERROR
+        };
+      }
+      const normalized = normalizeMappingScope(input.scope);
+      const updated = normalized ? { orcaChatId: input.targetChatId, updatedAt: input.now, scope: normalized } : { orcaChatId: input.targetChatId, updatedAt: input.now };
+      const table = Object.fromEntries(
+        [
+          ...Object.entries(all).filter(([key]) => key !== input.key),
+          [input.key, updated]
+        ]
+      );
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      await this.storage.set(this.key, prune(table));
+      return { ok: true, mapping: updated };
+    });
+  }
+  /** Removes one mapping only if its stored value still matches the snapshot. */
+  async removeIfUnchanged(feishuChatId, expected) {
+    if (isReservedObjectKey(feishuChatId)) {
+      return { ok: false, reason: "reserved", error: "\u4F1A\u8BDD\u6620\u5C04\u65E0\u6548\u3002" };
+    }
+    if (this.retired) return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+    return this.withMutation(async () => {
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      const all = await this.load();
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      const current = findMapping(all, feishuChatId);
+      if (!current || !sameMapping(current, expected)) {
+        return { ok: false, reason: "changed", error: "\u6620\u5C04\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5\u3002" };
+      }
+      const table = Object.fromEntries(
+        Object.entries(all).filter(([key]) => key !== feishuChatId)
+      );
+      if (this.retired) {
+        return { ok: false, reason: "retired", error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
+      }
+      await this.storage.set(this.key, table);
+      return { ok: true };
+    });
+  }
+  withMutation(run) {
+    const next = this.mutationChain.then(run, run);
+    this.mutationChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+};
+function prune(all) {
+  const entries = Object.entries(all).filter(([key]) => !isReservedObjectKey(key));
+  if (entries.length <= MAX_MAPPINGS) return Object.fromEntries(entries);
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  return Object.fromEntries(entries.slice(0, MAX_MAPPINGS));
+}
+
 // src/pairing.ts
 import { randomInt, timingSafeEqual } from "node:crypto";
 var PAIRING_CODE_TTL_MS = 10 * 60 * 1e3;
@@ -147654,7 +148357,8 @@ var TENANT_SCOPES = [
   "im:message.reactions:write_only",
   "im:chat:readonly",
   "im:chat.members:read",
-  "im:resource"
+  "im:resource",
+  "cardkit:card:write"
 ];
 var TENANT_EVENTS = ["im.message.receive_v1", "im.message.recalled_v1"];
 var CANCELLED_MESSAGE = "\u6388\u6743\u5DF2\u53D6\u6D88\u3002";
@@ -149012,6 +149716,8 @@ var FeishuBridgeRuntime = class {
           fileTransferEnabled: payload.fileTransferEnabled ?? target2?.fileTransferEnabled,
           docReadingEnabled: payload.docReadingEnabled ?? target2?.docReadingEnabled,
           replyCardMode: payload.replyCardMode ?? target2?.replyCardMode,
+          streamingReplyEnabled: payload.streamingReplyEnabled ?? target2?.streamingReplyEnabled,
+          replyCardMetaFooter: payload.replyCardMetaFooter ?? target2?.replyCardMetaFooter,
           groupRecentContextMessages: payload.groupRecentContextMessages ?? target2?.groupRecentContextMessages,
           groupRecentContextOverrides: payload.groupRecentContextOverrides ?? target2?.groupRecentContextOverrides
         },
@@ -149868,7 +150574,11 @@ var FeishuBridgeRuntime = class {
         },
         // Read-only doc reading uses the two existing tenant-authorized
         // endpoints through this raw client; no extra scope is requested.
-        rawClient: channel.rawClient
+        rawClient: channel.rawClient,
+        ...typeof channel.createCard === "function" ? { createCard: (cardJson) => channel.createCard(cardJson) } : {},
+        ...typeof channel.updateCardById === "function" ? {
+          updateCardById: (cardId, cardJson, sequence) => channel.updateCardById(cardId, cardJson, sequence)
+        } : {}
       };
       const connectionEpoch = instance.connectionEpoch;
       instance.bridge = new Bridge({
@@ -149945,7 +150655,8 @@ var FeishuBridgeRuntime = class {
                 container_id_type: "chat",
                 container_id: chatId,
                 sort_type: "ByCreateTimeDesc",
-                page_size: pageSize
+                page_size: pageSize,
+                card_msg_content_type: "user_card_content"
               }
             });
             if (!this.isCurrentChannel(instance, live)) {

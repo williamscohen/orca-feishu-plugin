@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   extractCardText,
+  isCardDowngradeContent,
+  isCardDowngradePlaceholder,
   neutralizeReferenceBoundary,
   ReferenceExpander,
   REFERENCE_LIMITS,
@@ -635,4 +637,35 @@ test('javascript: targets are rejected for both anchors and buttons', () => {
   assert.match(text, /也别点/)
   assert.equal(text.includes('链接：'), false)
   assert.equal(text.includes('hidden-button-value'), false)
+})
+
+test('Card 2.0 downgrade placeholders are stripped in reference extraction and json_card unwraps cleanly', () => {
+  assert.equal(isCardDowngradePlaceholder('请升级至最新版本客户端，以查看内容'), true)
+  assert.equal(isCardDowngradePlaceholder('[Interactive Card]'), true)
+  assert.equal(isCardDowngradePlaceholder('[interactive card]'), true)
+  assert.equal(isCardDowngradePlaceholder('正常内容'), false)
+
+  const downgraded = JSON.stringify({
+    title: '',
+    elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]]
+  })
+  assert.equal(extractCardText(JSON.parse(downgraded), 500), '')
+  assert.equal(referenceItemText('interactive', downgraded, 500), '[卡片消息]')
+  assert.equal(isCardDowngradeContent('interactive', downgraded), true)
+
+  const enDowngraded = JSON.stringify({
+    elements: [{ tag: 'markdown', content: '[Interactive Card]' }]
+  })
+  assert.equal(extractCardText(JSON.parse(enDowngraded), 500), '')
+  assert.equal(referenceItemText('interactive', enDowngraded, 500), '[卡片消息]')
+  assert.equal(isCardDowngradeContent('interactive', enDowngraded), true)
+
+  const wrapped = JSON.stringify({
+    json_card: JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: 'Card 2.0 正文内容' }] }
+    })
+  })
+  assert.match(referenceItemText('interactive', wrapped, 500), /Card 2\.0 正文内容/)
+  assert.equal(isCardDowngradeContent('interactive', wrapped), false)
 })

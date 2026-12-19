@@ -71,6 +71,8 @@ const APP_FIELDS = [
   'fileTransferEnabled',
   'docReadingEnabled',
   'replyCardMode',
+  'streamingReplyEnabled',
+  'replyCardMetaFooter',
   'groupRecentContextMessages',
   'groupRecentContextOverrides'
 ] as const
@@ -129,6 +131,8 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     fileTransferEnabled: app.fileTransferEnabled,
     docReadingEnabled: app.docReadingEnabled,
     replyCardMode: app.replyCardMode,
+    streamingReplyEnabled: app.streamingReplyEnabled,
+    replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides]
   }

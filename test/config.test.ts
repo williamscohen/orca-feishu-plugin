@@ -80,6 +80,8 @@ test('a valid config is normalised, including string textareas', () => {
       fileTransferEnabled: true,
       docReadingEnabled: true,
       replyCardMode: 'smart',
+      streamingReplyEnabled: true,
+      replyCardMetaFooter: false,
       groupRecentContextMessages: 0,
       groupRecentContextOverrides: []
     }
@@ -425,6 +427,22 @@ test('doc reading defaults on; only an explicit false disables it', () => {
   assert.equal(emptyAppProfile('app_1').docReadingEnabled, true)
 })
 
+test('streaming reply defaults on and reply card meta footer defaults off', () => {
+  assert.equal(DEFAULT_CONFIG.streamingReplyEnabled, true)
+  assert.equal(normalizeConfig({}).streamingReplyEnabled, true)
+  assert.equal(normalizeConfig({ streamingReplyEnabled: false }).streamingReplyEnabled, false)
+  assert.equal(normalizeConfig({ streamingReplyEnabled: true }).streamingReplyEnabled, true)
+  assert.equal(normalizeConfig({ streamingReplyEnabled: 'no' }).streamingReplyEnabled, true)
+  assert.equal(emptyAppProfile('app_1').streamingReplyEnabled, true)
+
+  assert.equal(DEFAULT_CONFIG.replyCardMetaFooter, false)
+  assert.equal(normalizeConfig({}).replyCardMetaFooter, false)
+  assert.equal(normalizeConfig({ replyCardMetaFooter: true }).replyCardMetaFooter, true)
+  assert.equal(normalizeConfig({ replyCardMetaFooter: false }).replyCardMetaFooter, false)
+  assert.equal(normalizeConfig({ replyCardMetaFooter: 'yes' }).replyCardMetaFooter, false)
+  assert.equal(emptyAppProfile('app_1').replyCardMetaFooter, false)
+})
+
 test('a profile is blank only when every field is at its default', () => {
   const blank = emptyAppProfile('app_1')
   assert.equal(blank.name, DEFAULT_APP_NAME)
@@ -457,7 +475,9 @@ test('a profile is blank only when every field is at its default', () => {
     ['imageTransferEnabled', (app) => { app.imageTransferEnabled = false }],
     ['fileTransferEnabled', (app) => { app.fileTransferEnabled = false }],
     ['docReadingEnabled', (app) => { app.docReadingEnabled = false }],
-    ['replyCardMode', (app) => { app.replyCardMode = 'classic' }]
+    ['replyCardMode', (app) => { app.replyCardMode = 'classic' }],
+    ['streamingReplyEnabled', (app) => { app.streamingReplyEnabled = false }],
+    ['replyCardMetaFooter', (app) => { app.replyCardMetaFooter = true }]
   ]
   for (const [field, mutate] of edits) {
     const app = { ...blank, dmAllowlist: [...blank.dmAllowlist] }

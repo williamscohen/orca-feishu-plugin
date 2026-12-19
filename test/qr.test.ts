@@ -100,7 +100,8 @@ test('a successful scan hands the secret to the caller but never to a panel even
     'im:message.reactions:write_only',
     'im:chat:readonly',
     'im:chat.members:read',
-    'im:resource'
+    'im:resource',
+    'cardkit:card:write'
   ])
   assert.deepEqual(options?.addons?.events?.items?.tenant, [
     'im.message.receive_v1',

@@ -78,6 +78,8 @@ const CONFIG: AppProfileView = {
   fileTransferEnabled: true,
   docReadingEnabled: true,
   replyCardMode: 'smart',
+  streamingReplyEnabled: true,
+  replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
   hasSecret: true,
@@ -173,6 +175,8 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     fileTransferEnabled: true,
     docReadingEnabled: true,
     replyCardMode: 'smart',
+    streamingReplyEnabled: true,
+    replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: []
   })
@@ -813,6 +817,41 @@ test('doc reading is dirty, saves discretely and rolls back like other switches'
   assert.equal(rolledBack.showProgress, true)
 })
 
+test('streamingReplyEnabled and replyCardMetaFooter save discretely, merge and roll back', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(draft.streamingReplyEnabled, true)
+  assert.equal(draft.replyCardMetaFooter, false)
+  assert.equal(isConfigDirty({ ...draft, streamingReplyEnabled: false }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, replyCardMetaFooter: true }, CONFIG), true)
+
+  const input = buildDiscreteSaveInput(CONFIG, {
+    streamingReplyEnabled: false,
+    replyCardMetaFooter: true,
+    dmAllowlist: 'ou_uncommitted'
+  })
+  assert.equal(input.streamingReplyEnabled, false)
+  assert.equal(input.replyCardMetaFooter, true)
+  assert.deepEqual(input.dmAllowlist, CONFIG.dmAllowlist)
+
+  const pending = mergeConfigIntoDraft(
+    CONFIG,
+    { ...draft, streamingReplyEnabled: false, replyCardMetaFooter: true },
+    CONFIG,
+    new Set(['streamingReplyEnabled', 'replyCardMetaFooter'])
+  )
+  assert.equal(pending.streamingReplyEnabled, false)
+  assert.equal(pending.replyCardMetaFooter, true)
+
+  const rolledBack = rollbackDiscreteDraft(
+    { ...draft, streamingReplyEnabled: false, replyCardMetaFooter: true },
+    { streamingReplyEnabled: false, replyCardMetaFooter: true },
+    CONFIG,
+    ['streamingReplyEnabled', 'replyCardMetaFooter']
+  )
+  assert.equal(rolledBack.streamingReplyEnabled, true)
+  assert.equal(rolledBack.replyCardMetaFooter, false)
+})
+
 test('the reply reading mode is dirty, saves discretely and rolls back', () => {
   const draft = draftFromConfig(CONFIG)
   assert.equal(isConfigDirty({ ...draft, replyCardMode: 'expanded' }, CONFIG), true)
@@ -1008,6 +1047,8 @@ test('a profile is blank only when untouched and secret-free', () => {
     ['fileTransferEnabled', { fileTransferEnabled: false }],
     ['docReadingEnabled', { docReadingEnabled: false }],
     ['replyCardMode', { replyCardMode: 'classic' }],
+    ['streamingReplyEnabled', { streamingReplyEnabled: false }],
+    ['replyCardMetaFooter', { replyCardMetaFooter: true }],
     ['groupRecentContextMessages', { groupRecentContextMessages: 5 }],
     ['groupRecentContextOverrides', { groupRecentContextOverrides: ['oc_x=5'] }]
   ]

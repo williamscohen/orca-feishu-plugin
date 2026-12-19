@@ -5,6 +5,7 @@ import {
   GROUP_CONTEXT_MAX_MESSAGES,
   GROUP_CONTEXT_MAX_TOTAL_CHARS,
   buildGroupContext,
+  isIsolatedGroupControlCommand,
   loadGroupContext,
   neutralizeGroupBoundary,
   type GroupHistorySource,
@@ -384,4 +385,104 @@ test('a non-array source result is a degraded read', async () => {
   }
   const result = await loadGroupContext(source, request({ limit: 5 }))
   assert.equal(result.failed, true)
+})
+
+test('group context keeps readable Card 2.0 content and filters downgrade placeholders', () => {
+  const card2 = {
+    schema: '2.0',
+    body: {
+      elements: [{ tag: 'markdown', content: '本周发布结论：全部检查通过。' }]
+    }
+  }
+  const result = buildGroupContext(
+    [
+      {
+        message_id: 'm_downgrade_zh',
+        msg_type: 'interactive',
+        body: {
+          content: JSON.stringify({
+            title: '',
+            elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]]
+          })
+        },
+        sender: { id: 'ou_bot', sender_type: 'bot' },
+        create_time: '10'
+      },
+      {
+        message_id: 'm_downgrade_en',
+        msg_type: 'interactive',
+        body: {
+          content: JSON.stringify({
+            elements: [{ tag: 'markdown', content: '[Interactive Card]' }]
+          })
+        },
+        sender: { id: 'ou_bot', sender_type: 'bot' },
+        create_time: '20'
+      },
+      {
+        message_id: 'm_card2_readable',
+        msg_type: 'interactive',
+        body: { content: JSON.stringify({ json_card: JSON.stringify(card2) }) },
+        sender: { id: 'ou_bot', sender_type: 'bot' },
+        create_time: '30'
+      },
+      textItem('m_real', 'ou_alice', '收到，继续下一步', 40)
+    ],
+    request({ limit: 2 })
+  )
+  assert.equal(result.messageCount, 2)
+  assert.equal(result.truncated, false, 'filtered downgrade noise must not consume context slots')
+  assert.match(result.text, /本周发布结论：全部检查通过。/)
+  assert.match(result.text, /- User 1: 收到，继续下一步/)
+  assert.equal(result.text.includes('请升级至最新版本客户端'), false)
+  assert.equal(result.text.includes('[Interactive Card]'), false)
+  assert.equal(result.text.includes('ou_alice'), false)
+  assert.match(result.text, /^<<<GROUP_CONTEXT\n/)
+  assert.match(result.text, /GROUP_CONTEXT>>>$/)
+})
+
+test('group context filters isolated zero-token control commands while preserving real prompts', () => {
+  for (const cmd of [
+    '/status',
+    '/help',
+    '/bots',
+    '/items',
+    '/new',
+    '/pair',
+    '/pair 123456',
+    '@Bot /status',
+    '@_user_1 /new',
+    '<at user_id="ou_bot">Bot</at> /help'
+  ]) {
+    const cleaned = cmd.replace(/<at[^>]*>([^<]*)<\/at>/gi, '@$1')
+    assert.equal(isIsolatedGroupControlCommand(cleaned), true, `expected ${cmd} to be filtered`)
+  }
+  for (const keep of ['/new 帮我总结今天会议', '/help me fix build', '刚看了 /status 没问题']) {
+    assert.equal(isIsolatedGroupControlCommand(keep), false, `expected ${keep} to be kept`)
+  }
+
+  const result = buildGroupContext(
+    [
+      textItem('c1', 'ou_alice', '/status', 10),
+      textItem('c2', 'ou_alice', '<at user_id="ou_bot">Bot</at> /help', 20),
+      textItem('c3', 'ou_bob', '/bots', 30),
+      textItem('c4', 'ou_bob', '/items', 40),
+      textItem('c5', 'ou_bob', '@_user_1 /new', 50),
+      textItem('c6', 'ou_bob', '/pair 654321', 60),
+      textItem('k1', 'ou_carol', '/new 请分析线上慢查询', 70),
+      textItem('k2', 'ou_dave', '已排查完数据库锁', 80)
+    ],
+    request({ limit: 5 })
+  )
+  assert.equal(result.messageCount, 2)
+  assert.match(result.text, /请分析线上慢查询/)
+  assert.match(result.text, /已排查完数据库锁/)
+  assert.equal(result.text.includes('/status'), false)
+  assert.equal(result.text.includes('/help'), false)
+  assert.equal(result.text.includes('/bots'), false)
+  assert.equal(result.text.includes('/items'), false)
+  assert.equal(result.text.includes('/pair'), false)
+  assert.equal(result.text.includes('654321'), false)
+  assert.equal(result.text.includes('ou_carol'), false)
+  assert.equal(result.text.includes('ou_dave'), false)
 })

@@ -526,12 +526,14 @@
     fileTransferEnabled: true,
     docReadingEnabled: true,
     replyCardMode: "smart",
+    streamingReplyEnabled: true,
+    replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: []
   };
   var DEFAULT_APP_NAME = "Feishu App";
   function isBlankAppProfile(app) {
-    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
+    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled && app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
   }
 
   // src/panel/state.ts
@@ -592,6 +594,8 @@
     "fileTransferEnabled",
     "docReadingEnabled",
     "replyCardMode",
+    "streamingReplyEnabled",
+    "replyCardMetaFooter",
     "groupRecentContextMessages"
   ];
   function isDiscreteDraftKey(key) {
@@ -624,6 +628,8 @@
       fileTransferEnabled: config.fileTransferEnabled,
       docReadingEnabled: config.docReadingEnabled,
       replyCardMode: config.replyCardMode,
+      streamingReplyEnabled: config.streamingReplyEnabled,
+      replyCardMetaFooter: config.replyCardMetaFooter,
       groupRecentContextMessages: config.groupRecentContextMessages,
       groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
     };
@@ -727,6 +733,8 @@ ${value}` : value;
       fileTransferEnabled: draft.fileTransferEnabled,
       docReadingEnabled: draft.docReadingEnabled,
       replyCardMode: draft.replyCardMode,
+      streamingReplyEnabled: draft.streamingReplyEnabled,
+      replyCardMetaFooter: draft.replyCardMetaFooter,
       groupRecentContextMessages: draft.groupRecentContextMessages,
       groupRecentContextOverrides: parseGroupRecentContextOverrideText(
         draft.groupRecentContextOverrides
@@ -799,6 +807,12 @@ ${value}` : value;
       merged.docReadingEnabled = patch.docReadingEnabled;
     }
     if (patch.replyCardMode !== void 0) merged.replyCardMode = patch.replyCardMode;
+    if (patch.streamingReplyEnabled !== void 0) {
+      merged.streamingReplyEnabled = patch.streamingReplyEnabled;
+    }
+    if (patch.replyCardMetaFooter !== void 0) {
+      merged.replyCardMetaFooter = patch.replyCardMetaFooter;
+    }
     if (patch.groupRecentContextMessages !== void 0) {
       merged.groupRecentContextMessages = patch.groupRecentContextMessages;
     }
@@ -891,6 +905,12 @@ ${value}` : value;
       merged.docReadingEnabled = draft.docReadingEnabled;
     }
     if (pendingDiscreteKeys.has("replyCardMode")) merged.replyCardMode = draft.replyCardMode;
+    if (pendingDiscreteKeys.has("streamingReplyEnabled")) {
+      merged.streamingReplyEnabled = draft.streamingReplyEnabled;
+    }
+    if (pendingDiscreteKeys.has("replyCardMetaFooter")) {
+      merged.replyCardMetaFooter = draft.replyCardMetaFooter;
+    }
     if (pendingDiscreteKeys.has("groupRecentContextMessages")) {
       merged.groupRecentContextMessages = draft.groupRecentContextMessages;
     }
@@ -932,6 +952,10 @@ ${value}` : value;
         return draft.docReadingEnabled === values.docReadingEnabled;
       case "replyCardMode":
         return draft.replyCardMode === values.replyCardMode;
+      case "streamingReplyEnabled":
+        return draft.streamingReplyEnabled === values.streamingReplyEnabled;
+      case "replyCardMetaFooter":
+        return draft.replyCardMetaFooter === values.replyCardMetaFooter;
       case "groupRecentContextMessages":
         return draft.groupRecentContextMessages === values.groupRecentContextMessages;
     }
@@ -991,6 +1015,12 @@ ${value}` : value;
           break;
         case "replyCardMode":
           next = { ...next, replyCardMode: saved.replyCardMode };
+          break;
+        case "streamingReplyEnabled":
+          next = { ...next, streamingReplyEnabled: saved.streamingReplyEnabled };
+          break;
+        case "replyCardMetaFooter":
+          next = { ...next, replyCardMetaFooter: saved.replyCardMetaFooter };
           break;
         case "groupRecentContextMessages":
           next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages };
@@ -5582,6 +5612,8 @@ ${value}` : value;
     fileTransferEnabled: true,
     docReadingEnabled: true,
     replyCardMode: "smart",
+    streamingReplyEnabled: true,
+    replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: [],
     hasSecret: false,

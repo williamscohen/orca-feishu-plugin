@@ -21,6 +21,7 @@
 // - the block is bounded per item, in total, and by the hard message cap.
 import { truncateUtf16 } from './chunk'
 import {
+  isCardDowngradeContent,
   neutralizeReferenceBoundary,
   referenceItemText,
   scrubCardMentions,
@@ -81,6 +82,21 @@ export function neutralizeGroupBoundary(text: string): string {
   return neutralizeReferenceBoundary(text)
     .replace(/<<<GROUP_CONTEXT/gi, '[GROUP_CONTEXT_OPEN]')
     .replace(/GROUP_CONTEXT>>>/gi, '[GROUP_CONTEXT_CLOSE]')
+}
+
+/**
+ * Matches isolated zero-token control commands in group history (with optional
+ * leading `@...` mention tokens) so administrative noise never crowds out real
+ * conversation context. `/new <prompt>` and `/help <prompt>` stay intact; any
+ * `/pair ...` line is filtered too so a pairing code never enters a prompt.
+ */
+const ISOLATED_CONTROL_COMMAND = /^(?:@\S+\s+)*\/(?:status|help|bots|items|new|pair)$/i
+const PAIR_CONTROL_COMMAND = /^(?:@\S+\s+)*\/pair(?:\s+[\s\S]*)?$/i
+
+export function isIsolatedGroupControlCommand(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  return ISOLATED_CONTROL_COMMAND.test(trimmed) || PAIR_CONTROL_COMMAND.test(trimmed)
 }
 
 function createTimeOf(item: RawReferenceItem): number {
@@ -154,14 +170,17 @@ export function buildGroupContext(
     // System notices are platform/tenant noise, not conversation, and may carry
     // operator-only text. Skip them entirely.
     if (item.deleted !== true && type === 'system') continue
-    if (newestFirst.length >= limit) {
-      truncated = true
-      break
-    }
     if (item.deleted === true) {
+      if (newestFirst.length >= limit) {
+        truncated = true
+        break
+      }
       newestFirst.push({ label: labels.of(item), text: '[消息已撤回]' })
       continue
     }
+    // Skip Card 2.0 downgrade placeholder noise (`请升级至最新版本客户端，以查看内容`
+    // / `[Interactive Card]`) before consuming a context slot or sender label.
+    if (isCardDowngradeContent(type, item.body?.content)) continue
     // Ask for one extra character so an item cut at the per-item limit is
     // detected and reported as truncation rather than silently shortened.
     const raw = scrubCardMentions(
@@ -171,6 +190,13 @@ export function buildGroupContext(
         GROUP_CONTEXT_MAX_CHARS_PER_ITEM + 1
       )
     )
+    // Skip isolated zero-token control commands (`/status`, `/help`, `/bots`,
+    // `/items`, `/new`, `/pair`) before consuming a context slot or sender label.
+    if (type === 'text' && isIsolatedGroupControlCommand(raw)) continue
+    if (newestFirst.length >= limit) {
+      truncated = true
+      break
+    }
     const itemTruncated = raw.length > GROUP_CONTEXT_MAX_CHARS_PER_ITEM
     if (itemTruncated) truncated = true
     newestFirst.push({

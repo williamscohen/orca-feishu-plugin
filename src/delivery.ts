@@ -36,6 +36,7 @@ export type DeliveryInput =
   | { markdown: string }
   | { text: string }
   | { card: object }
+  | { cardId: string }
   | { image: { source: Buffer } }
   | { file: { source: Buffer; fileName: string } }
 
@@ -202,7 +203,7 @@ export class Delivery {
         result && typeof result === 'object' && typeof (result as { messageId?: unknown }).messageId === 'string'
           ? ((result as { messageId: string }).messageId)
           : undefined
-      if ('card' in input && options?.recordOwnCard !== false) {
+      if (('card' in input || 'cardId' in input) && options?.recordOwnCard !== false) {
         this.ownMessages?.add(messageId)
       }
       this.remember(dedupeKey)
