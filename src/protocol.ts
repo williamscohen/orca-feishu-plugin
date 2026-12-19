@@ -16,6 +16,10 @@ export interface ChatSummaryView {
   id: string
   /** A sanitized display name when the platform returned one. */
   name?: string
+  /** A sanitized, truncated group description (at most 80 chars), when available. */
+  description?: string
+  /** The group's avatar as a bounded `data:image/...;base64,...` URI, when fetched. */
+  avatarDataUri?: string
 }
 
 export interface ChatListResult extends ActionResult {
@@ -33,6 +37,10 @@ export interface SessionBindingView {
   chatName?: string
   orcaChatId: string
   orcaChatTitle?: string
+  /** Sanitized, redacted preview of the latest user prompt (at most 160 chars). */
+  lastAsked?: string
+  /** Sanitized, redacted preview of the latest assistant reply (at most 160 chars). */
+  lastSaid?: string
   /** Whether the mapped Orca chat is still open, as of the refresh. */
   status: 'open' | 'closed' | 'missing' | 'unknown'
   updatedAt: number
@@ -272,6 +280,24 @@ export interface AvatarRefreshResult extends ActionResult {
   botDisplayName?: string
 }
 
+/** On-demand update check result from GitHub Releases (worker-only, zero telemetry). */
+export interface UpdateCheckResult extends ActionResult {
+  /** Installed plugin version from the manifest (`X.Y.Z`). */
+  currentVersion: string
+  /** Latest stable release version (`X.Y.Z`), present on success. */
+  latestVersion?: string
+  /** True only when `latestVersion` is strictly newer than `currentVersion`. */
+  hasUpdate: boolean
+  /** Verified GitHub release tag URL (`https://github.com/williamscohen/orca-feishu-plugin/releases/tag/vX.Y.Z`). */
+  releaseUrl?: string
+  /** Validated ISO-8601 UTC publication timestamp, when present. */
+  publishedAt?: string
+  /** Epoch milliseconds when this check completed. */
+  checkedAt: number
+  /** True when served from the 5-minute worker memory cache. */
+  cached?: boolean
+}
+
 /** One profile's live connection state and refused history. */
 export interface ProfileStatusView {
   id: string
@@ -447,6 +473,14 @@ declare module 'orca' {
     'mapping.reset': {
       input: { profileId?: string; key: string }
       output: SessionMutationResult
+    }
+    'mapping.send': {
+      input: { profileId?: string; key: string; text: string; clientRequestId?: string }
+      output: ActionResult
+    }
+    'update.check': {
+      input: { force?: boolean } | undefined
+      output: UpdateCheckResult
     }
     'status.get': { output: StatusView }
     'bridge.connect': { input: { profileId?: string } | undefined; output: ActionResult }

@@ -9999,7 +9999,7 @@ var require_form_data = __commonJS({
     var util = __require("util");
     var path2 = __require("path");
     var http3 = __require("http");
-    var https3 = __require("https");
+    var https4 = __require("https");
     var parseUrl = __require("url").parse;
     var fs2 = __require("fs");
     var Stream = __require("stream").Stream;
@@ -10252,7 +10252,7 @@ var require_form_data = __commonJS({
       });
     };
     FormData2.prototype.submit = function(params, cb) {
-      var request2;
+      var request3;
       var options;
       var defaults = { method: "post" };
       if (typeof params === "string") {
@@ -10271,9 +10271,9 @@ var require_form_data = __commonJS({
       }
       options.headers = this.getHeaders(params.headers);
       if (options.protocol === "https:") {
-        request2 = https3.request(options);
+        request3 = https4.request(options);
       } else {
-        request2 = http3.request(options);
+        request3 = http3.request(options);
       }
       this.getLength(function(err, length) {
         if (err && err !== "Unknown stream") {
@@ -10281,22 +10281,22 @@ var require_form_data = __commonJS({
           return;
         }
         if (length) {
-          request2.setHeader("Content-Length", length);
+          request3.setHeader("Content-Length", length);
         }
-        this.pipe(request2);
+        this.pipe(request3);
         if (cb) {
           var onResponse;
           var callback = function(error, responce) {
-            request2.removeListener("error", callback);
-            request2.removeListener("response", onResponse);
+            request3.removeListener("error", callback);
+            request3.removeListener("response", onResponse);
             return cb.call(this, error, responce);
           };
           onResponse = callback.bind(this, null);
-          request2.on("error", callback);
-          request2.on("response", onResponse);
+          request3.on("error", callback);
+          request3.on("response", onResponse);
         }
       }.bind(this));
-      return request2;
+      return request3;
     };
     FormData2.prototype._error = function(err) {
       if (!this.error) {
@@ -11437,7 +11437,7 @@ var require_follow_redirects = __commonJS({
     var url = __require("url");
     var URL3 = url.URL;
     var http3 = __require("http");
-    var https3 = __require("https");
+    var https4 = __require("https");
     var Writable = __require("stream").Writable;
     var assert2 = __require("assert");
     var debug3 = require_debug();
@@ -11697,10 +11697,10 @@ var require_follow_redirects = __commonJS({
         var scheme = protocol.slice(0, -1);
         this._options.agent = this._options.agents[scheme];
       }
-      var request2 = this._currentRequest = nativeProtocol.request(this._options, this._onNativeResponse);
-      request2._redirectable = this;
+      var request3 = this._currentRequest = nativeProtocol.request(this._options, this._onNativeResponse);
+      request3._redirectable = this;
       for (var event of events) {
-        request2.on(event, eventHandlers[event]);
+        request3.on(event, eventHandlers[event]);
       }
       this._currentUrl = /^\//.test(this._options.path) ? url.format(this._options) : (
         // When making a request to a proxy, […]
@@ -11712,16 +11712,16 @@ var require_follow_redirects = __commonJS({
         var self2 = this;
         var buffers = this._requestBodyBuffers;
         (function writeNext(error) {
-          if (request2 === self2._currentRequest) {
+          if (request3 === self2._currentRequest) {
             if (error) {
               self2.emit("error", error);
             } else if (i < buffers.length) {
               var buffer = buffers[i++];
-              if (!request2.finished) {
-                request2.write(buffer.data, buffer.encoding, writeNext);
+              if (!request3.finished) {
+                request3.write(buffer.data, buffer.encoding, writeNext);
               }
             } else if (self2._ended) {
-              request2.end();
+              request3.end();
             }
           }
         })();
@@ -11803,7 +11803,7 @@ var require_follow_redirects = __commonJS({
         var protocol = scheme + ":";
         var nativeProtocol = nativeProtocols[protocol] = protocols[scheme];
         var wrappedProtocol = exports2[scheme] = Object.create(nativeProtocol);
-        function request2(input, options, callback) {
+        function request3(input, options, callback) {
           if (isURL(input)) {
             input = spreadUrlObject(input);
           } else if (isString(input)) {
@@ -11835,7 +11835,7 @@ var require_follow_redirects = __commonJS({
           return wrappedRequest;
         }
         Object.defineProperties(wrappedProtocol, {
-          request: { value: request2, configurable: true, enumerable: true, writable: true },
+          request: { value: request3, configurable: true, enumerable: true, writable: true },
           get: { value: get, configurable: true, enumerable: true, writable: true }
         });
       });
@@ -11913,12 +11913,12 @@ var require_follow_redirects = __commonJS({
       });
       return CustomError;
     }
-    function destroyRequest(request2, error) {
+    function destroyRequest(request3, error) {
       for (var event of events) {
-        request2.removeListener(event, eventHandlers[event]);
+        request3.removeListener(event, eventHandlers[event]);
       }
-      request2.on("error", noop2);
-      request2.destroy(error);
+      request3.on("error", noop2);
+      request3.destroy(error);
     }
     function isSubdomain(subdomain, domain) {
       assert2(isString(subdomain) && isString(domain));
@@ -11940,7 +11940,7 @@ var require_follow_redirects = __commonJS({
     function escapeRegex2(regex) {
       return regex.replace(/[\^$\\.*+?()[\]{}|]/g, "\\$&");
     }
-    module.exports = wrap3({ http: http3, https: https3 });
+    module.exports = wrap3({ http: http3, https: https4 });
     module.exports.wrap = wrap3;
   }
 });
@@ -11954,7 +11954,7 @@ var require_axios = __commonJS({
     var url = __require("url");
     var HttpsProxyAgent2 = require_dist();
     var http3 = __require("http");
-    var https3 = __require("https");
+    var https4 = __require("https");
     var http22 = __require("http2");
     var util = __require("util");
     var path2 = __require("path");
@@ -12941,8 +12941,8 @@ var require_axios = __commonJS({
       let mapped = key[0].toUpperCase() + key.slice(1);
       return {
         get: () => value,
-        set(headerValue2) {
-          this[mapped] = headerValue2;
+        set(headerValue3) {
+          this[mapped] = headerValue3;
         }
       };
     });
@@ -13042,12 +13042,12 @@ var require_axios = __commonJS({
       }
     }
     var AxiosError = class _AxiosError extends Error {
-      static from(error, code, config, request2, response, customProps) {
+      static from(error, code, config, request3, response, customProps) {
         let message = error.message;
         if (!message && utils$1.isArray(error.errors) && error.errors.length) {
           message = aggregateErrorMessage(error);
         }
-        const axiosError = new _AxiosError(message, code || error.code, config, request2, response);
+        const axiosError = new _AxiosError(message, code || error.code, config, request3, response);
         Object.defineProperty(axiosError, "cause", {
           __proto__: null,
           value: error,
@@ -13074,7 +13074,7 @@ var require_axios = __commonJS({
        *
        * @returns {Error} The created error.
        */
-      constructor(message, code, config, request2, response) {
+      constructor(message, code, config, request3, response) {
         super(message);
         Object.defineProperty(this, "message", {
           // Null-proto descriptor so a polluted Object.prototype.get cannot turn
@@ -13089,7 +13089,7 @@ var require_axios = __commonJS({
         this.isAxiosError = true;
         code && (this.code = code);
         config && (this.config = config);
-        request2 && (this.request = request2);
+        request3 && (this.request = request3);
         if (response) {
           this.response = response;
           this.status = response.status;
@@ -13761,8 +13761,8 @@ var require_axios = __commonJS({
        *
        * @returns {CanceledError} The created error.
        */
-      constructor(message, config, request2) {
-        super(message == null ? "canceled" : message, AxiosError.ERR_CANCELED, config, request2);
+      constructor(message, config, request3) {
+        super(message == null ? "canceled" : message, AxiosError.ERR_CANCELED, config, request3);
         this.name = "CanceledError";
         this.__CANCEL__ = true;
       }
@@ -14900,7 +14900,7 @@ var require_axios = __commonJS({
       return Boolean(agentOptions && utils$1.hasOwnProp(agentOptions, "proxyEnv") && agentOptions.proxyEnv != null);
     }
     function getProxyEnvAgent(options, configHttpAgent, configHttpsAgent) {
-      return isHttps.test(options.protocol) ? configHttpsAgent || https3.globalAgent : configHttpAgent || http3.globalAgent;
+      return isHttps.test(options.protocol) ? configHttpsAgent || https4.globalAgent : configHttpAgent || http3.globalAgent;
     }
     function getDirectAgent(configuredAgent, transport) {
       if (!process.allowedNodeEnvironmentFlags || !process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
@@ -14939,7 +14939,7 @@ var require_axios = __commonJS({
     }
     function setDirectAgent(options, configHttpAgent, configHttpsAgent) {
       const secure = isHttps.test(options.protocol);
-      const agent = getDirectAgent(secure ? configHttpsAgent : configHttpAgent, secure ? https3 : http3);
+      const agent = getDirectAgent(secure ? configHttpsAgent : configHttpAgent, secure ? https4 : http3);
       options.agent = agent;
       if (options.agents) {
         options.agents[secure ? "https" : "http"] = agent;
@@ -14957,7 +14957,7 @@ var require_axios = __commonJS({
       agent = new HttpsProxyAgent2(merged);
       const callback = agent.callback;
       agent.callback = function axiosTunnelingAgentCallback(req, opts) {
-        const originTLSAgent = userHttpsAgent || https3.globalAgent;
+        const originTLSAgent = userHttpsAgent || https4.globalAgent;
         const originTLSOptions = originTLSAgent && originTLSAgent.options;
         return callback.call(this, req, {
           ...originTLSOptions,
@@ -15533,7 +15533,7 @@ var require_axios = __commonJS({
           if (configTransport) {
             transport = configTransport;
           } else if (maxRedirects === 0) {
-            transport = isHttpsRequest ? https3 : http3;
+            transport = isHttpsRequest ? https4 : http3;
             isNativeTransport = true;
           } else {
             options.sensitiveHeaders = [];
@@ -16197,27 +16197,27 @@ var require_axios = __commonJS({
               throw err;
             });
           }
-          if (request2) {
-            downloadThrottled && request2.removeEventListener("progress", downloadThrottled);
-            if (request2.upload) {
-              uploadThrottled && request2.upload.removeEventListener("progress", uploadThrottled);
-              flushUpload && request2.upload.removeEventListener("loadend", flushUpload);
+          if (request3) {
+            downloadThrottled && request3.removeEventListener("progress", downloadThrottled);
+            if (request3.upload) {
+              uploadThrottled && request3.upload.removeEventListener("progress", uploadThrottled);
+              flushUpload && request3.upload.removeEventListener("loadend", flushUpload);
             }
           }
           _config.cancelToken && _config.cancelToken.unsubscribe(onCanceled);
           _config.signal && _config.signal.removeEventListener("abort", onCanceled);
         }
-        let request2 = new XMLHttpRequest();
-        request2.open(_config.method.toUpperCase(), _config.url, true);
-        request2.timeout = _config.timeout;
+        let request3 = new XMLHttpRequest();
+        request3.open(_config.method.toUpperCase(), _config.url, true);
+        request3.timeout = _config.timeout;
         function onloadend(event) {
-          if (!request2) {
+          if (!request3) {
             return;
           }
-          if (request2.status === 0 && (parseProtocol(normalizeURLForProtocolCheck(_config.url)) || parseProtocol(platform.origin)) !== "file" && !(request2.responseURL && request2.responseURL.startsWith("file:"))) {
-            reject(new AxiosError("Request aborted", AxiosError.ECONNABORTED, config, request2));
+          if (request3.status === 0 && (parseProtocol(normalizeURLForProtocolCheck(_config.url)) || parseProtocol(platform.origin)) !== "file" && !(request3.responseURL && request3.responseURL.startsWith("file:"))) {
+            reject(new AxiosError("Request aborted", AxiosError.ECONNABORTED, config, request3));
             done();
-            request2 = null;
+            request3 = null;
             return;
           }
           try {
@@ -16231,18 +16231,18 @@ var require_axios = __commonJS({
               throw err;
             });
           }
-          if (!request2) {
+          if (!request3) {
             return;
           }
-          const responseHeaders = AxiosHeaders.from("getAllResponseHeaders" in request2 && request2.getAllResponseHeaders());
-          const responseData = !responseType || responseType === "text" || responseType === "json" ? request2.responseText : request2.response;
+          const responseHeaders = AxiosHeaders.from("getAllResponseHeaders" in request3 && request3.getAllResponseHeaders());
+          const responseData = !responseType || responseType === "text" || responseType === "json" ? request3.responseText : request3.response;
           const response = {
             data: responseData,
-            status: request2.status,
-            statusText: request2.statusText,
+            status: request3.status,
+            statusText: request3.statusText,
             headers: responseHeaders,
             config,
-            request: request2
+            request: request3
           };
           settle(function _resolve(value) {
             resolve2(value);
@@ -16251,82 +16251,82 @@ var require_axios = __commonJS({
             reject(err);
             done();
           }, response);
-          request2 = null;
+          request3 = null;
         }
-        if ("onloadend" in request2) {
-          request2.onloadend = onloadend;
+        if ("onloadend" in request3) {
+          request3.onloadend = onloadend;
         } else {
-          request2.onreadystatechange = function handleLoad() {
-            if (!request2 || request2.readyState !== 4) {
+          request3.onreadystatechange = function handleLoad() {
+            if (!request3 || request3.readyState !== 4) {
               return;
             }
-            if (request2.status === 0 && !(request2.responseURL && request2.responseURL.startsWith("file:"))) {
+            if (request3.status === 0 && !(request3.responseURL && request3.responseURL.startsWith("file:"))) {
               return;
             }
             setTimeout(onloadend);
           };
         }
-        request2.onabort = function handleAbort() {
-          if (!request2) {
+        request3.onabort = function handleAbort() {
+          if (!request3) {
             return;
           }
-          reject(new AxiosError("Request aborted", AxiosError.ECONNABORTED, config, request2));
+          reject(new AxiosError("Request aborted", AxiosError.ECONNABORTED, config, request3));
           done();
-          request2 = null;
+          request3 = null;
         };
-        request2.onerror = function handleError(event) {
+        request3.onerror = function handleError(event) {
           const msg = event && event.message ? event.message : "Network Error";
-          const err = new AxiosError(msg, AxiosError.ERR_NETWORK, config, request2);
+          const err = new AxiosError(msg, AxiosError.ERR_NETWORK, config, request3);
           err.event = event || null;
           reject(err);
           done();
-          request2 = null;
+          request3 = null;
         };
-        request2.ontimeout = function handleTimeout() {
-          if (!request2) return;
+        request3.ontimeout = function handleTimeout() {
+          if (!request3) return;
           let timeoutErrorMessage = _config.timeout ? "timeout of " + _config.timeout + "ms exceeded" : "timeout exceeded";
           const transitional = _config.transitional || transitionalDefaults;
           if (_config.timeoutErrorMessage) {
             timeoutErrorMessage = _config.timeoutErrorMessage;
           }
-          reject(new AxiosError(timeoutErrorMessage, transitional.clarifyTimeoutError ? AxiosError.ETIMEDOUT : AxiosError.ECONNABORTED, config, request2));
+          reject(new AxiosError(timeoutErrorMessage, transitional.clarifyTimeoutError ? AxiosError.ETIMEDOUT : AxiosError.ECONNABORTED, config, request3));
           done();
-          request2 = null;
+          request3 = null;
         };
         requestData === void 0 && requestHeaders.setContentType(null);
         if (!utils$1.isUndefined(_config.withCredentials)) {
-          request2.withCredentials = !!_config.withCredentials;
+          request3.withCredentials = !!_config.withCredentials;
         }
         if (responseType && responseType !== "json") {
-          request2.responseType = _config.responseType;
+          request3.responseType = _config.responseType;
         }
         if (onDownloadProgress) {
           [downloadThrottled, flushDownload, flushDownloadWithEvent] = progressEventReducer(onDownloadProgress, true);
-          request2.addEventListener("progress", downloadThrottled);
+          request3.addEventListener("progress", downloadThrottled);
         }
-        if (onUploadProgress && request2.upload) {
+        if (onUploadProgress && request3.upload) {
           [uploadThrottled, flushUpload] = progressEventReducer(onUploadProgress);
-          request2.upload.addEventListener("progress", uploadThrottled);
-          request2.upload.addEventListener("loadend", flushUpload);
+          request3.upload.addEventListener("progress", uploadThrottled);
+          request3.upload.addEventListener("loadend", flushUpload);
         }
         if (_config.cancelToken || _config.signal) {
           onCanceled = (cancel) => {
-            if (!request2) {
+            if (!request3) {
               return;
             }
-            reject(!cancel || cancel.type ? new CanceledError(null, config, request2) : cancel);
-            const xhr = request2;
+            reject(!cancel || cancel.type ? new CanceledError(null, config, request3) : cancel);
+            const xhr = request3;
             done();
-            request2 = null;
+            request3 = null;
             xhr.abort();
           };
           _config.cancelToken && _config.cancelToken.subscribe(onCanceled);
-          if (!request2) return;
+          if (!request3) return;
           if (_config.signal) {
             _config.signal.aborted ? onCanceled() : _config.signal.addEventListener("abort", onCanceled);
           }
         }
-        if (!request2) return;
+        if (!request3) return;
         const protocol = parseProtocol(_config.url);
         if (protocol && !platform.protocols.includes(protocol)) {
           reject(new AxiosError("Unsupported protocol " + protocol + ":", AxiosError.ERR_BAD_REQUEST, config));
@@ -16334,20 +16334,20 @@ var require_axios = __commonJS({
           return;
         }
         const sendRequest = () => {
-          if (!request2) return;
-          if ("setRequestHeader" in request2) {
+          if (!request3) return;
+          if ("setRequestHeader" in request3) {
             utils$1.forEach(toByteStringHeaderObject(requestHeaders), function setRequestHeader(val, key) {
-              request2.setRequestHeader(key, val);
+              request3.setRequestHeader(key, val);
             });
           }
-          request2.send(requestData || null);
+          request3.send(requestData || null);
         };
         if (xsrfCookieName) {
           const now = typeof performance !== "undefined" && utils$1.isFunction(performance.now) ? () => performance.now() : Date.now;
-          const deadline = request2.timeout > 0 ? now() + Number(request2.timeout) : void 0;
+          const deadline = request3.timeout > 0 ? now() + Number(request3.timeout) : void 0;
           const abortOnTimeout = () => {
-            if (!request2) return;
-            const xhr = request2;
+            if (!request3) return;
+            const xhr = request3;
             xhr.ontimeout();
             xhr.abort();
           };
@@ -16363,7 +16363,7 @@ var require_axios = __commonJS({
             scheduleTimeout();
           }
           cookies.readAsync(xsrfCookieName).then((value) => {
-            if (!request2) return;
+            if (!request3) return;
             if (deadline !== void 0 && now() >= deadline) {
               abortOnTimeout();
               return;
@@ -16374,10 +16374,10 @@ var require_axios = __commonJS({
             }
             sendRequest();
           }).catch((error) => {
-            if (!request2) return;
-            reject(AxiosError.from(error, null, config, request2));
+            if (!request3) return;
+            reject(AxiosError.from(error, null, config, request3));
             done();
-            request2 = null;
+            request3 = null;
           });
         } else {
           sendRequest();
@@ -16685,7 +16685,7 @@ var require_axios = __commonJS({
       const encodeText = isFetchSupported && (typeof TextEncoder2 === "function" ? /* @__PURE__ */ ((encoder) => (str) => encoder.encode(str))(new TextEncoder2()) : async (str) => new Uint8Array(await new Request(str).arrayBuffer()));
       const supportsRequestStream = isRequestSupported && isReadableStreamSupported && test(() => {
         let duplexAccessed = false;
-        const request2 = new Request(platform.origin, {
+        const request3 = new Request(platform.origin, {
           body: new ReadableStream2(),
           method: "POST",
           get duplex() {
@@ -16693,9 +16693,9 @@ var require_axios = __commonJS({
             return "half";
           }
         });
-        const hasContentType = request2.headers.has("Content-Type");
-        if (request2.body != null) {
-          request2.body.cancel();
+        const hasContentType = request3.headers.has("Content-Type");
+        if (request3.body != null) {
+          request3.body.cancel();
         }
         return duplexAccessed && !hasContentType;
       });
@@ -16766,14 +16766,14 @@ var require_axios = __commonJS({
         let _fetch = envFetch || fetch;
         responseType = responseType ? (responseType + "").toLowerCase() : "text";
         let composedSignal = composeSignals([signal, cancelToken && cancelToken.toAbortSignal()], timeout);
-        let request2 = null;
+        let request3 = null;
         const unsubscribe = composedSignal && composedSignal.unsubscribe && (() => {
           composedSignal.unsubscribe();
         });
         let requestContentLength;
         let pendingBodyError = null;
         let pendingResponseError = null;
-        const maxBodyLengthError = () => new AxiosError("Request body larger than maxBodyLength limit", AxiosError.ERR_BAD_REQUEST, config, request2);
+        const maxBodyLengthError = () => new AxiosError("Request body larger than maxBodyLength limit", AxiosError.ERR_BAD_REQUEST, config, request3);
         try {
           let auth = void 0;
           const configAuth = own2("auth");
@@ -16809,7 +16809,7 @@ var require_axios = __commonJS({
           if (hasMaxContentLength && parsedURL && parsedURL.protocol === "data:") {
             const estimated = estimateDataURLDecodedBytes(parsedURL.href);
             if (estimated > maxContentLength) {
-              throw new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request2);
+              throw new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request3);
             }
           }
           const formContentType = utils$1.isSpecCompliantForm(data) && AxiosHeaders.from(own2("headers")).getContentType();
@@ -16859,7 +16859,7 @@ var require_axios = __commonJS({
           } else if (mustEnforceStreamBody && !isRequestSupported && isReadableStreamSupported && method !== "get" && method !== "head") {
             data = trackRequestStream(data);
           } else if (mustEnforceStreamBody && isRequestSupported && !supportsRequestStream && method !== "get" && method !== "head") {
-            throw new AxiosError("Stream request bodies are not supported by the current fetch implementation", AxiosError.ERR_NOT_SUPPORT, config, request2);
+            throw new AxiosError("Stream request bodies are not supported by the current fetch implementation", AxiosError.ERR_NOT_SUPPORT, config, request3);
           }
           if (!utils$1.isString(withCredentials)) {
             withCredentials = withCredentials ? "include" : "omit";
@@ -16908,13 +16908,13 @@ var require_axios = __commonJS({
               safeFetchOptions.redirect = "manual";
             }
           }
-          request2 = isRequestSupported && new Request(url2, resolvedOptions);
-          let response = await (isRequestSupported ? _fetch(request2, safeFetchOptions) : _fetch(url2, resolvedOptions));
+          request3 = isRequestSupported && new Request(url2, resolvedOptions);
+          let response = await (isRequestSupported ? _fetch(request3, safeFetchOptions) : _fetch(url2, resolvedOptions));
           const responseHeaders = AxiosHeaders.from(response.headers);
           if (hasMaxContentLength) {
             const declaredLength = utils$1.toFiniteNumber(responseHeaders.getContentLength());
             if (declaredLength != null && declaredLength > maxContentLength) {
-              throw new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request2);
+              throw new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request3);
             }
           }
           const isStreamResponse = supportsResponseStream && (responseType === "stream" || responseType === "response");
@@ -16930,7 +16930,7 @@ var require_axios = __commonJS({
               if (hasMaxContentLength) {
                 bytesRead = loadedBytes;
                 if (bytesRead > maxContentLength) {
-                  throw pendingResponseError = new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request2);
+                  throw pendingResponseError = new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request3);
                 }
               }
               onProgress && onProgress(loadedBytes);
@@ -16954,7 +16954,7 @@ var require_axios = __commonJS({
               }
             }
             if (typeof materializedSize === "number" && materializedSize > maxContentLength) {
-              throw new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request2);
+              throw new AxiosError("maxContentLength size of " + maxContentLength + " exceeded", AxiosError.ERR_BAD_RESPONSE, config, request3);
             }
           }
           !isStreamResponse && unsubscribe && unsubscribe();
@@ -16965,7 +16965,7 @@ var require_axios = __commonJS({
               status: response.status,
               statusText: response.statusText,
               config,
-              request: request2
+              request: request3
             });
           });
         } catch (err) {
@@ -16973,7 +16973,7 @@ var require_axios = __commonJS({
           if (composedSignal && composedSignal.aborted && composedSignal.reason instanceof AxiosError) {
             const canceledError = composedSignal.reason;
             canceledError.config = config;
-            request2 && (canceledError.request = request2);
+            request3 && (canceledError.request = request3);
             if (err !== canceledError) {
               Object.defineProperty(canceledError, "cause", {
                 __proto__: null,
@@ -16986,18 +16986,18 @@ var require_axios = __commonJS({
             throw canceledError;
           }
           if (pendingBodyError) {
-            request2 && !pendingBodyError.request && (pendingBodyError.request = request2);
+            request3 && !pendingBodyError.request && (pendingBodyError.request = request3);
             throw pendingBodyError;
           }
           if (pendingResponseError) {
             throw pendingResponseError;
           }
           if (err instanceof AxiosError) {
-            request2 && !err.request && (err.request = request2);
+            request3 && !err.request && (err.request = request3);
             throw err;
           }
           if (err && err.name === "TypeError" && /Load failed|fetch/i.test(err.message)) {
-            const networkError = new AxiosError("Network Error", AxiosError.ERR_NETWORK, config, request2, err && err.response);
+            const networkError = new AxiosError("Network Error", AxiosError.ERR_NETWORK, config, request3, err && err.response);
             Object.defineProperty(networkError, "cause", {
               __proto__: null,
               value: err.cause || err,
@@ -17007,7 +17007,7 @@ var require_axios = __commonJS({
             });
             throw networkError;
           }
-          throw AxiosError.from(err, err && err.code, config, request2, err && err.response);
+          throw AxiosError.from(err, err && err.code, config, request3, err && err.response);
         }
       };
     };
@@ -17459,11 +17459,11 @@ var require_axios = __commonJS({
           };
           return promise;
         };
-        executor(function cancel(message, config, request2) {
+        executor(function cancel(message, config, request3) {
           if (token.reason) {
             return;
           }
-          token.reason = new CanceledError(message, config, request2);
+          token.reason = new CanceledError(message, config, request3);
           resolvePromise(token.reason);
         });
       }
@@ -23895,7 +23895,7 @@ var require_websocket = __commonJS({
   "node_modules/ws/lib/websocket.js"(exports, module) {
     "use strict";
     var EventEmitter = __require("events");
-    var https3 = __require("https");
+    var https4 = __require("https");
     var http3 = __require("http");
     var net3 = __require("net");
     var querystring = __require("querystring");
@@ -24455,7 +24455,7 @@ var require_websocket = __commonJS({
       }
       const defaultPort = isSecure ? 443 : 80;
       const key = randomBytes(16).toString("base64");
-      const request2 = isSecure ? https3.request : http3.request;
+      const request3 = isSecure ? https4.request : http3.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
       opts.createConnection = opts.createConnection || (isSecure ? tlsConnect : netConnect);
@@ -24540,7 +24540,7 @@ var require_websocket = __commonJS({
           options.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
         }
         try {
-          req = websocket._req = request2(opts);
+          req = websocket._req = request3(opts);
         } catch (err) {
           if (websocket._redirects === 0) throw err;
           emitErrorAndClose(websocket, err);
@@ -24550,7 +24550,7 @@ var require_websocket = __commonJS({
           websocket.emit("redirect", websocket.url, req);
         }
       } else {
-        req = websocket._req = request2(opts);
+        req = websocket._req = request3(opts);
       }
       if (opts.timeout) {
         req.on("timeout", () => {
@@ -27700,12 +27700,12 @@ var require_service = __commonJS({
       this.requestDelimited = Boolean(requestDelimited);
       this.responseDelimited = Boolean(responseDelimited);
     }
-    Service.prototype.rpcCall = function rpcCall(method, requestCtor, responseCtor, request2, callback) {
-      if (!request2)
+    Service.prototype.rpcCall = function rpcCall(method, requestCtor, responseCtor, request3, callback) {
+      if (!request3)
         throw TypeError("request must be specified");
       var self2 = this;
       if (!callback)
-        return util.asPromise(rpcCall, self2, method, requestCtor, responseCtor, request2);
+        return util.asPromise(rpcCall, self2, method, requestCtor, responseCtor, request3);
       if (!self2.rpcImpl) {
         setTimeout(function() {
           callback(Error("already ended"));
@@ -27715,7 +27715,7 @@ var require_service = __commonJS({
       try {
         return self2.rpcImpl(
           method,
-          requestCtor[self2.requestDelimited ? "encodeDelimited" : "encode"](request2).finish(),
+          requestCtor[self2.requestDelimited ? "encodeDelimited" : "encode"](request3).finish(),
           function rpcCallback(err, response) {
             if (err) {
               self2.emit("error", err, method);
@@ -27825,7 +27825,7 @@ var require_lib2 = __commonJS({
     var WebSocket = require_ws();
     var zlib = __require("zlib");
     var http3 = __require("http");
-    var https3 = __require("https");
+    var https4 = __require("https");
     var dns = __require("dns");
     var net3 = __require("net");
     function _interopDefaultLegacy(e) {
@@ -27841,7 +27841,7 @@ var require_lib2 = __commonJS({
     var qs__default = /* @__PURE__ */ _interopDefaultLegacy(qs$1);
     var WebSocket__default = /* @__PURE__ */ _interopDefaultLegacy(WebSocket);
     var http__default = /* @__PURE__ */ _interopDefaultLegacy(http3);
-    var https__default = /* @__PURE__ */ _interopDefaultLegacy(https3);
+    var https__default = /* @__PURE__ */ _interopDefaultLegacy(https4);
     function __rest(s, e) {
       var t = {};
       for (var p in s) if (Object.prototype.hasOwnProperty.call(s, p) && e.indexOf(p) < 0)
@@ -28126,7 +28126,7 @@ var require_lib2 = __commonJS({
     var formatErrors = (e) => {
       var _a;
       if (e instanceof axios.AxiosError) {
-        const { message, response, request: request2, config } = pick(e, [
+        const { message, response, request: request3, config } = pick(e, [
           "message",
           "response",
           "request",
@@ -28135,7 +28135,7 @@ var require_lib2 = __commonJS({
         const filteredErrorInfo = {
           message,
           config: pick(config, ["data", "url", "params", "method"]),
-          request: pick(request2, ["protocol", "host", "path", "method"]),
+          request: pick(request3, ["protocol", "host", "path", "method"]),
           response: pick(response, ["data", "status", "statusText"])
         };
         const errors = [filteredErrorInfo];
@@ -121962,11 +121962,11 @@ var require_lib2 = __commonJS({
       res.json(value);
     });
     var adaptKoa = (path3, dispatcher, options) => (ctx, next) => __awaiter(void 0, void 0, void 0, function* () {
-      const { originalUrl, req, request: request2 } = ctx;
+      const { originalUrl, req, request: request3 } = ctx;
       if (originalUrl === path3) {
         const reqData = yield (() => __awaiter(void 0, void 0, void 0, function* () {
-          if (request2.body) {
-            return request2.body;
+          if (request3.body) {
+            return request3.body;
           }
           if (!req.complete) {
             const incomingdata = yield pickRequestData(req);
@@ -122012,10 +122012,10 @@ var require_lib2 = __commonJS({
       yield next();
     });
     var adaptKoaRouter = (dispatcher, options) => (ctx, next) => __awaiter(void 0, void 0, void 0, function* () {
-      const { req, request: request2 } = ctx;
+      const { req, request: request3 } = ctx;
       const reqData = yield (() => __awaiter(void 0, void 0, void 0, function* () {
-        if (request2.body) {
-          return request2.body;
+        if (request3.body) {
+          return request3.body;
         }
         if (!req.complete) {
           const incomingdata = yield pickRequestData(req);
@@ -139427,6 +139427,12 @@ var BOT_INFO_TIMEOUT_MS = 4e3;
 var AVATAR_TIMEOUT_MS = 4e3;
 var AVATAR_MAX_BYTES = 512 * 1024;
 var AVATAR_MAX_REDIRECTS = 2;
+var CHAT_AVATAR_CONCURRENCY = 4;
+var CHAT_AVATAR_MAX_UNCACHED_PER_LIST = 40;
+var CHAT_AVATAR_TIMEOUT_MS = 2500;
+var CHAT_AVATAR_MAX_BYTES = 128 * 1024;
+var CHAT_AVATAR_CACHE_TTL_MS = 30 * 60 * 1e3;
+var CHAT_AVATAR_CACHE_MAX_ENTRIES = 200;
 var AVATAR_MAX_DATA_URI_LENGTH = 7e5;
 var AVATAR_MAX_URL_LENGTH = 2048;
 var AVATAR_ALLOWED_HOST_SUFFIXES = [
@@ -139716,10 +139722,10 @@ function parseBotInfoResponse(raw) {
 }
 async function requestBotInfo(channel, options = {}) {
   try {
-    const request2 = channel?.rawClient?.request;
-    if (typeof request2 !== "function") return { ok: false };
+    const request3 = channel?.rawClient?.request;
+    if (typeof request3 !== "function") return { ok: false };
     const timeout = typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : BOT_INFO_TIMEOUT_MS;
-    const raw = await request2.call(channel.rawClient, {
+    const raw = await request3.call(channel.rawClient, {
       method: "GET",
       url: BOT_INFO_URL,
       timeout
@@ -139963,6 +139969,125 @@ async function downloadAvatarImage(rawUrl, deps = {}) {
     if (timer) clearTimeout(timer);
     destroyCurrent = null;
   }
+}
+var ChatAvatarCache = class {
+  ttlMs;
+  maxEntries;
+  entries = /* @__PURE__ */ new Map();
+  constructor(options = {}) {
+    this.ttlMs = typeof options.ttlMs === "number" && options.ttlMs > 0 ? options.ttlMs : CHAT_AVATAR_CACHE_TTL_MS;
+    this.maxEntries = typeof options.maxEntries === "number" && options.maxEntries > 0 ? Math.min(CHAT_AVATAR_CACHE_MAX_ENTRIES, Math.trunc(options.maxEntries)) : CHAT_AVATAR_CACHE_MAX_ENTRIES;
+  }
+  get size() {
+    return this.entries.size;
+  }
+  get(chatId, avatarUrl, now = Date.now()) {
+    if (!chatId || !avatarUrl) return void 0;
+    const entry = this.entries.get(chatId);
+    if (!entry) return void 0;
+    if (entry.expiresAt <= now || entry.url !== avatarUrl) {
+      this.entries.delete(chatId);
+      return void 0;
+    }
+    this.entries.delete(chatId);
+    this.entries.set(chatId, entry);
+    return entry.dataUri;
+  }
+  set(chatId, avatarUrl, dataUri, now = Date.now()) {
+    if (!chatId || !avatarUrl || !dataUri) return;
+    this.entries.delete(chatId);
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(key);
+    }
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      this.entries.delete(oldest.value);
+    }
+    this.entries.set(chatId, {
+      url: avatarUrl,
+      dataUri,
+      expiresAt: now + this.ttlMs
+    });
+  }
+  clear() {
+    this.entries.clear();
+  }
+};
+async function fetchChatAvatars(items, options = {}) {
+  const results = /* @__PURE__ */ new Map();
+  if (!Array.isArray(items) || items.length === 0) return results;
+  const now = options.now ?? Date.now;
+  const concurrency = Math.max(
+    1,
+    Math.min(
+      CHAT_AVATAR_CONCURRENCY,
+      typeof options.concurrency === "number" && options.concurrency > 0 ? Math.trunc(options.concurrency) : CHAT_AVATAR_CONCURRENCY
+    )
+  );
+  const maxUncached = Math.max(
+    0,
+    Math.min(
+      CHAT_AVATAR_MAX_UNCACHED_PER_LIST,
+      typeof options.maxUncached === "number" && options.maxUncached >= 0 ? Math.trunc(options.maxUncached) : CHAT_AVATAR_MAX_UNCACHED_PER_LIST
+    )
+  );
+  const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? Math.min(CHAT_AVATAR_TIMEOUT_MS, options.timeoutMs) : CHAT_AVATAR_TIMEOUT_MS;
+  const maxBytes = typeof options.maxBytes === "number" && options.maxBytes > 0 ? Math.min(CHAT_AVATAR_MAX_BYTES, Math.trunc(options.maxBytes)) : CHAT_AVATAR_MAX_BYTES;
+  const runDownload = options.download ?? downloadAvatarImage;
+  const downloadDeps = {
+    lookup: options.lookup,
+    request: options.request,
+    timeoutMs,
+    maxBytes,
+    maxRedirects: options.maxRedirects,
+    now
+  };
+  const toFetch = [];
+  const seen = /* @__PURE__ */ new Set();
+  const currentNow = now();
+  for (const item of items) {
+    if (!item || typeof item.id !== "string" || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    const avatarUrl = typeof item.avatarUrl === "string" ? item.avatarUrl.trim() : "";
+    if (!avatarUrl) continue;
+    if (!validateAvatarUrl(avatarUrl)) continue;
+    const cached = options.cache?.get(item.id, avatarUrl, currentNow);
+    if (cached) {
+      results.set(item.id, cached);
+      continue;
+    }
+    if (toFetch.length < maxUncached) {
+      toFetch.push({ id: item.id, avatarUrl });
+    }
+  }
+  if (toFetch.length === 0 || options.isCancelled?.()) return results;
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, toFetch.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    for (; ; ) {
+      if (options.isCancelled?.()) return;
+      const index = cursor;
+      cursor += 1;
+      if (index >= toFetch.length) return;
+      const task = toFetch[index];
+      let downloaded;
+      try {
+        downloaded = await runDownload(task.avatarUrl, downloadDeps);
+      } catch {
+        continue;
+      }
+      if (options.isCancelled?.()) return;
+      if (!downloaded.ok || !downloaded.avatarDataUri) continue;
+      if (downloaded.bytes > maxBytes || !downloaded.avatarDataUri.startsWith("data:image/") || downloaded.avatarDataUri.length > AVATAR_MAX_DATA_URI_LENGTH) {
+        continue;
+      }
+      options.cache?.set(task.id, task.avatarUrl, downloaded.avatarDataUri, now());
+      results.set(task.id, downloaded.avatarDataUri);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 // src/bridge.ts
@@ -140550,12 +140675,12 @@ var ReferenceExpander = class {
   isLive() {
     return !this.invalidated && this.isActive();
   }
-  async expand(request2) {
-    const hasParent = typeof request2.parentId === "string" && request2.parentId.trim() !== "";
-    if (!hasParent && request2.mergeForward !== true) return { ...EMPTY };
+  async expand(request3) {
+    const hasParent = typeof request3.parentId === "string" && request3.parentId.trim() !== "";
+    if (!hasParent && request3.mergeForward !== true) return { ...EMPTY };
     if (!this.isLive()) return { ...EMPTY };
     let timedOut = false;
-    const work = this.build(request2);
+    const work = this.build(request3);
     let timer;
     const timeout = new Promise((resolve2) => {
       timer = setTimeout(() => {
@@ -140581,40 +140706,40 @@ var ReferenceExpander = class {
       if (timer !== void 0) clearTimeout(timer);
     }
   }
-  async build(request2) {
+  async build(request3) {
     const state = {
       lines: [],
       totalChars: 0,
       itemCount: 0,
       truncated: false,
       visited: /* @__PURE__ */ new Set(),
-      labels: new SenderLabels(request2.senderId),
+      labels: new SenderLabels(request3.senderId),
       limits: this.limits,
       isOwnMessage: this.isOwnMessage
     };
     let failed = false;
     if (!this.isLive()) return { ...EMPTY };
-    if (request2.mergeForward === true) {
+    if (request3.mergeForward === true) {
       try {
         if (!this.isLive()) return { ...EMPTY };
-        const items = await this.source.fetchRawMessage(request2.messageId);
+        const items = await this.source.fetchRawMessage(request3.messageId);
         if (!this.isLive()) return { ...EMPTY };
-        renderChildren(state, items, request2.messageId, 1);
+        renderChildren(state, items, request3.messageId, 1);
       } catch {
         if (!this.isLive()) return { ...EMPTY };
         failed = true;
       }
     }
-    if (request2.parentId) {
+    if (request3.parentId) {
       try {
         if (!this.isLive()) return { ...EMPTY };
-        const items = await this.source.fetchRawMessage(request2.parentId);
+        const items = await this.source.fetchRawMessage(request3.parentId);
         if (!this.isLive()) return { ...EMPTY };
-        const parent = items.find((item) => item.message_id === request2.parentId) ?? items.find((item) => item.message_id !== void 0);
+        const parent = items.find((item) => item.message_id === request3.parentId) ?? items.find((item) => item.message_id !== void 0);
         if (parent) {
           const type = typeof parent.msg_type === "string" ? parent.msg_type : "";
           if (type === "merge_forward") {
-            renderChildren(state, items, parent.message_id ?? request2.parentId, 1);
+            renderChildren(state, items, parent.message_id ?? request3.parentId, 1);
           } else {
             renderSingle(state, parent);
           }
@@ -140692,21 +140817,21 @@ function wrap2(lines, truncated) {
   body.push("GROUP_CONTEXT>>>");
   return body.join("\n");
 }
-function buildGroupContext(items, request2) {
+function buildGroupContext(items, request3) {
   const limit = Math.max(
     0,
-    Math.min(GROUP_CONTEXT_MAX_MESSAGES, Math.trunc(request2.limit))
+    Math.min(GROUP_CONTEXT_MAX_MESSAGES, Math.trunc(request3.limit))
   );
   if (limit <= 0) return { ...EMPTY2 };
   const ordered = [...items].sort((left, right) => createTimeOf(left) - createTimeOf(right));
-  const labels = new Labels(request2.senderId);
-  const own = request2.isOwnMessage ?? (() => false);
+  const labels = new Labels(request3.senderId);
+  const own = request3.isOwnMessage ?? (() => false);
   const newestFirst = [];
   let truncated = false;
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const item = ordered[index];
     const id = typeof item.message_id === "string" ? item.message_id : "";
-    if (id && id === request2.messageId) continue;
+    if (id && id === request3.messageId) continue;
     if (id && own(id)) continue;
     const type = typeof item.msg_type === "string" ? item.msg_type.trim().toLowerCase() : "";
     if (item.deleted !== true && type === "system") continue;
@@ -140765,10 +140890,10 @@ function buildGroupContext(items, request2) {
     failed: false
   };
 }
-async function loadGroupContext(source, request2, timeoutMs = GROUP_CONTEXT_TIMEOUT_MS) {
+async function loadGroupContext(source, request3, timeoutMs = GROUP_CONTEXT_TIMEOUT_MS) {
   const limit = Math.max(
     0,
-    Math.min(GROUP_CONTEXT_MAX_MESSAGES, Math.trunc(request2.limit))
+    Math.min(GROUP_CONTEXT_MAX_MESSAGES, Math.trunc(request3.limit))
   );
   if (limit <= 0) return { ...EMPTY2 };
   let timer;
@@ -140782,9 +140907,9 @@ async function loadGroupContext(source, request2, timeoutMs = GROUP_CONTEXT_TIME
   });
   const work = (async () => {
     try {
-      const items = await source.fetchRecent(request2.chatId, limit + 1);
+      const items = await source.fetchRecent(request3.chatId, limit + 1);
       if (!Array.isArray(items)) return { ...EMPTY2, failed: true };
-      return buildGroupContext(items, request2);
+      return buildGroupContext(items, request3);
     } catch {
       return { ...EMPTY2, failed: true };
     }
@@ -148715,7 +148840,482 @@ function installSystemCaTrust(api) {
   return result;
 }
 
+// src/update-checker.ts
+import { readFileSync } from "node:fs";
+import * as https3 from "node:https";
+import { dirname as dirname2, join as join5 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var UPDATE_REPO_OWNER = "williamscohen";
+var UPDATE_REPO_NAME = "orca-feishu-plugin";
+var UPDATE_ALLOWED_API_HOST = "api.github.com";
+var UPDATE_RELEASE_API_URL = `https://${UPDATE_ALLOWED_API_HOST}/repos/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/releases/latest`;
+var UPDATE_RELEASE_TAG_PREFIX = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/releases/tag/v`;
+var UPDATE_USER_AGENT = "orca-feishu-bridge";
+var UPDATE_ACCEPT_HEADER = "application/vnd.github+json";
+var UPDATE_TIMEOUT_MS = 8e3;
+var UPDATE_MAX_BYTES = 256 * 1024;
+var UPDATE_MAX_REDIRECTS = 2;
+var UPDATE_CACHE_TTL_MS = 5 * 60 * 1e3;
+var UPDATE_MAX_URL_LENGTH = 2048;
+var STABLE_SEMVER_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+var ISO_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+function parseStableSemver(raw) {
+  if (typeof raw !== "string") return null;
+  if (raw.length === 0 || raw.length > 32) return null;
+  const match = STABLE_SEMVER_RE.exec(raw);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null;
+  }
+  return {
+    major,
+    minor,
+    patch,
+    canonical: `${major}.${minor}.${patch}`
+  };
+}
+function compareSemver(left, right) {
+  if (left.major !== right.major) return left.major < right.major ? -1 : 1;
+  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1;
+  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1;
+  return 0;
+}
+function isNewerSemver(latest, current) {
+  return compareSemver(latest, current) > 0;
+}
+function normalizeHost(raw) {
+  if (typeof raw !== "string") return null;
+  const host = raw.trim().toLowerCase().replace(/\.+$/, "");
+  if (!host || host.startsWith("[") || host.endsWith("]") || host.includes(":") || host.includes("%")) {
+    return null;
+  }
+  return host;
+}
+function validateUpdateApiUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const text2 = raw.trim();
+  if (text2 === "" || text2.length > UPDATE_MAX_URL_LENGTH) return null;
+  if (text2 !== raw) return null;
+  if (/[\s\u0000-\u001f\u007f]/.test(text2)) return null;
+  let url;
+  try {
+    url = new URL(text2);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.port !== "") return null;
+  const host = normalizeHost(url.hostname);
+  if (host !== UPDATE_ALLOWED_API_HOST) return null;
+  return url;
+}
+function validateReleaseUrl(raw, expectedSemver) {
+  if (typeof raw !== "string") return null;
+  if (raw.length === 0 || raw.length > UPDATE_MAX_URL_LENGTH) return null;
+  if (/[\s\u0000-\u001f\u007f]/.test(raw)) return null;
+  if (!raw.startsWith(UPDATE_RELEASE_TAG_PREFIX)) return null;
+  const versionPart = raw.slice(UPDATE_RELEASE_TAG_PREFIX.length);
+  if (versionPart.startsWith("v")) return null;
+  const parsed = parseStableSemver(versionPart);
+  if (!parsed) return null;
+  if (expectedSemver !== void 0 && parsed.canonical !== expectedSemver) return null;
+  const exact = `${UPDATE_RELEASE_TAG_PREFIX}${parsed.canonical}`;
+  if (raw !== exact) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port !== "" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+    return null;
+  }
+  return exact;
+}
+function defaultManifestPath() {
+  return join5(dirname2(dirname2(fileURLToPath2(import.meta.url))), "orca-plugin.json");
+}
+function readInstalledPluginVersion(manifestPath = defaultManifestPath()) {
+  try {
+    const raw = readFileSync(manifestPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const semver = parseStableSemver(parsed.version);
+    return semver ? semver.canonical : null;
+  } catch {
+    return null;
+  }
+}
+var UpdateFailure = class extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+  reason;
+};
+function headerValue2(headers, name) {
+  if (!headers) return void 0;
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== wanted) continue;
+    if (typeof value === "string") return value;
+    if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  }
+  return void 0;
+}
+var productionRequest2 = (options, callback) => https3.request(options, (response) => {
+  callback(response);
+});
+function fetchHop2(options, maxBytes, requestFn) {
+  return new Promise((resolve2, reject) => {
+    let settled = false;
+    let req = null;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const ok = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve2(value);
+    };
+    try {
+      req = requestFn(options, (response) => {
+        try {
+          const statusCode = response.statusCode;
+          if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 400) {
+            const location = headerValue2(response.headers, "location");
+            try {
+              response.destroy?.();
+            } catch {
+            }
+            if (!location || location.trim() === "") {
+              fail(new UpdateFailure("redirect"));
+              return;
+            }
+            ok({ kind: "redirect", location });
+            return;
+          }
+          if (statusCode === 403 || statusCode === 429) {
+            try {
+              response.destroy?.();
+            } catch {
+            }
+            fail(new UpdateFailure("rate_limited"));
+            return;
+          }
+          if (statusCode === 404) {
+            try {
+              response.destroy?.();
+            } catch {
+            }
+            fail(new UpdateFailure("not_found"));
+            return;
+          }
+          if (statusCode !== 200) {
+            try {
+              response.destroy?.();
+            } catch {
+            }
+            fail(new UpdateFailure("http_status"));
+            return;
+          }
+          const declared = headerValue2(response.headers, "content-length");
+          if (declared !== void 0 && /^\d+$/.test(declared.trim())) {
+            if (Number(declared.trim()) > maxBytes) {
+              fail(new UpdateFailure("too_large"));
+              try {
+                response.destroy?.();
+                req?.destroy();
+              } catch {
+              }
+              return;
+            }
+          }
+          const chunks = [];
+          let total = 0;
+          let ended = false;
+          response.on("data", (chunk2) => {
+            if (settled) return;
+            const buffer = Buffer.isBuffer(chunk2) ? chunk2 : typeof chunk2 === "string" ? Buffer.from(chunk2, "utf8") : null;
+            if (!buffer) {
+              fail(new UpdateFailure("invalid_payload"));
+              return;
+            }
+            total += buffer.length;
+            if (total > maxBytes) {
+              fail(new UpdateFailure("too_large"));
+              try {
+                response.destroy?.();
+                req?.destroy();
+              } catch {
+              }
+              return;
+            }
+            chunks.push(buffer);
+          });
+          response.on("end", () => {
+            ended = true;
+            ok({ kind: "body", body: Buffer.concat(chunks, total) });
+          });
+          response.on("error", () => {
+            if (!ended) fail(new UpdateFailure("network"));
+          });
+          response.on("aborted", () => {
+            if (!ended) fail(new UpdateFailure("network"));
+          });
+          response.on("close", () => {
+            if (!ended && !settled) fail(new UpdateFailure("network"));
+          });
+        } catch (error) {
+          fail(error instanceof UpdateFailure ? error : new UpdateFailure("network"));
+        }
+      });
+      req.on?.("error", () => {
+        fail(new UpdateFailure("network"));
+      });
+      req.on?.("timeout", () => {
+        try {
+          req?.destroy();
+        } catch {
+        }
+        fail(new UpdateFailure("timeout"));
+      });
+      req.end();
+    } catch (error) {
+      fail(error instanceof UpdateFailure ? error : new UpdateFailure("network"));
+    }
+  });
+}
+function parseLatestReleasePayload(body) {
+  if (!Buffer.isBuffer(body) || body.length === 0) return null;
+  let raw;
+  try {
+    raw = JSON.parse(body.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw;
+  if (value.draft === true || value.prerelease === true) return null;
+  const version = parseStableSemver(value.tag_name);
+  if (!version) return null;
+  const releaseUrl = validateReleaseUrl(value.html_url, version.canonical);
+  if (!releaseUrl) return null;
+  let publishedAt;
+  if (typeof value.published_at === "string" && ISO_UTC_TIMESTAMP_RE.test(value.published_at) && Number.isFinite(Date.parse(value.published_at))) {
+    publishedAt = value.published_at;
+  }
+  return {
+    version,
+    releaseUrl,
+    ...publishedAt ? { publishedAt } : {}
+  };
+}
+function messageForFailure(reason) {
+  switch (reason) {
+    case "timeout":
+      return "\u68C0\u67E5\u66F4\u65B0\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    case "rate_limited":
+      return "GitHub \u63A5\u53E3\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    case "not_found":
+      return "\u6682\u672A\u627E\u5230\u5DF2\u53D1\u5E03\u7684\u7248\u672C\u4FE1\u606F\u3002";
+    case "too_large":
+      return "\u66F4\u65B0\u4FE1\u606F\u54CD\u5E94\u8D85\u51FA\u5B89\u5168\u5927\u5C0F\u9650\u5236\uFF0C\u5DF2\u62D2\u7EDD\u8BFB\u53D6\u3002";
+    case "redirect":
+    case "invalid_url":
+      return "\u66F4\u65B0\u5730\u5740\u6821\u9A8C\u5931\u8D25\uFF0C\u5DF2\u62D2\u7EDD\u8BBF\u95EE\u3002";
+    case "invalid_payload":
+      return "\u7248\u672C\u4FE1\u606F\u683C\u5F0F\u5F02\u5E38\uFF0C\u6682\u65E0\u6CD5\u68C0\u67E5\u66F4\u65B0\u3002";
+    case "http_status":
+    case "network":
+    default:
+      return "\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5\u3002";
+  }
+}
+async function fetchLatestRelease(options = {}) {
+  const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? Math.min(UPDATE_TIMEOUT_MS, options.timeoutMs) : UPDATE_TIMEOUT_MS;
+  const maxBytes = typeof options.maxBytes === "number" && options.maxBytes > 0 ? Math.min(UPDATE_MAX_BYTES, Math.trunc(options.maxBytes)) : UPDATE_MAX_BYTES;
+  const maxRedirects = Math.min(
+    UPDATE_MAX_REDIRECTS,
+    typeof options.maxRedirects === "number" && options.maxRedirects >= 0 ? Math.trunc(options.maxRedirects) : UPDATE_MAX_REDIRECTS
+  );
+  const requestFn = options.request ?? productionRequest2;
+  let destroyCurrent = null;
+  let timedOut = false;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        destroyCurrent?.();
+      } catch {
+      }
+      reject(new UpdateFailure("timeout"));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  const run = async () => {
+    let current = validateUpdateApiUrl(UPDATE_RELEASE_API_URL);
+    if (!current) return { ok: false, reason: "invalid_url" };
+    let redirects = 0;
+    for (; ; ) {
+      if (timedOut) return { ok: false, reason: "timeout" };
+      const requestOptions = {
+        protocol: "https:",
+        hostname: UPDATE_ALLOWED_API_HOST,
+        port: 443,
+        path: `${current.pathname}${current.search}`,
+        method: "GET",
+        headers: {
+          "User-Agent": UPDATE_USER_AGENT,
+          Accept: UPDATE_ACCEPT_HEADER
+        },
+        minVersion: "TLSv1.2",
+        timeout: timeoutMs
+      };
+      const hop = await fetchHop2(requestOptions, maxBytes, (opts, callback) => {
+        const req = requestFn(opts, callback);
+        destroyCurrent = () => {
+          try {
+            req.destroy();
+          } catch {
+          }
+        };
+        return req;
+      });
+      destroyCurrent = null;
+      if (hop.kind === "redirect") {
+        if (redirects >= maxRedirects) return { ok: false, reason: "redirect" };
+        redirects += 1;
+        let next = null;
+        try {
+          next = validateUpdateApiUrl(new URL(hop.location, current).toString());
+        } catch {
+          next = null;
+        }
+        if (!next) return { ok: false, reason: "redirect" };
+        current = next;
+        continue;
+      }
+      const parsed = parseLatestReleasePayload(hop.body);
+      if (!parsed) return { ok: false, reason: "invalid_payload" };
+      return { ok: true, release: parsed };
+    }
+  };
+  try {
+    return await Promise.race([run(), timeoutPromise]);
+  } catch (error) {
+    if (timedOut) return { ok: false, reason: "timeout" };
+    if (error instanceof UpdateFailure) return { ok: false, reason: error.reason };
+    return { ok: false, reason: "network" };
+  } finally {
+    if (timer) clearTimeout(timer);
+    destroyCurrent = null;
+  }
+}
+var UpdateChecker = class {
+  readCurrentVersion;
+  now;
+  cacheTtlMs;
+  fetchOptions;
+  cache = null;
+  inflight = null;
+  checkSeq = 0;
+  constructor(options = {}) {
+    this.readCurrentVersion = options.readCurrentVersion ?? readInstalledPluginVersion;
+    this.now = options.now ?? Date.now;
+    this.cacheTtlMs = typeof options.cacheTtlMs === "number" && options.cacheTtlMs >= 0 ? options.cacheTtlMs : UPDATE_CACHE_TTL_MS;
+    this.fetchOptions = {
+      request: options.request,
+      timeoutMs: options.timeoutMs,
+      maxBytes: options.maxBytes,
+      maxRedirects: options.maxRedirects
+    };
+  }
+  async check(options = {}) {
+    const force = options.force === true;
+    const currentRaw = this.readCurrentVersion();
+    const current = parseStableSemver(currentRaw);
+    const timestamp = this.now();
+    if (!current) {
+      return {
+        ok: false,
+        currentVersion: "",
+        hasUpdate: false,
+        checkedAt: timestamp,
+        error: "\u65E0\u6CD5\u8BFB\u53D6\u5F53\u524D\u63D2\u4EF6\u7248\u672C\u3002"
+      };
+    }
+    if (!force && this.cache && this.cache.currentVersion === current.canonical && timestamp >= this.cache.checkedAt && timestamp - this.cache.checkedAt < this.cacheTtlMs) {
+      return {
+        ...this.cache.result,
+        cached: true
+      };
+    }
+    if (!force && this.inflight) {
+      return this.inflight;
+    }
+    const seq = this.checkSeq += 1;
+    const run = this.performCheck(current, seq);
+    if (!force) {
+      this.inflight = run;
+      void run.finally(() => {
+        if (this.inflight === run) this.inflight = null;
+      });
+    }
+    return run;
+  }
+  clearCache() {
+    this.checkSeq += 1;
+    this.cache = null;
+  }
+  async performCheck(current, seq) {
+    const fetched = await fetchLatestRelease(this.fetchOptions);
+    const checkedAt = this.now();
+    if (!fetched.ok) {
+      return {
+        ok: false,
+        currentVersion: current.canonical,
+        hasUpdate: false,
+        checkedAt,
+        error: messageForFailure(fetched.reason)
+      };
+    }
+    const latest = fetched.release.version;
+    const result = {
+      ok: true,
+      currentVersion: current.canonical,
+      latestVersion: latest.canonical,
+      hasUpdate: isNewerSemver(latest, current),
+      releaseUrl: fetched.release.releaseUrl,
+      ...fetched.release.publishedAt ? { publishedAt: fetched.release.publishedAt } : {},
+      checkedAt,
+      cached: false
+    };
+    if (this.checkSeq === seq) {
+      this.cache = {
+        currentVersion: current.canonical,
+        result,
+        checkedAt
+      };
+    }
+    return result;
+  }
+};
+
 // src/main.ts
+var CHAT_DESCRIPTION_MAX_LENGTH = 80;
+var SESSION_PREVIEW_MAX_LENGTH = 160;
+var PANEL_SEND_MAX_LENGTH = 2e3;
+var PANEL_SEND_DEDUP_TTL_MS = 6e4;
+var PANEL_SEND_DEDUP_MAX_ENTRIES = 200;
+var PANEL_SEND_CLIENT_ID_MAX_LENGTH = 128;
 var STATUS_BAR_ID = "feishu";
 var STATUS_BAR_ICON = "bot";
 var STATUS_BAR = {
@@ -148837,6 +149437,8 @@ var FeishuBridgeRuntime = class {
   loggedDrop = 0;
   itemPollTimer = null;
   itemPolling = false;
+  updateCheckerInstance = null;
+  updateCheckerOptionsRef = void 0;
   constructor(orca) {
     this.orca = orca;
     this.storage = {
@@ -148879,6 +149481,14 @@ var FeishuBridgeRuntime = class {
     orca.panels.handle(
       "mapping.reset",
       async (input) => this.resetMappingBinding(input?.profileId, input?.key)
+    );
+    orca.panels.handle(
+      "mapping.send",
+      async (input) => this.sendToMapping(input?.profileId, input?.key, input?.text, input?.clientRequestId)
+    );
+    orca.panels.handle(
+      "update.check",
+      async (input) => this.checkForUpdate(input?.force === true)
     );
     orca.panels.handle("status.get", async () => this.statusView());
     orca.panels.handle("bridge.connect", async (input) => this.connect(input?.profileId));
@@ -148932,6 +149542,16 @@ var FeishuBridgeRuntime = class {
     }
     return this.cliInstance;
   }
+  getUpdateChecker() {
+    if (!this.updateCheckerInstance || this.updateCheckerOptionsRef !== runtimeOverrides.updateChecker) {
+      this.updateCheckerOptionsRef = runtimeOverrides.updateChecker;
+      this.updateCheckerInstance = new UpdateChecker(runtimeOverrides.updateChecker);
+    }
+    return this.updateCheckerInstance;
+  }
+  checkForUpdate(force) {
+    return this.getUpdateChecker().check({ force });
+  }
   /** Test seam: runs the 20-second item scan once. */
   async pollItemsNow() {
     await this.pollItems();
@@ -148973,11 +149593,14 @@ var FeishuBridgeRuntime = class {
     this.disposed = true;
     this.stopItemPolling();
     this.qrAuth.cancelAll();
+    this.updateCheckerInstance?.clearCache();
     for (const instance of this.instances.values()) {
       instance.bridge?.stop();
       instance.bridge = null;
       instance.itemAnswers.dispose();
       instance.ownMessages.clear();
+      instance.chatAvatars.clear();
+      instance.panelSendDedup.clear();
       await this.closeChannel(instance);
       await instance.media.cleanup();
       instance.pairing.clear();
@@ -149094,6 +149717,8 @@ var FeishuBridgeRuntime = class {
       cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: /* @__PURE__ */ new Map(),
+      chatAvatars: new ChatAvatarCache(),
+      panelSendDedup: /* @__PURE__ */ new Map(),
       mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       sessionGate: new SessionSwitchGate(),
       refusedRecorder: new RefusedRecorder({
@@ -149278,6 +149903,7 @@ var FeishuBridgeRuntime = class {
     instance.avatarSyncSeq += 1;
     delete instance.avatarDataUri;
     delete instance.botDisplayName;
+    instance.chatAvatars.clear();
     if (!this.isCurrentInstance(instance)) return;
     try {
       await this.profileStorage.delete(avatarKeyForProfile(instance.profile.id));
@@ -149884,6 +150510,8 @@ var FeishuBridgeRuntime = class {
         instance.mappings.retire();
         instance.refusedRecorder.retire();
         instance.pushedItems.retire();
+        instance.chatAvatars.clear();
+        instance.panelSendDedup.clear();
         try {
           instance.bridge?.stop();
         } catch (error) {
@@ -150260,8 +150888,9 @@ var FeishuBridgeRuntime = class {
       const chats = chatLists.get(bot) ?? null;
       let status = "unknown";
       let title = null;
+      let found = null;
       if (chats) {
-        const found = chats.find((chat) => chat.id === mapping.orcaChatId);
+        found = chats.find((chat) => chat.id === mapping.orcaChatId) ?? null;
         if (!found) status = "missing";
         else {
           status = found.closed === true ? "closed" : "open";
@@ -150269,18 +150898,55 @@ var FeishuBridgeRuntime = class {
         }
       }
       sessions.push(
-        buildSessionBinding({
-          key,
-          mapping,
-          parsed,
-          primaryBot,
-          busy: this.mappingBusy(instance, key),
-          status,
-          title
-        })
+        this.enrichSessionBinding(
+          instance,
+          buildSessionBinding({
+            key,
+            mapping,
+            parsed,
+            primaryBot,
+            busy: this.mappingBusy(instance, key),
+            status,
+            title
+          }),
+          found
+        )
       );
     }
-    return errors.length > 0 ? { ok: true, sessions: sortSessions(sessions), errors } : { ok: true, sessions: sortSessions(sessions) };
+    const sorted = sortSessions(sessions);
+    return errors.length > 0 ? { ok: true, sessions: sorted, errors } : { ok: true, sessions: sorted };
+  }
+  sanitizeBoundedText(raw, maxLength) {
+    if (typeof raw !== "string") return void 0;
+    const cleaned = sanitizeCliText(raw, Number.MAX_SAFE_INTEGER);
+    if (!cleaned) return void 0;
+    if (cleaned.length <= maxLength) return cleaned;
+    if (maxLength <= 1) return truncateUtf16(cleaned, maxLength);
+    return `${truncateUtf16(cleaned, maxLength - 1).trimEnd()}\u2026`;
+  }
+  sanitizeSessionPreview(raw) {
+    if (typeof raw !== "string") return void 0;
+    const redactedFirst = this.redactSecrets(raw);
+    const cleaned = sanitizeCliText(redactedFirst, Number.MAX_SAFE_INTEGER);
+    if (!cleaned) return void 0;
+    const redacted = this.redactSecrets(cleaned);
+    if (redacted.length <= SESSION_PREVIEW_MAX_LENGTH) return redacted;
+    return `${truncateUtf16(redacted, SESSION_PREVIEW_MAX_LENGTH - 1).trimEnd()}\u2026`;
+  }
+  enrichSessionBinding(instance, base, chat) {
+    const view = { ...base };
+    if ((view.scope === "group" || view.scope === "topic") && !view.chatName) {
+      const cached = instance.chatNames.get(view.chatId);
+      const backfilled = typeof cached === "string" ? sanitizeCliText(cached, 120) : "";
+      if (backfilled) view.chatName = backfilled;
+    }
+    if (chat) {
+      const lastAsked = this.sanitizeSessionPreview(chat.lastAsked);
+      const lastSaid = this.sanitizeSessionPreview(chat.lastSaid);
+      if (lastAsked) view.lastAsked = lastAsked;
+      if (lastSaid) view.lastSaid = lastSaid;
+    }
+    return view;
   }
   /** The open Orca sessions a binding of this app may be rebound to. */
   async mappingCandidates(profileId, key) {
@@ -150363,15 +151029,19 @@ var FeishuBridgeRuntime = class {
     void this.syncActiveBindings(instance);
     return {
       ok: true,
-      session: buildSessionBinding({
-        key: mappingKey2,
-        mapping: updatedMapping,
-        parsed,
-        primaryBot: instance.profile.botName,
-        busy: this.mappingBusy(instance, mappingKey2),
-        status: "open",
-        title: sanitizeCliText(found.title ?? "", 80) || null
-      })
+      session: this.enrichSessionBinding(
+        instance,
+        buildSessionBinding({
+          key: mappingKey2,
+          mapping: updatedMapping,
+          parsed,
+          primaryBot: instance.profile.botName,
+          busy: this.mappingBusy(instance, mappingKey2),
+          status: "open",
+          title: sanitizeCliText(found.title ?? "", 80) || null
+        }),
+        found
+      )
     };
   }
   /** Resets one idle mapping so the next message starts a new Orca chat. */
@@ -150403,11 +151073,168 @@ var FeishuBridgeRuntime = class {
       lease.release();
     }
   }
+  prunePanelSendDedup(instance, now) {
+    for (const [key, entry] of instance.panelSendDedup) {
+      if (entry.state === "done" && entry.expiresAt <= now) {
+        instance.panelSendDedup.delete(key);
+      }
+    }
+  }
+  evictPanelSendDedupForInsert(instance, now) {
+    this.prunePanelSendDedup(instance, now);
+    while (instance.panelSendDedup.size >= PANEL_SEND_DEDUP_MAX_ENTRIES) {
+      let evicted = false;
+      for (const [key, entry] of instance.panelSendDedup) {
+        if (entry.state === "done") {
+          instance.panelSendDedup.delete(key);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        const oldest = instance.panelSendDedup.keys().next();
+        if (oldest.done) break;
+        instance.panelSendDedup.delete(oldest.value);
+      }
+    }
+  }
+  rememberPanelSendDedup(instance, requestId, now) {
+    instance.panelSendDedup.delete(requestId);
+    this.evictPanelSendDedupForInsert(instance, now);
+    instance.panelSendDedup.set(requestId, {
+      state: "done",
+      expiresAt: now + PANEL_SEND_DEDUP_TTL_MS
+    });
+  }
+  describePanelSendError(error) {
+    const code = error?.code;
+    if (code === "permission_denied" || code === 403 || code === 99991672) {
+      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11\u53D1\u9001\u6D88\u606F\u6743\u9650\uFF0C\u8BF7\u68C0\u67E5\u5F00\u53D1\u8005\u540E\u53F0\u914D\u7F6E\u3002";
+    }
+    if (code === "rate_limited" || code === 429) {
+      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    }
+    if (code === "not_connected" || code === "send_timeout") {
+      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u7F51\u7EDC\u6216\u957F\u8FDE\u63A5\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    }
+    return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+  }
   /**
-   * The panel's "从已加入群中选择" source. Reads the connected bot's chat list
-   * through the SDK's paginated `listChats` (bounded by `maxPages`) and returns
-   * only `{id,name}`. Errors never echo a raw platform payload: they are
-   * redacted, sanitized and mapped to a Chinese hint the owner can act on.
+   * Sends one plain-text message from the panel directly to an existing, bound
+   * Feishu conversation of this app. Refuses unbound chat ids, disconnected
+   * apps, empty or >2000-char text; deduplicates by `clientRequestId` for 60 s
+   * (max 200 entries); never logs the message body.
+   */
+  async sendToMapping(profileId, key, text2, clientRequestId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    }
+    const channel = instance.channel;
+    if (!channel || instance.state !== "connected" || !this.isCurrentChannel(instance, channel)) {
+      return { ok: false, error: "\u5E94\u7528\u5C1A\u672A\u8FDE\u63A5\uFF0C\u8BF7\u5148\u8FDE\u63A5\u540E\u518D\u53D1\u9001\u6D88\u606F\u3002" };
+    }
+    if (typeof text2 !== "string") {
+      return { ok: false, error: "\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002" };
+    }
+    const cleaned = sanitizeHandoffText(text2.replace(/\r\n?/g, "\n")).trim();
+    if (!cleaned) {
+      return { ok: false, error: "\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002" };
+    }
+    if (cleaned.length > PANEL_SEND_MAX_LENGTH) {
+      return { ok: false, error: `\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u8D85\u8FC7 ${PANEL_SEND_MAX_LENGTH} \u4E2A\u5B57\u7B26\u3002` };
+    }
+    const resolved = await this.resolveMapping(profileId, key, false);
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    if (resolved.instance !== instance || !this.isCurrentChannel(instance, channel) || instance.state !== "connected") {
+      return { ok: false, error: "\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002" };
+    }
+    const nowFn = runtimeOverrides.now ?? Date.now;
+    const now = nowFn();
+    const rawReqId = typeof clientRequestId === "string" ? clientRequestId.trim() : "";
+    const dedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : "";
+    if (dedupeId) {
+      this.prunePanelSendDedup(instance, now);
+      const existing = instance.panelSendDedup.get(dedupeId);
+      if (existing) {
+        if (existing.state === "inflight") return existing.promise;
+        if (existing.expiresAt > now) return { ok: true };
+        instance.panelSendDedup.delete(dedupeId);
+      }
+    }
+    const chatId = resolved.parsed.chatId;
+    const threadKey = (resolved.parsed.threadKey || resolved.mapping.scope?.threadKey || "").trim();
+    const scope = threadKey ? "topic" : resolved.mapping.scope?.chatType === "p2p" ? "dm" : resolved.mapping.scope?.chatType === "group" ? "group" : "unknown";
+    let promiseRef = null;
+    const sendPromise = Promise.resolve().then(async () => {
+      let succeeded = false;
+      try {
+        if (!this.isCurrentChannel(instance, channel) || instance.state !== "connected") {
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002" };
+        }
+        if (threadKey) {
+          try {
+            await channel.send(
+              chatId,
+              { text: cleaned },
+              { replyTo: threadKey, replyInThread: true }
+            );
+          } catch (error) {
+            if (!shouldRetryWithoutThread(error) || !this.isCurrentChannel(instance, channel) || instance.state !== "connected") {
+              throw error;
+            }
+            this.logEvent(
+              "warn",
+              "mapping",
+              `\u9762\u677F\u76F4\u53D1\u8BDD\u9898\u6D88\u606F\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u666E\u901A\u56DE\u590D\uFF08\u8303\u56F4\uFF1A${scope}\uFF0C\u957F\u5EA6\uFF1A${cleaned.length}\uFF09`,
+              instance.profile.id
+            );
+            await channel.send(chatId, { text: cleaned }, { replyTo: threadKey });
+          }
+        } else {
+          await channel.send(chatId, { text: cleaned });
+        }
+        succeeded = true;
+        this.logEvent(
+          "info",
+          "mapping",
+          `\u9762\u677F\u76F4\u53D1\u6D88\u606F\u6210\u529F\uFF08\u8303\u56F4\uFF1A${scope}\uFF0C\u957F\u5EA6\uFF1A${cleaned.length}\uFF09`,
+          instance.profile.id
+        );
+        return { ok: true };
+      } catch (error) {
+        this.logEvent(
+          "error",
+          "mapping",
+          `\u9762\u677F\u76F4\u53D1\u6D88\u606F\u5931\u8D25\uFF08\u8303\u56F4\uFF1A${scope}\uFF0C\u957F\u5EA6\uFF1A${cleaned.length}\uFF09`,
+          instance.profile.id
+        );
+        return { ok: false, error: this.describePanelSendError(error) };
+      } finally {
+        if (dedupeId && promiseRef) {
+          const entry = instance.panelSendDedup.get(dedupeId);
+          if (entry?.state === "inflight" && entry.promise === promiseRef) {
+            if (succeeded && this.isCurrentInstance(instance)) {
+              this.rememberPanelSendDedup(instance, dedupeId, nowFn());
+            } else {
+              instance.panelSendDedup.delete(dedupeId);
+            }
+          }
+        }
+      }
+    });
+    promiseRef = sendPromise;
+    if (dedupeId) {
+      this.evictPanelSendDedupForInsert(instance, now);
+      instance.panelSendDedup.set(dedupeId, { state: "inflight", promise: sendPromise });
+    }
+    return sendPromise;
+  }
+  /**
+   * The panel's "从已加入群中选择" source. Prefers paginated `rawClient.im.v1.chat.list`
+   * (with `channel.listChats` fallback) to read `{ chat_id, name, avatar, description }`,
+   * downloads avatars under the SSRF/DNS/magic-bytes guard into `avatarDataUri`
+   * (never exposing raw external URLs), and sanitizes/truncates descriptions.
    */
   async listChats(profileId) {
     const instance = this.instanceFor(profileId);
@@ -150417,15 +151244,67 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u5E94\u7528\u5C1A\u672A\u8FDE\u63A5\uFF0C\u8BF7\u5148\u8FDE\u63A5\u540E\u518D\u9009\u62E9\u7FA4\u3002", chats: [] };
     }
     try {
-      const chats = await channel.listChats({ pageSize: 100, maxPages: 10 });
       const seen = /* @__PURE__ */ new Set();
       const out = [];
-      for (const chat of chats ?? []) {
-        const id = typeof chat?.id === "string" ? chat.id.trim() : "";
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const name = typeof chat.name === "string" ? sanitizeCliText(chat.name, 120) : "";
-        out.push(name ? { id, name } : { id });
+      const avatarUrls = /* @__PURE__ */ new Map();
+      const rawList = channel.rawClient?.im?.v1?.chat?.list;
+      if (typeof rawList === "function") {
+        let pageToken;
+        for (let page = 0; page < 10; page += 1) {
+          const response = await rawList.call(channel.rawClient.im.v1.chat, {
+            params: {
+              page_size: 100,
+              ...pageToken ? { page_token: pageToken } : {}
+            }
+          });
+          if (!this.isCurrentChannel(instance, channel)) {
+            return { ok: false, error: "\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002", chats: [] };
+          }
+          const raw = response;
+          const code = raw?.code ?? raw?.data?.code;
+          if (typeof code === "number" && code !== 0) {
+            const msg = typeof raw?.msg === "string" ? raw.msg : typeof raw?.data?.msg === "string" ? raw.data.msg : `\u98DE\u4E66\u8FD4\u56DE\u9519\u8BEF\u7801 ${code}`;
+            const err = Object.assign(new Error(msg), {
+              code: code === 99991672 ? "permission_denied" : code === 99991400 ? "rate_limited" : code
+            });
+            throw err;
+          }
+          for (const item of raw?.data?.items ?? []) {
+            const id = typeof item?.chat_id === "string" ? item.chat_id.trim() : "";
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            const name = typeof item.name === "string" ? sanitizeCliText(item.name, 120) : "";
+            if (name) this.rememberChatName(instance, id, name);
+            const description = this.sanitizeBoundedText(
+              item.description,
+              CHAT_DESCRIPTION_MAX_LENGTH
+            );
+            const avatar = typeof item.avatar === "string" ? item.avatar.trim() : "";
+            if (avatar) avatarUrls.set(id, avatar);
+            out.push({
+              id,
+              ...name ? { name } : {},
+              ...description ? { description } : {}
+            });
+          }
+          const hasMore = raw?.data?.has_more === true;
+          const nextToken = typeof raw?.data?.page_token === "string" ? raw.data.page_token.trim() : "";
+          if (!hasMore || !nextToken || nextToken === pageToken) break;
+          pageToken = nextToken;
+        }
+      } else {
+        const chats = await channel.listChats({ pageSize: 100, maxPages: 10 });
+        if (!this.isCurrentChannel(instance, channel)) {
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002", chats: [] };
+        }
+        for (const chat of chats ?? []) {
+          const id = typeof chat?.id === "string" ? chat.id.trim() : "";
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const name = typeof chat.name === "string" ? sanitizeCliText(chat.name, 120) : "";
+          if (name) this.rememberChatName(instance, id, name);
+          out.push(name ? { id, name } : { id });
+        }
       }
       out.sort((left, right) => {
         const leftName = left.name ?? "";
@@ -150434,6 +151313,23 @@ var FeishuBridgeRuntime = class {
         if (!leftName && rightName) return 1;
         return leftName.localeCompare(rightName) || left.id.localeCompare(right.id);
       });
+      if (avatarUrls.size > 0) {
+        const avatarItems = out.map((chat) => ({ id: chat.id, avatarUrl: avatarUrls.get(chat.id) })).filter((item) => Boolean(item.avatarUrl));
+        const avatarDeps = runtimeOverrides.avatar ?? {};
+        const fetched = await fetchChatAvatars(avatarItems, {
+          ...avatarDeps,
+          cache: instance.chatAvatars,
+          now: avatarDeps.now ?? runtimeOverrides.now ?? Date.now,
+          isCancelled: () => !this.isCurrentChannel(instance, channel)
+        });
+        if (!this.isCurrentChannel(instance, channel)) {
+          return { ok: false, error: "\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002", chats: [] };
+        }
+        for (const chat of out) {
+          const dataUri = fetched.get(chat.id);
+          if (dataUri) chat.avatarDataUri = dataUri;
+        }
+      }
       return { ok: true, chats: out };
     } catch (error) {
       return {
@@ -150474,6 +151370,7 @@ var FeishuBridgeRuntime = class {
       instance.bridge?.stop();
       instance.bridge = null;
       instance.chatNames.clear();
+      instance.chatAvatars.clear();
       await this.closeChannel(instance);
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
@@ -150731,6 +151628,8 @@ var FeishuBridgeRuntime = class {
       }
       instance.bridge = null;
       instance.ownMessages.clear();
+      instance.chatAvatars.clear();
+      instance.panelSendDedup.clear();
       instance.pendingItemsCount = void 0;
       const closeError = await this.closeChannel(instance);
       if (closeError) failure ??= closeError;
@@ -150901,6 +151800,16 @@ var FeishuBridgeRuntime = class {
       (error) => this.logEvent("error", "bridge", `\u6D88\u606F\u5904\u7406\u5F02\u5E38\uFF1A${describeError3(error)}`, instance.profile.id)
     );
   }
+  rememberChatName(instance, chatId, name) {
+    if (!chatId) return;
+    instance.chatNames.delete(chatId);
+    while (instance.chatNames.size >= 200) {
+      const oldest = instance.chatNames.keys().next();
+      if (oldest.done) break;
+      instance.chatNames.delete(oldest.value);
+    }
+    instance.chatNames.set(chatId, name);
+  }
   async resolveChatName(instance, channel, chatId) {
     if (instance.chatNames.has(chatId)) return instance.chatNames.get(chatId);
     let name;
@@ -150910,8 +151819,7 @@ var FeishuBridgeRuntime = class {
     } catch {
       name = void 0;
     }
-    if (instance.chatNames.size >= 200) instance.chatNames.clear();
-    instance.chatNames.set(chatId, name);
+    this.rememberChatName(instance, chatId, name);
     return name;
   }
   async fetchChatName(instance, chatId) {
@@ -150919,7 +151827,11 @@ var FeishuBridgeRuntime = class {
     if (!channel) return void 0;
     try {
       const info = await channel.getChatInfo(chatId);
-      return typeof info?.name === "string" ? info.name : void 0;
+      const name = typeof info?.name === "string" ? info.name : void 0;
+      if (name && this.isCurrentInstance(instance)) {
+        this.rememberChatName(instance, chatId, name);
+      }
+      return name;
     } catch {
       return void 0;
     }

@@ -32,6 +32,14 @@ export const AVATAR_TIMEOUT_MS = 4000
 export const AVATAR_MAX_BYTES = 512 * 1024
 export const AVATAR_MAX_REDIRECTS = 2
 
+/** Group picker avatar bounds: smaller & faster so a large chat list stays responsive. */
+export const CHAT_AVATAR_CONCURRENCY = 4
+export const CHAT_AVATAR_MAX_UNCACHED_PER_LIST = 40
+export const CHAT_AVATAR_TIMEOUT_MS = 2_500
+export const CHAT_AVATAR_MAX_BYTES = 128 * 1024
+export const CHAT_AVATAR_CACHE_TTL_MS = 30 * 60 * 1000
+export const CHAT_AVATAR_CACHE_MAX_ENTRIES = 200
+
 /** Longest valid data URI produced from a 512 KiB image plus its prefix. */
 export const AVATAR_MAX_DATA_URI_LENGTH = 700_000
 export const AVATAR_MAX_URL_LENGTH = 2048
@@ -885,4 +893,201 @@ export async function fetchBotAvatar(
 /** Runtime validation for a log level injected by the panel (defence in depth). */
 export function isLogLevel(value: unknown): value is LogLevel {
   return value === 'info' || value === 'warn' || value === 'error'
+}
+
+// ---------------------------------------------------------------------------
+// Group picker avatar cache + bounded batch fetcher
+// ---------------------------------------------------------------------------
+
+interface ChatAvatarCacheEntry {
+  url: string
+  dataUri: string
+  expiresAt: number
+}
+
+export interface ChatAvatarCacheOptions {
+  ttlMs?: number
+  maxEntries?: number
+}
+
+/**
+ * Per-app, memory-only TTL cache of group chat avatars (`data:image/...`).
+ * Bounded to 200 entries / 30 minutes and cleared on disconnect or profile delete.
+ */
+export class ChatAvatarCache {
+  private readonly ttlMs: number
+  private readonly maxEntries: number
+  private readonly entries = new Map<string, ChatAvatarCacheEntry>()
+
+  constructor(options: ChatAvatarCacheOptions = {}) {
+    this.ttlMs =
+      typeof options.ttlMs === 'number' && options.ttlMs > 0
+        ? options.ttlMs
+        : CHAT_AVATAR_CACHE_TTL_MS
+    this.maxEntries =
+      typeof options.maxEntries === 'number' && options.maxEntries > 0
+        ? Math.min(CHAT_AVATAR_CACHE_MAX_ENTRIES, Math.trunc(options.maxEntries))
+        : CHAT_AVATAR_CACHE_MAX_ENTRIES
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  get(chatId: string, avatarUrl: string, now = Date.now()): string | undefined {
+    if (!chatId || !avatarUrl) return undefined
+    const entry = this.entries.get(chatId)
+    if (!entry) return undefined
+    if (entry.expiresAt <= now || entry.url !== avatarUrl) {
+      this.entries.delete(chatId)
+      return undefined
+    }
+    // Refresh insertion order for LRU eviction.
+    this.entries.delete(chatId)
+    this.entries.set(chatId, entry)
+    return entry.dataUri
+  }
+
+  set(chatId: string, avatarUrl: string, dataUri: string, now = Date.now()): void {
+    if (!chatId || !avatarUrl || !dataUri) return
+    this.entries.delete(chatId)
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(key)
+    }
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next()
+      if (oldest.done) break
+      this.entries.delete(oldest.value)
+    }
+    this.entries.set(chatId, {
+      url: avatarUrl,
+      dataUri,
+      expiresAt: now + this.ttlMs
+    })
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+export interface ChatAvatarItem {
+  id: string
+  avatarUrl?: string
+}
+
+export interface FetchChatAvatarsOptions extends AvatarDownloadDeps {
+  cache?: ChatAvatarCache
+  concurrency?: number
+  maxUncached?: number
+  /** Checked before and after each download so disconnect/delete stops writes. */
+  isCancelled?: () => boolean
+}
+
+/**
+ * Fetches group avatars under the full `bot-avatar` SSRF/DNS/magic-bytes chain
+ * with bounded concurrency (<= 4), bounded uncached count per call (<= 40),
+ * bounded timeout (<= 2.5 s) and bounded size (<= 128 KiB). Individual failures
+ * silently degrade to no avatar and never fail the caller.
+ */
+export async function fetchChatAvatars(
+  items: readonly ChatAvatarItem[],
+  options: FetchChatAvatarsOptions = {}
+): Promise<Map<string, string>> {
+  const results = new Map<string, string>()
+  if (!Array.isArray(items) || items.length === 0) return results
+
+  const now = options.now ?? Date.now
+  const concurrency = Math.max(
+    1,
+    Math.min(
+      CHAT_AVATAR_CONCURRENCY,
+      typeof options.concurrency === 'number' && options.concurrency > 0
+        ? Math.trunc(options.concurrency)
+        : CHAT_AVATAR_CONCURRENCY
+    )
+  )
+  const maxUncached = Math.max(
+    0,
+    Math.min(
+      CHAT_AVATAR_MAX_UNCACHED_PER_LIST,
+      typeof options.maxUncached === 'number' && options.maxUncached >= 0
+        ? Math.trunc(options.maxUncached)
+        : CHAT_AVATAR_MAX_UNCACHED_PER_LIST
+    )
+  )
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+      ? Math.min(CHAT_AVATAR_TIMEOUT_MS, options.timeoutMs)
+      : CHAT_AVATAR_TIMEOUT_MS
+  const maxBytes =
+    typeof options.maxBytes === 'number' && options.maxBytes > 0
+      ? Math.min(CHAT_AVATAR_MAX_BYTES, Math.trunc(options.maxBytes))
+      : CHAT_AVATAR_MAX_BYTES
+
+  const runDownload = options.download ?? downloadAvatarImage
+  const downloadDeps: AvatarDownloadDeps = {
+    lookup: options.lookup,
+    request: options.request,
+    timeoutMs,
+    maxBytes,
+    maxRedirects: options.maxRedirects,
+    now
+  }
+
+  const toFetch: Array<{ id: string; avatarUrl: string }> = []
+  const seen = new Set<string>()
+  const currentNow = now()
+  for (const item of items) {
+    if (!item || typeof item.id !== 'string' || !item.id || seen.has(item.id)) continue
+    seen.add(item.id)
+    const avatarUrl = typeof item.avatarUrl === 'string' ? item.avatarUrl.trim() : ''
+    if (!avatarUrl) continue
+    // Reject non-allowlisted/invalid URLs before consulting cache or spending
+    // one of the per-list uncached slots.
+    if (!validateAvatarUrl(avatarUrl)) continue
+    const cached = options.cache?.get(item.id, avatarUrl, currentNow)
+    if (cached) {
+      results.set(item.id, cached)
+      continue
+    }
+    if (toFetch.length < maxUncached) {
+      toFetch.push({ id: item.id, avatarUrl })
+    }
+  }
+
+  if (toFetch.length === 0 || options.isCancelled?.()) return results
+
+  let cursor = 0
+  const workerCount = Math.min(concurrency, toFetch.length)
+  const workers = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      if (options.isCancelled?.()) return
+      const index = cursor
+      cursor += 1
+      if (index >= toFetch.length) return
+      const task = toFetch[index]!
+      let downloaded: AvatarDownloadResult
+      try {
+        downloaded = await runDownload(task.avatarUrl, downloadDeps)
+      } catch {
+        continue
+      }
+      if (options.isCancelled?.()) return
+      if (!downloaded.ok || !downloaded.avatarDataUri) continue
+      // Defence in depth for injected download seams: never cache or expose a
+      // non-data-URI value or an oversized image.
+      if (
+        downloaded.bytes > maxBytes ||
+        !downloaded.avatarDataUri.startsWith('data:image/') ||
+        downloaded.avatarDataUri.length > AVATAR_MAX_DATA_URI_LENGTH
+      ) {
+        continue
+      }
+      options.cache?.set(task.id, task.avatarUrl, downloaded.avatarDataUri, now())
+      results.set(task.id, downloaded.avatarDataUri)
+    }
+  })
+  await Promise.all(workers)
+  return results
 }

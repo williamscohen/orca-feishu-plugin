@@ -19,7 +19,9 @@ import {
   serializeBackup
 } from './backup'
 import {
+  ChatAvatarCache,
   downloadAvatarImage,
+  fetchChatAvatars,
   normalizeCachedAvatar,
   requestBotInfo,
   validateAvatarUrl,
@@ -77,6 +79,7 @@ import {
 import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
+import { shouldRetryWithoutThread } from './delivery'
 import { parseRecallPayload } from './recall'
 import { createRedactingLogger, redactLogLine } from './logger'
 import {
@@ -104,7 +107,6 @@ import {
   buildSessionBinding,
   sessionBotOf,
   sortSessions,
-  type SessionBindingView,
   type SessionChatStatus
 } from './session'
 import type { BotChatView } from './replies'
@@ -112,6 +114,8 @@ import type { GroupHistorySource } from './group-context'
 import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
 import { OwnMessageIds } from './own-message'
 import { installSystemCaTrust } from './system-ca'
+import { sanitizeHandoffText } from './text'
+import { UpdateChecker, type UpdateCheckerOptions } from './update-checker'
 import type {
   ActionResult,
   AppProfileView,
@@ -134,12 +138,21 @@ import type {
   QrUpdateEvent,
   RefusedKind,
   RefusedListResult,
+  SessionBindingView,
   SessionCandidateResult,
   SessionCandidateView,
   SessionListResult,
   SessionMutationResult,
-  StatusView
+  StatusView,
+  UpdateCheckResult
 } from './protocol'
+
+const CHAT_DESCRIPTION_MAX_LENGTH = 80
+const SESSION_PREVIEW_MAX_LENGTH = 160
+const PANEL_SEND_MAX_LENGTH = 2000
+const PANEL_SEND_DEDUP_TTL_MS = 60_000
+const PANEL_SEND_DEDUP_MAX_ENTRIES = 200
+const PANEL_SEND_CLIENT_ID_MAX_LENGTH = 128
 
 const STATUS_BAR_ID = 'feishu'
 const STATUS_BAR_ICON = 'bot' as const
@@ -194,6 +207,10 @@ interface RuntimeOverrides {
   bridgeOptions?: BridgeOptions
   /** Test-only avatar seam (bot-info read and guarded image download). */
   avatar?: FetchAvatarDeps
+  /** Test-only update-checker seam (no network calls in worker tests). */
+  updateChecker?: UpdateCheckerOptions
+  /** Test-only clock override for deterministic TTL caches. */
+  now?: () => number
 }
 
 let runtimeOverrides: RuntimeOverrides = {}
@@ -227,6 +244,10 @@ export async function dispatchCardActionForTest(
   return runtime?.dispatchCardAction(profileId, event)
 }
 
+type PanelSendDedupEntry =
+  | { state: 'inflight'; promise: Promise<ActionResult> }
+  | { state: 'done'; expiresAt: number }
+
 /** All per-profile connection state; nothing is shared between two apps. */
 interface AppInstance {
   profile: AppProfileConfig
@@ -259,6 +280,10 @@ interface AppInstance {
   cleanupFailure: string | null
   dedup: Deduper
   chatNames: Map<string, string | undefined>
+  /** Per-app memory-only TTL cache of group picker avatars; cleared on disconnect/delete. */
+  chatAvatars: ChatAvatarCache
+  /** Per-app bounded idempotency cache for `mapping.send` (60 s / 200 entries). */
+  panelSendDedup: Map<string, PanelSendDedupEntry>
   mappings: MappingStore
   /** Per-session switch gate shared by panel mutations and Bridge admission. */
   sessionGate: SessionSwitchGate
@@ -392,6 +417,8 @@ class FeishuBridgeRuntime {
   private loggedDrop = 0
   private itemPollTimer: ReturnType<typeof setInterval> | null = null
   private itemPolling = false
+  private updateCheckerInstance: UpdateChecker | null = null
+  private updateCheckerOptionsRef: UpdateCheckerOptions | undefined = undefined
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
     this.storage = {
@@ -432,6 +459,12 @@ class FeishuBridgeRuntime {
     )
     orca.panels.handle('mapping.reset', async (input) =>
       this.resetMappingBinding(input?.profileId, input?.key)
+    )
+    orca.panels.handle('mapping.send', async (input) =>
+      this.sendToMapping(input?.profileId, input?.key, input?.text, input?.clientRequestId)
+    )
+    orca.panels.handle('update.check', async (input) =>
+      this.checkForUpdate(input?.force === true)
     )
     orca.panels.handle('status.get', async () => this.statusView())
     orca.panels.handle('bridge.connect', async (input) => this.connect(input?.profileId))
@@ -489,6 +522,21 @@ class FeishuBridgeRuntime {
     return this.cliInstance
   }
 
+  private getUpdateChecker(): UpdateChecker {
+    if (
+      !this.updateCheckerInstance ||
+      this.updateCheckerOptionsRef !== runtimeOverrides.updateChecker
+    ) {
+      this.updateCheckerOptionsRef = runtimeOverrides.updateChecker
+      this.updateCheckerInstance = new UpdateChecker(runtimeOverrides.updateChecker)
+    }
+    return this.updateCheckerInstance
+  }
+
+  private checkForUpdate(force: boolean): Promise<UpdateCheckResult> {
+    return this.getUpdateChecker().check({ force })
+  }
+
   /** Test seam: runs the 20-second item scan once. */
   async pollItemsNow(): Promise<void> {
     await this.pollItems()
@@ -540,11 +588,14 @@ class FeishuBridgeRuntime {
     this.disposed = true
     this.stopItemPolling()
     this.qrAuth.cancelAll()
+    this.updateCheckerInstance?.clearCache()
     for (const instance of this.instances.values()) {
       instance.bridge?.stop()
       instance.bridge = null
       instance.itemAnswers.dispose()
       instance.ownMessages.clear()
+      instance.chatAvatars.clear()
+      instance.panelSendDedup.clear()
       await this.closeChannel(instance)
       await instance.media.cleanup()
       instance.pairing.clear()
@@ -695,6 +746,8 @@ class FeishuBridgeRuntime {
       cleanupFailure: null,
       dedup: new Deduper(),
       chatNames: new Map<string, string | undefined>(),
+      chatAvatars: new ChatAvatarCache(),
+      panelSendDedup: new Map<string, PanelSendDedupEntry>(),
       mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       sessionGate: new SessionSwitchGate(),
       refusedRecorder: new RefusedRecorder({
@@ -905,6 +958,7 @@ class FeishuBridgeRuntime {
     instance.avatarSyncSeq += 1
     delete instance.avatarDataUri
     delete instance.botDisplayName
+    instance.chatAvatars.clear()
     if (!this.isCurrentInstance(instance)) return
     try {
       await this.profileStorage.delete(avatarKeyForProfile(instance.profile.id))
@@ -1691,6 +1745,8 @@ class FeishuBridgeRuntime {
         instance.mappings.retire()
         instance.refusedRecorder.retire()
         instance.pushedItems.retire()
+        instance.chatAvatars.clear()
+        instance.panelSendDedup.clear()
         try {
           instance.bridge?.stop()
         } catch (error) {
@@ -2194,8 +2250,9 @@ class FeishuBridgeRuntime {
       const chats = chatLists.get(bot) ?? null
       let status: SessionChatStatus = 'unknown'
       let title: string | null = null
+      let found: BotChatView | null = null
       if (chats) {
-        const found = chats.find((chat) => chat.id === mapping.orcaChatId)
+        found = chats.find((chat) => chat.id === mapping.orcaChatId) ?? null
         if (!found) status = 'missing'
         else {
           status = found.closed === true ? 'closed' : 'open'
@@ -2203,20 +2260,64 @@ class FeishuBridgeRuntime {
         }
       }
       sessions.push(
-        buildSessionBinding({
-          key,
-          mapping,
-          parsed,
-          primaryBot,
-          busy: this.mappingBusy(instance, key),
-          status,
-          title
-        })
+        this.enrichSessionBinding(
+          instance,
+          buildSessionBinding({
+            key,
+            mapping,
+            parsed,
+            primaryBot,
+            busy: this.mappingBusy(instance, key),
+            status,
+            title
+          }),
+          found
+        )
       )
     }
+    const sorted = sortSessions(sessions) as SessionBindingView[]
     return errors.length > 0
-      ? { ok: true, sessions: sortSessions(sessions), errors }
-      : { ok: true, sessions: sortSessions(sessions) }
+      ? { ok: true, sessions: sorted, errors }
+      : { ok: true, sessions: sorted }
+  }
+
+  private sanitizeBoundedText(raw: unknown, maxLength: number): string | undefined {
+    if (typeof raw !== 'string') return undefined
+    const cleaned = sanitizeCliText(raw, Number.MAX_SAFE_INTEGER)
+    if (!cleaned) return undefined
+    if (cleaned.length <= maxLength) return cleaned
+    if (maxLength <= 1) return truncateUtf16(cleaned, maxLength)
+    return `${truncateUtf16(cleaned, maxLength - 1).trimEnd()}…`
+  }
+
+  private sanitizeSessionPreview(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined
+    const redactedFirst = this.redactSecrets(raw)
+    const cleaned = sanitizeCliText(redactedFirst, Number.MAX_SAFE_INTEGER)
+    if (!cleaned) return undefined
+    const redacted = this.redactSecrets(cleaned)
+    if (redacted.length <= SESSION_PREVIEW_MAX_LENGTH) return redacted
+    return `${truncateUtf16(redacted, SESSION_PREVIEW_MAX_LENGTH - 1).trimEnd()}…`
+  }
+
+  private enrichSessionBinding(
+    instance: AppInstance,
+    base: SessionBindingView,
+    chat?: BotChatView | null
+  ): SessionBindingView {
+    const view: SessionBindingView = { ...base }
+    if ((view.scope === 'group' || view.scope === 'topic') && !view.chatName) {
+      const cached = instance.chatNames.get(view.chatId)
+      const backfilled = typeof cached === 'string' ? sanitizeCliText(cached, 120) : ''
+      if (backfilled) view.chatName = backfilled
+    }
+    if (chat) {
+      const lastAsked = this.sanitizeSessionPreview(chat.lastAsked)
+      const lastSaid = this.sanitizeSessionPreview(chat.lastSaid)
+      if (lastAsked) view.lastAsked = lastAsked
+      if (lastSaid) view.lastSaid = lastSaid
+    }
+    return view
   }
 
   /** The open Orca sessions a binding of this app may be rebound to. */
@@ -2329,15 +2430,19 @@ class FeishuBridgeRuntime {
     // busy state (false unless another switch already started).
     return {
       ok: true,
-      session: buildSessionBinding({
-        key: mappingKey,
-        mapping: updatedMapping,
-        parsed,
-        primaryBot: instance.profile.botName,
-        busy: this.mappingBusy(instance, mappingKey),
-        status: 'open',
-        title: sanitizeCliText(found.title ?? '', 80) || null
-      })
+      session: this.enrichSessionBinding(
+        instance,
+        buildSessionBinding({
+          key: mappingKey,
+          mapping: updatedMapping,
+          parsed,
+          primaryBot: instance.profile.botName,
+          busy: this.mappingBusy(instance, mappingKey),
+          status: 'open',
+          title: sanitizeCliText(found.title ?? '', 80) || null
+        }),
+        found
+      )
     }
   }
 
@@ -2382,11 +2487,195 @@ class FeishuBridgeRuntime {
     }
   }
 
+  private prunePanelSendDedup(instance: AppInstance, now: number): void {
+    for (const [key, entry] of instance.panelSendDedup) {
+      if (entry.state === 'done' && entry.expiresAt <= now) {
+        instance.panelSendDedup.delete(key)
+      }
+    }
+  }
+
+  private evictPanelSendDedupForInsert(instance: AppInstance, now: number): void {
+    this.prunePanelSendDedup(instance, now)
+    while (instance.panelSendDedup.size >= PANEL_SEND_DEDUP_MAX_ENTRIES) {
+      let evicted = false
+      for (const [key, entry] of instance.panelSendDedup) {
+        if (entry.state === 'done') {
+          instance.panelSendDedup.delete(key)
+          evicted = true
+          break
+        }
+      }
+      if (!evicted) {
+        const oldest = instance.panelSendDedup.keys().next()
+        if (oldest.done) break
+        instance.panelSendDedup.delete(oldest.value)
+      }
+    }
+  }
+
+  private rememberPanelSendDedup(instance: AppInstance, requestId: string, now: number): void {
+    instance.panelSendDedup.delete(requestId)
+    this.evictPanelSendDedupForInsert(instance, now)
+    instance.panelSendDedup.set(requestId, {
+      state: 'done',
+      expiresAt: now + PANEL_SEND_DEDUP_TTL_MS
+    })
+  }
+
+  private describePanelSendError(error: unknown): string {
+    const code = (error as { code?: unknown } | null | undefined)?.code
+    if (code === 'permission_denied' || code === 403 || code === 99991672) {
+      return '发送消息失败：应用缺少发送消息权限，请检查开发者后台配置。'
+    }
+    if (code === 'rate_limited' || code === 429) {
+      return '发送消息失败：请求过于频繁，请稍后重试。'
+    }
+    if (code === 'not_connected' || code === 'send_timeout') {
+      return '发送消息失败：网络或长连接暂时不可用，请稍后重试。'
+    }
+    return '发送消息失败，请稍后重试。'
+  }
+
   /**
-   * The panel's "从已加入群中选择" source. Reads the connected bot's chat list
-   * through the SDK's paginated `listChats` (bounded by `maxPages`) and returns
-   * only `{id,name}`. Errors never echo a raw platform payload: they are
-   * redacted, sanitized and mapped to a Chinese hint the owner can act on.
+   * Sends one plain-text message from the panel directly to an existing, bound
+   * Feishu conversation of this app. Refuses unbound chat ids, disconnected
+   * apps, empty or >2000-char text; deduplicates by `clientRequestId` for 60 s
+   * (max 200 entries); never logs the message body.
+   */
+  private async sendToMapping(
+    profileId: string | undefined,
+    key: unknown,
+    text: unknown,
+    clientRequestId: unknown
+  ): Promise<ActionResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。' }
+    }
+    const channel = instance.channel
+    if (!channel || instance.state !== 'connected' || !this.isCurrentChannel(instance, channel)) {
+      return { ok: false, error: '应用尚未连接，请先连接后再发送消息。' }
+    }
+    if (typeof text !== 'string') {
+      return { ok: false, error: '消息内容不能为空。' }
+    }
+    const cleaned = sanitizeHandoffText(text.replace(/\r\n?/g, '\n')).trim()
+    if (!cleaned) {
+      return { ok: false, error: '消息内容不能为空。' }
+    }
+    if (cleaned.length > PANEL_SEND_MAX_LENGTH) {
+      return { ok: false, error: `消息内容不能超过 ${PANEL_SEND_MAX_LENGTH} 个字符。` }
+    }
+    const resolved = await this.resolveMapping(profileId, key, false)
+    if (!resolved.ok) return { ok: false, error: resolved.error }
+    if (
+      resolved.instance !== instance ||
+      !this.isCurrentChannel(instance, channel) ||
+      instance.state !== 'connected'
+    ) {
+      return { ok: false, error: '应用已断开或已删除。' }
+    }
+
+    const nowFn = runtimeOverrides.now ?? Date.now
+    const now = nowFn()
+    const rawReqId = typeof clientRequestId === 'string' ? clientRequestId.trim() : ''
+    const dedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : ''
+    if (dedupeId) {
+      this.prunePanelSendDedup(instance, now)
+      const existing = instance.panelSendDedup.get(dedupeId)
+      if (existing) {
+        if (existing.state === 'inflight') return existing.promise
+        if (existing.expiresAt > now) return { ok: true }
+        instance.panelSendDedup.delete(dedupeId)
+      }
+    }
+
+    const chatId = resolved.parsed.chatId
+    const threadKey = (resolved.parsed.threadKey || resolved.mapping.scope?.threadKey || '').trim()
+    const scope = threadKey
+      ? 'topic'
+      : resolved.mapping.scope?.chatType === 'p2p'
+        ? 'dm'
+        : resolved.mapping.scope?.chatType === 'group'
+          ? 'group'
+          : 'unknown'
+
+    let promiseRef: Promise<ActionResult> | null = null
+    const sendPromise = Promise.resolve().then(async (): Promise<ActionResult> => {
+      let succeeded = false
+      try {
+        if (!this.isCurrentChannel(instance, channel) || instance.state !== 'connected') {
+          return { ok: false, error: '应用已断开或已删除。' }
+        }
+        if (threadKey) {
+          try {
+            await channel.send(
+              chatId,
+              { text: cleaned },
+              { replyTo: threadKey, replyInThread: true }
+            )
+          } catch (error) {
+            if (
+              !shouldRetryWithoutThread(error) ||
+              !this.isCurrentChannel(instance, channel) ||
+              instance.state !== 'connected'
+            ) {
+              throw error
+            }
+            this.logEvent(
+              'warn',
+              'mapping',
+              `面板直发话题消息失败，降级为普通回复（范围：${scope}，长度：${cleaned.length}）`,
+              instance.profile.id
+            )
+            await channel.send(chatId, { text: cleaned }, { replyTo: threadKey })
+          }
+        } else {
+          await channel.send(chatId, { text: cleaned })
+        }
+        succeeded = true
+        this.logEvent(
+          'info',
+          'mapping',
+          `面板直发消息成功（范围：${scope}，长度：${cleaned.length}）`,
+          instance.profile.id
+        )
+        return { ok: true }
+      } catch (error) {
+        this.logEvent(
+          'error',
+          'mapping',
+          `面板直发消息失败（范围：${scope}，长度：${cleaned.length}）`,
+          instance.profile.id
+        )
+        return { ok: false, error: this.describePanelSendError(error) }
+      } finally {
+        if (dedupeId && promiseRef) {
+          const entry = instance.panelSendDedup.get(dedupeId)
+          if (entry?.state === 'inflight' && entry.promise === promiseRef) {
+            if (succeeded && this.isCurrentInstance(instance)) {
+              this.rememberPanelSendDedup(instance, dedupeId, nowFn())
+            } else {
+              instance.panelSendDedup.delete(dedupeId)
+            }
+          }
+        }
+      }
+    })
+    promiseRef = sendPromise
+    if (dedupeId) {
+      this.evictPanelSendDedupForInsert(instance, now)
+      instance.panelSendDedup.set(dedupeId, { state: 'inflight', promise: sendPromise })
+    }
+    return sendPromise
+  }
+
+  /**
+   * The panel's "从已加入群中选择" source. Prefers paginated `rawClient.im.v1.chat.list`
+   * (with `channel.listChats` fallback) to read `{ chat_id, name, avatar, description }`,
+   * downloads avatars under the SSRF/DNS/magic-bytes guard into `avatarDataUri`
+   * (never exposing raw external URLs), and sanitizes/truncates descriptions.
    */
   private async listChats(profileId?: string): Promise<ChatListResult> {
     const instance = this.instanceFor(profileId)
@@ -2396,17 +2685,101 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '应用尚未连接，请先连接后再选择群。', chats: [] }
     }
     try {
-      const chats = await channel.listChats({ pageSize: 100, maxPages: 10 })
       const seen = new Set<string>()
       const out: ChatSummaryView[] = []
-      for (const chat of chats ?? []) {
-        const id = typeof chat?.id === 'string' ? chat.id.trim() : ''
-        if (!id || seen.has(id)) continue
-        seen.add(id)
-        const name =
-          typeof chat.name === 'string' ? sanitizeCliText(chat.name, 120) : ''
-        out.push(name ? { id, name } : { id })
+      const avatarUrls = new Map<string, string>()
+
+      const rawList = channel.rawClient?.im?.v1?.chat?.list
+      if (typeof rawList === 'function') {
+        let pageToken: string | undefined
+        for (let page = 0; page < 10; page += 1) {
+          const response = await rawList.call(channel.rawClient.im.v1.chat, {
+            params: {
+              page_size: 100,
+              ...(pageToken ? { page_token: pageToken } : {})
+            }
+          })
+          if (!this.isCurrentChannel(instance, channel)) {
+            return { ok: false, error: '应用已断开或已删除。', chats: [] }
+          }
+          const raw = response as
+            | {
+                code?: unknown
+                msg?: unknown
+                data?: {
+                  code?: unknown
+                  msg?: unknown
+                  items?: Array<{
+                    chat_id?: unknown
+                    name?: unknown
+                    avatar?: unknown
+                    description?: unknown
+                  }>
+                  has_more?: unknown
+                  page_token?: unknown
+                }
+              }
+            | null
+            | undefined
+          const code = raw?.code ?? raw?.data?.code
+          if (typeof code === 'number' && code !== 0) {
+            const msg =
+              typeof raw?.msg === 'string'
+                ? raw.msg
+                : typeof raw?.data?.msg === 'string'
+                  ? raw.data.msg
+                  : `飞书返回错误码 ${code}`
+            const err = Object.assign(new Error(msg), {
+              code:
+                code === 99991672
+                  ? 'permission_denied'
+                  : code === 99991400
+                    ? 'rate_limited'
+                    : code
+            })
+            throw err
+          }
+          for (const item of raw?.data?.items ?? []) {
+            const id = typeof item?.chat_id === 'string' ? item.chat_id.trim() : ''
+            if (!id || seen.has(id)) continue
+            seen.add(id)
+            const name =
+              typeof item.name === 'string' ? sanitizeCliText(item.name, 120) : ''
+            if (name) this.rememberChatName(instance, id, name)
+            const description = this.sanitizeBoundedText(
+              item.description,
+              CHAT_DESCRIPTION_MAX_LENGTH
+            )
+            const avatar = typeof item.avatar === 'string' ? item.avatar.trim() : ''
+            if (avatar) avatarUrls.set(id, avatar)
+            out.push({
+              id,
+              ...(name ? { name } : {}),
+              ...(description ? { description } : {})
+            })
+          }
+          const hasMore = raw?.data?.has_more === true
+          const nextToken =
+            typeof raw?.data?.page_token === 'string' ? raw.data.page_token.trim() : ''
+          if (!hasMore || !nextToken || nextToken === pageToken) break
+          pageToken = nextToken
+        }
+      } else {
+        const chats = await channel.listChats({ pageSize: 100, maxPages: 10 })
+        if (!this.isCurrentChannel(instance, channel)) {
+          return { ok: false, error: '应用已断开或已删除。', chats: [] }
+        }
+        for (const chat of chats ?? []) {
+          const id = typeof chat?.id === 'string' ? chat.id.trim() : ''
+          if (!id || seen.has(id)) continue
+          seen.add(id)
+          const name =
+            typeof chat.name === 'string' ? sanitizeCliText(chat.name, 120) : ''
+          if (name) this.rememberChatName(instance, id, name)
+          out.push(name ? { id, name } : { id })
+        }
       }
+
       // Named groups first, then by name and id, so an unnamed group never
       // sorts ahead of a real name.
       out.sort((left, right) => {
@@ -2416,6 +2789,27 @@ class FeishuBridgeRuntime {
         if (!leftName && rightName) return 1
         return leftName.localeCompare(rightName) || left.id.localeCompare(right.id)
       })
+
+      if (avatarUrls.size > 0) {
+        const avatarItems = out
+          .map((chat) => ({ id: chat.id, avatarUrl: avatarUrls.get(chat.id) }))
+          .filter((item): item is { id: string; avatarUrl: string } => Boolean(item.avatarUrl))
+        const avatarDeps = runtimeOverrides.avatar ?? {}
+        const fetched = await fetchChatAvatars(avatarItems, {
+          ...avatarDeps,
+          cache: instance.chatAvatars,
+          now: avatarDeps.now ?? runtimeOverrides.now ?? Date.now,
+          isCancelled: () => !this.isCurrentChannel(instance, channel)
+        })
+        if (!this.isCurrentChannel(instance, channel)) {
+          return { ok: false, error: '应用已断开或已删除。', chats: [] }
+        }
+        for (const chat of out) {
+          const dataUri = fetched.get(chat.id)
+          if (dataUri) chat.avatarDataUri = dataUri
+        }
+      }
+
       return { ok: true, chats: out }
     } catch (error) {
       return {
@@ -2470,6 +2864,7 @@ class FeishuBridgeRuntime {
       instance.bridge?.stop()
       instance.bridge = null
       instance.chatNames.clear()
+      instance.chatAvatars.clear()
       await this.closeChannel(instance)
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: '应用已删除，连接已取消。' }
@@ -2768,6 +3163,8 @@ class FeishuBridgeRuntime {
       }
       instance.bridge = null
       instance.ownMessages.clear()
+      instance.chatAvatars.clear()
+      instance.panelSendDedup.clear()
       // A Needs-you count belongs to the live connection; never leave a stale
       // number in the Trust Strip after disconnecting.
       instance.pendingItemsCount = undefined
@@ -2988,6 +3385,21 @@ class FeishuBridgeRuntime {
     )
   }
 
+  private rememberChatName(
+    instance: AppInstance,
+    chatId: string,
+    name: string | undefined
+  ): void {
+    if (!chatId) return
+    instance.chatNames.delete(chatId)
+    while (instance.chatNames.size >= 200) {
+      const oldest = instance.chatNames.keys().next()
+      if (oldest.done) break
+      instance.chatNames.delete(oldest.value)
+    }
+    instance.chatNames.set(chatId, name)
+  }
+
   private async resolveChatName(
     instance: AppInstance,
     channel: LarkChannel,
@@ -3001,8 +3413,7 @@ class FeishuBridgeRuntime {
     } catch {
       name = undefined
     }
-    if (instance.chatNames.size >= 200) instance.chatNames.clear()
-    instance.chatNames.set(chatId, name)
+    this.rememberChatName(instance, chatId, name)
     return name
   }
 
@@ -3014,7 +3425,11 @@ class FeishuBridgeRuntime {
     if (!channel) return undefined
     try {
       const info = await channel.getChatInfo(chatId)
-      return typeof info?.name === 'string' ? info.name : undefined
+      const name = typeof info?.name === 'string' ? info.name : undefined
+      if (name && this.isCurrentInstance(instance)) {
+        this.rememberChatName(instance, chatId, name)
+      }
+      return name
     } catch {
       return undefined
     }
