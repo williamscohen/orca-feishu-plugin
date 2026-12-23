@@ -79,7 +79,12 @@ import {
   type TaskHandle,
   type TaskOutcome
 } from './panel-metrics'
-import { READ_ONLY_SUMMARY_INSTRUCTION, type ReferenceContext, type ReferenceRequest } from './reference'
+import {
+  READ_ONLY_SUMMARY_INSTRUCTION,
+  type RawReferenceItem,
+  type ReferenceContext,
+  type ReferenceRequest
+} from './reference'
 import {
   ProgressCard,
   ProgressCards,
@@ -1696,6 +1701,15 @@ export class Bridge {
     // history, because a chat-level request would cross topic boundaries. The
     // Feishu API contract has no verified thread-level query, so skip it.
     let groupContext = ''
+    // The fetched page is held only in this turn's closure until the handoff
+    // succeeds and the turn is still live. A failed handoff or a recall must
+    // not advance the incremental cursor, or the batch would be lost next turn.
+    let fetchedGroupItems: readonly RawReferenceItem[] | null = null
+    const commitGroupContextItems = (): void => {
+      if (!fetchedGroupItems) return
+      this.groupContextCursors.remember(item.chatId, bot, fetchedGroupItems)
+      fetchedGroupItems = null
+    }
     if (
       item.chatType === 'group' &&
       this.groupHistory &&
@@ -1723,7 +1737,9 @@ export class Bridge {
           ...(incremental
             ? {
                 since: this.groupContextCursors.get(item.chatId, bot),
-                onFetched: (items) => this.groupContextCursors.remember(item.chatId, bot, items)
+                onFetched: (items) => {
+                  fetchedGroupItems = items
+                }
               }
             : {})
         })
@@ -1811,6 +1827,9 @@ export class Bridge {
       // The handoff is now in flight; do not start discovery, write the
       // mapping, or send a failure notice for a turn that was stopped.
       if (this.turnCancelled(item, control)) return
+      // `sendHandoff` succeeded and the turn was not recalled: only now is
+      // this page safe to commit as observed group history.
+      commitGroupContextItems()
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -1864,6 +1883,9 @@ export class Bridge {
     // The handoff may have been the call that was already in flight; the card
     // and every later side effect stay behind the same synchronous gate.
     if (this.turnCancelled(item, control)) return
+    // A mapped-chat handoff that completed without a recall commits the
+    // fetched batch here (the new-chat path already committed after its send).
+    commitGroupContextItems()
     const progress = await this.startProgressCard(item, bot, sentAt, config, () =>
       this.turnCancelled(item, control)
     )

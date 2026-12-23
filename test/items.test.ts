@@ -572,6 +572,84 @@ test('button, /answer and a second DM card share one handoff per question round'
   assert.equal(ctx.updates.length, 2)
 })
 
+test('the deferred clicked-card path returns the raw green card without updating the clicked message', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_a', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM A',
+    createdAt: 1
+  })
+  registry.remember('om_b', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-2',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM B',
+    createdAt: 2
+  })
+  const ctx = service(async () => detail(), { registry })
+
+  let stillInBudget = true
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 1,
+    cardMessageId: 'om_a',
+    deferClickedCardUpdate: () => stillInBudget
+  })
+  assert.equal(result.ok, true)
+  assert.ok(result.answeredCard)
+  assert.equal(
+    (result.answeredCard as { header: { template: string } }).header.template,
+    'green'
+  )
+  assert.equal(ctx.handoffs.length, 1)
+  // Let the background update/forget work settle.
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    ctx.updates.some((update) => update.messageId === 'om_a'),
+    false,
+    'clicked card must not be updated through updateCard on the deferred path'
+  )
+  assert.deepEqual(
+    ctx.updates.map((update) => update.messageId),
+    ['om_b'],
+    'other same-round cards still turn green asynchronously'
+  )
+  assert.equal(registry.size, 0)
+
+  // Once the 2.2s budget has elapsed the callback reports false and the
+  // clicked card is updated in the background like every other card.
+  const lateRegistry = new DecisionCardRegistry()
+  lateRegistry.remember('om_c', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-3',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM C',
+    createdAt: 3
+  })
+  const lateCtx = service(async () => detail(), { registry: lateRegistry })
+  stillInBudget = false
+  const late = await lateCtx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_c',
+    deferClickedCardUpdate: () => stillInBudget
+  })
+  assert.equal(late.ok, true)
+  assert.ok(late.answeredCard)
+  assert.ok(lateCtx.updates.some((update) => update.messageId === 'om_c'))
+  assert.equal(lateRegistry.size, 0)
+})
+
 test('answeredCard reports the legacy shape when the Card 2.0 update falls back', async () => {
   const ctx = service(async () => detail(), { failUpdateCardTimes: 1 })
   const result = await ctx.svc.answerByOption({

@@ -577,6 +577,22 @@ test('GroupContextCursorStore keeps only bounded per-(chat, bot) cursor metadata
     lastCreateTime: 0,
     lastMessageIds: ['z1']
   })
+
+  // Bot keys are trimmed and case-normalized, so one bot has one cursor.
+  const normalized = new GroupContextCursorStore()
+  normalized.remember('oc_case', ' MixedBot ', [textItem('c1', 'ou_a', 'x', 10)])
+  assert.deepEqual(normalized.get('oc_case', 'mixedbot'), {
+    lastCreateTime: 10,
+    lastMessageIds: ['c1']
+  })
+  normalized.remember('oc_case', 'MIXEDBOT', [textItem('c2', 'ou_a', 'y', 20)])
+  assert.equal(normalized.size, 1)
+  assert.deepEqual(normalized.get('oc_case', 'MixedBot'), {
+    lastCreateTime: 20,
+    lastMessageIds: ['c2']
+  })
+  normalized.clear('oc_case', ' mixedBOT ')
+  assert.equal(normalized.get('oc_case', 'MixedBot'), null)
 })
 
 test('filterGroupContextSince drops older and same-millisecond seen messages only', () => {

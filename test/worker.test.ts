@@ -2013,8 +2013,10 @@ test('a card action within the immediate budget returns the green raw card for t
     assert.equal(raw.header.template, 'green')
     assert.match(JSON.stringify(raw), /已回复 · #42/)
     assert.match(JSON.stringify(raw), /答复：Yes/)
-    assert.equal(updates.length, 1)
-    assert.equal(updates[0]!.messageId, 'om_clicked')
+    await flushAsyncWork()
+    // The clicked card is updated in place by the raw card response, so the
+    // immediate path must not also call updateCard for that message id.
+    assert.equal(updates.length, 0)
     assert.equal(cli.calls.handoffs.length, 1)
   } finally {
     main.resetRuntimeOverrides()
@@ -2230,6 +2232,11 @@ test('a late card-answer failure after profile deletion never DMs the operator',
       channel.sent.some(
         (record) => record.chatId === 'ou_user' && (record.input.text ?? '').includes('答复失败')
       ),
+      false
+    )
+    // The deleted instance's late completion must not log either.
+    assert.equal(
+      worker.logs.some((line) => line.includes('决策卡后台答复')),
       false
     )
   } finally {

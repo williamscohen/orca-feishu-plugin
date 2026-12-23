@@ -13,6 +13,7 @@ import { sanitizeCliText } from './cli'
 import { decisionCardsKeyForProfile, DEFAULT_PROFILE_ID } from './config'
 import type { JsonStorage } from './mapping'
 import { redactSecrets } from './progress'
+import { isReservedObjectKey } from './route'
 import type { OrcaItemAskOption } from './item-format'
 
 /** Buttons rendered at most; further options need text or `/answer`. */
@@ -39,6 +40,20 @@ export interface TrackedDecisionCard extends PersistedDecisionCard {
   options?: OrcaItemAskOption[]
 }
 
+const MAX_PERSISTED_TITLE_LENGTH = 120
+const MAX_PERSISTED_BOT_NAME_LENGTH = 80
+const MAX_PERSISTED_ID_LENGTH = 120
+
+/** Persisted titles stay single-line, redacted and bounded even for old rows. */
+function sanitizePersistedTitle(value: string): string {
+  return sanitizeCliText(redactSecrets(value), MAX_PERSISTED_TITLE_LENGTH)
+}
+
+/** IDs are untrusted storage input: strip controls/bidi noise and cap length. */
+function sanitizePersistedId(value: string, maxLength: number): string {
+  return sanitizeCliText(value, maxLength)
+}
+
 function readPersistedDecisionCard(value: unknown): PersistedDecisionCard | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
@@ -56,12 +71,14 @@ function readPersistedDecisionCard(value: unknown): PersistedDecisionCard | null
   ) {
     return null
   }
+  const askEventId = sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH)
+  if (!askEventId) return null
   return {
     itemNumber: record.itemNumber,
-    botName: record.botName,
-    chatId: record.chatId,
-    askEventId: record.askEventId,
-    title: record.title,
+    botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+    chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+    askEventId,
+    title: sanitizePersistedTitle(record.title),
     createdAt: record.createdAt
   }
 }
@@ -69,10 +86,10 @@ function readPersistedDecisionCard(value: unknown): PersistedDecisionCard | null
 function persistedRecordOf(record: TrackedDecisionCard): PersistedDecisionCard {
   return {
     itemNumber: record.itemNumber,
-    botName: record.botName,
-    chatId: record.chatId,
-    askEventId: record.askEventId,
-    title: record.title,
+    botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+    chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+    askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
+    title: sanitizePersistedTitle(record.title),
     createdAt: record.createdAt
   }
 }
@@ -81,7 +98,7 @@ function normalizeDecisionCards(raw: unknown): Map<string, PersistedDecisionCard
   const cards = new Map<string, PersistedDecisionCard>()
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cards
   for (const [messageId, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!messageId) continue
+    if (!messageId || isReservedObjectKey(messageId)) continue
     const record = readPersistedDecisionCard(value)
     if (!record) continue
     cards.delete(messageId)
@@ -170,12 +187,15 @@ export class DecisionCardRegistry {
     this.cards.set(messageId, record)
   }
 
-  private enqueuePersist(): Promise<void> {
+  private enqueuePersist(deleteMessageId?: string): Promise<void> {
     if (!this.storage) return Promise.resolve()
     const run = async (): Promise<void> => {
       if (this.retired) return
       await this.load()
       if (this.retired) return
+      // A forget before the first load could see an empty in-memory map while
+      // storage still holds the card; delete it after loading, then write.
+      if (deleteMessageId !== undefined) this.cards.delete(deleteMessageId)
       const snapshot = Object.fromEntries(
         [...this.cards.entries()].map(([messageId, record]) => [
           messageId,
@@ -195,9 +215,14 @@ export class DecisionCardRegistry {
   }
 
   remember(messageId: string, record: TrackedDecisionCard): Promise<void> {
-    if (!messageId || this.retired) return Promise.resolve()
+    if (!messageId || this.retired || isReservedObjectKey(messageId)) return Promise.resolve()
     const entry: TrackedDecisionCard = {
-      ...record,
+      itemNumber: record.itemNumber,
+      botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+      chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+      askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
+      title: sanitizePersistedTitle(record.title),
+      createdAt: record.createdAt,
       ...(record.options ? { options: record.options } : {})
     }
     this.rememberInMemory(messageId, entry)
@@ -220,9 +245,14 @@ export class DecisionCardRegistry {
   }
 
   forget(messageId: string): Promise<void> {
-    if (!messageId) return Promise.resolve()
+    if (!messageId || isReservedObjectKey(messageId)) return Promise.resolve()
+    if (this.retired) {
+      this.cards.delete(messageId)
+      return Promise.resolve()
+    }
+    if (this.storage && !this.loaded) return this.enqueuePersist(messageId)
     const existed = this.cards.delete(messageId)
-    if (!existed || this.retired) return Promise.resolve()
+    if (!existed) return Promise.resolve()
     return this.enqueuePersist()
   }
 

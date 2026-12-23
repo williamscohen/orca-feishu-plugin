@@ -61,7 +61,8 @@ export class GroupContextCursorStore {
   private readonly entries = new Map<string, GroupContextCursor>()
 
   private static keyFor(chatId: string, bot: string): string {
-    return `${chatId}\u0000${bot}`
+    const normalizedBot = typeof bot === 'string' ? bot.trim().toLowerCase() : ''
+    return `${chatId}\u0000${normalizedBot}`
   }
 
   get size(): number {
@@ -199,7 +200,12 @@ export interface GroupContextRequest {
   isOwnMessage?: (messageId: string) => boolean
   /** Incremental cursor for this `(chat, bot)` session, when already primed. */
   since?: GroupContextCursor | null
-  /** Called with the raw fetched page after a successful, non-timed-out read. */
+  /**
+   * Called with the raw fetched page after a successful, non-timed-out read.
+   * The caller decides whether to commit a cursor from it: `Bridge` only
+   * remembers the page after the handoff succeeds and the turn was not
+   * cancelled, so a recalled or failed turn still sees that batch next time.
+   */
   onFetched?: (items: readonly RawReferenceItem[]) => void
 }
 

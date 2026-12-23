@@ -4338,6 +4338,79 @@ test('incremental group context fetches once per turn, injects only newer messag
   }
 })
 
+test('a recalled or failed handoff does not advance the incremental group-context cursor', async () => {
+  const { calls, source } = historySpy([historyItem('g-old', 'ou_alice', 'old note', 10)])
+  let mode: 'hold' | 'fail' | 'ok' = 'hold'
+  const attempts: string[] = []
+  const entered = deferred()
+  const release = deferred()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff({ body }) {
+      attempts.push(body)
+      if (mode === 'hold') {
+        entered.resolve(undefined)
+        await release.promise
+      }
+      if (mode === 'fail') throw new Error('handoff down')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    // Turn 1: handoff starts, then the triggering message is recalled before
+    // the send resolves. The fetched page must not become the cursor yet.
+    await ctx.bridge.handleMessage(group('g-recall', 'ou_stranger', 'recall me'))
+    await entered.promise
+    await ctx.bridge.handleRecall('g-recall', 'oc_group')
+    release.resolve(undefined)
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 1)
+    assert.equal(attempts.length, 1)
+    assert.match(attempts[0]!, /old note/)
+
+    // Turn 2: the handoff fails. The previous batch is still injected and the
+    // failed turn leaves the cursor unmoved too.
+    mode = 'fail'
+    await ctx.bridge.handleMessage(group('g-fail', 'ou_stranger', 'fail me'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 2)
+    assert.equal(attempts.length, 2)
+    assert.match(attempts[1]!, /<<<GROUP_CONTEXT\n/)
+    assert.match(attempts[1]!, /old note/)
+
+    // Turn 3 finally succeeds: the same batch is still present, then commits.
+    mode = 'ok'
+    await ctx.bridge.handleMessage(group('g-ok', 'ou_stranger', 'ok'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 3)
+    assert.equal(attempts.length, 3)
+    assert.match(attempts[2]!, /<<<GROUP_CONTEXT\n/)
+    assert.match(attempts[2]!, /old note/)
+
+    // Turn 4 has no new messages, so the cursor committed by turn 3 applies.
+    await ctx.bridge.handleMessage(group('g-after', 'ou_stranger', 'after'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 4)
+    assert.equal(attempts[3]!.includes('GROUP_CONTEXT'), false)
+  } finally {
+    release.resolve(undefined)
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('groupThreadMode skips whole-group history and never leaks another topic text', async () => {
   const { calls, source } = historySpy([
     historyItem('g0', 'ou_other', 'other-topic-secret', 1)

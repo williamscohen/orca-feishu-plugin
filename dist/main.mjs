@@ -140832,7 +140832,8 @@ var GROUP_CONTEXT_CURSOR_MAX_IDS = 200;
 var GroupContextCursorStore = class _GroupContextCursorStore {
   entries = /* @__PURE__ */ new Map();
   static keyFor(chatId, bot) {
-    return `${chatId}\0${bot}`;
+    const normalizedBot = typeof bot === "string" ? bot.trim().toLowerCase() : "";
+    return `${chatId}\0${normalizedBot}`;
   }
   get size() {
     return this.entries.size;
@@ -142532,28 +142533,39 @@ var ProgressCards = class {
 // src/decision-card.ts
 var MAX_DECISION_OPTIONS = 6;
 var MAX_TRACKED_CARDS = 100;
+var MAX_PERSISTED_TITLE_LENGTH = 120;
+var MAX_PERSISTED_BOT_NAME_LENGTH = 80;
+var MAX_PERSISTED_ID_LENGTH = 120;
+function sanitizePersistedTitle(value) {
+  return sanitizeCliText(redactSecrets(value), MAX_PERSISTED_TITLE_LENGTH);
+}
+function sanitizePersistedId(value, maxLength) {
+  return sanitizeCliText(value, maxLength);
+}
 function readPersistedDecisionCard(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value;
   if (typeof record.itemNumber !== "number" || !Number.isInteger(record.itemNumber) || record.itemNumber <= 0 || typeof record.botName !== "string" || typeof record.chatId !== "string" || typeof record.askEventId !== "string" || record.askEventId === "" || typeof record.title !== "string" || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) {
     return null;
   }
+  const askEventId = sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH);
+  if (!askEventId) return null;
   return {
     itemNumber: record.itemNumber,
-    botName: record.botName,
-    chatId: record.chatId,
-    askEventId: record.askEventId,
-    title: record.title,
+    botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+    chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+    askEventId,
+    title: sanitizePersistedTitle(record.title),
     createdAt: record.createdAt
   };
 }
 function persistedRecordOf(record) {
   return {
     itemNumber: record.itemNumber,
-    botName: record.botName,
-    chatId: record.chatId,
-    askEventId: record.askEventId,
-    title: record.title,
+    botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+    chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+    askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
+    title: sanitizePersistedTitle(record.title),
     createdAt: record.createdAt
   };
 }
@@ -142561,7 +142573,7 @@ function normalizeDecisionCards(raw) {
   const cards = /* @__PURE__ */ new Map();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return cards;
   for (const [messageId, value] of Object.entries(raw)) {
-    if (!messageId) continue;
+    if (!messageId || isReservedObjectKey(messageId)) continue;
     const record = readPersistedDecisionCard(value);
     if (!record) continue;
     cards.delete(messageId);
@@ -142635,12 +142647,13 @@ var DecisionCardRegistry = class {
     }
     this.cards.set(messageId, record);
   }
-  enqueuePersist() {
+  enqueuePersist(deleteMessageId) {
     if (!this.storage) return Promise.resolve();
     const run = async () => {
       if (this.retired) return;
       await this.load();
       if (this.retired) return;
+      if (deleteMessageId !== void 0) this.cards.delete(deleteMessageId);
       const snapshot = Object.fromEntries(
         [...this.cards.entries()].map(([messageId, record]) => [
           messageId,
@@ -142657,9 +142670,14 @@ var DecisionCardRegistry = class {
     return next;
   }
   remember(messageId, record) {
-    if (!messageId || this.retired) return Promise.resolve();
+    if (!messageId || this.retired || isReservedObjectKey(messageId)) return Promise.resolve();
     const entry = {
-      ...record,
+      itemNumber: record.itemNumber,
+      botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+      chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+      askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
+      title: sanitizePersistedTitle(record.title),
+      createdAt: record.createdAt,
       ...record.options ? { options: record.options } : {}
     };
     this.rememberInMemory(messageId, entry);
@@ -142679,9 +142697,14 @@ var DecisionCardRegistry = class {
     return out;
   }
   forget(messageId) {
-    if (!messageId) return Promise.resolve();
+    if (!messageId || isReservedObjectKey(messageId)) return Promise.resolve();
+    if (this.retired) {
+      this.cards.delete(messageId);
+      return Promise.resolve();
+    }
+    if (this.storage && !this.loaded) return this.enqueuePersist(messageId);
     const existed = this.cards.delete(messageId);
-    if (!existed || this.retired) return Promise.resolve();
+    if (!existed) return Promise.resolve();
     return this.enqueuePersist();
   }
   get size() {
@@ -143079,13 +143102,20 @@ var ItemAnswerService = class {
       cardMessageId
     });
   }
-  /** A button click: the option is re-resolved by `showItem`, never trusted. */
+  /**
+   * A button click: the option is re-resolved by `showItem`, never trusted.
+   * `deferClickedCardUpdate` is supplied by the 2.2 s callback budget so the
+   * clicked card is returned raw for an immediate in-place update instead of
+   * waiting on the serial `updateCard` call; other same-round cards still
+   * update asynchronously.
+   */
   async answerByOption(input) {
     return this.answer(input.itemNumber, {
       kind: "option",
       optionIndex: input.optionIndex,
       askEventId: input.askEventId,
-      cardMessageId: input.cardMessageId
+      cardMessageId: input.cardMessageId,
+      ...input.deferClickedCardUpdate ? { deferClickedCardUpdate: input.deferClickedCardUpdate } : {}
     });
   }
   async answer(itemNumber, input) {
@@ -143142,7 +143172,8 @@ var ItemAnswerService = class {
         ask,
         label,
         bot,
-        "cardMessageId" in input ? input.cardMessageId : void 0
+        "cardMessageId" in input ? input.cardMessageId : void 0,
+        input.kind === "option" ? input.deferClickedCardUpdate : void 0
       );
     } finally {
       this.inFlight.delete(key);
@@ -143158,7 +143189,42 @@ var ItemAnswerService = class {
       this.answered.delete(oldest.value);
     }
   }
-  async deliver(item, ask, label, bot, cardMessageId) {
+  async updateTrackedCard(messageId, input) {
+    const card2 = buildAnsweredDecisionCard(input);
+    try {
+      await this.deps.updateCard(messageId, card2);
+      return card2;
+    } catch (error) {
+      this.deps.log(
+        `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF08Card 2.0\uFF09\uFF0C\u5C1D\u8BD5\u65E7\u7248\u5361\u7247\uFF1A${error instanceof Error ? error.message : String(error)}`,
+        "warn"
+      );
+      try {
+        const legacy = buildLegacyAnsweredDecisionCard(input);
+        await this.deps.updateCard(messageId, legacy);
+        return legacy;
+      } catch (retryError) {
+        this.deps.log(
+          `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${retryError instanceof Error ? retryError.message : String(retryError)}`,
+          "error"
+        );
+        return void 0;
+      }
+    } finally {
+      await this.forgetTrackedCard(messageId);
+    }
+  }
+  async forgetTrackedCard(messageId) {
+    try {
+      await this.deps.registry.forget(messageId);
+    } catch (forgetError) {
+      this.deps.log(
+        `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${forgetError instanceof Error ? forgetError.message : String(forgetError)}`,
+        "warn"
+      );
+    }
+  }
+  async deliver(item, ask, label, bot, cardMessageId, deferClickedCardUpdate) {
     const title = clean(item.title, 120);
     const body = [
       `\u4E8B\u9879 #${item.number}${title ? `\u300C${title}\u300D` : ""}`,
@@ -143185,47 +143251,50 @@ var ItemAnswerService = class {
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
     }
+    const message = `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
+    if (cardMessageId !== void 0 && deferClickedCardUpdate?.() === true) {
+      const clicked = updates.get(cardMessageId) ?? null;
+      const answeredCard2 = buildAnsweredDecisionCard({
+        itemNumber: item.number,
+        botName: bot,
+        title: clicked?.title || title,
+        answer: label
+      });
+      const remaining = [...updates.entries()].filter(
+        ([messageId]) => messageId !== cardMessageId
+      );
+      void (async () => {
+        const clickedForgotten = this.forgetTrackedCard(cardMessageId);
+        for (const [messageId, record] of remaining) {
+          await this.updateTrackedCard(messageId, {
+            itemNumber: item.number,
+            botName: bot,
+            title: record?.title || title,
+            answer: label
+          });
+        }
+        await clickedForgotten;
+      })().catch((error) => {
+        this.deps.log(
+          `\u540E\u53F0\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+          "warn"
+        );
+      });
+      return { ok: true, message, answeredCard: answeredCard2 };
+    }
     let answeredCard;
     for (const [messageId, record] of updates) {
-      const input = {
+      const applied = await this.updateTrackedCard(messageId, {
         itemNumber: item.number,
         botName: bot,
         title: record?.title || title,
         answer: label
-      };
-      const card2 = buildAnsweredDecisionCard(input);
-      try {
-        await this.deps.updateCard(messageId, card2);
-        if (messageId === cardMessageId) answeredCard = card2;
-      } catch (error) {
-        this.deps.log(
-          `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF08Card 2.0\uFF09\uFF0C\u5C1D\u8BD5\u65E7\u7248\u5361\u7247\uFF1A${error instanceof Error ? error.message : String(error)}`,
-          "warn"
-        );
-        try {
-          const legacy = buildLegacyAnsweredDecisionCard(input);
-          await this.deps.updateCard(messageId, legacy);
-          if (messageId === cardMessageId) answeredCard = legacy;
-        } catch (retryError) {
-          this.deps.log(
-            `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${retryError instanceof Error ? retryError.message : String(retryError)}`,
-            "error"
-          );
-        }
-      } finally {
-        try {
-          await this.deps.registry.forget(messageId);
-        } catch (forgetError) {
-          this.deps.log(
-            `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${forgetError instanceof Error ? forgetError.message : String(forgetError)}`,
-            "warn"
-          );
-        }
-      }
+      });
+      if (messageId === cardMessageId) answeredCard = applied;
     }
     return {
       ok: true,
-      message: `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`,
+      message,
       ...answeredCard ? { answeredCard } : {}
     };
   }
@@ -147250,6 +147319,12 @@ var Bridge = class {
     const attachment = attachmentParts.join("\n\n");
     if (this.turnCancelled(item, control)) return;
     let groupContext = "";
+    let fetchedGroupItems = null;
+    const commitGroupContextItems = () => {
+      if (!fetchedGroupItems) return;
+      this.groupContextCursors.remember(item.chatId, bot, fetchedGroupItems);
+      fetchedGroupItems = null;
+    };
     if (item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
       if (!this.threadContextSkipLogged) {
         this.threadContextSkipLogged = true;
@@ -147267,7 +147342,9 @@ var Bridge = class {
           isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false,
           ...incremental ? {
             since: this.groupContextCursors.get(item.chatId, bot),
-            onFetched: (items) => this.groupContextCursors.remember(item.chatId, bot, items)
+            onFetched: (items) => {
+              fetchedGroupItems = items;
+            }
           } : {}
         });
         if (this.turnCancelled(item, control)) return;
@@ -147313,6 +147390,7 @@ var Bridge = class {
       mediaState.handoffStarted = true;
       await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
       if (this.turnCancelled(item, control)) return;
+      commitGroupContextItems();
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -147354,6 +147432,7 @@ var Bridge = class {
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
     }
     if (this.turnCancelled(item, control)) return;
+    commitGroupContextItems();
     const progress = await this.startProgressCard(
       item,
       bot,
@@ -150628,12 +150707,17 @@ var FeishuBridgeRuntime = class {
     const channel = instance.channel;
     const budgetOverride = runtimeOverrides.cardActionBudgetMs;
     const budgetMs = typeof budgetOverride === "number" && Number.isFinite(budgetOverride) && budgetOverride > 0 ? budgetOverride : CARD_ACTION_IMMEDIATE_BUDGET_MS;
+    let timedOut = false;
     const answer = Promise.resolve().then(
       () => instance.itemAnswers.answerByOption({
         itemNumber: parsed.itemNumber,
         askEventId: parsed.askEventId,
         optionIndex: parsed.optionIndex,
-        cardMessageId: messageId
+        cardMessageId: messageId,
+        // The clicked card is only handed back raw while the callback is
+        // still inside the immediate budget. After the timeout, deliver must
+        // update it (and other same-round cards) in the background as usual.
+        deferClickedCardUpdate: () => !timedOut
       })
     ).then(
       (result2) => ({ kind: "result", result: result2 }),
@@ -150641,7 +150725,10 @@ var FeishuBridgeRuntime = class {
     );
     let timer;
     const timeout = new Promise((resolve2) => {
-      timer = setTimeout(() => resolve2({ kind: "timeout" }), budgetMs);
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve2({ kind: "timeout" });
+      }, budgetMs);
       timer.unref?.();
     });
     let outcome;
@@ -150672,6 +150759,7 @@ var FeishuBridgeRuntime = class {
   }
   /** Background completion of a card answer that exceeded the immediate budget. */
   finishLateCardAction(instance, channel, operatorOpenId, outcome) {
+    if (!this.isCurrentInstance(instance)) return;
     if (outcome.kind === "error") {
       this.logEvent(
         "error",

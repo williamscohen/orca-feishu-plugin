@@ -1440,13 +1440,18 @@ class FeishuBridgeRuntime {
         : CARD_ACTION_IMMEDIATE_BUDGET_MS
     // Attach handlers immediately: a timed-out request leaves the answer
     // running in the background, and an eventual rejection must be observed.
+    let timedOut = false
     const answer: Promise<Exclude<CardActionOutcome, { kind: 'timeout' }>> = Promise.resolve()
       .then(() =>
         instance.itemAnswers.answerByOption({
           itemNumber: parsed.itemNumber,
           askEventId: parsed.askEventId,
           optionIndex: parsed.optionIndex,
-          cardMessageId: messageId
+          cardMessageId: messageId,
+          // The clicked card is only handed back raw while the callback is
+          // still inside the immediate budget. After the timeout, deliver must
+          // update it (and other same-round cards) in the background as usual.
+          deferClickedCardUpdate: () => !timedOut
         })
       )
       .then(
@@ -1455,7 +1460,10 @@ class FeishuBridgeRuntime {
       )
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<CardActionOutcome>((resolve) => {
-      timer = setTimeout(() => resolve({ kind: 'timeout' }), budgetMs)
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve({ kind: 'timeout' })
+      }, budgetMs)
       ;(timer as { unref?: () => void }).unref?.()
     })
     let outcome: CardActionOutcome
@@ -1500,6 +1508,7 @@ class FeishuBridgeRuntime {
     operatorOpenId: string,
     outcome: Exclude<CardActionOutcome, { kind: 'timeout' }>
   ): void {
+    if (!this.isCurrentInstance(instance)) return
     if (outcome.kind === 'error') {
       this.logEvent(
         'error',
