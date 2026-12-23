@@ -8125,7 +8125,7 @@ function failingForegroundGateway(options: {
   }
 }
 
-const BAD_TOKEN = 'sk-badfixture-1234'
+const BAD_TOKEN = 'fake-api-key'
 test('a foreground failed turn stops waiting early with a sanitized DM notice and clears recovery', async () => {
   const clock = { now: 3_000_000 }
   const storage = memoryStorage({ mappings: DM_MAPPING })
