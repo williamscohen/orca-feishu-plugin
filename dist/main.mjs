@@ -142239,6 +142239,26 @@ function cleanText(value, maxLength) {
   if (/[\u0000-\u001f\u007f]/.test(trimmed2)) return "";
   return trimmed2;
 }
+function cleanSessionKey(value) {
+  if (typeof value !== "string") return "";
+  const trimmed2 = value.trim();
+  if (!trimmed2 || trimmed2.length > MAX_KEY_LENGTH) return "";
+  if (/[\u0001-\u001f\u007f]/.test(trimmed2)) return "";
+  const parts = trimmed2.split("\0");
+  if (parts.some((part) => part.trim() === "")) return "";
+  const parsed = parseMappingKey(trimmed2);
+  if (parsed === null) return "";
+  if (parts.length > 1) {
+    const second = parts[1];
+    if (second.startsWith("thread:")) {
+      if (!parsed.threadKey) return "";
+    } else if (!parsed.botName) {
+      return "";
+    }
+  }
+  if (parts.length > 2 && !parsed.threadKey) return "";
+  return trimmed2;
+}
 function optionalText(value) {
   const cleaned = cleanText(value, MAX_ID_LENGTH);
   return cleaned || void 0;
@@ -142249,7 +142269,7 @@ function finiteTime(value) {
 function normalizeOpenRun(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw;
-  const key = cleanText(value.key, MAX_KEY_LENGTH);
+  const key = cleanSessionKey(value.key);
   const bot = cleanText(value.bot, MAX_BOT_LENGTH);
   const orcaChatId = cleanText(value.orcaChatId, MAX_ID_LENGTH);
   const messageId = cleanText(value.messageId, MAX_ID_LENGTH);
@@ -142458,7 +142478,7 @@ var OpenRunStore = class {
     });
   }
   removeByKey(key) {
-    const normalized = cleanText(key, MAX_KEY_LENGTH);
+    const normalized = cleanSessionKey(key);
     if (!normalized) return Promise.resolve(false);
     return this.removeMatching((run) => run.key === normalized);
   }
@@ -142625,7 +142645,9 @@ function openRunPolicyMessage(run) {
     mentionAll: false,
     senderType: "user",
     rawContentType: "text",
-    content: "[recovered]"
+    content: "[recovered]",
+    ...run.threadId ? { threadId: run.threadId } : {},
+    ...run.rootId ? { rootId: run.rootId } : {}
   };
 }
 
@@ -147024,6 +147046,7 @@ var Bridge = class {
     if (control) {
       cancelledTurn = !control.cancelled;
       control.cancelled = true;
+      control.recalled = true;
       const progress = control.progress;
       control.progress = null;
       progress?.dispose();
@@ -147053,6 +147076,14 @@ var Bridge = class {
     if (!this.active()) return true;
     if (control?.cancelled) return true;
     return this.recalls.has(item.messageId);
+  }
+  /**
+   * Explicit recall is terminal for recovery metadata, while a bridge stop is
+   * not: stop clears `recalls` and must keep a handoff recoverable after
+   * restart. `control.recalled` preserves the recall marker across that clear.
+   */
+  explicitlyRecalled(item, control) {
+    return control?.recalled === true || this.recalls.has(item.messageId);
   }
   /** Best-effort reaction removal by the exact reaction id (no reads). */
   async endReaction(item, reaction) {
@@ -147636,16 +147667,19 @@ var Bridge = class {
       const written = await this.mappings.set(key, orcaChatId, this.now(), scope);
       if (written.ok) {
         this.notifyMappingChanged();
-        const persisted = await this.persistOpenRun(
-          item,
-          bot,
-          key,
-          orcaChatId,
-          ref,
-          baseline,
-          sentAt
-        );
-        runTtlMs = persisted.ttlMs;
+        if (!this.explicitlyRecalled(item, control)) {
+          const persisted = await this.persistOpenRun(
+            item,
+            bot,
+            key,
+            orcaChatId,
+            ref,
+            baseline,
+            sentAt
+          );
+          runTtlMs = persisted.ttlMs;
+          if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref);
+        }
       }
       if (this.turnCancelled(item, control)) return;
       if (!written.ok) {
@@ -147662,16 +147696,19 @@ var Bridge = class {
       sentAt = this.now();
       mediaState.handoffStarted = true;
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
-      const persisted = await this.persistOpenRun(
-        item,
-        bot,
-        key,
-        orcaChatId,
-        ref,
-        baseline,
-        sentAt
-      );
-      runTtlMs = persisted.ttlMs;
+      if (!this.explicitlyRecalled(item, control)) {
+        const persisted = await this.persistOpenRun(
+          item,
+          bot,
+          key,
+          orcaChatId,
+          ref,
+          baseline,
+          sentAt
+        );
+        runTtlMs = persisted.ttlMs;
+        if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref);
+      }
     }
     if (this.turnCancelled(item, control)) return;
     const progress = await this.startProgressCard(
@@ -148101,6 +148138,7 @@ ${cleanBody}` : cleanBody;
         if (this.active()) await settleDone();
         return;
       }
+      await settleDelivered();
       if (await bail()) return;
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
       if (await bail()) return;
@@ -148111,6 +148149,7 @@ ${cleanBody}` : cleanBody;
         if (this.active()) await settleDone();
         return;
       }
+      await settleDelivered();
       if (await bail()) return;
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
       if (await bail()) return;
@@ -152568,7 +152607,7 @@ var FeishuBridgeRuntime = class {
    * the bridge still belonging to this instance so a late recovery can never
    * install a watch on a retired or replaced connection.
    */
-  async recoverOpenRuns(instance, expectedChannel) {
+  async recoverOpenRuns(instance, expectedChannel, accumulate = false) {
     if (this.disposed || instance.retired || !this.isCurrentInstance(instance)) return 0;
     const bridge = instance.bridge;
     if (!bridge) return 0;
@@ -152586,8 +152625,9 @@ var FeishuBridgeRuntime = class {
       return 0;
     }
     if (expectedChannel && instance.channel !== expectedChannel) return 0;
-    const changed = instance.recoveredRuns !== recovered;
-    instance.recoveredRuns = recovered;
+    const nextRecovered = accumulate ? recovered > 0 ? (instance.recoveredRuns ?? 0) + recovered : instance.recoveredRuns : recovered;
+    const changed = instance.recoveredRuns !== nextRecovered;
+    instance.recoveredRuns = nextRecovered;
     if (recovered > 0) {
       this.logEvent("info", "bridge", `\u5DF2\u6062\u590D ${recovered} \u4E2A\u5F85\u56DE\u63A8\u4EFB\u52A1\u3002`, instance.profile.id);
     }
@@ -152692,7 +152732,7 @@ var FeishuBridgeRuntime = class {
       if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(instance, "connected");
       this.triggerAvatarRefresh(instance);
-      void this.recoverOpenRuns(instance, channel).catch(() => {
+      void this.recoverOpenRuns(instance, channel, true).catch(() => {
       });
     });
     if (typeof channel.onRawEvent === "function") {

@@ -15,6 +15,7 @@ import {
   ASYNC_WATCH_TTL_MS,
   MAX_ASYNC_WATCHES
 } from './async-watch'
+import { parseMappingKey } from './route'
 
 /** One pending handoff's recovery metadata. No message or reply text. */
 export interface OpenRunRecord {
@@ -74,6 +75,33 @@ function cleanText(value: unknown, maxLength: number): string {
   return trimmed
 }
 
+/**
+ * Session keys are `mappingKey` values, so multi-bot and group-topic keys
+ * legitimately contain `\u0000` segment separators. Validate the whole shape
+ * through `parseMappingKey` while still rejecting other controls, empty
+ * segments and reserved prototype keys.
+ */
+function cleanSessionKey(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > MAX_KEY_LENGTH) return ''
+  if (/[\u0001-\u001f\u007f]/.test(trimmed)) return ''
+  const parts = trimmed.split('\u0000')
+  if (parts.some((part) => part.trim() === '')) return ''
+  const parsed = parseMappingKey(trimmed)
+  if (parsed === null) return ''
+  if (parts.length > 1) {
+    const second = parts[1]!
+    if (second.startsWith('thread:')) {
+      if (!parsed.threadKey) return ''
+    } else if (!parsed.botName) {
+      return ''
+    }
+  }
+  if (parts.length > 2 && !parsed.threadKey) return ''
+  return trimmed
+}
+
 function optionalText(value: unknown): string | undefined {
   const cleaned = cleanText(value, MAX_ID_LENGTH)
   return cleaned || undefined
@@ -90,7 +118,7 @@ function finiteTime(value: unknown): number | null {
 export function normalizeOpenRun(raw: unknown): OpenRunRecord | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = raw as Record<string, unknown>
-  const key = cleanText(value.key, MAX_KEY_LENGTH)
+  const key = cleanSessionKey(value.key)
   const bot = cleanText(value.bot, MAX_BOT_LENGTH)
   const orcaChatId = cleanText(value.orcaChatId, MAX_ID_LENGTH)
   const messageId = cleanText(value.messageId, MAX_ID_LENGTH)
@@ -356,7 +384,7 @@ export class OpenRunStore {
   }
 
   removeByKey(key: string): Promise<boolean> {
-    const normalized = cleanText(key, MAX_KEY_LENGTH)
+    const normalized = cleanSessionKey(key)
     if (!normalized) return Promise.resolve(false)
     return this.removeMatching((run) => run.key === normalized)
   }
@@ -566,6 +594,8 @@ export function openRunPolicyMessage(run: OpenRunRecord): PolicyMessage {
     mentionAll: false,
     senderType: 'user',
     rawContentType: 'text',
-    content: '[recovered]'
+    content: '[recovered]',
+    ...(run.threadId ? { threadId: run.threadId } : {}),
+    ...(run.rootId ? { rootId: run.rootId } : {})
   }
 }

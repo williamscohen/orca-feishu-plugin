@@ -10902,3 +10902,56 @@ test('an SDK reconnected event keeps a pending watch recoverable and the late an
     await worker.deactivate()
   }
 })
+
+test('a reconnected event with no new recovered runs keeps the existing recoveredRuns count', async () => {
+  const now = Date.now()
+  const channel = fakeChannel([])
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      },
+      openRuns: [workerOpenRun({ startedAt: now, turnStartedAt: now })]
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' }
+  })
+  try {
+    const status = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.recoveredRuns === 1
+    )
+    assert.equal((status as { recoveredRuns?: number }).recoveredRuns, 1)
+    channel.emit('reconnected', {})
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+    const after = (await worker.request('status.get')) as {
+      recoveredRuns?: number
+      profiles: Array<{ recoveredRuns?: number }>
+    }
+    assert.equal(after.recoveredRuns, 1)
+    assert.equal(after.profiles[0]?.recoveredRuns, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})

@@ -3191,7 +3191,8 @@ class FeishuBridgeRuntime {
    */
   private async recoverOpenRuns(
     instance: AppInstance,
-    expectedChannel?: LarkChannel
+    expectedChannel?: LarkChannel,
+    accumulate = false
   ): Promise<number> {
     if (this.disposed || instance.retired || !this.isCurrentInstance(instance)) return 0
     const bridge = instance.bridge
@@ -3218,8 +3219,13 @@ class FeishuBridgeRuntime {
       return 0
     }
     if (expectedChannel && instance.channel !== expectedChannel) return 0
-    const changed = instance.recoveredRuns !== recovered
-    instance.recoveredRuns = recovered
+    const nextRecovered = accumulate
+      ? recovered > 0
+        ? (instance.recoveredRuns ?? 0) + recovered
+        : instance.recoveredRuns
+      : recovered
+    const changed = instance.recoveredRuns !== nextRecovered
+    instance.recoveredRuns = nextRecovered
     if (recovered > 0) {
       this.logEvent('info', 'bridge', `已恢复 ${recovered} 个待回推任务。`, instance.profile.id)
     }
@@ -3345,7 +3351,7 @@ class FeishuBridgeRuntime {
       // Reconnected channel gets a fresh avatar sync; the epoch gate discards
       // any refresh started on the previous connection.
       this.triggerAvatarRefresh(instance)
-      void this.recoverOpenRuns(instance, channel).catch(() => {})
+      void this.recoverOpenRuns(instance, channel, true).catch(() => {})
     })
     // Message recall arrives as a raw IM event, not a normalized message.
     // The handler is defensive and never lets a malformed/foreign event throw

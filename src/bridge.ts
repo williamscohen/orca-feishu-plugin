@@ -529,6 +529,8 @@ interface QueueState {
 interface TurnControl {
   messageId: string
   cancelled: boolean
+  /** Set only by an explicit recall so a stop can still retain recovery metadata. */
+  recalled?: boolean
   reaction: ReactionHandle | null
   progress: ProgressCards | null
   streaming: StreamingReplyController | null
@@ -1003,6 +1005,7 @@ export class Bridge {
     if (control) {
       cancelledTurn = !control.cancelled
       control.cancelled = true
+      control.recalled = true
       const progress = control.progress
       control.progress = null
       progress?.dispose()
@@ -1047,6 +1050,15 @@ export class Bridge {
     if (!this.active()) return true
     if (control?.cancelled) return true
     return this.recalls.has(item.messageId)
+  }
+
+  /**
+   * Explicit recall is terminal for recovery metadata, while a bridge stop is
+   * not: stop clears `recalls` and must keep a handoff recoverable after
+   * restart. `control.recalled` preserves the recall marker across that clear.
+   */
+  private explicitlyRecalled(item: { messageId: string }, control?: TurnControl | null): boolean {
+    return control?.recalled === true || this.recalls.has(item.messageId)
   }
 
   /** Best-effort reaction removal by the exact reaction id (no reads). */
@@ -1884,16 +1896,21 @@ export class Bridge {
       const written = await this.mappings.set(key, orcaChatId, this.now(), scope)
       if (written.ok) {
         this.notifyMappingChanged()
-        const persisted = await this.persistOpenRun(
-          item,
-          bot,
-          key,
-          orcaChatId,
-          ref,
-          baseline,
-          sentAt
-        )
-        runTtlMs = persisted.ttlMs
+        if (!this.explicitlyRecalled(item, control)) {
+          const persisted = await this.persistOpenRun(
+            item,
+            bot,
+            key,
+            orcaChatId,
+            ref,
+            baseline,
+            sentAt
+          )
+          runTtlMs = persisted.ttlMs
+          // A recall that landed while the serialized store write was in
+          // flight must not be resurrected by that write.
+          if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref)
+        }
       }
       if (this.turnCancelled(item, control)) return
       if (!written.ok) {
@@ -1913,17 +1930,21 @@ export class Bridge {
       mediaState.handoffStarted = true
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
       // Persist immediately (even if a stop committed while the handoff was in
-      // flight) so a crash/restart can still recover this turn.
-      const persisted = await this.persistOpenRun(
-        item,
-        bot,
-        key,
-        orcaChatId,
-        ref,
-        baseline,
-        sentAt
-      )
-      runTtlMs = persisted.ttlMs
+      // flight) so a crash/restart can still recover this turn. An explicit
+      // recall is different: it must never be resurrected by a late persist.
+      if (!this.explicitlyRecalled(item, control)) {
+        const persisted = await this.persistOpenRun(
+          item,
+          bot,
+          key,
+          orcaChatId,
+          ref,
+          baseline,
+          sentAt
+        )
+        runTtlMs = persisted.ttlMs
+        if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref)
+      }
     }
 
     // The handoff may have been the call that was already in flight; the card
@@ -2465,6 +2486,9 @@ export class Bridge {
         if (this.active()) await settleDone()
         return
       }
+      // Text is already visible: record the delivered ref before images/files
+      // so a stop during those later sends cannot make a restart resend text.
+      await settleDelivered()
       if (await bail()) return
       // Message-level key: `watch.key` is conversation-level, so reusing it
       // would silently drop every later async image/file in the same chat.
@@ -2479,6 +2503,7 @@ export class Bridge {
         if (this.active()) await settleDone()
         return
       }
+      await settleDelivered()
       if (await bail()) return
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
       if (await bail()) return

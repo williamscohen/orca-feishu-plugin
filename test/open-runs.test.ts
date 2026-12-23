@@ -263,3 +263,93 @@ test('openRunPolicyMessage builds a constant placeholder policy message for reco
     content: '[recovered]'
   })
 })
+
+test('openRunPolicyMessage carries recovered threadId and rootId when present', () => {
+  const run = record({
+    chatType: 'group',
+    chatId: 'oc_group',
+    threadId: 'omt_thr_1',
+    rootId: 'om_root_1'
+  })
+  const message = openRunPolicyMessage(run)
+  assert.equal(message.threadId, 'omt_thr_1')
+  assert.equal(message.rootId, 'om_root_1')
+  const withoutThreads = openRunPolicyMessage(record())
+  assert.equal('threadId' in withoutThreads, false)
+  assert.equal('rootId' in withoutThreads, false)
+})
+
+test('normalizeOpenRun accepts multi-bot and group-topic mapping keys and rejects malformed keys', () => {
+  for (const key of [
+    'oc_chat\u0000Helper',
+    'oc_chat\u0000thread:om_root',
+    'oc_chat\u0000Helper\u0000thread:om_root'
+  ]) {
+    assert.equal(normalizeOpenRun(record({ key }))?.key, key)
+  }
+  for (const key of [
+    '',
+    'oc_chat\u0000',
+    'oc_chat\u0000\u0000thread:om_root',
+    'oc_chat\u0000Helper\u0000',
+    'oc_chat\u0000Helper\u0000bad',
+    'oc_chat\u0000thread:',
+    'oc_chat\u0000thread:   ',
+    'oc_chat\u0000Helper\u0000thread:',
+    'oc_chat\nbad',
+    '__proto__',
+    'constructor',
+    'oc_chat\u0000__proto__',
+    'oc_chat\u0000thread:constructor',
+    'x'.repeat(321)
+  ]) {
+    assert.equal(normalizeOpenRun(record({ key })), null, `expected ${JSON.stringify(key)} to fail`)
+  }
+})
+
+test('OpenRunStore persists, recovers and removes multi-bot and threaded session keys', async () => {
+  const storage = memoryStorage()
+  const store = new OpenRunStore(storage, 'default', { now: () => 1_100 })
+  const cases = [
+    { key: 'oc_chat\u0000Helper', bot: 'Helper' },
+    { key: 'oc_chat\u0000thread:om_root', bot: 'TestBot' },
+    { key: 'oc_chat\u0000Helper\u0000thread:om_root', bot: 'Helper' }
+  ]
+  for (const [index, item] of cases.entries()) {
+    await store.put(
+      record({
+        key: item.key,
+        bot: item.bot,
+        handoffRef: `ref-${index}`,
+        messageId: `m-${index}`
+      })
+    )
+  }
+  assert.deepEqual(
+    store.entries().map((run) => run.key),
+    cases.map((item) => item.key)
+  )
+  assert.ok(Array.isArray(storage.data.get('openRuns')))
+
+  const reloaded = new OpenRunStore(storage, 'default', { now: () => 1_100 })
+  await reloaded.load()
+  assert.deepEqual(
+    reloaded.entries().map((run) => run.key),
+    cases.map((item) => item.key)
+  )
+  assert.equal(await reloaded.removeByKey('oc_chat\u0000Helper'), true)
+  assert.equal(
+    reloaded
+      .entries()
+      .some((run) => run.key === 'oc_chat\u0000Helper'),
+    false
+  )
+  assert.equal(await reloaded.removeByKey('oc_chat\u0000Helper\u0000thread:om_root'), true)
+  assert.deepEqual(
+    reloaded.entries().map((run) => run.key),
+    ['oc_chat\u0000thread:om_root']
+  )
+  assert.equal(await reloaded.removeByKey('oc_chat\u0000'), false)
+  assert.equal(await reloaded.removeByKey('oc_chat\u0000__proto__'), false)
+})
+

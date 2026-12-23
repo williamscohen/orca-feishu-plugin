@@ -8293,3 +8293,365 @@ test('a background watch that later fails sends one sanitized notice and removes
     ctx.stateFile.cleanup()
   }
 })
+
+test('recall during sendHandoff never persists a resurrected open run', async () => {
+  const clock = { now: 8_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const handoffEntered = deferred()
+  const releaseHandoff = deferred()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff() {
+      handoffEntered.resolve()
+      await releaseHandoff.promise
+    },
+    async readReply() {
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await handoffEntered.promise
+    await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    releaseHandoff.resolve()
+    await settle(ctx.bridge)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    const reloaded = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    await reloaded.load()
+    assert.equal(reloaded.entries().length, 0)
+  } finally {
+    releaseHandoff.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall during the new-chat mapping write never persists an open run', async () => {
+  const clock = { now: 8_500_000 }
+  const storage = memoryStorage()
+  const baseSet = storage.set.bind(storage)
+  const mappingEntered = deferred()
+  const releaseMapping = deferred()
+  let pausedMapping = false
+  storage.set = async (key, value) => {
+    if (key === 'mappings' && !pausedMapping) {
+      pausedMapping = true
+      mappingEntered.resolve()
+      await releaseMapping.promise
+    }
+    return baseSet(key, value)
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const chats: BotChatView[] = [openChat('chat-old')]
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff({ chat, subject }) {
+      if (chat === 'new') {
+        chats.push({
+          id: 'chat-new',
+          title: orcaTitle(subject),
+          lastActivityAt: 0,
+          lastSaid: null,
+          closed: false
+        })
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, newChatTimeoutMs: 500, newChatPollMs: 5, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    const message: IncomingMessage = { ...dm('m-new', 'hello'), chatId: 'oc_new_chat' }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await mappingEntered.promise
+    await ctx.bridge.handleRecall('m-new', 'oc_new_chat')
+    releaseMapping.resolve()
+    await settle(ctx.bridge)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    const reloaded = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    await reloaded.load()
+    assert.equal(reloaded.entries().length, 0)
+  } finally {
+    releaseMapping.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('restart recovery preserves threadId, rootId and multi-bot/thread mapping keys', async () => {
+  const clock = { now: 9_000_000 }
+  const storage = memoryStorage({
+    mappings: {
+      'oc_group\u0000thread:om_root': { orcaChatId: 'chat-group', updatedAt: 1 },
+      'oc_helper\u0000Helper': { orcaChatId: 'chat-helper', updatedAt: 1 },
+      'oc_group\u0000Helper\u0000thread:om_root': { orcaChatId: 'chat-group', updatedAt: 1 }
+    }
+  })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const baselineHash = hashTranscriptAnchor(emptyTranscriptSnapshot())
+  const base = {
+    bot: 'TestBot',
+    chatType: 'group' as const,
+    chatId: 'oc_group',
+    senderId: 'ou_user',
+    mentioned: true,
+    baselineCount: 0,
+    baselineEntryHash: baselineHash,
+    startedAt: clock.now,
+    turnStartedAt: clock.now,
+    ttlMs: 30 * 60_000
+  }
+  await openRuns.put(
+    recoveryRecord({
+      ...base,
+      key: 'oc_group\u0000thread:om_root',
+      orcaChatId: 'chat-group',
+      messageId: 'm-thread',
+      handoffRef: 'r-thread',
+      threadId: 'omt_thread',
+      rootId: 'om_root'
+    })
+  )
+  await openRuns.put(
+    recoveryRecord({
+      ...base,
+      key: 'oc_helper\u0000Helper',
+      bot: 'Helper',
+      chatType: 'p2p',
+      chatId: 'oc_helper',
+      orcaChatId: 'chat-helper',
+      messageId: 'm-helper',
+      handoffRef: 'r-helper'
+    })
+  )
+  await openRuns.put(
+    recoveryRecord({
+      ...base,
+      key: 'oc_group\u0000Helper\u0000thread:om_root',
+      bot: 'Helper',
+      orcaChatId: 'chat-group',
+      messageId: 'm-helper-thread',
+      handoffRef: 'r-helper-thread',
+      threadId: 'omt_thread',
+      rootId: 'om_root'
+    })
+  )
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 3)
+    for (const key of [
+      'oc_group\u0000thread:om_root',
+      'oc_helper\u0000Helper',
+      'oc_group\u0000Helper\u0000thread:om_root'
+    ]) {
+      assert.equal(ctx.bridge.asyncWatcher.has(key), true, `missing recovered watch ${key}`)
+    }
+    const watches = (
+      ctx.bridge.asyncWatcher as unknown as {
+        watches: Map<string, { item: { threadId?: string; rootId?: string } }>
+      }
+    ).watches
+    const threaded = watches.get('oc_group\u0000thread:om_root')!.item
+    assert.equal(threaded.threadId, 'omt_thread')
+    assert.equal(threaded.rootId, 'om_root')
+    const helperThread = watches.get('oc_group\u0000Helper\u0000thread:om_root')!.item
+    assert.equal(helperThread.threadId, 'omt_thread')
+    assert.equal(helperThread.rootId, 'om_root')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a stop after async text succeeds records deliveredRefs and prevents text resend after restart', async () => {
+  const clock = { now: 9_500_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const turn = asyncTurnGateway('chat-1')
+  const image = Buffer.from('89504e470d0a1a0a', 'hex')
+  let bridgeRef: { stop(): void } | null = null
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 30, asyncTtlMs: 60_000 },
+      config: { asyncPushEnabled: true },
+      outboundImages: {
+        async collect() {
+          return { text: 'late text', images: [{ source: image }] }
+        }
+      },
+      onSend: async (_chatId, input) => {
+        if ('image' in input) bridgeRef?.stop()
+      }
+    }
+  )
+  bridgeRef = ctx.bridge
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(openRuns.entries().length, 1)
+    turn.answer('late text ![pic](/tmp/a.png)')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    await drainUntil(async () => openRuns.entries().length === 0)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(deliveredRefs.has('m1'), true)
+    const textSends = ctx.sent.filter((record) =>
+      JSON.stringify(record.input).includes('late text')
+    )
+    assert.equal(textSends.length, 1)
+    assert.equal(ctx.sent.some((record) => 'image' in record.input), true)
+
+    const openRuns2 = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs2 = new DeliveredRefStore(storage, 'default')
+    const ctx2 = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: turn.gateway,
+        storage,
+        openRuns: openRuns2,
+        deliveredRefs: deliveredRefs2,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.equal(await ctx2.bridge.recoverOpenRuns(), 0)
+      assert.equal(ctx2.bridge.asyncWatcher.size, 0)
+      await ctx2.bridge.asyncWatcher.pollOnce()
+      const resent = ctx2.sent.filter((record) =>
+        JSON.stringify(record.input).includes('late text')
+      )
+      assert.equal(resent.length, 0)
+      assert.equal(openRuns2.entries().length, 0)
+    } finally {
+      ctx2.stateFile.cleanup()
+    }
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recall during new-chat discovery never writes a mapping or open run', async () => {
+  const clock = { now: 8_750_000 }
+  const storage = memoryStorage()
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const discoveryEntered = deferred()
+  const releaseDiscovery = deferred()
+  const chats: BotChatView[] = [openChat('chat-old')]
+  let listCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      listCalls += 1
+      if (listCalls === 2) {
+        discoveryEntered.resolve()
+        await releaseDiscovery.promise
+      }
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff({ chat, subject }) {
+      if (chat === 'new') {
+        chats.push({
+          id: 'chat-new',
+          title: orcaTitle(subject),
+          lastActivityAt: 0,
+          lastSaid: null,
+          closed: false
+        })
+      }
+    },
+    async readReply() {
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, newChatTimeoutMs: 500, newChatPollMs: 5, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    const message: IncomingMessage = { ...dm('m-discovery-recall', 'hello'), chatId: 'oc_discovery' }
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    await discoveryEntered.promise
+    await ctx.bridge.handleRecall('m-discovery-recall', 'oc_discovery')
+    releaseDiscovery.resolve()
+    await settle(ctx.bridge)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(await ctx.mappings.get('oc_discovery'), null)
+  } finally {
+    releaseDiscovery.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
