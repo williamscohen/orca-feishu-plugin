@@ -1,6 +1,6 @@
-# Community listing materials — 0.8.0
+# Community listing materials — 0.9.0
 
-Store-listing copy and visual assets for Feishu Bridge 0.8.0. The icon,
+Store-listing copy and visual assets for Feishu Bridge 0.9.0. The icon,
 cover and six console screenshots are original works committed under
 `assets/`; the screenshots are rendered from the real built panel
 (`dist/panel.html` + `dist/panel.js` + `dist/panel.css`) with synthetic
@@ -10,9 +10,10 @@ example data and contain no real tenant information.
 
 Feishu / Lark messages ↔ Orca Bot, without Webhooks or MCP. Minimal
 permissions (`secrets:own` + `storage:own`), zero telemetry, enterprise TLS
-out of the box, multi-app support, rich media/file transfer, Card 2.0 reply
-modes, and a bilingual 5-tab console. Unofficial plugin; not affiliated with
-Feishu or Lark.
+out of the box, restart recovery with terminal outcome classes, in-place
+decision card callbacks, incremental group context, multi-app support, rich
+media/file transfer, Card 2.0 reply modes, and a bilingual 5-tab console.
+Unofficial plugin; not affiliated with Feishu or Lark.
 
 ## Feature highlights
 
@@ -20,20 +21,41 @@ Feishu or Lark.
   Orca bot, and start chatting. Supports multiple apps in parallel, group
   picker, topic-thread isolation, and session-binding management (view,
   rebind idle bindings, or reset to a new session).
+- **Restart recovery & terminal outcomes**: persisted minimal pending-run
+  metadata (`openRuns`, no message bodies or previews) re-registers unexpired
+  async watches after reconnect behind four gates (TTL, async push switch,
+  access policy, delivered/recalled idempotency); a bounded `deliveredRefs`
+  ring prevents duplicate replies across restarts and fails closed on transient
+  read errors; terminal outcomes are classified as `completed` / `failed` /
+  `chat_closed` / `expired`, with sanitized early notices.
+- **Decision card callback loop**: `card.action.trigger` re-queries the item,
+  validates the operator against the app DM allowlist, applies idempotent
+  in-place updates (✅ answered) immediately, and falls back to a local quote
+  reply for v0.9+ tracked cards or `/answer` for any card. New QR apps
+  auto-subscribe the callback; pre-v0.9 apps can upgrade by enabling
+  `card.action.trigger` and publishing, or re-running QR authorization.
 - **Security by default**: default-deny allowlists for DM, groups and strict
   group senders; App Secret only in the OS keyring / plugin secrets; redacted
   logs; no telemetry; no Webhook or MCP; TLS verification stays enabled with
-  the system root CA merged in.
+  the system root CA merged in; v0.9.0 adds P3 micro-hardening.
 - **Full media and file pipeline**: inbound/outbound images with long-PNG
   slicing, bounded inbound text/code/log attachments, explicit outbound local
   file links, and random-nonce temporary media naming.
 - **Card 2.0 reading experience**: four reply card modes (smart fold / compact
-  first screen / expanded / classic bubbles), Card 2.0 decision cards for
-  `Needs you`, and async push after a long task times out.
+  first screen / expanded / classic bubbles), CardKit 2.0 streaming replies,
+  Card 2.0 decision cards for `Needs you`, and async push after a long task
+  times out.
+- **Group history incremental cursor**: optional group recent context now reads
+  the full bounded window on the first (or reset) turn and appends only unseen
+  messages on later turns by default (`groupContextMode = 'incremental'`, memory
+  cursor cleared on `/new`, reset or reconnect); the console Routing tab offers
+  two auto-saved choice cards to switch between incremental and fixed window
+  (v0.8 behavior), disabled when group history is off.
 - **Real bot avatar and observability**: worker-fetched, validated
   `data:image/...;base64,...` avatar rendered full-bleed in the panel with a
-  monogram fallback; per-app metrics and recent-task metadata; redacted
-  in-memory diagnostic logs with level filters, copy and clear.
+  monogram fallback; per-app metrics (including compact recovered-run count in
+  the existing in-flight KPI) and recent-task metadata; redacted in-memory
+  diagnostic logs with level filters, copy and clear.
 - **Cloud doc / wiki link reading**: recognizable Feishu `docx` / `wiki` /
   `docs` links on `feishu.cn` / `larksuite.com` are read as **plain text** and
   injected as untrusted reference context (`docReadingEnabled`, default on,
@@ -55,6 +77,55 @@ Feishu or Lark.
   default-deny allowlists, pending items).
 - **Unofficial**: no Feishu/Lark trademark or Orca trust badge; the app name
   created during onboarding is `Feishu Bridge`.
+
+## What's new in 0.9.0
+
+- **Restart recovery & four terminal outcome classes**: durable `openRuns`
+  records re-register unexpired background watches on reconnect only when all
+  four gates pass (TTL, async push enabled, current allowlist policy,
+  delivered/recalled idempotency). The bounded persisted `deliveredRefs` ring
+  prevents re-sending after a crash; a transient delivered-ring read failure
+  now fails closed (`unknown`) — nothing is sent or remembered, foreground
+  defers to a background watch when allowed, and async delivery returns
+  `retry` so the registry re-registers the same watch until storage recovers
+  and the reply is delivered exactly once. Failure and chat-close terminal
+  states notify early with sanitized text (group chats get a generic notice,
+  DMs a redacted ≤200-char summary); expired watches stop cleanly.
+- **Decision card `card.action.trigger` in-place instant update**: button
+  callbacks go through the Feishu long-connection callback, re-resolve real
+  options via `orca bot item show`, validate the operator's `open_id` against
+  the app DM allowlist, require a `needs_you` item owned by a configured bot,
+  and never trust answer text from button `value`. A valid click returns the
+  in-place green ✅ answered card immediately (Card 2.0 with Card 1.0
+  fallback); repeated clicks are idempotent. New QR apps auto-subscribe
+  `card.action.trigger` with the existing `im:message` scope; pre-v0.9 apps
+  need manual callback subscription + a new version, or re-running QR auth.
+  Fallback: quote a locally tracked v0.9+ decision card with text, or DM
+  `/answer <id> <text>` which works for all cards.
+- **Group history incremental cursor & console switch**: `groupContextMode`
+  defaults to `incremental` (cursor is memory-only per session, advances only
+  after a successful non-recalled handoff; `/new`, reset/rebind or reconnect
+  clears it); `window` restores v0.8 fixed-window behavior. The Routing tab
+  adds a two-choice card grid under the group-history slider (disabled when
+  group chat/history is off or busy), saved instantly. The console Overview
+  in-flight KPI now shows a compact recovered-run subtitle
+  (`已恢复 N 个任务` / `N recovered`) without adding a fifth KPI card;
+  permissions copy explains the new callback subscription and early async
+  notices.
+- **Security micro-hardening**: four P3 hardening items: nested `/pair`
+  control-command recognition in `src/route.ts` (any prefix or depth is
+  intercepted, so pairing codes never reach group history or the bot),
+  per-session panel-send deduplication (`panelSendDedup`) in `src/main.ts`,
+  strict four-MIME (PNG/JPEG/GIF/WebP) data-URI validation in
+  `src/bot-avatar.ts`, and fixed safe fallback copy for unknown errors in
+  `src/chat-error.ts` (backend error text is never exposed); minimal
+  permissions stay exactly `secrets:own` + `storage:own`; `.gitleaksignore`
+  drops the stale temporary fork test-fixture baseline entry.
+- **Version & release prep**: version `0.9.0` across `package.json`,
+  `package-lock.json` (version fields only, zero dependency changes),
+  `orca-plugin.json`, panel brand subtitle (`v0.9.0 控制台` / `v0.9.0 Console`)
+  and `INSTALLED_PLUGIN_VERSION`; bilingual copy additions; all 6 store
+  screenshots (`1440×960`, light/dark) recaptured from the real v0.9.0 panel.
 
 ## What's new in 0.8.0
 
@@ -229,15 +300,15 @@ Feishu or Lark.
 | Asset | Requirement | Status |
 | --- | --- | --- |
 | Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 82 KB, full-bleed background |
-| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text current for 0.8.0 |
-| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 110,967 bytes, theme `light` |
-| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 112,029 bytes, theme `dark` |
-| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 138,809 bytes, theme `light` |
-| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 140,575 bytes, theme `dark` |
-| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 88,959 bytes, theme `light` |
-| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 90,191 bytes, theme `dark` |
+| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text current |
+| Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 105,262 bytes, theme `light` |
+| Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 106,439 bytes, theme `dark` |
+| Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 163,712 bytes, theme `light` |
+| Screenshot 4 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-dark.png`, 1440 × 960, 165,510 bytes, theme `dark` |
+| Screenshot 5 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-light.png`, 1440 × 960, 97,316 bytes, theme `light` |
+| Screenshot 6 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/logs-dark.png`, 1440 × 960, 98,890 bytes, theme `dark` |
 
-Total screenshot size: **681,530 bytes (≈ 0.65 MiB)** across 6 PNG files,
+Total screenshot size: **737,129 bytes (≈ 0.70 MiB)** across 6 PNG files,
 within the 8 MB total limit. All six are registered in `orca-plugin.json`
 under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
@@ -249,33 +320,49 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
   The icon is an original orca mascot with chat bubbles; the cover states the
   zero-config / minimal-permission / enterprise-TLS advantages and the
   unofficial disclaimer.
-- `assets/screenshots/` contains 6 screenshots of the real built v0.8.0 panel
+- `assets/screenshots/` contains 6 screenshots of the real built v0.9.0 panel
   (all native full-bleed 1440×960, no demo bar or layout switcher):
-  - **Overview** (`overview-light.png`, `overview-dark.png`): `v0.8.0 控制台`
+  - **Overview** (`overview-light.png`, `overview-dark.png`): `v0.9.0 控制台`
     brand subtitle, two synthetic apps in the 228px rail (second app `ops-bot`
     disabled with switch off and `已停用`), full-bleed avatar and ellipsized
     names, rail footer theme/lang controls, detail head, four-item trust strip,
-    KPI grid, `Needs you` banner, on-demand Version & Updates strip (`v0.8.0`,
-    `检查更新`), recent task metadata list (including a `cancelled` task), and
-    onboarding command chips.
-  - **Routing & replies** (`routing-light.png`, `routing-dark.png`): primary
-    bot, `/BotName` routable bots, Card 2.0 four-mode picker with inline SVG
-    wireframes, CardKit 2.0 streaming replies (`streamingReplyEnabled`, default
-    on) and optional minimal metadata footer (`replyCardMetaFooter`, shown
-    toggled on in the screenshot for demonstration; code default remains `false`),
-    plus capability switches.
+    a four-card KPI grid whose in-flight card shows the compact recovered
+    counter `前台回合与异步回推 · 已恢复 1 个任务` (`recoveredRuns = 1`, no
+    fifth KPI card), `Needs you` banner, on-demand Version & Updates strip
+    (`v0.9.0`, `检查更新`), recent task metadata list (including a `cancelled`
+    task), and onboarding command chips.
+  - **Routing & replies** (`routing-light.png`, `routing-dark.png`, scrolled to
+    the `群聊设置` card): end of the capabilities card (`云文档直读`,
+    `回复同步等待时长`), then the full group card — `允许群聊` switch on,
+    allowlist count hint + jump button, group reply-location dual cards
+    (`群内回复（默认）` selected / `私聊触发者`), per-topic session switch,
+    group-recent-context slider at 20 (hint with manual `im:message.group_msg`
+    note), the new **`群历史读取方式`** dual cards
+    (`首轮全量 + 续聊增量（推荐）` selected / `每次固定窗口` v0.8 behavior),
+    optional per-group overrides and the `GROUP_CONTEXT` untrusted-boundary
+    notice, plus the routing footnote.
   - **Diagnostic logs** (`logs-light.png`, `logs-dark.png`): current-app
     description, level filter pills, redacted badge, copy/refresh/clear
-    actions, and redacted v0.8.0 log rows including the worker
-    `[WARN] [stream] cardkit:card:write missing on legacy app; degraded per connection to Card 2.0`
-    silent-degradation example.
+    actions, and 12 redacted v0.9.0 log rows including restart recovery
+    (`open-runs` re-registered pending run after reconnect), group incremental
+    cursor advanced, decision card in-place update via `card.action.trigger`,
+    terminal outcome class `expired`, `deliveredRefs` update, and the legacy
+    CardKit 2.0 silent-degradation warning.
 - Screenshot provenance: a temporary Node `http` server on `127.0.0.1`
-  (outside the repo) served the final built `dist/panel.*` files plus a
-  preview page injecting a mock `window.orca` frame API with synthetic data
-  and inline synthetic PNG data-URI avatars; headless Chrome rendered the
-  six views. The harness was not committed and made no external requests and
-  touched no real plugin storage or credentials.
-- `orca-plugin.json` version is `0.8.0`; capabilities remain exactly
+  (outside the repo) served the final built `dist/panel.*` files and a
+  `window.orca` frame API mock injected with synthetic data (two fabricated
+  profiles, fabricated ids, synthetic logs/tasks, inline synthetic PNG
+  data-URI avatars); headless Chrome via CDP rendered the six views. The
+  same harness also ran a 17-scenario self-test at wide `1440×960` and narrow
+  `520×800`, light/dark and zh/en: root vertical scroll reachable on
+  overview/routing at both widths, no horizontal overflow
+  (`scrollWidth <= innerWidth`), four KPI cards with recovered subtitle not
+  overflowing, group-history mode toggle `incremental -> window -> incremental`
+  persisted through `config.save`, both mode cards disabled at
+  `groupRecentContextMessages = 0` and when `groupsEnabled = false`, and zero
+  console/page errors across all scenarios. The harness was not committed and
+  made no external requests and touched no real plugin storage or credentials.
+- `orca-plugin.json` version is `0.9.0`; capabilities remain exactly
   `secrets:own` + `storage:own`.
 - No mockup HTML is committed; `git ls-files | grep -i mockup` is empty.
 
@@ -283,12 +370,12 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
 
 | File | Scene | Theme | Dimensions | Bytes | Caption |
 | --- | --- | --- | --- | --- | --- |
-| `assets/screenshots/overview-light.png` | Overview: KPI, Needs you, Version & Updates and recent tasks | `light` | 1440 × 960 | 110,967 | 概览：KPI、Needs you 与最近任务 |
-| `assets/screenshots/overview-dark.png` | Overview (dark) | `dark` | 1440 × 960 | 112,029 | 概览（深色）：KPI、Needs you 与最近任务 |
-| `assets/screenshots/routing-light.png` | Routing: multi-bot, Card 2.0 modes and CardKit 2.0 streaming | `light` | 1440 × 960 | 138,809 | 路由与回复：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/routing-dark.png` | Routing (dark) | `dark` | 1440 × 960 | 140,575 | 路由与回复（深色）：多 Bot 路由与 Card 2.0 阅读模式 |
-| `assets/screenshots/logs-light.png` | Logs: level filters and redacted view | `light` | 1440 × 960 | 88,959 | 诊断日志：级别筛选与脱敏日志视图 |
-| `assets/screenshots/logs-dark.png` | Logs (dark) | `dark` | 1440 × 960 | 90,191 | 诊断日志（深色）：级别筛选与脱敏日志视图 |
+| `assets/screenshots/overview-light.png` | Overview v0.9.0: recovered-run KPI, Needs you, Version & Updates and recent tasks | `light` | 1440 × 960 | 105,262 | 概览 v0.9.0：恢复计数 KPI、Needs you 与最近任务 |
+| `assets/screenshots/overview-dark.png` | Overview v0.9.0 (dark) | `dark` | 1440 × 960 | 106,439 | 概览 v0.9.0（深色）：恢复计数 KPI、Needs you 与最近任务 |
+| `assets/screenshots/routing-light.png` | Routing v0.9.0: group settings and group history read-mode dual cards | `light` | 1440 × 960 | 163,712 | 路由与回复 v0.9.0：群历史读取方式双卡片与群聊设置 |
+| `assets/screenshots/routing-dark.png` | Routing v0.9.0 (dark) | `dark` | 1440 × 960 | 165,510 | 路由与回复 v0.9.0（深色）：群历史读取方式双卡片与群聊设置 |
+| `assets/screenshots/logs-light.png` | Logs v0.9.0: level filters and redacted recovery/card/group rows | `light` | 1440 × 960 | 97,316 | 诊断日志 v0.9.0：级别筛选与脱敏日志视图 |
+| `assets/screenshots/logs-dark.png` | Logs v0.9.0 (dark) | `dark` | 1440 × 960 | 98,890 | 诊断日志 v0.9.0（深色）：级别筛选与脱敏日志视图 |
 
 ## Checklist
 
@@ -296,11 +383,13 @@ under `screenshots` with required `alt`, optional `caption`, and `theme`.
 - [x] Add a 1600 × 1000 WEBP cover.
 - [x] Wire the icon/cover into the manifest.
 - [x] Render and add six screenshots (overview / routing / logs × light / dark)
-      at 1440 × 960 from the real built panel with synthetic data.
+      at 1440 × 960 from the real built v0.9.0 panel with synthetic data.
 - [x] Verify dimensions (≥1280 × 800), per-file bytes (≤1536 KB) and total
       bytes (≤8 MB); check light/dark contrast, avatar full-bleed rendering,
       no overflow/truncation, no empty states.
-- [x] Register the six screenshots in `orca-plugin.json` with `alt`,
+- [x] Register the six screenshots in `orca-plugin.json` with updated `alt`,
       `caption` and `theme`; run `orca plugin validate .`.
+- [x] Run headless CDP self-test (wide/narrow × light/dark × zh/en) with zero
+      console/page errors and refreshed store screenshots.
 - [x] Confirm no mockup HTML, harness or real credentials are committed.
 - [ ] Owner review of listing copy before submission.

@@ -7,6 +7,7 @@ import {
   MAX_ASYNC_WATCHES,
   asyncPushStillAllowed,
   resolveTerminalOutcome,
+  type AsyncWatch,
   type AsyncWatchRegistration
 } from '../src/async-watch'
 import { Bridge, HANDOFF_STATIC_PREFIX, type BridgeGateway, type ChannelPort } from '../src/bridge'
@@ -560,6 +561,186 @@ test('the registry keeps an in-flight onReply marked until it succeeds or fails'
     if (fail) assert.ok(logs.some((line) => line.includes('异步回推失败')))
     else assert.equal(logs.length, 0)
   }
+})
+
+test('cancel(key) during an in-flight onReply retry never revives the cancelled watch', async () => {
+  const entered = deferred()
+  const release = deferred()
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async () => {
+      entered.resolve()
+      await release.promise
+      return 'retry'
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-cancel-retry'))
+  const polling = registry.pollOnce()
+  await entered.promise
+  assert.equal(registry.has('k-cancel-retry'), false)
+  assert.equal(registry.isDelivering('k-cancel-retry'), true)
+  registry.cancel('k-cancel-retry')
+  release.resolve()
+  await polling
+  assert.equal(registry.has('k-cancel-retry'), false)
+  assert.equal(registry.size, 0)
+  assert.equal(registry.isDelivering('k-cancel-retry'), false)
+})
+
+test('cancelMessage during an in-flight onReply retry cancels the active delivery', async () => {
+  const entered = deferred()
+  const release = deferred()
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async () => {
+      entered.resolve()
+      await release.promise
+      return 'retry'
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-recall-retry'))
+  const polling = registry.pollOnce()
+  await entered.promise
+  assert.equal(registry.has('k-recall-retry'), false)
+  assert.equal(registry.cancelMessage('m1'), true)
+  assert.equal(registry.cancelMessage('other-message'), false)
+  release.resolve()
+  await polling
+  assert.equal(registry.has('k-recall-retry'), false)
+  assert.equal(registry.size, 0)
+})
+
+test('registering a replacement during an in-flight onReply retry keeps only the new watch', async () => {
+  const entered = deferred()
+  const release = deferred()
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  const seen: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async (watch) => {
+      seen.push(watch.item.messageId)
+      entered.resolve()
+      await release.promise
+      return 'retry'
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-replace-retry'))
+  const polling = registry.pollOnce()
+  await entered.promise
+  registry.register({
+    ...watchRegistration('k-replace-retry'),
+    item: { ...watchRegistration('k-replace-retry').item, messageId: 'm2' }
+  })
+  release.resolve()
+  await polling
+  assert.deepEqual(seen, ['m1'])
+  assert.equal(registry.has('k-replace-retry'), true)
+  assert.equal(registry.size, 1)
+  // Only the replacement is polled again; the cancelled in-flight watch is not.
+  await registry.pollOnce()
+  assert.deepEqual(seen, ['m1', 'm2'])
+  assert.equal(registry.has('k-replace-retry'), true)
+  assert.equal(registry.size, 1)
+})
+
+test('cancelling a same-key replacement during an in-flight retry never revives the old watch', async () => {
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  for (const cancellation of ['cancel-key', 'recall-replacement'] as const) {
+    const entered = deferred()
+    const release = deferred()
+    const registry = new AsyncWatchRegistry({
+      readReply: async () => ({ state: 'done', entries }),
+      getConfig: () => DEFAULT_CONFIG,
+      now: () => 1000,
+      log: () => {},
+      onReply: async () => {
+        entered.resolve()
+        await release.promise
+        return 'retry'
+      },
+      autoStart: false
+    })
+    registry.register(watchRegistration('k-replace-cancel-retry'))
+    const polling = registry.pollOnce()
+    await entered.promise
+    registry.register({
+      ...watchRegistration('k-replace-cancel-retry'),
+      item: { ...watchRegistration('k-replace-cancel-retry').item, messageId: 'm2' }
+    })
+    assert.equal(registry.has('k-replace-cancel-retry'), true)
+    if (cancellation === 'cancel-key') {
+      registry.cancel('k-replace-cancel-retry')
+    } else {
+      // Recalling only the replacement leaves its messageId distinct from the
+      // in-flight W1, so W1 is blocked solely by register()'s cancellation
+      // mark; without that mark W1 would be revived here.
+      assert.equal(registry.cancelMessage('m2'), true)
+    }
+    assert.equal(registry.has('k-replace-cancel-retry'), false)
+    assert.equal(registry.size, 0)
+    release.resolve()
+    await polling
+    assert.equal(registry.has('k-replace-cancel-retry'), false)
+    assert.equal(registry.size, 0)
+  }
+})
+
+test('a normal onReply retry re-adds the same watch and the next poll delivers once', async () => {
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  let calls = 0
+  const watches: AsyncWatch[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1000,
+    log: () => {},
+    onReply: async (watch) => {
+      watches.push(watch)
+      calls += 1
+      return calls === 1 ? 'retry' : 'settled'
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-normal-retry'))
+  await registry.pollOnce()
+  assert.equal(calls, 1)
+  assert.equal(registry.has('k-normal-retry'), true)
+  assert.equal(registry.size, 1)
+  await registry.pollOnce()
+  assert.equal(calls, 2)
+  assert.equal(watches.length, 2)
+  assert.equal(watches[0], watches[1], 'the same watch object must be re-added in place')
+  assert.equal(registry.has('k-normal-retry'), false)
+  assert.equal(registry.size, 0)
 })
 
 test('Bridge.isSessionBusy is true while the async push send is pending', async () => {

@@ -167,9 +167,9 @@ test('text draft save copy covers every text draft, not just allowlists', () => 
   assert.ok(I18N.en.routingFootnote.toLowerCase().includes('async'))
 })
 
-test('v0.8.0 console copy covers version label, updates, CardKit streaming, group picker and session send', () => {
-  assert.equal(I18N.zh.brandSub, 'v0.8.0 控制台')
-  assert.equal(I18N.en.brandSub, 'v0.8.0 Console')
+test('v0.9.0 console copy covers version label, recovered runs and group context mode', () => {
+  assert.equal(I18N.zh.brandSub, 'v0.9.0 控制台')
+  assert.equal(I18N.en.brandSub, 'v0.9.0 Console')
   for (const lang of LANGS) {
     assert.ok(I18N[lang].permDesc.includes('cardkit:card:write'), `${lang}.permDesc cardkit`)
     for (const key of [
@@ -188,9 +188,28 @@ test('v0.8.0 console copy covers version label, updates, CardKit streaming, grou
       'bindingPreviewHide',
       'bindingSend',
       'bindingSendOfflineTip',
-      'bindingSendSubmit'
+      'bindingSendSubmit',
+      'groupContextModeLabel',
+      'groupContextModeHint',
+      'groupContextIncremental',
+      'groupContextIncrementalDesc',
+      'groupContextWindow',
+      'groupContextWindowDesc',
+      'kpiRecovered',
+      'kpiActiveSubWithRecovered'
     ]) {
       assert.ok(I18N[lang][key]?.trim().length > 0, `${lang}.${key}`)
     }
+    assert.ok(I18N[lang].capItemCardsHint.includes('card.action.trigger'), `${lang} card trigger`)
+    assert.ok(
+      I18N[lang].capAsyncHint.includes('恢复') || I18N[lang].capAsyncHint.toLowerCase().includes('resum'),
+      `${lang} async recovery`
+    )
   }
+  assert.ok(I18N.zh.kpiRecovered.includes('{count}'))
+  assert.ok(I18N.en.kpiRecovered.includes('{count}'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('仅适用于 v0.9+ 发出且当前 worker 本地追踪的卡片'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('对所有卡片始终有效'))
+  assert.ok(I18N.en.capItemCardsHint.includes('only for v0.9+ cards tracked locally by the current worker'))
+  assert.ok(I18N.en.capItemCardsHint.includes('always valid for all cards'))
 })

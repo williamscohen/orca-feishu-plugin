@@ -9396,3 +9396,309 @@ test('foreground reply and failure gates suppress duplicates already in delivere
     }
   }
 })
+
+test('a transient delivered-ref read failure in a foreground forward sends nothing and retries once readable', async () => {
+  const clock = { now: 15_000_000 }
+  const base = memoryStorage({ mappings: DM_MAPPING })
+  let failDeliveredRead = true
+  let deliveredWrites = 0
+  const storage: MemoryStorage = {
+    data: base.data,
+    async get(key) {
+      if (failDeliveredRead && key.startsWith('deliveredRefs')) throw new Error('read failed')
+      return base.get(key)
+    },
+    async set(key, value) {
+      if (key.startsWith('deliveredRefs')) deliveredWrites += 1
+      return base.set(key, value)
+    },
+    async delete(key) {
+      base.data.delete(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const parked = parkedForegroundGateway('m-fg-transient', {
+    kind: 'reply',
+    text: 'foreground retry answer'
+  })
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: parked.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-transient', 'hello')), {
+      allowed: true
+    })
+    await parked.waitEntered
+    parked.release()
+    await settle(ctx.bridge)
+    // Unknown delivered state: fail closed. No reply, no failure notice, no
+    // delivered-ref write, and the open run stays for a later retry.
+    assert.equal(ctx.sent.length, 0, 'nothing may be sent while delivered state is unknown')
+    assert.equal(deliveredWrites, 0, 'deliveredRefs must not be polluted')
+    assert.equal(deliveredRefs.has('m-fg-transient'), false)
+    assert.equal(openRuns.entries().length, 1)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1, 'a retry watch keeps the reply eligible')
+
+    failDeliveredRead = false
+    await ctx.bridge.asyncWatcher.pollOnce()
+    await drainUntil(async () => openRuns.entries().length === 0)
+    const replies = ctx.sent.filter((record) =>
+      JSON.stringify(record.input).includes('foreground retry answer')
+    )
+    assert.equal(replies.length, 1, 'the recovered poll delivers exactly once')
+    assert.equal(deliveredRefs.has('m-fg-transient'), true)
+    assert.equal(deliveredRefs.entries().length, 1)
+    assert.ok(deliveredWrites >= 1)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    parked.release()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a foreground unknown delivered-ref read with async push disabled ends failed and error, not timeout', async () => {
+  for (const withProgress of [false, true]) {
+    const clock = { now: 17_000_000 }
+    const base = memoryStorage({ mappings: DM_MAPPING })
+    let deliveredWrites = 0
+    const storage: MemoryStorage = {
+      data: base.data,
+      async get(key) {
+        if (key.startsWith('deliveredRefs')) throw new Error('read failed')
+        return base.get(key)
+      },
+      async set(key, value) {
+        if (key.startsWith('deliveredRefs')) deliveredWrites += 1
+        return base.set(key, value)
+      },
+      async delete(key) {
+        base.data.delete(key)
+      }
+    }
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    const parked = parkedForegroundGateway('m-fg-unknown-off', {
+      kind: 'reply',
+      text: 'must not send'
+    })
+    const tasks = taskRecorder()
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: parked.gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        observer: tasks.observer,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+        config: { asyncPushEnabled: false },
+        ...(withProgress ? { progress: true } : {})
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-unknown-off', 'hello')), {
+        allowed: true
+      })
+      await parked.waitEntered
+      parked.release()
+      await settle(ctx.bridge)
+      // Fail closed with async retry unavailable: no reply, no failure notice,
+      // no delivered-ref write, and the open run stays for reconnect recovery.
+      assert.equal(
+        ctx.sent.some((record) => JSON.stringify(record.input).includes('must not send')),
+        false
+      )
+      assert.equal(ctx.sent.some((record) => textOf(record) !== null), false)
+      if (!withProgress) assert.equal(ctx.sent.length, 0)
+      assert.equal(deliveredWrites, 0, 'deliveredRefs must not be polluted')
+      assert.equal(deliveredRefs.has('m-fg-unknown-off'), false)
+      assert.equal(deliveredRefs.entries().length, 0)
+      assert.equal(openRuns.entries().length, 1)
+      assert.equal(ctx.bridge.asyncWatcher.size, 0)
+      assert.deepEqual(
+        tasks.finishes,
+        [{ id: 'm-fg-unknown-off', outcome: 'error' }],
+        'without an async retry the task is error, never timeout'
+      )
+      if (withProgress) {
+        const last = cardHeader(ctx.updates.at(-1)!.card)
+        assert.equal(last.template, 'red')
+        assert.equal(last.title.content, '❌ 回复转发失败')
+        assert.equal(
+          JSON.stringify(ctx.updates.at(-1)!.card).includes('等待超时'),
+          false,
+          'the progress card must not stay in timeout state'
+        )
+      }
+    } finally {
+      parked.release()
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a recall during the unknown delivered-ref progress finish registers no watch and no timeout finish', async () => {
+  const clock = { now: 18_000_000 }
+  const base = memoryStorage({ mappings: DM_MAPPING })
+  const storage: MemoryStorage = {
+    data: base.data,
+    async get(key) {
+      if (key.startsWith('deliveredRefs')) throw new Error('read failed')
+      return base.get(key)
+    },
+    async set(key, value) {
+      return base.set(key, value)
+    },
+    async delete(key) {
+      base.data.delete(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const parked = parkedForegroundGateway('m-fg-unknown-recall', {
+    kind: 'reply',
+    text: 'must not send'
+  })
+  const tasks = taskRecorder()
+  const finishUpdateEntered = deferred()
+  const releaseFinishUpdate = deferred()
+  let heldFinishUpdate = false
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: parked.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      observer: tasks.observer,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true },
+      progress: true,
+      channelOverrides: {
+        async updateCard(_messageId, card) {
+          if (JSON.stringify(card).includes('等待超时')) {
+            heldFinishUpdate = true
+            finishUpdateEntered.resolve()
+            await releaseFinishUpdate.promise
+          }
+        }
+      }
+    }
+  )
+  try {
+    const handling = ctx.bridge.handleMessage(dm('m-fg-unknown-recall', 'hello'))
+    await parked.waitEntered
+    parked.release()
+    await finishUpdateEntered.promise
+    assert.equal(heldFinishUpdate, true)
+    await ctx.bridge.handleRecall('m-fg-unknown-recall', 'oc_dm_1')
+    releaseFinishUpdate.resolve()
+    assert.deepEqual(await handling, { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(
+      tasks.finishes.some((finish) => finish.outcome === 'timeout'),
+      false,
+      'a recalled turn must not be marked timeout after the unknown progress finish'
+    )
+  } finally {
+    releaseFinishUpdate.resolve()
+    parked.release()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a transient delivered-ref read failure in an async reply keeps the watch and retries once readable', async () => {
+  const clock = { now: 16_000_000 }
+  const base = memoryStorage({ mappings: DM_MAPPING })
+  let failDeliveredRead = true
+  let deliveredWrites = 0
+  const storage: MemoryStorage = {
+    data: base.data,
+    async get(key) {
+      if (failDeliveredRead && key.startsWith('deliveredRefs')) throw new Error('read failed')
+      return base.get(key)
+    },
+    async set(key, value) {
+      if (key.startsWith('deliveredRefs')) deliveredWrites += 1
+      return base.set(key, value)
+    },
+    async delete(key) {
+      base.data.delete(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const turn = asyncTurnGateway('chat-1')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 30, asyncTtlMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-bg-transient', 'hello')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(openRuns.entries().length, 1)
+    const sentBefore = ctx.sent.length
+
+    turn.answer('async retry answer', 'm-bg-transient', 'user-1')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    // Unknown delivered state: no send, no remember, no settleDone, and the
+    // watch is re-registered so the next poll can deliver.
+    assert.equal(ctx.sent.length, sentBefore, 'no async push may go out while unknown')
+    assert.equal(deliveredWrites, 0, 'deliveredRefs must not be polluted')
+    assert.equal(deliveredRefs.has('m-bg-transient'), false)
+    assert.equal(openRuns.entries().length, 1)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+
+    failDeliveredRead = false
+    await ctx.bridge.asyncWatcher.pollOnce()
+    await drainUntil(async () => openRuns.entries().length === 0)
+    const pushes = ctx.sent.filter((record) =>
+      JSON.stringify(record.input).includes('async retry answer')
+    )
+    assert.equal(pushes.length, 1, 'the recovered poll delivers exactly once')
+    assert.equal(deliveredRefs.has('m-bg-transient'), true)
+    assert.equal(deliveredRefs.entries().length, 1)
+    assert.ok(deliveredWrites >= 1)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})

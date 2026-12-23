@@ -142,9 +142,8 @@ export interface AppProfileView {
   groupRecentContextOverrides: string[]
   /**
    * `incremental` sends only new messages; `window` re-sends the recent window.
-   * Optional so older panel snapshots remain structurally assignable.
    */
-  groupContextMode?: GroupContextMode
+  groupContextMode: GroupContextMode
   hasSecret: boolean
   /**
    * Monotonic per-profile revision. It is assigned once per id and survives a

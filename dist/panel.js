@@ -529,15 +529,16 @@
     streamingReplyEnabled: true,
     replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
-    groupRecentContextOverrides: []
+    groupRecentContextOverrides: [],
+    groupContextMode: "incremental"
   };
   var DEFAULT_APP_NAME = "Feishu App";
   function isBlankAppProfile(app) {
-    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled && app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
+    return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled && app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0 && app.groupContextMode === DEFAULT_CONFIG.groupContextMode;
   }
 
   // src/panel/state.ts
-  var INSTALLED_PLUGIN_VERSION = "0.8.0";
+  var INSTALLED_PLUGIN_VERSION = "0.9.0";
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
   }
@@ -597,7 +598,8 @@
     "replyCardMode",
     "streamingReplyEnabled",
     "replyCardMetaFooter",
-    "groupRecentContextMessages"
+    "groupRecentContextMessages",
+    "groupContextMode"
   ];
   function isDiscreteDraftKey(key) {
     return DISCRETE_DRAFT_KEYS.includes(key);
@@ -632,7 +634,8 @@
       streamingReplyEnabled: config.streamingReplyEnabled,
       replyCardMetaFooter: config.replyCardMetaFooter,
       groupRecentContextMessages: config.groupRecentContextMessages,
-      groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
+      groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides),
+      groupContextMode: config.groupContextMode
     };
   }
   function parseIdLines(text) {
@@ -739,7 +742,8 @@ ${value}` : value;
       groupRecentContextMessages: draft.groupRecentContextMessages,
       groupRecentContextOverrides: parseGroupRecentContextOverrideText(
         draft.groupRecentContextOverrides
-      )
+      ),
+      groupContextMode: draft.groupContextMode
     };
   }
   function sameList(left, right) {
@@ -816,6 +820,9 @@ ${value}` : value;
     }
     if (patch.groupRecentContextMessages !== void 0) {
       merged.groupRecentContextMessages = patch.groupRecentContextMessages;
+    }
+    if (patch.groupContextMode !== void 0) {
+      merged.groupContextMode = patch.groupContextMode;
     }
     return draftToInput(merged);
   }
@@ -915,6 +922,9 @@ ${value}` : value;
     if (pendingDiscreteKeys.has("groupRecentContextMessages")) {
       merged.groupRecentContextMessages = draft.groupRecentContextMessages;
     }
+    if (pendingDiscreteKeys.has("groupContextMode")) {
+      merged.groupContextMode = draft.groupContextMode;
+    }
     return merged;
   }
   function discreteValueMatches(draft, values, key) {
@@ -959,6 +969,8 @@ ${value}` : value;
         return draft.replyCardMetaFooter === values.replyCardMetaFooter;
       case "groupRecentContextMessages":
         return draft.groupRecentContextMessages === values.groupRecentContextMessages;
+      case "groupContextMode":
+        return draft.groupContextMode === values.groupContextMode;
     }
   }
   function rollbackDiscreteDraft(draft, attempted, saved, keys) {
@@ -1025,6 +1037,9 @@ ${value}` : value;
           break;
         case "groupRecentContextMessages":
           next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages };
+          break;
+        case "groupContextMode":
+          next = { ...next, groupContextMode: saved.groupContextMode };
           break;
       }
     }
@@ -1652,7 +1667,7 @@ ${value}` : value;
   var I18N = {
     zh: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v0.8.0 \u63A7\u5236\u53F0",
+      brandSub: "v0.9.0 \u63A7\u5236\u53F0",
       railApps: "\u98DE\u4E66\u5E94\u7528\uFF08{count}\uFF09",
       railAppsEmpty: "\u6682\u65E0\u5E94\u7528",
       addApp: "\u63A5\u5165\u98DE\u4E66\u5E94\u7528",
@@ -1726,6 +1741,8 @@ ${value}` : value;
       kpiSessionsSub: "\u5F53\u524D\u6620\u5C04\u7684\u4F1A\u8BDD",
       kpiActive: "\u8FDB\u884C\u4E2D / \u5F02\u6B65\u8DDF\u8E2A",
       kpiActiveSub: "\u524D\u53F0\u56DE\u5408\u4E0E\u5F02\u6B65\u56DE\u63A8",
+      kpiActiveSubWithRecovered: "\u524D\u53F0\u56DE\u5408\u4E0E\u5F02\u6B65\u56DE\u63A8 \xB7 \u5DF2\u6062\u590D {count} \u4E2A\u4EFB\u52A1",
+      kpiRecovered: "\u5DF2\u6062\u590D {count} \u4E2A\u4EFB\u52A1",
       kpiBlocked: "\u5DF2\u62E6\u622A\u672A\u6388\u6743",
       kpiBlockedSub: "\u524D\u5F80\u62E6\u622A\u5BA1\u8BA1 \u2192",
       kpiBlockedSubZero: "\u6682\u65E0\u62E6\u622A\u8BB0\u5F55",
@@ -1871,7 +1888,7 @@ ${value}` : value;
       capFiles: "\u5141\u8BB8\u6587\u4EF6\u53CC\u5411\u4F20\u8F93",
       capFilesHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u5165\u7AD9\u6587\u672C/\u4EE3\u7801/\u65E5\u5FD7\u6587\u4EF6\u4E0B\u8F7D\u5230\u672C\u673A\u4E34\u65F6\u76EE\u5F55\uFF08\u5355\u6761\u6700\u591A 3 \u4E2A\u3001\u6BCF\u4E2A\u4E0D\u8D85\u8FC7 2 MB\u3001\u540E\u7F00\u6821\u9A8C\u4E0E\u4E8C\u8FDB\u5236\u63A2\u6D4B\uFF09\uFF1BBot \u53EF\u7528 [\u8BF4\u660E](\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84) \u53D1\u6587\u4EF6\uFF08\u4EC5\u9650\u53D7\u63A7\u76EE\u5F55\uFF0C\u5355\u4E2A\u4E0D\u8D85\u8FC7 20 MB\uFF0C\u6BCF\u8F6E\u6700\u591A 3 \u4E2A\uFF09\u3002",
       capAsync: "\u8D85\u65F6\u540E\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8",
-      capAsyncHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u7B49\u5F85\u8D85\u65F6\u540E\u4EFB\u52A1\u7EE7\u7EED\u5728 Orca \u540E\u53F0\u8FD0\u884C\uFF0C\u5B8C\u6210\u540E\u81EA\u52A8\u56DE\u63A8\u5230\u672C\u4F1A\u8BDD\uFF08\u6700\u957F\u8DDF\u8E2A 30 \u5206\u949F\u3001\u6BCF\u4E2A\u5E94\u7528\u6700\u591A 20 \u4E2A\u4F1A\u8BDD\uFF09\u3002\u4E4B\u540E\u7684\u65B0\u6D88\u606F\u6216 /new \u4F1A\u53D6\u6D88\u65E7\u76D1\u542C\u3002\u53EF\u5728\u4E0B\u65B9\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\u4E0E\u6700\u7EC8\u7ED3\u679C\u6807\u9898\u3002",
+      capAsyncHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u7B49\u5F85\u8D85\u65F6\u540E\u4EFB\u52A1\u7EE7\u7EED\u5728 Orca \u540E\u53F0\u8FD0\u884C\uFF0C\u5B8C\u6210\u540E\u81EA\u52A8\u56DE\u63A8\u5230\u672C\u4F1A\u8BDD\uFF08\u6700\u957F\u8DDF\u8E2A 30 \u5206\u949F\u3001\u6BCF\u4E2A\u5E94\u7528\u6700\u591A 20 \u4E2A\u4F1A\u8BDD\uFF09\u3002\u4E4B\u540E\u7684\u65B0\u6D88\u606F\u6216 /new \u4F1A\u53D6\u6D88\u65E7\u76D1\u542C\u3002\u91CD\u542F\u6216\u91CD\u8FDE\u540E\u4F1A\u81EA\u52A8\u6062\u590D\u672A\u8FC7\u671F\u7684\u76D1\u542C\uFF1B\u4EFB\u52A1\u5931\u8D25\u6216 Orca \u4F1A\u8BDD\u5173\u95ED\u65F6\u4F1A\u63D0\u524D\u53D1\u9001\u8131\u654F\u63D0\u793A\u3002\u53EF\u5728\u4E0B\u65B9\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\u4E0E\u6700\u7EC8\u7ED3\u679C\u6807\u9898\u3002",
       asyncWaitNoticeDmLabel: "\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\uFF08\u79C1\u804A\uFF09",
       asyncWaitNoticeGroupLabel: "\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\uFF08\u7FA4\u804A\uFF09",
       asyncWaitNoticeDmPlaceholder: "\u6536\u5230\uFF0C\u6211\u8FD8\u5728\u6392\u67E5\u4E2D\uFF0C\u6709\u7ED3\u679C\u4E86\u4F1A\u5728\u8FD9\u91CC\u56DE\u590D\u4F60\u3002",
@@ -1888,7 +1905,7 @@ ${value}` : value;
       asyncReplyTitleHiddenHint: "\u9690\u85CF\u6807\u9898\uFF1A\u76F4\u63A5\u4ECE\u7ED3\u679C\u6B63\u6587\u5F00\u59CB\uFF0C\u4E0D\u7559\u7A7A\u884C\uFF1B\u4FDD\u7559\u539F\u6D88\u606F\u5F15\u7528\u3001\u5361\u7247\u683C\u5F0F\u3001\u56FE\u7247\u4E0E\u9644\u4EF6\uFF0C\u5E76\u7167\u5E38\u81EA\u52A8\u53D1\u9001\u6700\u7EC8\u7ED3\u679C\u3002",
       asyncCopyDisabledHint: "\u5F00\u542F\u300C\u8D85\u65F6\u540E\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8\u300D\u540E\uFF0C\u53EF\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\u4E0E\u6700\u7EC8\u7ED3\u679C\u6807\u9898\u3002",
       capItemCards: "\u540C\u6B65\u5F85\u786E\u8BA4\u4E8B\u9879\u5361\u7247\uFF08Needs you\uFF09",
-      capItemCardsHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u53EA\u63A8\u9001\u7ED9 DM \u767D\u540D\u5355\u91CC\u663E\u5F0F\u914D\u7F6E\u7684 ou_ \u7528\u6237\uFF08\u6700\u591A 3 \u4E2A\uFF1B* \u4E0D\u4F1A\u6536\u5230\uFF09\u3002\u53EF\u901A\u8FC7\u5361\u7247\u6309\u94AE\u3001\u5F15\u7528\u5361\u7247\u56DE\u590D\u6216\u79C1\u804A /answer \u7B54\u590D\uFF1B\u7FA4\u804A\u7EDD\u4E0D\u4E0B\u53D1\u4E8B\u9879\u5185\u5BB9\u3002",
+      capItemCardsHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u53EA\u63A8\u9001\u7ED9 DM \u767D\u540D\u5355\u91CC\u663E\u5F0F\u914D\u7F6E\u7684 ou_ \u7528\u6237\uFF08\u6700\u591A 3 \u4E2A\uFF1B* \u4E0D\u4F1A\u6536\u5230\uFF09\u3002v0.9 \u8D77\u65B0\u626B\u7801\u5E94\u7528\u81EA\u52A8\u8BA2\u9605 card.action.trigger\uFF0C\u70B9\u51FB\u5361\u7247\u6309\u94AE\u53EF\u539F\u5730\u79D2\u66F4\u65B0\uFF1Bv0.9 \u524D\u5DF2\u6388\u6743\u5E94\u7528\u9700\u5728\u5F00\u653E\u5E73\u53F0\u624B\u52A8\u5F00\u542F card.action.trigger \u56DE\u8C03\u5E76\u53D1\u5E03\u7248\u672C\uFF0C\u5426\u5219\u53EF\u6539\u7528\u5F15\u7528\u5361\u7247\u56DE\u590D\uFF08\u4EC5\u9002\u7528\u4E8E v0.9+ \u53D1\u51FA\u4E14\u5F53\u524D worker \u672C\u5730\u8FFD\u8E2A\u7684\u5361\u7247\uFF09\u6216\u79C1\u804A /answer \u7B54\u590D\uFF08\u5BF9\u6240\u6709\u5361\u7247\u59CB\u7EC8\u6709\u6548\uFF09\u3002\u7FA4\u804A\u7EDD\u4E0D\u4E0B\u53D1\u4E8B\u9879\u5185\u5BB9\u3002",
       capDocReading: "\u4E91\u6587\u6863\u76F4\u8BFB",
       capDocReadingHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u6D88\u606F\u91CC\u51FA\u73B0\u98DE\u4E66\u4E91\u6587\u6863\u6216\u77E5\u8BC6\u5E93\u94FE\u63A5\u65F6\uFF0C\u673A\u5668\u4EBA\u76F4\u63A5\u8BFB\u53D6\u7EAF\u6587\u672C\u6B63\u6587\u4F5C\u4E3A\u4E0D\u53EF\u4FE1\u53C2\u8003\u4E0A\u4E0B\u6587\uFF1B\u7EAF\u6587\u672C\u53EA\u8BFB\uFF0C\u4E0D\u4E0B\u8F7D\u5185\u5D4C\u56FE\u7247\u6216\u9644\u4EF6\uFF1B\u590D\u7528\u65E2\u6709\u6743\u9650\uFF0C\u672A\u6388\u6743\u6216\u8BFB\u53D6\u5931\u8D25\u65F6\u4F18\u96C5\u964D\u7EA7\u5E76\u7ED9\u51FA\u63D0\u793A\uFF0C\u4E0D\u963B\u585E\u539F\u6D88\u606F\u3002\u5173\u95ED\u540E\u4E0D\u518D\u8BFB\u53D6\u6587\u6863\uFF0C\u4EC5\u4FDD\u7559\u94FE\u63A5\u3002",
       replyTimeoutLabel: "\u56DE\u590D\u540C\u6B65\u7B49\u5F85\u65F6\u957F",
@@ -1929,6 +1946,12 @@ ${value}` : value;
       groupThreadHint: "\u540C\u4E00\u7FA4\u804A\u4E2D\u4E0D\u540C\u8BDD\u9898\u4E32\u5404\u81EA\u6620\u5C04\u5230\u72EC\u7ACB\u7684 Orca \u4F1A\u8BDD\uFF0C\u56DE\u590D\u4E5F\u53D1\u5728\u5BF9\u5E94\u8BDD\u9898\u4E32\u5185\uFF1B\u5F00\u542F\u540E\u4E0D\u4F1A\u62C9\u53D6\u6574\u7FA4\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF08\u5373\u4F7F\u4E0B\u65B9\u6761\u6570\u5927\u4E8E 0\uFF09\u3002",
       groupContextLabel: "\u7FA4\u804A\u8FD1\u671F\u4E0A\u4E0B\u6587\u6761\u6570\uFF08\u9ED8\u8BA4 0 = \u5173\u95ED\uFF09",
       groupContextHint: "0 \u8868\u793A\u5B8C\u5168\u5173\u95ED\uFF0C\u4E0D\u8C03\u7528\u4EFB\u4F55\u7FA4\u5386\u53F2\u63A5\u53E3\u3002\u5927\u4E8E 0 \u65F6\uFF0C\u4EC5\u5BF9\u5DF2\u5141\u8BB8\u7FA4\u91CC\u76F4\u63A5 @\u673A\u5668\u4EBA \u7684\u6D88\u606F\u62C9\u53D6\u6700\u8FD1 N \u6761\u7FA4\u6D88\u606F\u4F5C\u4E3A\u4E0D\u53EF\u4FE1\u53C2\u8003\u4E0A\u4E0B\u6587\uFF1B\u7FA4\u8BDD\u9898\u9694\u79BB\u5F00\u542F\u65F6\u4F1A\u8DF3\u8FC7\u3002\u9700\u8981\u4F60\u5DF2\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u624B\u52A8\u5F00\u901A im:message.group_msg\uFF08\u4E00\u952E\u6388\u6743\u4E0D\u4F1A\u9884\u7533\u8BF7\uFF09\u3002\u672A\u6388\u6743\u3001\u63A5\u53E3\u5931\u8D25\u3001\u8D85\u65F6\u6216\u54CD\u5E94\u5F02\u5E38\u65F6\u964D\u7EA7\u4E3A\u65E0\u4E0A\u4E0B\u6587\uFF1B\u6761\u6570\u6216\u5B57\u7B26\u6570\u8D85\u9650\u65F6\u4FDD\u7559\u6700\u65B0\u6D88\u606F\u5E76\u622A\u65AD\uFF08\u6807\u8BB0 truncated\uFF09\uFF0C\u4ECD\u53D1\u9001\u90E8\u5206\u4E0A\u4E0B\u6587\u3002\u53D1\u9001\u8005\u6807\u8BC6\u533F\u540D\u5316\u4E3A Requester / Bot / User N\uFF08\u53D1\u9001\u8005\u6CA1\u6709 ID \u65F6\u56DE\u9000\u4E3A \u7FA4\u6210\u5458\uFF09\uFF0C\u63D0\u53CA\u4E2D\u7684 ID \u4F1A\u88AB\u79FB\u9664\uFF1B\u6D88\u606F\u6B63\u6587\u4E0E\u53EF\u8BFB @\u663E\u793A\u540D\u4ECD\u53EF\u80FD\u5305\u542B\u59D3\u540D\u3002\u63D2\u4EF6\u4E0D\u5355\u72EC\u7F13\u5B58\u3001\u4E0D\u5199\u63D2\u4EF6 storage\u3001\u4E0D\u8BB0\u539F\u6587\u65E5\u5FD7\uFF1B\u4F5C\u4E3A\u88AB\u5F15\u7528\u4E0A\u4E0B\u6587\uFF0C\u8BE5\u6587\u672C\u4F1A\u968F handoff \u8FDB\u5165\u5BF9\u5E94 Orca \u4F1A\u8BDD\u8BB0\u5F55\u3002",
+      groupContextModeLabel: "\u7FA4\u5386\u53F2\u8BFB\u53D6\u65B9\u5F0F",
+      groupContextModeHint: "\u63A8\u8350\u300C\u9996\u8F6E\u5168\u91CF + \u7EED\u804A\u589E\u91CF\u300D\uFF1A\u9996\u6B21\u6216\u91CD\u7F6E\u540E\u7684\u4F1A\u8BDD\u8BFB\u53D6\u5B8C\u6574\u7A97\u53E3\uFF0C\u4E4B\u540E\u4EC5\u6CE8\u5165\u6BD4\u672C\u4F1A\u8BDD\u6E38\u6807\u66F4\u65B0\u7684\u65B0\u6D88\u606F\uFF08\u6E38\u6807\u53EA\u5728\u5185\u5B58\uFF0C/new\u3001\u91CD\u7F6E\u6216\u91CD\u8FDE\u540E\u6E05\u7A7A\uFF09\u3002\u300C\u6BCF\u6B21\u56FA\u5B9A\u7A97\u53E3\u300D\u6062\u590D v0.8 \u884C\u4E3A\uFF0C\u6BCF\u8F6E\u90FD\u9644\u5E26\u6700\u8FD1 N \u6761\u6D88\u606F\u3002",
+      groupContextIncremental: "\u9996\u8F6E\u5168\u91CF + \u7EED\u804A\u589E\u91CF\uFF08\u63A8\u8350\uFF09",
+      groupContextIncrementalDesc: "\u9996\u8F6E\u6216\u65B0\u4F1A\u8BDD\u8BFB\u53D6\u5B8C\u6574\u7A97\u53E3\uFF0C\u540E\u7EED\u53EA\u8FFD\u52A0\u672A\u89C1\u8FC7\u7684\u65B0\u6D88\u606F\u3002",
+      groupContextWindow: "\u6BCF\u6B21\u56FA\u5B9A\u7A97\u53E3",
+      groupContextWindowDesc: "\u6BCF\u8F6E\u90FD\u9644\u5E26\u6700\u8FD1 N \u6761\u7FA4\u6D88\u606F\uFF08v0.8 \u884C\u4E3A\uFF09\u3002",
       groupContextOff: "0\uFF08\u5173\u95ED\uFF09",
       groupContextCount: "{n} \u6761",
       groupOverridesLabel: "\u6309\u7FA4\u8986\u76D6\uFF08\u53EF\u9009\uFF09",
@@ -2191,7 +2214,7 @@ ${value}` : value;
     },
     en: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v0.8.0 Console",
+      brandSub: "v0.9.0 Console",
       railApps: "Feishu Apps ({count})",
       railAppsEmpty: "No apps yet",
       addApp: "Add Feishu app",
@@ -2265,6 +2288,8 @@ ${value}` : value;
       kpiSessionsSub: "Currently mapped conversations",
       kpiActive: "In Flight / Async",
       kpiActiveSub: "Foreground turns and async watches",
+      kpiActiveSubWithRecovered: "Foreground turns & async watches \xB7 {count} recovered",
+      kpiRecovered: "{count} recovered",
       kpiBlocked: "Blocked Unauthorized",
       kpiBlockedSub: "Open blocked audit \u2192",
       kpiBlockedSubZero: "No blocked sources",
@@ -2410,7 +2435,7 @@ ${value}` : value;
       capFiles: "Bidirectional file transfer",
       capFilesHint: "On by default. Downloads inbound text/code/log files to a local temp dir (max 3 per message, 2 MB each, extension allowlist and binary probe); the bot can send files with [caption](absolute local path) from the controlled dir (max 20 MB each, 3 per reply).",
       capAsync: "Async push after timeout",
-      capAsyncHint: "On by default. After the wait timeout the task keeps running in Orca and pushes the final reply back here (watch up to 30 minutes, max 20 chats per app). Later messages or /new cancel old watches. Customize the wait notice and final reply title below.",
+      capAsyncHint: "On by default. After the wait timeout the task keeps running in Orca and pushes the final reply back here (watch up to 30 minutes, max 20 chats per app). Later messages or /new cancel old watches. Restart or reconnect automatically resumes unexpired watches; failed tasks or a closed Orca chat send a sanitized early notice. Customize the wait notice and final reply title below.",
       asyncWaitNoticeDmLabel: "Custom wait notice (DM)",
       asyncWaitNoticeGroupLabel: "Custom wait notice (group)",
       asyncWaitNoticeDmPlaceholder: "On it \u2014 still investigating, I'll reply here once I have a result.",
@@ -2427,7 +2452,7 @@ ${value}` : value;
       asyncReplyTitleHiddenHint: "Title hidden: the reply starts directly with the body and no leading blank line; the original quote, card format, images and attachments are kept, and the final result is still pushed automatically.",
       asyncCopyDisabledHint: "Turn on \u201CAsync push after timeout\u201D to customize the wait notice and final reply title.",
       capItemCards: "Push Needs you decision cards",
-      capItemCardsHint: "On by default. Pushes only to explicitly listed ou_ users in the DM allowlist (max 3; * receives nothing). Answer via card buttons, quoting the card, or DM /answer. Groups never receive item content.",
+      capItemCardsHint: "On by default. Pushes only to explicitly listed ou_ users in the DM allowlist (max 3; * receives nothing). New QR apps in v0.9+ auto-subscribe card.action.trigger so card buttons update in place instantly; apps authorized before v0.9 must manually enable the card.action.trigger callback and publish, or use quote-card reply (only for v0.9+ cards tracked locally by the current worker) or DM /answer (always valid for all cards). Groups never receive item content.",
       capDocReading: "Read Feishu docs directly",
       capDocReadingHint: "On by default. When a message contains a Feishu cloud doc or wiki link, the bot reads the plain-text body as untrusted reference context; read-only plain text, no embedded images or attachments are downloaded; reuses existing permissions and degrades with a notice when unauthorized or unreadable without blocking the message. Off keeps only the link.",
       replyTimeoutLabel: "Sync reply wait timeout",
@@ -2468,6 +2493,12 @@ ${value}` : value;
       groupThreadHint: "Different topic threads in the same group each map to their own Orca session and reply in that thread; when on, recent whole-group context is skipped even if the slider below is above 0.",
       groupContextLabel: "Recent group context messages (default 0 = off)",
       groupContextHint: "0 disables the feature completely and never calls any group history API. Above 0, only direct @bot messages in allowed groups read the latest N messages as untrusted reference context; topic isolation skips it. Requires manually enabling im:message.group_msg (QR authorization never pre-requests it). Missing permission, API failure, timeout or a malformed response degrades to no context; message/character caps keep the newest items and still send a partial block marked truncated. Sender ids are anonymized as Requester / Bot / User N (falling back to Group member when the sender has no id) and ids in mentions are removed, but message bodies and readable @display names may still contain names. The plugin does not cache the text, write it to plugin storage or log it; as referenced context it travels with the handoff into the Orca session record.",
+      groupContextModeLabel: "Group history read mode",
+      groupContextModeHint: "Incremental is recommended: the first or reset session reads the full bounded window and later turns add only messages newer than its cursor (memory-only; /new, reset or reconnect clears it). Fixed window restores the v0.8 behavior of sending the recent N messages on every turn.",
+      groupContextIncremental: "Incremental (Recommended)",
+      groupContextIncrementalDesc: "First or new session reads the full window; later turns append only unseen messages.",
+      groupContextWindow: "Fixed window",
+      groupContextWindowDesc: "Sends the recent N group messages on every turn (v0.8 behavior).",
       groupContextOff: "0 (off)",
       groupContextCount: "{n} msgs",
       groupOverridesLabel: "Per-group overrides (optional)",
@@ -4017,6 +4048,7 @@ ${value}` : value;
     const messagesToday = metricCount(metrics?.messagesToday);
     const activeBindings = metricCount(metrics?.activeBindings);
     const activeCount = metricCount(metrics?.activeCount);
+    const recoveredRuns = metricCount(profileStatus?.recoveredRuns) ?? 0;
     const refusedCount = metricCount(metrics?.refusedCount) ?? 0;
     const pendingCount = metricCount(profileStatus?.pendingItemsCount) ?? 0;
     const tasks = profileStatus?.recentTasks ?? [];
@@ -4061,7 +4093,7 @@ ${value}` : value;
         /* @__PURE__ */ u3("div", { class: "kpi-card", children: [
           /* @__PURE__ */ u3("div", { class: "kpi-label", children: tr("kpiActive") }),
           /* @__PURE__ */ u3("div", { class: "kpi-value", children: activeCount ?? "\u2014" }),
-          /* @__PURE__ */ u3("div", { class: `kpi-sub${(activeCount ?? 0) > 0 ? " is-up" : ""}`, children: (activeCount ?? 0) > 0 ? tr("kpiActiveSub") : "\u2014" })
+          /* @__PURE__ */ u3("div", { class: `kpi-sub${(activeCount ?? 0) > 0 || recoveredRuns > 0 ? " is-up" : ""}`, children: (activeCount ?? 0) > 0 ? recoveredRuns > 0 ? tr("kpiActiveSubWithRecovered", { count: recoveredRuns }) : tr("kpiActiveSub") : recoveredRuns > 0 ? tr("kpiRecovered", { count: recoveredRuns }) : "\u2014" })
         ] }),
         /* @__PURE__ */ u3(
           "button",
@@ -4858,6 +4890,40 @@ ${value}` : value;
             /* @__PURE__ */ u3("span", { class: "setting-hint", children: GROUP_RECENT_CONTEXT_MAX })
           ] }),
           /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupContextHint") })
+        ] }),
+        /* @__PURE__ */ u3("div", { children: [
+          /* @__PURE__ */ u3("div", { class: "setting-label field-label", children: tr("groupContextModeLabel") }),
+          /* @__PURE__ */ u3("div", { class: "choice-2col", role: "group", "aria-label": tr("groupContextModeLabel"), children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `choice-card${draft.groupContextMode === "incremental" ? " is-selected" : ""}`,
+                "aria-pressed": draft.groupContextMode === "incremental" ? "true" : "false",
+                disabled: !draft.groupsEnabled || draft.groupRecentContextMessages === 0 || busy,
+                onClick: () => props.onAutoSave({ groupContextMode: "incremental" }),
+                children: [
+                  /* @__PURE__ */ u3("strong", { class: "choice-title", children: tr("groupContextIncremental") }),
+                  /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("groupContextIncrementalDesc") })
+                ]
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `choice-card${draft.groupContextMode === "window" ? " is-selected" : ""}`,
+                "aria-pressed": draft.groupContextMode === "window" ? "true" : "false",
+                disabled: !draft.groupsEnabled || draft.groupRecentContextMessages === 0 || busy,
+                onClick: () => props.onAutoSave({ groupContextMode: "window" }),
+                children: [
+                  /* @__PURE__ */ u3("strong", { class: "choice-title", children: tr("groupContextWindow") }),
+                  /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr("groupContextWindowDesc") })
+                ]
+              }
+            )
+          ] }),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupContextModeHint") })
         ] }),
         /* @__PURE__ */ u3("details", { class: "fb-details nested-details", children: [
           /* @__PURE__ */ u3("summary", { class: "fb-details-summary", children: [
@@ -6210,6 +6276,7 @@ ${value}` : value;
     replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: [],
+    groupContextMode: "incremental",
     hasSecret: false,
     revision: 0
   };
