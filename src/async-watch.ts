@@ -421,9 +421,9 @@ export class AsyncWatchRegistry {
                 if (!settledState(reply.state) && !stable) continue
                 if (this.stopped || this.watches.get(watch.key) !== watch) continue
                 this.watches.delete(watch.key)
-                this.notifyChange()
                 this.markDelivering(watch.key, 1)
                 this.activeDeliveries.add(watch)
+                this.notifyChange()
                 let retry = false
                 try {
                   retry = (await this.deps.onReply(watch, text)) === 'retry'

@@ -300,7 +300,7 @@ Unofficial plugin; not affiliated with Feishu or Lark.
 | Asset | Requirement | Status |
 | --- | --- | --- |
 | Plugin icon | square, at least 128 × 128, PNG/WEBP, ≤256 KB | **Done** — `assets/icon.png`, 512 × 512 PNG, 82 KB, full-bleed background |
-| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text current for 0.9.0 |
+| Cover image | 16:10 recommended (1600 × 1000), at least 800 × 500, ≤1024 KB | **Done** — `assets/cover.webp`, 1600 × 1000 WEBP, 97 KB; alt text current |
 | Screenshot 1 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-light.png`, 1440 × 960, 105,262 bytes, theme `light` |
 | Screenshot 2 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/overview-dark.png`, 1440 × 960, 106,439 bytes, theme `dark` |
 | Screenshot 3 | at least 1280 × 800, ≤1536 KB | **Done** — `assets/screenshots/routing-light.png`, 1440 × 960, 163,712 bytes, theme `light` |

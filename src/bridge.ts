@@ -2121,6 +2121,7 @@ export class Bridge {
             await progress.finish(canRetryAsync ? 'timeout' : 'failed', finalBasic, finalDetail)
             control.progress = null
           }
+          if (this.turnCancelled(item, control)) return
           if (canRetryAsync) {
             this.asyncWatches.register({
               key,

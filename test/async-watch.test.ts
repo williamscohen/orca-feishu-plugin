@@ -666,6 +666,51 @@ test('registering a replacement during an in-flight onReply retry keeps only the
   assert.equal(registry.size, 1)
 })
 
+test('cancelling a same-key replacement during an in-flight retry never revives the old watch', async () => {
+  const entries = [
+    handoffEntry(),
+    { kind: 'message' as const, role: 'assistant' as const, text: 'late answer' }
+  ]
+  for (const cancellation of ['cancel-key', 'recall-replacement'] as const) {
+    const entered = deferred()
+    const release = deferred()
+    const registry = new AsyncWatchRegistry({
+      readReply: async () => ({ state: 'done', entries }),
+      getConfig: () => DEFAULT_CONFIG,
+      now: () => 1000,
+      log: () => {},
+      onReply: async () => {
+        entered.resolve()
+        await release.promise
+        return 'retry'
+      },
+      autoStart: false
+    })
+    registry.register(watchRegistration('k-replace-cancel-retry'))
+    const polling = registry.pollOnce()
+    await entered.promise
+    registry.register({
+      ...watchRegistration('k-replace-cancel-retry'),
+      item: { ...watchRegistration('k-replace-cancel-retry').item, messageId: 'm2' }
+    })
+    assert.equal(registry.has('k-replace-cancel-retry'), true)
+    if (cancellation === 'cancel-key') {
+      registry.cancel('k-replace-cancel-retry')
+    } else {
+      // Recalling only the replacement leaves its messageId distinct from the
+      // in-flight W1, so W1 is blocked solely by register()'s cancellation
+      // mark; without that mark W1 would be revived here.
+      assert.equal(registry.cancelMessage('m2'), true)
+    }
+    assert.equal(registry.has('k-replace-cancel-retry'), false)
+    assert.equal(registry.size, 0)
+    release.resolve()
+    await polling
+    assert.equal(registry.has('k-replace-cancel-retry'), false)
+    assert.equal(registry.size, 0)
+  }
+})
+
 test('a normal onReply retry re-adds the same watch and the next poll delivers once', async () => {
   const entries = [
     handoffEntry(),

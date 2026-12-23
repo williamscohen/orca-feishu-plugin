@@ -9555,6 +9555,81 @@ test('a foreground unknown delivered-ref read with async push disabled ends fail
   }
 })
 
+test('a recall during the unknown delivered-ref progress finish registers no watch and no timeout finish', async () => {
+  const clock = { now: 18_000_000 }
+  const base = memoryStorage({ mappings: DM_MAPPING })
+  const storage: MemoryStorage = {
+    data: base.data,
+    async get(key) {
+      if (key.startsWith('deliveredRefs')) throw new Error('read failed')
+      return base.get(key)
+    },
+    async set(key, value) {
+      return base.set(key, value)
+    },
+    async delete(key) {
+      base.data.delete(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const parked = parkedForegroundGateway('m-fg-unknown-recall', {
+    kind: 'reply',
+    text: 'must not send'
+  })
+  const tasks = taskRecorder()
+  const finishUpdateEntered = deferred()
+  const releaseFinishUpdate = deferred()
+  let heldFinishUpdate = false
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: parked.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      observer: tasks.observer,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true },
+      progress: true,
+      channelOverrides: {
+        async updateCard(_messageId, card) {
+          if (JSON.stringify(card).includes('等待超时')) {
+            heldFinishUpdate = true
+            finishUpdateEntered.resolve()
+            await releaseFinishUpdate.promise
+          }
+        }
+      }
+    }
+  )
+  try {
+    const handling = ctx.bridge.handleMessage(dm('m-fg-unknown-recall', 'hello'))
+    await parked.waitEntered
+    parked.release()
+    await finishUpdateEntered.promise
+    assert.equal(heldFinishUpdate, true)
+    await ctx.bridge.handleRecall('m-fg-unknown-recall', 'oc_dm_1')
+    releaseFinishUpdate.resolve()
+    assert.deepEqual(await handling, { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(
+      tasks.finishes.some((finish) => finish.outcome === 'timeout'),
+      false,
+      'a recalled turn must not be marked timeout after the unknown progress finish'
+    )
+  } finally {
+    releaseFinishUpdate.resolve()
+    parked.release()
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('a transient delivered-ref read failure in an async reply keeps the watch and retries once readable', async () => {
   const clock = { now: 16_000_000 }
   const base = memoryStorage({ mappings: DM_MAPPING })

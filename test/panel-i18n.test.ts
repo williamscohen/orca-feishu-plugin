@@ -208,4 +208,8 @@ test('v0.9.0 console copy covers version label, recovered runs and group context
   }
   assert.ok(I18N.zh.kpiRecovered.includes('{count}'))
   assert.ok(I18N.en.kpiRecovered.includes('{count}'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('仅适用于 v0.9+ 发出且当前 worker 本地追踪的卡片'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('对所有卡片始终有效'))
+  assert.ok(I18N.en.capItemCardsHint.includes('only for v0.9+ cards tracked locally by the current worker'))
+  assert.ok(I18N.en.capItemCardsHint.includes('always valid for all cards'))
 })

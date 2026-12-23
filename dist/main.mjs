@@ -142309,9 +142309,9 @@ var AsyncWatchRegistry = class {
                 if (!settledState(reply.state) && !stable) continue;
                 if (this.stopped || this.watches.get(watch.key) !== watch) continue;
                 this.watches.delete(watch.key);
-                this.notifyChange();
                 this.markDelivering(watch.key, 1);
                 this.activeDeliveries.add(watch);
+                this.notifyChange();
                 let retry2 = false;
                 try {
                   retry2 = await this.deps.onReply(watch, text2) === "retry";
@@ -148232,6 +148232,7 @@ var Bridge = class {
             await progress.finish(canRetryAsync ? "timeout" : "failed", finalBasic, finalDetail);
             control.progress = null;
           }
+          if (this.turnCancelled(item, control)) return;
           if (canRetryAsync) {
             this.asyncWatches.register({
               key,
