@@ -112,11 +112,15 @@ Unofficial plugin; not affiliated with Feishu or Lark.
   (`已恢复 N 个任务` / `N recovered`) without adding a fifth KPI card;
   permissions copy explains the new callback subscription and early async
   notices.
-- **Security micro-hardening**: four P3 hardening items across bot avatar
-  fetching/validation, chat error redaction, routing/context boundary parsing
-  and QR authorization parameters; minimal permissions stay exactly
-  `secrets:own` + `storage:own`; `.gitleaksignore` drops the stale temporary
-  fork test-fixture baseline entry.
+- **Security micro-hardening**: four P3 hardening items: nested `/pair`
+  control-command recognition in `src/route.ts` (any prefix or depth is
+  intercepted, so pairing codes never reach group history or the bot),
+  per-session panel-send deduplication (`panelSendDedup`) in `src/main.ts`,
+  strict four-MIME (PNG/JPEG/GIF/WebP) data-URI validation in
+  `src/bot-avatar.ts`, and fixed safe fallback copy for unknown errors in
+  `src/chat-error.ts` (backend error text is never exposed); minimal
+  permissions stay exactly `secrets:own` + `storage:own`; `.gitleaksignore`
+  drops the stale temporary fork test-fixture baseline entry.
 - **Version & release prep**: version `0.9.0` across `package.json`,
   `package-lock.json` (version fields only, zero dependency changes),
   `orca-plugin.json`, panel brand subtitle (`v0.9.0 控制台` / `v0.9.0 Console`)

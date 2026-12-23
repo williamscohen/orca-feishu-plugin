@@ -2112,14 +2112,16 @@ export class Bridge {
           // rememberDelivered, no forgetOpenRunRef) and never mark the turn
           // done. With async push enabled, keep the reply retryable through a
           // background watch; otherwise the persisted open run waits for the
-          // next reconnect recovery.
+          // next reconnect recovery and this turn ends as failed, not timeout.
+          const canRetryAsync =
+            config.asyncPushEnabled && asyncPushStillAllowed(item, config, this.now())
           const finalBasic = waitResult.basic
           const finalDetail = waitResult.detail
           if (progress) {
-            await progress.finish('timeout', finalBasic, finalDetail)
+            await progress.finish(canRetryAsync ? 'timeout' : 'failed', finalBasic, finalDetail)
             control.progress = null
           }
-          if (config.asyncPushEnabled && asyncPushStillAllowed(item, config, this.now())) {
+          if (canRetryAsync) {
             this.asyncWatches.register({
               key,
               bot,
@@ -2137,8 +2139,10 @@ export class Bridge {
                   }
                 : undefined
             })
+            task.finish('timeout')
+            return
           }
-          task.finish('timeout')
+          task.finish('error')
           return
         }
         if (forwarded === 'failed') await this.forgetOpenRunRef(ref)

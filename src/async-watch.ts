@@ -210,6 +210,14 @@ export class AsyncWatchRegistry {
    * send promise settles (success or failure).
    */
   private readonly delivering = new Map<string, number>()
+  /**
+   * Watches whose `onReply` promise is still running. A watch is removed from
+   * `watches` before that await, so cancellation or replacement during the
+   * await must also be able to mark the in-flight instance as cancelled and
+   * keep a `'retry'` result from putting it back into the registry.
+   */
+  private readonly activeDeliveries = new Set<AsyncWatch>()
+  private readonly cancelledDeliveries = new WeakSet<AsyncWatch>()
   private readonly deps: AsyncWatchDeps
   private readonly pollIntervalMs: number
   private readonly ttlWindowMs: number
@@ -256,6 +264,9 @@ export class AsyncWatchRegistry {
    */
   register(registration: AsyncWatchRegistration): void {
     if (this.stopped) return
+    for (const watch of this.activeDeliveries) {
+      if (watch.key === registration.key) this.cancelledDeliveries.add(watch)
+    }
     this.watches.delete(registration.key)
     while (this.watches.size >= this.maxWatches) {
       const oldest = this.watches.keys().next()
@@ -284,6 +295,9 @@ export class AsyncWatchRegistry {
 
   /** Cancels one conversation's watch. A no-op when none exists. */
   cancel(key: string): void {
+    for (const watch of this.activeDeliveries) {
+      if (watch.key === key) this.cancelledDeliveries.add(watch)
+    }
     if (!this.watches.delete(key)) return
     if (this.watches.size === 0) this.clearTimer()
     this.notifyChange()
@@ -295,6 +309,12 @@ export class AsyncWatchRegistry {
    */
   cancelMessage(messageId: string): boolean {
     let cancelled = false
+    let cancelledActive = false
+    for (const watch of this.activeDeliveries) {
+      if (watch.item.messageId !== messageId) continue
+      this.cancelledDeliveries.add(watch)
+      cancelledActive = true
+    }
     // eslint-disable-next-line unicorn/no-useless-spread
     for (const [key, watch] of [...this.watches]) {
       if (watch.item.messageId !== messageId) continue
@@ -303,7 +323,7 @@ export class AsyncWatchRegistry {
     }
     if (this.watches.size === 0) this.clearTimer()
     if (cancelled) this.notifyChange()
-    return cancelled
+    return cancelled || cancelledActive
   }
 
   /** Drops every watch and destroys the timer. */
@@ -403,6 +423,7 @@ export class AsyncWatchRegistry {
                 this.watches.delete(watch.key)
                 this.notifyChange()
                 this.markDelivering(watch.key, 1)
+                this.activeDeliveries.add(watch)
                 let retry = false
                 try {
                   retry = (await this.deps.onReply(watch, text)) === 'retry'
@@ -412,11 +433,18 @@ export class AsyncWatchRegistry {
                     'error'
                   )
                 } finally {
+                  this.activeDeliveries.delete(watch)
                   this.markDelivering(watch.key, -1)
                 }
                 // A transient store failure must not lose the late reply: put
-                // the same watch back unless a replacement already took its key.
-                if (retry && !this.stopped && !this.watches.has(watch.key)) {
+                // the same watch back unless it was cancelled or replaced while
+                // the delivery was in flight (or the registry was stopped).
+                if (
+                  retry &&
+                  !this.stopped &&
+                  !this.watches.has(watch.key) &&
+                  !this.cancelledDeliveries.has(watch)
+                ) {
                   while (this.watches.size >= this.maxWatches) {
                     const oldest = this.watches.keys().next()
                     if (oldest.done) break

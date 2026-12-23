@@ -9470,6 +9470,91 @@ test('a transient delivered-ref read failure in a foreground forward sends nothi
   }
 })
 
+test('a foreground unknown delivered-ref read with async push disabled ends failed and error, not timeout', async () => {
+  for (const withProgress of [false, true]) {
+    const clock = { now: 17_000_000 }
+    const base = memoryStorage({ mappings: DM_MAPPING })
+    let deliveredWrites = 0
+    const storage: MemoryStorage = {
+      data: base.data,
+      async get(key) {
+        if (key.startsWith('deliveredRefs')) throw new Error('read failed')
+        return base.get(key)
+      },
+      async set(key, value) {
+        if (key.startsWith('deliveredRefs')) deliveredWrites += 1
+        return base.set(key, value)
+      },
+      async delete(key) {
+        base.data.delete(key)
+      }
+    }
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    const parked = parkedForegroundGateway('m-fg-unknown-off', {
+      kind: 'reply',
+      text: 'must not send'
+    })
+    const tasks = taskRecorder()
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: parked.gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        observer: tasks.observer,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+        config: { asyncPushEnabled: false },
+        ...(withProgress ? { progress: true } : {})
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-unknown-off', 'hello')), {
+        allowed: true
+      })
+      await parked.waitEntered
+      parked.release()
+      await settle(ctx.bridge)
+      // Fail closed with async retry unavailable: no reply, no failure notice,
+      // no delivered-ref write, and the open run stays for reconnect recovery.
+      assert.equal(
+        ctx.sent.some((record) => JSON.stringify(record.input).includes('must not send')),
+        false
+      )
+      assert.equal(ctx.sent.some((record) => textOf(record) !== null), false)
+      if (!withProgress) assert.equal(ctx.sent.length, 0)
+      assert.equal(deliveredWrites, 0, 'deliveredRefs must not be polluted')
+      assert.equal(deliveredRefs.has('m-fg-unknown-off'), false)
+      assert.equal(deliveredRefs.entries().length, 0)
+      assert.equal(openRuns.entries().length, 1)
+      assert.equal(ctx.bridge.asyncWatcher.size, 0)
+      assert.deepEqual(
+        tasks.finishes,
+        [{ id: 'm-fg-unknown-off', outcome: 'error' }],
+        'without an async retry the task is error, never timeout'
+      )
+      if (withProgress) {
+        const last = cardHeader(ctx.updates.at(-1)!.card)
+        assert.equal(last.template, 'red')
+        assert.equal(last.title.content, '❌ 回复转发失败')
+        assert.equal(
+          JSON.stringify(ctx.updates.at(-1)!.card).includes('等待超时'),
+          false,
+          'the progress card must not stay in timeout state'
+        )
+      }
+    } finally {
+      parked.release()
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
 test('a transient delivered-ref read failure in an async reply keeps the watch and retries once readable', async () => {
   const clock = { now: 16_000_000 }
   const base = memoryStorage({ mappings: DM_MAPPING })

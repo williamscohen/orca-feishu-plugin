@@ -23,7 +23,7 @@
 - 控制台权限说明补齐新扫码应用自动订阅回调与存量应用升级说明，异步回推说明补充重启恢复监听与失败/会话关闭提前提示。
 
 ### 4. 安全微加固
-- 4 项 P3 级微加固（Bot 头像拉取与校验、聊天错误文本脱敏、路由/群历史边界解析、二维码授权参数处理）继续收紧输入校验与输出脱敏，不改变最小权限与零遥测架构。
+- 4 项 P3 级微加固：`src/route.ts` 嵌套 `/pair` 控制指令识别（任意前缀与深度均拦截，配对码不进入群历史或 Bot）；`src/main.ts` 面板直发按会话隔离的幂等去重（`panelSendDedup`）；`src/bot-avatar.ts` 严格 4 种 MIME（PNG/JPEG/GIF/WebP）data URI 校验；`src/chat-error.ts` 未知错误返回固定安全文案、不泄露后端原文。上述加固继续收紧输入校验与输出脱敏，不改变最小权限与零遥测架构。
 - 清理 `.gitleaksignore` 中临时 fork 分支遗留的测试夹具基线条目；`gitleaks` 秘密扫描保持零真实告警。
 - 收紧配置与协议类型：`BridgeConfig.groupContextMode` 与 `AppProfileView.groupContextMode` 改为必填（默认 `incremental`），`ConfigInput.groupContextMode` 保持可选以兼容旧调用方。
 

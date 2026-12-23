@@ -142131,6 +142131,14 @@ var AsyncWatchRegistry = class {
    * send promise settles (success or failure).
    */
   delivering = /* @__PURE__ */ new Map();
+  /**
+   * Watches whose `onReply` promise is still running. A watch is removed from
+   * `watches` before that await, so cancellation or replacement during the
+   * await must also be able to mark the in-flight instance as cancelled and
+   * keep a `'retry'` result from putting it back into the registry.
+   */
+  activeDeliveries = /* @__PURE__ */ new Set();
+  cancelledDeliveries = /* @__PURE__ */ new WeakSet();
   deps;
   pollIntervalMs;
   ttlWindowMs;
@@ -142169,6 +142177,9 @@ var AsyncWatchRegistry = class {
    */
   register(registration) {
     if (this.stopped) return;
+    for (const watch of this.activeDeliveries) {
+      if (watch.key === registration.key) this.cancelledDeliveries.add(watch);
+    }
     this.watches.delete(registration.key);
     while (this.watches.size >= this.maxWatches) {
       const oldest = this.watches.keys().next();
@@ -142188,6 +142199,9 @@ var AsyncWatchRegistry = class {
   }
   /** Cancels one conversation's watch. A no-op when none exists. */
   cancel(key) {
+    for (const watch of this.activeDeliveries) {
+      if (watch.key === key) this.cancelledDeliveries.add(watch);
+    }
     if (!this.watches.delete(key)) return;
     if (this.watches.size === 0) this.clearTimer();
     this.notifyChange();
@@ -142198,6 +142212,12 @@ var AsyncWatchRegistry = class {
    */
   cancelMessage(messageId) {
     let cancelled = false;
+    let cancelledActive = false;
+    for (const watch of this.activeDeliveries) {
+      if (watch.item.messageId !== messageId) continue;
+      this.cancelledDeliveries.add(watch);
+      cancelledActive = true;
+    }
     for (const [key, watch] of [...this.watches]) {
       if (watch.item.messageId !== messageId) continue;
       this.watches.delete(key);
@@ -142205,7 +142225,7 @@ var AsyncWatchRegistry = class {
     }
     if (this.watches.size === 0) this.clearTimer();
     if (cancelled) this.notifyChange();
-    return cancelled;
+    return cancelled || cancelledActive;
   }
   /** Drops every watch and destroys the timer. */
   stop() {
@@ -142291,6 +142311,7 @@ var AsyncWatchRegistry = class {
                 this.watches.delete(watch.key);
                 this.notifyChange();
                 this.markDelivering(watch.key, 1);
+                this.activeDeliveries.add(watch);
                 let retry2 = false;
                 try {
                   retry2 = await this.deps.onReply(watch, text2) === "retry";
@@ -142300,9 +142321,10 @@ var AsyncWatchRegistry = class {
                     "error"
                   );
                 } finally {
+                  this.activeDeliveries.delete(watch);
                   this.markDelivering(watch.key, -1);
                 }
-                if (retry2 && !this.stopped && !this.watches.has(watch.key)) {
+                if (retry2 && !this.stopped && !this.watches.has(watch.key) && !this.cancelledDeliveries.has(watch)) {
                   while (this.watches.size >= this.maxWatches) {
                     const oldest = this.watches.keys().next();
                     if (oldest.done) break;
@@ -148203,13 +148225,14 @@ var Bridge = class {
           return;
         }
         if (forwarded === "unknown") {
+          const canRetryAsync = config.asyncPushEnabled && asyncPushStillAllowed(item, config, this.now());
           const finalBasic = waitResult.basic;
           const finalDetail = waitResult.detail;
           if (progress) {
-            await progress.finish("timeout", finalBasic, finalDetail);
+            await progress.finish(canRetryAsync ? "timeout" : "failed", finalBasic, finalDetail);
             control.progress = null;
           }
-          if (config.asyncPushEnabled && asyncPushStillAllowed(item, config, this.now())) {
+          if (canRetryAsync) {
             this.asyncWatches.register({
               key,
               bot,
@@ -148225,8 +148248,10 @@ var Bridge = class {
                 await progress.complete(finalBasic, finalDetail);
               } : void 0
             });
+            task.finish("timeout");
+            return;
           }
-          task.finish("timeout");
+          task.finish("error");
           return;
         }
         if (forwarded === "failed") await this.forgetOpenRunRef(ref);
