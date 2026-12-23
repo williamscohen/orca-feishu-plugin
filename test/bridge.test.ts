@@ -7615,8 +7615,8 @@ test('Bridge prefers rawClient CardKit over LarkChannel createCard/updateCardByI
   }
 })
 
-test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while TTL still uses watch startedAt', async () => {
-  // Part 1: 120s foreground wait + 30s async wait -> footer shows `用时 150s` and watch does NOT prematurely expire at ttlMs=60s.
+test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while TTL uses persisted watch startedAt', async () => {
+  // Part 1: 120s foreground wait + 30s async wait -> footer shows `用时 150s` and the watch stays alive within its 180s TTL.
   let clock = 1_000_000
   const turn = asyncTurnGateway()
   const ctx = setup(
@@ -7631,7 +7631,7 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
       options: {
         pollIntervalMs: 60_000,
         replyTimeoutMs: 120_000,
-        asyncTtlMs: 60_000
+        asyncTtlMs: 180_000
       },
       config: {
         replyCardMode: 'smart',
@@ -7647,7 +7647,7 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
     assert.equal(clock, 1_120_000)
 
-    // Advance 30s (< 60s TTL since watch registration, total turn elapsed = 150s).
+    // Advance 30s since registration (< 60s remaining TTL, total turn elapsed = 150s).
     clock += 30_000
     turn.answer('异步完成的正文')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -7659,7 +7659,9 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
     ctx.stateFile.cleanup()
   }
 
-  // Part 2: watch expires at watch registration + ttlMs (60s), NOT turnStartedAt + ttlMs.
+  // Part 2: watch TTL is measured from the persisted startedAt (turn start), not
+  // from the later timeout registration. With a 30s foreground wait and 60s TTL,
+  // the watch expires at turn start + 60s (30s after registration).
   let clock2 = 2_000_000
   const turn2 = asyncTurnGateway()
   const ctx2 = setup(
@@ -7672,8 +7674,8 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
         clock2 += ms
       },
       options: {
-        pollIntervalMs: 60_000,
-        replyTimeoutMs: 120_000,
+        pollIntervalMs: 10_000,
+        replyTimeoutMs: 30_000,
         asyncTtlMs: 60_000
       },
       config: {
@@ -7686,11 +7688,11 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
     assert.deepEqual(await ctx2.bridge.handleMessage(dm('m_async_ttl_1')), { allowed: true })
     await settle(ctx2.bridge)
     assert.equal(ctx2.bridge.asyncWatcher.size, 1)
-    // At +59s since watch registration (179s since turn start), watch is still alive.
-    clock2 += 59_000
+    // At +29s since registration (59s since turn start), watch is still alive.
+    clock2 += 29_000
     await ctx2.bridge.asyncWatcher.pollOnce()
     assert.equal(ctx2.bridge.asyncWatcher.size, 1)
-    // At +60s since watch registration, TTL expires.
+    // At +30s since registration (exactly 60s since turn start), TTL expires.
     clock2 += 1_000
     await ctx2.bridge.asyncWatcher.pollOnce()
     assert.equal(ctx2.bridge.asyncWatcher.size, 0)
@@ -7989,7 +7991,7 @@ test('foreground timeout persists an open run; recall, /new and TTL expiry clear
 
 test('startup recovery applies TTL, async switch, policy and delivered gates in order', async () => {
   const clock = { now: 1_000_000 }
-  const storage = memoryStorage()
+  const storage = memoryStorage({ mappings: DM_MAPPING })
   const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
   const deliveredRefs = new DeliveredRefStore(storage, 'default')
   await openRuns.put(recoveryRecord({ key: 'oc_dm_1', messageId: 'm-valid', handoffRef: 'r-valid' }))
@@ -8653,5 +8655,427 @@ test('recall during new-chat discovery never writes a mapping or open run', asyn
   } finally {
     releaseDiscovery.resolve()
     ctx.stateFile.cleanup()
+  }
+})
+
+function parkedForegroundGateway(
+  messageId: string,
+  outcome: { kind: 'reply'; text: string } | { kind: 'error'; text: string },
+  chatId = 'chat-1'
+): { gateway: BridgeGateway; waitEntered: Promise<void>; release: () => void } {
+  let handoffBody = ''
+  let handoffSent = false
+  const entered = deferred()
+  const released = deferred()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat(chatId)]
+    },
+    async sendHandoff(options) {
+      handoffSent = true
+      handoffBody = options.body
+    },
+    async readReply() {
+      if (!handoffSent) return { text: null, state: 'done', entries: [], limited: false }
+      entered.resolve()
+      await released.promise
+      const dynamic = handoffBody
+        .replace(HANDOFF_STATIC_PREFIX, '')
+        .replace(new RegExp(`\\n\\[ref: ${messageId}\\]$`), '')
+      if (outcome.kind === 'reply') {
+        return {
+          text: null,
+          state: 'done',
+          entries: [
+            handoffEntry(dynamic, 'user-1', messageId),
+            { kind: 'message', role: 'assistant', text: outcome.text }
+          ],
+          limited: false
+        }
+      }
+      return {
+        text: null,
+        state: 'error',
+        entries: [
+          handoffEntry(dynamic, 'user-1', messageId),
+          { kind: 'error', text: outcome.text }
+        ],
+        limited: false
+      }
+    }
+  }
+  return { gateway, waitEntered: entered.promise, release: released.resolve }
+}
+
+test('recovery during a parked foreground wait skips the active session and sends one normal reply', async () => {
+  const clock = { now: 10_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const parked = parkedForegroundGateway('m-fg', {
+    kind: 'reply',
+    text: 'foreground reply'
+  })
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: parked.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg', 'hello')), { allowed: true })
+    await parked.waitEntered
+    assert.equal(openRuns.entries().length, 1)
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(
+      openRuns.entries().length,
+      1,
+      'an active foreground run must keep its persisted record'
+    )
+    parked.release()
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(deliveredRefs.has('m-fg'), true)
+    const replies = ctx.sent.filter((record) =>
+      JSON.stringify(record.input).includes('foreground reply')
+    )
+    assert.equal(replies.length, 1)
+  } finally {
+    parked.release()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recovery during a parked foreground wait skips the active session and sends one failure notice', async () => {
+  const clock = { now: 10_500_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const parked = parkedForegroundGateway('m-fail-fg', {
+    kind: 'error',
+    text: 'foreground failed boom'
+  })
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: parked.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fail-fg', 'hello')), { allowed: true })
+    await parked.waitEntered
+    assert.equal(openRuns.entries().length, 1)
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(openRuns.entries().length, 1)
+    parked.release()
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(deliveredRefs.has('m-fail-fg'), false)
+    const notices = ctx.sent
+      .map(textOf)
+      .filter((text): text is string => text !== null && text.startsWith(NOTIFY.asyncFailed))
+    assert.equal(notices.length, 1)
+    assert.equal(
+      ctx.sent.some((record) => JSON.stringify(record.input).includes(NOTIFY.timedOut)),
+      false
+    )
+  } finally {
+    parked.release()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recovery removes persisted rows whose mapping is missing or points at another Orca chat', async () => {
+  const clock = { now: 11_000_000 }
+  const storage = memoryStorage({
+    mappings: {
+      oc_dm_bound: { orcaChatId: 'chat-new', updatedAt: 2 },
+      oc_dm_ok: { orcaChatId: 'chat-1', updatedAt: 1 }
+    }
+  })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const base = {
+    startedAt: clock.now,
+    turnStartedAt: clock.now,
+    ttlMs: 30 * 60_000
+  }
+  await openRuns.put(
+    recoveryRecord({
+      ...base,
+      key: 'oc_dm_bound',
+      chatId: 'oc_dm_bound',
+      orcaChatId: 'chat-old',
+      messageId: 'm-bound',
+      handoffRef: 'r-bound'
+    })
+  )
+  await openRuns.put(
+    recoveryRecord({
+      ...base,
+      key: 'oc_dm_missing',
+      chatId: 'oc_dm_missing',
+      orcaChatId: 'chat-old',
+      messageId: 'm-missing',
+      handoffRef: 'r-missing'
+    })
+  )
+  await openRuns.put(
+    recoveryRecord({
+      ...base,
+      key: 'oc_dm_ok',
+      chatId: 'oc_dm_ok',
+      orcaChatId: 'chat-1',
+      messageId: 'm-ok',
+      handoffRef: 'r-ok'
+    })
+  )
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 1)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(ctx.bridge.asyncWatcher.has('oc_dm_ok'), true)
+    assert.deepEqual(openRuns.entries().map((run) => run.key), ['oc_dm_ok'])
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('recovery fails closed when delivered refs cannot be read and retries once readable', async () => {
+  const clock = { now: 12_000_000 }
+  const base = memoryStorage({
+    mappings: DM_MAPPING,
+    deliveredRefs: [{ ref: 'old-ref', messageId: 'm-old' }]
+  })
+  let failDeliveredRead = true
+  const storage = {
+    ...base,
+    async get(key: string) {
+      if (failDeliveredRead && key.startsWith('deliveredRefs')) throw new Error('read failed')
+      return base.get(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  await openRuns.put(
+    recoveryRecord({
+      key: 'oc_dm_1',
+      chatId: 'oc_dm_1',
+      orcaChatId: 'chat-1',
+      messageId: 'm-retry',
+      handoffRef: 'r-retry',
+      startedAt: clock.now,
+      turnStartedAt: clock.now
+    })
+  )
+  const answerEntries: TranscriptEntry[] = [
+    { kind: 'message', role: 'user', text: 'handoff [ref: r-retry]' },
+    { kind: 'message', role: 'assistant', text: 'after read retry' }
+  ]
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: answerEntries, limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(openRuns.entries().length, 1)
+    assert.equal(ctx.sent.length, 0)
+    failDeliveredRead = false
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 1)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(
+      ctx.sent.some((record) => JSON.stringify(record.input).includes('after read retry')),
+      true
+    )
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(deliveredRefs.has('r-retry'), true)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('background delivery gates suppress duplicate replies and terminal notices already delivered', async () => {
+  const clock = { now: 13_000_000 }
+  for (const kind of ['reply', 'error'] as const) {
+    const storage = memoryStorage({ mappings: DM_MAPPING })
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    await openRuns.put(
+      recoveryRecord({
+        key: 'oc_dm_1',
+        chatId: 'oc_dm_1',
+        orcaChatId: 'chat-1',
+        messageId: `m-dup-${kind}`,
+        handoffRef: 'r-dup',
+        startedAt: clock.now,
+        turnStartedAt: clock.now
+      })
+    )
+    const entries: TranscriptEntry[] =
+      kind === 'reply'
+        ? [
+            { kind: 'message', role: 'user', text: 'handoff [ref: r-dup]' },
+            { kind: 'message', role: 'assistant', text: 'duplicate background answer' }
+          ]
+        : [
+            { kind: 'message', role: 'user', text: 'handoff [ref: r-dup]' },
+            { kind: 'error', text: 'duplicate background failure' }
+          ]
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff() {},
+      async readReply() {
+        return {
+          text: null,
+          state: kind === 'reply' ? 'done' : 'error',
+          entries,
+          limited: false
+        }
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.equal(await ctx.bridge.recoverOpenRuns(), 1)
+      assert.equal(ctx.bridge.asyncWatcher.size, 1)
+      await deliveredRefs.remember('r-dup', `m-dup-${kind}`)
+      await ctx.bridge.asyncWatcher.pollOnce()
+      assert.equal(ctx.bridge.asyncWatcher.size, 0)
+      assert.equal(openRuns.entries().length, 0)
+      assert.equal(ctx.sent.length, 0)
+    } finally {
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('foreground reply and failure gates suppress duplicates already in deliveredRefs', async () => {
+  const clock = { now: 14_000_000 }
+  for (const kind of ['reply', 'error'] as const) {
+    const messageId = `m-dup-fg-${kind}`
+    const storage = memoryStorage({ mappings: DM_MAPPING })
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    await deliveredRefs.remember(messageId, messageId)
+    let handoffSent = false
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff() {
+        handoffSent = true
+      },
+      async readReply() {
+        if (!handoffSent) return { text: null, state: 'done', entries: [], limited: false }
+        const entries: TranscriptEntry[] = [
+          { kind: 'message', role: 'user', text: `handoff [ref: ${messageId}]` },
+          kind === 'reply'
+            ? { kind: 'message', role: 'assistant', text: 'duplicate foreground answer' }
+            : { kind: 'error', text: 'duplicate foreground failure' }
+        ]
+        return {
+          text: null,
+          state: kind === 'reply' ? 'done' : 'error',
+          entries,
+          limited: false
+        }
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(messageId, 'hello')), { allowed: true })
+      await settle(ctx.bridge)
+      assert.equal(ctx.bridge.asyncWatcher.size, 0)
+      assert.equal(openRuns.entries().length, 0)
+      assert.equal(ctx.sent.length, 0)
+    } finally {
+      ctx.stateFile.cleanup()
+    }
   }
 })

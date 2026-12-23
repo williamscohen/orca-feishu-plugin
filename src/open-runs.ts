@@ -45,6 +45,15 @@ export interface OpenRunStoreOptions {
   now?: () => number
   maxRuns?: number
   defaultTtlMs?: number
+  maxTtlMs?: number
+}
+
+/** Options controlling defensive normalization of one stored record. */
+export interface NormalizeOpenRunOptions {
+  /** Clock used to reject an impossible future `startedAt` and filter expiry. */
+  now?: number
+  /** Upper bound applied to persisted `ttlMs`; defaults to the watch TTL. */
+  maxTtlMs?: number
 }
 
 /** One delivered `(messageId, ref)` pair kept for cross-restart idempotency. */
@@ -65,13 +74,17 @@ const MAX_BOT_LENGTH = 200
 const MAX_ID_LENGTH = 256
 const MAX_REF_LENGTH = 160
 const HASH_PATTERN = /^[a-f0-9]{64}$/
+const MAX_FUTURE_START_SKEW_MS = 60_000
+const UNSAFE_CONTROL_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+const UNSAFE_SEGMENT_CONTROL_PATTERN = /[\u0001-\u001f\u007f-\u009f\u2028\u2029]/
 
 function cleanText(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return ''
   const trimmed = value.trim()
   if (!trimmed || trimmed.length > maxLength) return ''
-  // Identifiers are single-line; reject control characters from corrupted data.
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return ''
+  // Identifiers are single-line; reject control characters (including C1)
+  // and Unicode line/paragraph separators from corrupted data.
+  if (UNSAFE_CONTROL_PATTERN.test(trimmed)) return ''
   return trimmed
 }
 
@@ -79,16 +92,23 @@ function cleanText(value: unknown, maxLength: number): string {
  * Session keys are `mappingKey` values, so multi-bot and group-topic keys
  * legitimately contain `\u0000` segment separators. Validate the whole shape
  * through `parseMappingKey` while still rejecting other controls, empty
- * segments and reserved prototype keys.
+ * segments, segment padding, double thread segments and reserved prototype keys.
  */
 function cleanSessionKey(value: unknown): string {
   if (typeof value !== 'string') return ''
-  const trimmed = value.trim()
-  if (!trimmed || trimmed.length > MAX_KEY_LENGTH) return ''
-  if (/[\u0001-\u001f\u007f]/.test(trimmed)) return ''
-  const parts = trimmed.split('\u0000')
-  if (parts.some((part) => part.trim() === '')) return ''
-  const parsed = parseMappingKey(trimmed)
+  if (!value || value.length > MAX_KEY_LENGTH) return ''
+  if (value.trim() !== value) return ''
+  if (UNSAFE_SEGMENT_CONTROL_PATTERN.test(value)) return ''
+  const parts = value.split('\u0000')
+  if (parts.some((part) => part === '' || part !== part.trim())) return ''
+  if (
+    parts.length === 3 &&
+    parts[1]!.startsWith('thread:') &&
+    parts[2]!.startsWith('thread:')
+  ) {
+    return ''
+  }
+  const parsed = parseMappingKey(value)
   if (parsed === null) return ''
   if (parts.length > 1) {
     const second = parts[1]!
@@ -99,7 +119,14 @@ function cleanSessionKey(value: unknown): string {
     }
   }
   if (parts.length > 2 && !parsed.threadKey) return ''
-  return trimmed
+  return value
+}
+
+function resolvedMaxTtlMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return ASYNC_WATCH_TTL_MS
+  }
+  return Math.min(Math.trunc(value), ASYNC_WATCH_TTL_MS)
 }
 
 function optionalText(value: unknown): string | undefined {
@@ -115,9 +142,17 @@ function finiteTime(value: unknown): number | null {
  * Validates and whitelists one stored record. Unknown fields (including any
  * content/body/preview someone may have injected) are dropped, never echoed.
  */
-export function normalizeOpenRun(raw: unknown): OpenRunRecord | null {
+export function normalizeOpenRun(
+  raw: unknown,
+  options: NormalizeOpenRunOptions = {}
+): OpenRunRecord | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = raw as Record<string, unknown>
+  const now =
+    typeof options.now === 'number' && Number.isFinite(options.now)
+      ? options.now
+      : Date.now()
+  const maxTtlMs = resolvedMaxTtlMs(options.maxTtlMs)
   const key = cleanSessionKey(value.key)
   const bot = cleanText(value.bot, MAX_BOT_LENGTH)
   const orcaChatId = cleanText(value.orcaChatId, MAX_ID_LENGTH)
@@ -140,11 +175,13 @@ export function normalizeOpenRun(raw: unknown): OpenRunRecord | null {
   if (baselineCount < 0 || !HASH_PATTERN.test(baselineEntryHash)) return null
   const startedAt = finiteTime(value.startedAt)
   const turnStartedAt = finiteTime(value.turnStartedAt)
-  const ttlMs =
+  const rawTtlMs =
     typeof value.ttlMs === 'number' && Number.isFinite(value.ttlMs) && value.ttlMs > 0
       ? Math.trunc(value.ttlMs)
       : null
-  if (startedAt === null || turnStartedAt === null || ttlMs === null) return null
+  if (startedAt === null || turnStartedAt === null || rawTtlMs === null) return null
+  if (startedAt > now + MAX_FUTURE_START_SKEW_MS) return null
+  const ttlMs = Math.min(rawTtlMs, maxTtlMs)
   const threadId = optionalText(value.threadId)
   const rootId = optionalText(value.rootId)
   return {
@@ -175,13 +212,25 @@ export function isExpiredOpenRun(
   return now - run.startedAt >= run.ttlMs
 }
 
-/** Normalizes a stored list: drops invalid rows, dedupes keys, keeps newest. */
-export function normalizeOpenRuns(raw: unknown, maxRuns = MAX_ASYNC_WATCHES): OpenRunRecord[] {
+/**
+ * Normalizes a stored list: drops invalid rows, dedupes keys (newest wins),
+ * optionally filters expired rows before applying the newest `maxRuns` cap.
+ */
+export function normalizeOpenRuns(
+  raw: unknown,
+  maxRuns = MAX_ASYNC_WATCHES,
+  options: NormalizeOpenRunOptions = {}
+): OpenRunRecord[] {
   if (!Array.isArray(raw)) return []
+  const now =
+    typeof options.now === 'number' && Number.isFinite(options.now)
+      ? options.now
+      : undefined
   const byKey = new Map<string, OpenRunRecord>()
   for (const item of raw) {
-    const record = normalizeOpenRun(item)
+    const record = normalizeOpenRun(item, options)
     if (!record) continue
+    if (now !== undefined && isExpiredOpenRun(record, now)) continue
     // Later rows are newer: move the key to the end.
     byKey.delete(record.key)
     byKey.set(record.key, record)
@@ -227,6 +276,7 @@ export class OpenRunStore {
   private readonly now: () => number
   private readonly maxRuns: number
   private readonly defaultTtlMs: number
+  private readonly maxTtlMs: number
   private runs: OpenRunRecord[] = []
   private loaded = false
   private loading: Promise<void> | null = null
@@ -255,6 +305,7 @@ export class OpenRunStore {
       options.defaultTtlMs > 0
         ? Math.trunc(options.defaultTtlMs)
         : ASYNC_WATCH_TTL_MS
+    this.maxTtlMs = resolvedMaxTtlMs(options.maxTtlMs)
   }
 
   get key(): string {
@@ -287,36 +338,40 @@ export class OpenRunStore {
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return
     if (!this.loading) {
-      this.loading = (async () => {
-        let raw: unknown = null
+      const pending = (async () => {
         try {
-          raw = await this.storage.get(this.key)
-        } catch {
-          raw = null
-        }
-        if (this.retired) {
-          this.runs = []
-          this.loaded = true
-          this.loading = null
-          return
-        }
-        const normalized = normalizeOpenRuns(raw, this.maxRuns)
-        const now = this.now()
-        const active = normalized.filter((run) => !isExpiredOpenRun(run, now))
-        this.runs = active
-        this.loaded = true
-        this.loading = null
-        const hadRaw = raw !== null && raw !== undefined
-        const needsCleanup =
-          hadRaw && (!Array.isArray(raw) || active.length !== raw.length)
-        if (needsCleanup && !this.retired) {
-          try {
-            await this.storage.set(this.key, active.map(cloneRun))
-          } catch {
-            // A failed cleanup write must not make the loaded state unusable.
+          // Always yield so `this.loading` is assigned before a synchronous
+          // storage failure can clear it in `finally`.
+          const raw = await Promise.resolve().then(() => this.storage.get(this.key))
+          if (this.retired) {
+            this.runs = []
+            this.loaded = true
+            return
           }
+          const now = this.now()
+          // Filter expired rows before applying the cap so fresh rows behind
+          // stale overflow entries are still retained.
+          const normalized = normalizeOpenRuns(raw, this.maxRuns, {
+            now,
+            maxTtlMs: this.maxTtlMs
+          })
+          this.runs = normalized
+          this.loaded = true
+          const hadRaw = raw !== null && raw !== undefined
+          const needsCleanup =
+            hadRaw && (!Array.isArray(raw) || normalized.length !== raw.length)
+          if (needsCleanup && !this.retired) {
+            try {
+              await this.storage.set(this.key, normalized.map(cloneRun))
+            } catch {
+              // A failed cleanup write must not make the loaded state unusable.
+            }
+          }
+        } finally {
+          this.loading = null
         }
       })()
+      this.loading = pending
     }
     await this.loading
   }
@@ -338,25 +393,30 @@ export class OpenRunStore {
   put(input: OpenRunRecord | Record<string, unknown>): Promise<void> {
     return this.enqueue(async () => {
       if (this.retired) return
-      const normalized = normalizeOpenRun(input)
+      const now = this.now()
+      const normalized = normalizeOpenRun(input, { now, maxTtlMs: this.maxTtlMs })
       if (!normalized) throw new Error('无效的待恢复任务记录。')
       const record: OpenRunRecord = {
         ...normalized,
         ttlMs: normalized.ttlMs
       }
       const previous = this.runs
-      const next = previous.filter((existing) => existing.key !== record.key)
+      let next = previous.filter((existing) => existing.key !== record.key)
       next.push(record)
-      while (next.length > this.maxRuns) next.shift()
+      if (next.length > this.maxRuns) {
+        // Drop expired overflow rows before evicting the oldest active rows.
+        next = next.filter((run) => !isExpiredOpenRun(run, now))
+        while (next.length > this.maxRuns) next.shift()
+      }
       this.runs = next
       if (this.retired) {
-        this.runs = previous
+        this.runs = []
         return
       }
       try {
         await this.storage.set(this.key, next.map(cloneRun))
       } catch (error) {
-        this.runs = previous
+        this.runs = this.retired ? [] : previous
         throw error
       }
     })
@@ -370,13 +430,13 @@ export class OpenRunStore {
       if (next.length === previous.length) return false
       this.runs = next
       if (this.retired) {
-        this.runs = previous
+        this.runs = []
         return false
       }
       try {
         await this.storage.set(this.key, next.map(cloneRun))
       } catch (error) {
-        this.runs = previous
+        this.runs = this.retired ? [] : previous
         throw error
       }
       return true
@@ -411,15 +471,16 @@ export class OpenRunStore {
       if (removed === 0) return 0
       this.runs = next
       if (this.retired) {
-        this.runs = previous
+        this.runs = []
         return 0
       }
       try {
         await this.storage.set(this.key, next.map(cloneRun))
       } catch {
-        this.runs = previous
+        this.runs = this.retired ? [] : previous
+        return 0
       }
-      return removed
+      return this.retired ? 0 : removed
     })
   }
 }
@@ -504,23 +565,23 @@ export class DeliveredRefStore {
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return
     if (!this.loading) {
-      this.loading = (async () => {
-        let raw: unknown = null
+      const pending = (async () => {
         try {
-          raw = await this.storage.get(this.key)
-        } catch {
-          raw = null
-        }
-        if (this.retired) {
-          this.entriesList = []
+          // Always yield so `this.loading` is assigned before a synchronous
+          // storage failure can clear it in `finally`.
+          const raw = await Promise.resolve().then(() => this.storage.get(this.key))
+          if (this.retired) {
+            this.entriesList = []
+            this.loaded = true
+            return
+          }
+          this.entriesList = normalizeDeliveredRefs(raw, this.maxEntries)
           this.loaded = true
+        } finally {
           this.loading = null
-          return
         }
-        this.entriesList = normalizeDeliveredRefs(raw, this.maxEntries)
-        this.loaded = true
-        this.loading = null
       })()
+      this.loading = pending
     }
     await this.loading
   }
@@ -564,7 +625,7 @@ export class DeliveredRefStore {
       while (next.length > this.maxEntries) next.shift()
       this.entriesList = next
       if (this.retired) {
-        this.entriesList = previous
+        this.entriesList = []
         return
       }
       try {
@@ -573,7 +634,7 @@ export class DeliveredRefStore {
           next.map((item) => ({ ...item }))
         )
       } catch (error) {
-        this.entriesList = previous
+        this.entriesList = this.retired ? [] : previous
         throw error
       }
     })

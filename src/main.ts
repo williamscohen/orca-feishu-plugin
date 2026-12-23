@@ -2456,6 +2456,7 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '应用已删除，操作已取消。' }
     }
     if (!updatedMapping) return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
+    await this.clearOpenRunsForKey(instance, mappingKey)
     void this.syncActiveBindings(instance)
     // Built after releasing the lease so the panel receives the real live
     // busy state (false unless another switch already started).
@@ -2508,6 +2509,7 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: '应用已删除，操作已取消。' }
       }
+      await this.clearOpenRunsForKey(instance, mappingKey)
       void this.syncActiveBindings(instance)
       return { ok: true }
     } catch (error) {
@@ -2515,6 +2517,24 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
     } finally {
       lease.release()
+    }
+  }
+
+  /**
+   * Removes pending recovery rows for a binding that was reset or rebound,
+   * including while no channel is connected. Cleanup is best effort so a
+   * failed storage write never reports a successful mapping mutation as failed.
+   */
+  private async clearOpenRunsForKey(instance: AppInstance, key: string): Promise<void> {
+    try {
+      await instance.openRuns.removeByKey(key)
+    } catch (error) {
+      this.logEvent(
+        'warn',
+        'mapping',
+        `清理会话待恢复任务失败：${describeError(error)}`,
+        instance.profile.id
+      )
     }
   }
 

@@ -5,7 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { hostError, mockHost, mountWorker } from 'orca/testing'
-import type { ActionResult } from '../src/protocol'
+import type { ActionResult, ConfigInput } from '../src/protocol'
 import type { QrRegisterOptions, QrRegisterResult } from '../src/qr'
 import { emptyTranscriptSnapshot, hashTranscriptAnchor } from '../src/replies'
 
@@ -10675,7 +10675,7 @@ test('mapping.send validates ownership/connection/text, deduplicates clientReque
 
 function workerOpenRun(
   overrides: Record<string, unknown> = {}
-): Record<string, unknown> {
+): Record<string, any> {
   const now = Date.now()
   return {
     key: 'oc_dm_1',
@@ -10954,4 +10954,289 @@ test('a reconnected event with no new recovered runs keeps the existing recovere
     main.resetRuntimeOverrides()
     await worker.deactivate()
   }
+})
+
+function workerRecoveryCli() {
+  return {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Chat 1', lastActivityAt: 2, closed: false },
+        { id: 'chat-target', title: 'Target', lastActivityAt: 3, closed: false }
+      ]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+}
+
+function workerConfig(): ConfigInput {
+  return {
+    appId: 'cli_mapping_bridge',
+    botName: 'TestBot',
+    dmAllowlist: ['ou_user'],
+    groupsEnabled: false,
+    groupAllowlist: [],
+    groupSenderAllowlist: [],
+    showProgress: false,
+    replyTimeoutMinutes: 2,
+    skipReconnect: true,
+    asyncPushEnabled: true,
+    replyCardMode: 'classic'
+  }
+}
+
+test('offline mapping.reset and mapping.rebind clear persisted open runs before reconnect', async () => {
+  for (const mode of ['reset', 'rebind'] as const) {
+    const now = Date.now()
+    const channel = fakeChannel([])
+    const cli = workerRecoveryCli()
+    const host = mockHost({
+      results: { 'secrets.protection': { status: 'os-keyring' } },
+      storage: {
+        mappings: {
+          oc_dm_1: {
+            orcaChatId: 'chat-1',
+            updatedAt: 1,
+            scope: { chatType: 'p2p', botName: 'TestBot' }
+          }
+        },
+        openRuns: [
+          workerOpenRun({
+            key: 'oc_dm_1',
+            chatId: 'oc_dm_1',
+            orcaChatId: 'chat-1',
+            messageId: 'm-offline-old',
+            handoffRef: 'r-offline-old',
+            startedAt: now,
+            turnStartedAt: now
+          })
+        ]
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    main.setRuntimeOverrides({ channelFactory: () => channel.channel, cli: () => cli })
+    try {
+      await worker.request('config.save', workerConfig())
+      await worker.request('secret.set', { value: 'worker-secret-value' })
+      const result = (mode === 'reset'
+        ? await worker.request('mapping.reset', { key: 'oc_dm_1' })
+        : await worker.request('mapping.rebind', {
+            key: 'oc_dm_1',
+            targetChatId: 'chat-target'
+          })) as { ok: boolean; error?: string }
+      assert.equal(result.ok, true, result.error)
+      const stored = host.data().storage.openRuns
+      assert.ok(Array.isArray(stored))
+      assert.equal(stored.length, 0, `${mode} must clear persisted open runs while offline`)
+
+      const connected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+        ok: boolean
+        error?: string
+      }
+      assert.equal(connected.ok, true, connected.error)
+      channel.emit('reconnected', {})
+      await new Promise<void>((resolve) => setTimeout(resolve, 20))
+      await main.pollAsyncOnceForTest()
+      const status = (await worker.request('status.get')) as {
+        recoveredRuns?: number
+        profiles: Array<{ recoveredRuns?: number }>
+      }
+      assert.equal(status.recoveredRuns, undefined)
+      assert.equal(status.profiles[0]?.recoveredRuns, undefined)
+      assert.equal(channel.sent.length, 0)
+    } finally {
+      main.resetRuntimeOverrides()
+      await worker.deactivate()
+    }
+  }
+})
+
+test('online mapping.reset and mapping.rebind clear persisted open runs before reconnect', async () => {
+  for (const mode of ['reset', 'rebind'] as const) {
+    const now = Date.now()
+    const channel = fakeChannel([])
+    const cli = workerRecoveryCli()
+    const host = mockHost({
+      results: { 'secrets.protection': { status: 'os-keyring' } },
+      storage: {
+        mappings: {
+          oc_dm_1: {
+            orcaChatId: 'chat-1',
+            updatedAt: 1,
+            scope: { chatType: 'p2p', botName: 'TestBot' }
+          }
+        },
+        openRuns: [
+          workerOpenRun({
+            key: 'oc_dm_1',
+            chatId: 'oc_dm_1',
+            orcaChatId: 'chat-1',
+            messageId: 'm-online-old',
+            handoffRef: 'r-online-old',
+            startedAt: now,
+            turnStartedAt: now
+          })
+        ]
+      }
+    })
+    const takeover = takeoverStorage(host)
+    let failOpenRunsOnce = true
+    host.respond('storage.get', async (call: { key?: string }) => {
+      if (call.key === 'openRuns' && failOpenRunsOnce) {
+        failOpenRunsOnce = false
+        throw hostError('storage_failed', 'transient openRuns read failed')
+      }
+      return {
+        value: call.key && takeover.store.has(call.key) ? takeover.store.get(call.key) : null
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    main.setRuntimeOverrides({ channelFactory: () => channel.channel, cli: () => cli })
+    try {
+      await worker.request('config.save', workerConfig())
+      await worker.request('secret.set', { value: 'worker-secret-value' })
+      const connected = (await worker.request('bridge.connect', { profileId: 'default' })) as {
+        ok: boolean
+        error?: string
+      }
+      assert.equal(connected.ok, true, connected.error)
+      const retained = takeover.store.get('openRuns')
+      assert.ok(Array.isArray(retained) && retained.length === 1)
+
+      const result = (mode === 'reset'
+        ? await worker.request('mapping.reset', { key: 'oc_dm_1' })
+        : await worker.request('mapping.rebind', {
+            key: 'oc_dm_1',
+            targetChatId: 'chat-target'
+          })) as { ok: boolean; error?: string }
+      assert.equal(result.ok, true, result.error)
+      assert.deepEqual(takeover.store.get('openRuns'), [], `${mode} must clear persisted open runs online`)
+
+      channel.emit('reconnected', {})
+      await new Promise<void>((resolve) => setTimeout(resolve, 20))
+      await main.pollAsyncOnceForTest()
+      const status = (await worker.request('status.get')) as {
+        recoveredRuns?: number
+        profiles: Array<{ recoveredRuns?: number }>
+      }
+      assert.equal(status.recoveredRuns, undefined)
+      assert.equal(status.profiles[0]?.recoveredRuns, undefined)
+      assert.equal(channel.sent.length, 0)
+    } finally {
+      main.resetRuntimeOverrides()
+      await worker.deactivate()
+    }
+  }
+})
+
+async function parkedForegroundReconnectWorker(kind: 'reply' | 'error') {
+  const waitEntered = deferred()
+  const releaseWait = deferred()
+  let handoffBody = ''
+  const marker = kind === 'reply' ? 'worker foreground reply' : 'worker foreground failure'
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { body: string }) {
+      handoffBody = input.body
+    },
+    async readReply() {
+      if (!handoffBody) return { text: null, state: 'done', entries: [], limited: false }
+      waitEntered.resolve()
+      await releaseWait.promise
+      const entries: Array<Record<string, unknown>> =
+        kind === 'reply'
+          ? [
+              { kind: 'message', role: 'user', text: handoffBody },
+              { kind: 'message', role: 'assistant', text: marker }
+            ]
+          : [
+              { kind: 'message', role: 'user', text: handoffBody },
+              { kind: 'error', text: marker }
+            ]
+      return {
+        text: null,
+        state: kind === 'reply' ? 'done' : 'error',
+        entries,
+        limited: false
+      }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' },
+    bridgeOptions: { pollIntervalMs: 20, replyTimeoutMs: 60_000, asyncPollIntervalMs: 600000, asyncTtlMs: 60_000 }
+  })
+  return { worker, host, channel, marker, waitEntered: waitEntered.promise, release: releaseWait.resolve }
+}
+
+async function assertParkedForegroundReconnect(kind: 'reply' | 'error') {
+  const scenario = await parkedForegroundReconnectWorker(kind)
+  try {
+    scenario.channel.emit('message', dmEvent(`m-worker-fg-${kind}`, 'oc_dm_1'))
+    await scenario.waitEntered
+    const stored = scenario.host.data().storage.openRuns
+    assert.ok(Array.isArray(stored) && stored.length === 1)
+    scenario.channel.emit('reconnected', {})
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 30))
+    const status = (await scenario.worker.request('status.get')) as {
+      recoveredRuns?: number
+      profiles: Array<{ recoveredRuns?: number }>
+    }
+    assert.equal(status.recoveredRuns, undefined)
+    assert.equal(status.profiles[0]?.recoveredRuns, undefined)
+
+    scenario.release()
+    const sends = () =>
+      scenario.channel.sent.filter((record) =>
+        JSON.stringify(record.input).includes(scenario.marker)
+      )
+    await waitFor(() => {
+      const runs = scenario.host.data().storage.openRuns
+      return (!Array.isArray(runs) || runs.length === 0) && sends().length > 0
+    })
+    assert.equal(sends().length, 1)
+    await main.pollAsyncOnceForTest()
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+    assert.equal(sends().length, 1)
+  } finally {
+    scenario.release()
+    main.resetRuntimeOverrides()
+    await scenario.worker.deactivate()
+  }
+}
+
+test('a reconnected event during a foreground wait sends one normal reply', async () => {
+  await assertParkedForegroundReconnect('reply')
+})
+
+test('a reconnected event during a foreground wait sends one terminal failure notice', async () => {
+  await assertParkedForegroundReconnect('error')
 })

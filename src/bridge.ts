@@ -9,7 +9,7 @@ import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk
 import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
-import { MappingStore, type MappingScope } from './mapping'
+import { MappingStore, type ChatMapping, type MappingScope } from './mapping'
 import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
 import {
   loadGroupContext,
@@ -1849,6 +1849,7 @@ export class Bridge {
     let baseline: TranscriptSnapshot = emptyTranscriptSnapshot()
     let sentAt: number
     let runTtlMs = this.asyncWatches.ttlMs
+    let runStartedAt: number | undefined
 
     if (!orcaChatId) {
       // The successful read above is the pre-send baseline; never guess one.
@@ -1907,6 +1908,7 @@ export class Bridge {
             sentAt
           )
           runTtlMs = persisted.ttlMs
+          runStartedAt = persisted.startedAt
           // A recall that landed while the serialized store write was in
           // flight must not be resurrected by that write.
           if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref)
@@ -1943,6 +1945,7 @@ export class Bridge {
           sentAt
         )
         runTtlMs = persisted.ttlMs
+        runStartedAt = persisted.startedAt
         if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref)
       }
     }
@@ -2087,7 +2090,7 @@ export class Bridge {
             control.progress = null
           }
         }
-        if (!this.turnCancelled(item, control)) {
+        if (!this.turnCancelled(item, control) && !this.hasDeliveredRef(ref)) {
           await this.notify(
             item,
             this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
@@ -2145,6 +2148,7 @@ export class Bridge {
           handoffRef: ref,
           baseline,
           turnStartedAt: sentAt,
+          startedAt: runStartedAt,
           ttlMs: runTtlMs,
           // A timed-out card is updated to "done" when the late reply lands,
           // but only after `deliverAsyncReply` re-checks stopped/switch/policy.
@@ -2266,6 +2270,10 @@ export class Bridge {
     else await this.forgetOpenRunKey(watch.key)
   }
 
+  private hasDeliveredRef(ref: string): boolean {
+    return Boolean(ref) && this.deliveredRefs?.has(ref) === true
+  }
+
   private async rememberDelivered(ref: string, messageId: string): Promise<void> {
     if (!this.deliveredRefs || !ref) return
     try {
@@ -2316,18 +2324,41 @@ export class Bridge {
     try {
       await this.deliveredRefs?.load()
     } catch {
-      // Unknown delivered ring: fail closed only on actual entries; continue.
+      // Unknown delivered ring: fail closed rather than risk a duplicate push.
+      return 0
     }
     if (!this.active()) return 0
     const now = this.now()
+    const foregroundBusy = (key: string): boolean =>
+      this.activeKeys.has(key) ||
+      (this.pendingKeys.get(key) ?? 0) > 0 ||
+      this.switchGate.isSwitching(key)
     let recovered = 0
     for (const run of this.openRuns.entries()) {
       if (!this.active()) break
+      // A foreground turn (or queued switch) owns this session: retain the
+      // persisted row for a later reconnect, but never register a competing
+      // background watch that could push the same reply twice.
+      if (foregroundBusy(run.key)) continue
       // Gate 1: TTL.
       if (isExpiredOpenRun(run, now)) {
         await this.forgetOpenRunRef(run.handoffRef)
         continue
       }
+      let mapping: ChatMapping | null
+      try {
+        mapping = await this.mappings.get(run.key)
+      } catch {
+        // Keep the row when the mapping store cannot be read right now.
+        continue
+      }
+      if (!mapping || mapping.orcaChatId !== run.orcaChatId) {
+        // The session was reset/rebound while this row was persisted.
+        await this.forgetOpenRunRef(run.handoffRef)
+        continue
+      }
+      if (!this.active()) break
+      if (foregroundBusy(run.key)) continue
       const config = this.getConfig()
       // Gate 2: async push switch.
       if (!config.asyncPushEnabled) {
@@ -2349,6 +2380,7 @@ export class Bridge {
         continue
       }
       if (!this.active()) break
+      if (foregroundBusy(run.key)) continue
       if (this.asyncWatches.has(run.key)) continue
       const item: AsyncWatchItem = {
         ...policyMessage,
@@ -2389,6 +2421,11 @@ export class Bridge {
       this.logActive('异步失败提示已取消：访问策略已变更。', 'warn')
       return
     }
+    const ref =
+      watch.handoffRef ??
+      (watch.body ? handoffRef(watch.body) : null) ??
+      watch.item.messageId
+    if (this.hasDeliveredRef(ref)) return
     const target = this.replyTarget(watch.item, config)
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
@@ -2415,11 +2452,11 @@ export class Bridge {
     const blocked = (): boolean =>
       !this.active() || this.recalls.has(watch.item.messageId)
     const settleDone = (): Promise<void> => this.forgetOpenRunForWatch(watch)
+    const ref =
+      watch.handoffRef ??
+      (watch.body ? handoffRef(watch.body) : null) ??
+      watch.item.messageId
     const settleDelivered = async (): Promise<void> => {
-      const ref =
-        watch.handoffRef ??
-        (watch.body ? handoffRef(watch.body) : null) ??
-        watch.item.messageId
       await this.rememberDelivered(ref, watch.item.messageId)
       await settleDone()
     }
@@ -2437,6 +2474,10 @@ export class Bridge {
     // bridge that is shutting down) must not receive a task result that was
     // still in flight when the setting changed.
     if (await bail()) return
+    if (this.hasDeliveredRef(ref)) {
+      await settleDone()
+      return
+    }
     if (!config.asyncPushEnabled) {
       await settleDone()
       return
@@ -2461,6 +2502,10 @@ export class Bridge {
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
     if (await bail()) return
+    if (this.hasDeliveredRef(ref)) {
+      await settleDone()
+      return
+    }
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
       await settleDone()
@@ -3167,10 +3212,16 @@ export class Bridge {
     meta?: ReplyMetaFooterInput
   ): Promise<boolean> {
     const blocked = (): boolean => !this.active() || isCancelled?.() === true
+    const ref = handoffRefFor(item)
+    const alreadyDelivered = (): boolean => this.hasDeliveredRef(ref)
     // A reply found in the last poll can be returned after a stop/recall.
     if (blocked()) {
       if (streaming) await streaming.cancel()
       return false
+    }
+    if (alreadyDelivered()) {
+      if (streaming) await streaming.cancel()
+      return true
     }
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
@@ -3194,6 +3245,10 @@ export class Bridge {
     if (blocked()) {
       if (streaming) await streaming.cancel()
       return false
+    }
+    if (alreadyDelivered()) {
+      if (streaming) await streaming.cancel()
+      return true
     }
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {

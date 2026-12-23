@@ -142232,21 +142232,27 @@ var MAX_BOT_LENGTH = 200;
 var MAX_ID_LENGTH = 256;
 var MAX_REF_LENGTH = 160;
 var HASH_PATTERN = /^[a-f0-9]{64}$/;
+var MAX_FUTURE_START_SKEW_MS = 6e4;
+var UNSAFE_CONTROL_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+var UNSAFE_SEGMENT_CONTROL_PATTERN = /[\u0001-\u001f\u007f-\u009f\u2028\u2029]/;
 function cleanText(value, maxLength) {
   if (typeof value !== "string") return "";
   const trimmed2 = value.trim();
   if (!trimmed2 || trimmed2.length > maxLength) return "";
-  if (/[\u0000-\u001f\u007f]/.test(trimmed2)) return "";
+  if (UNSAFE_CONTROL_PATTERN.test(trimmed2)) return "";
   return trimmed2;
 }
 function cleanSessionKey(value) {
   if (typeof value !== "string") return "";
-  const trimmed2 = value.trim();
-  if (!trimmed2 || trimmed2.length > MAX_KEY_LENGTH) return "";
-  if (/[\u0001-\u001f\u007f]/.test(trimmed2)) return "";
-  const parts = trimmed2.split("\0");
-  if (parts.some((part) => part.trim() === "")) return "";
-  const parsed = parseMappingKey(trimmed2);
+  if (!value || value.length > MAX_KEY_LENGTH) return "";
+  if (value.trim() !== value) return "";
+  if (UNSAFE_SEGMENT_CONTROL_PATTERN.test(value)) return "";
+  const parts = value.split("\0");
+  if (parts.some((part) => part === "" || part !== part.trim())) return "";
+  if (parts.length === 3 && parts[1].startsWith("thread:") && parts[2].startsWith("thread:")) {
+    return "";
+  }
+  const parsed = parseMappingKey(value);
   if (parsed === null) return "";
   if (parts.length > 1) {
     const second = parts[1];
@@ -142257,7 +142263,13 @@ function cleanSessionKey(value) {
     }
   }
   if (parts.length > 2 && !parsed.threadKey) return "";
-  return trimmed2;
+  return value;
+}
+function resolvedMaxTtlMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return ASYNC_WATCH_TTL_MS;
+  }
+  return Math.min(Math.trunc(value), ASYNC_WATCH_TTL_MS);
 }
 function optionalText(value) {
   const cleaned = cleanText(value, MAX_ID_LENGTH);
@@ -142266,9 +142278,11 @@ function optionalText(value) {
 function finiteTime(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
-function normalizeOpenRun(raw) {
+function normalizeOpenRun(raw, options = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw;
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
+  const maxTtlMs = resolvedMaxTtlMs(options.maxTtlMs);
   const key = cleanSessionKey(value.key);
   const bot = cleanText(value.bot, MAX_BOT_LENGTH);
   const orcaChatId = cleanText(value.orcaChatId, MAX_ID_LENGTH);
@@ -142285,8 +142299,10 @@ function normalizeOpenRun(raw) {
   if (baselineCount < 0 || !HASH_PATTERN.test(baselineEntryHash)) return null;
   const startedAt = finiteTime(value.startedAt);
   const turnStartedAt = finiteTime(value.turnStartedAt);
-  const ttlMs = typeof value.ttlMs === "number" && Number.isFinite(value.ttlMs) && value.ttlMs > 0 ? Math.trunc(value.ttlMs) : null;
-  if (startedAt === null || turnStartedAt === null || ttlMs === null) return null;
+  const rawTtlMs = typeof value.ttlMs === "number" && Number.isFinite(value.ttlMs) && value.ttlMs > 0 ? Math.trunc(value.ttlMs) : null;
+  if (startedAt === null || turnStartedAt === null || rawTtlMs === null) return null;
+  if (startedAt > now + MAX_FUTURE_START_SKEW_MS) return null;
+  const ttlMs = Math.min(rawTtlMs, maxTtlMs);
   const threadId = optionalText(value.threadId);
   const rootId = optionalText(value.rootId);
   return {
@@ -142311,12 +142327,14 @@ function normalizeOpenRun(raw) {
 function isExpiredOpenRun(run, now) {
   return now - run.startedAt >= run.ttlMs;
 }
-function normalizeOpenRuns(raw, maxRuns = MAX_ASYNC_WATCHES) {
+function normalizeOpenRuns(raw, maxRuns = MAX_ASYNC_WATCHES, options = {}) {
   if (!Array.isArray(raw)) return [];
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : void 0;
   const byKey = /* @__PURE__ */ new Map();
   for (const item of raw) {
-    const record = normalizeOpenRun(item);
+    const record = normalizeOpenRun(item, options);
     if (!record) continue;
+    if (now !== void 0 && isExpiredOpenRun(record, now)) continue;
     byKey.delete(record.key);
     byKey.set(record.key, record);
   }
@@ -142350,6 +142368,7 @@ var OpenRunStore = class {
   now;
   maxRuns;
   defaultTtlMs;
+  maxTtlMs;
   runs = [];
   loaded = false;
   loading = null;
@@ -142362,6 +142381,7 @@ var OpenRunStore = class {
     this.now = options.now ?? Date.now;
     this.maxRuns = typeof options.maxRuns === "number" && Number.isFinite(options.maxRuns) && options.maxRuns >= 0 ? Math.trunc(options.maxRuns) : MAX_ASYNC_WATCHES;
     this.defaultTtlMs = typeof options.defaultTtlMs === "number" && Number.isFinite(options.defaultTtlMs) && options.defaultTtlMs > 0 ? Math.trunc(options.defaultTtlMs) : ASYNC_WATCH_TTL_MS;
+    this.maxTtlMs = resolvedMaxTtlMs(options.maxTtlMs);
   }
   get key() {
     return openRunsKeyForProfile(this.profileId);
@@ -142387,34 +142407,34 @@ var OpenRunStore = class {
   async ensureLoaded() {
     if (this.loaded) return;
     if (!this.loading) {
-      this.loading = (async () => {
-        let raw = null;
+      const pending = (async () => {
         try {
-          raw = await this.storage.get(this.key);
-        } catch {
-          raw = null;
-        }
-        if (this.retired) {
-          this.runs = [];
-          this.loaded = true;
-          this.loading = null;
-          return;
-        }
-        const normalized = normalizeOpenRuns(raw, this.maxRuns);
-        const now = this.now();
-        const active = normalized.filter((run) => !isExpiredOpenRun(run, now));
-        this.runs = active;
-        this.loaded = true;
-        this.loading = null;
-        const hadRaw = raw !== null && raw !== void 0;
-        const needsCleanup = hadRaw && (!Array.isArray(raw) || active.length !== raw.length);
-        if (needsCleanup && !this.retired) {
-          try {
-            await this.storage.set(this.key, active.map(cloneRun));
-          } catch {
+          const raw = await Promise.resolve().then(() => this.storage.get(this.key));
+          if (this.retired) {
+            this.runs = [];
+            this.loaded = true;
+            return;
           }
+          const now = this.now();
+          const normalized = normalizeOpenRuns(raw, this.maxRuns, {
+            now,
+            maxTtlMs: this.maxTtlMs
+          });
+          this.runs = normalized;
+          this.loaded = true;
+          const hadRaw = raw !== null && raw !== void 0;
+          const needsCleanup = hadRaw && (!Array.isArray(raw) || normalized.length !== raw.length);
+          if (needsCleanup && !this.retired) {
+            try {
+              await this.storage.set(this.key, normalized.map(cloneRun));
+            } catch {
+            }
+          }
+        } finally {
+          this.loading = null;
         }
       })();
+      this.loading = pending;
     }
     await this.loading;
   }
@@ -142434,25 +142454,29 @@ var OpenRunStore = class {
   put(input) {
     return this.enqueue(async () => {
       if (this.retired) return;
-      const normalized = normalizeOpenRun(input);
+      const now = this.now();
+      const normalized = normalizeOpenRun(input, { now, maxTtlMs: this.maxTtlMs });
       if (!normalized) throw new Error("\u65E0\u6548\u7684\u5F85\u6062\u590D\u4EFB\u52A1\u8BB0\u5F55\u3002");
       const record = {
         ...normalized,
         ttlMs: normalized.ttlMs
       };
       const previous = this.runs;
-      const next = previous.filter((existing) => existing.key !== record.key);
+      let next = previous.filter((existing) => existing.key !== record.key);
       next.push(record);
-      while (next.length > this.maxRuns) next.shift();
+      if (next.length > this.maxRuns) {
+        next = next.filter((run) => !isExpiredOpenRun(run, now));
+        while (next.length > this.maxRuns) next.shift();
+      }
       this.runs = next;
       if (this.retired) {
-        this.runs = previous;
+        this.runs = [];
         return;
       }
       try {
         await this.storage.set(this.key, next.map(cloneRun));
       } catch (error) {
-        this.runs = previous;
+        this.runs = this.retired ? [] : previous;
         throw error;
       }
     });
@@ -142465,13 +142489,13 @@ var OpenRunStore = class {
       if (next.length === previous.length) return false;
       this.runs = next;
       if (this.retired) {
-        this.runs = previous;
+        this.runs = [];
         return false;
       }
       try {
         await this.storage.set(this.key, next.map(cloneRun));
       } catch (error) {
-        this.runs = previous;
+        this.runs = this.retired ? [] : previous;
         throw error;
       }
       return true;
@@ -142502,15 +142526,16 @@ var OpenRunStore = class {
       if (removed === 0) return 0;
       this.runs = next;
       if (this.retired) {
-        this.runs = previous;
+        this.runs = [];
         return 0;
       }
       try {
         await this.storage.set(this.key, next.map(cloneRun));
       } catch {
-        this.runs = previous;
+        this.runs = this.retired ? [] : previous;
+        return 0;
       }
-      return removed;
+      return this.retired ? 0 : removed;
     });
   }
 };
@@ -142565,23 +142590,21 @@ var DeliveredRefStore = class {
   async ensureLoaded() {
     if (this.loaded) return;
     if (!this.loading) {
-      this.loading = (async () => {
-        let raw = null;
+      const pending = (async () => {
         try {
-          raw = await this.storage.get(this.key);
-        } catch {
-          raw = null;
-        }
-        if (this.retired) {
-          this.entriesList = [];
+          const raw = await Promise.resolve().then(() => this.storage.get(this.key));
+          if (this.retired) {
+            this.entriesList = [];
+            this.loaded = true;
+            return;
+          }
+          this.entriesList = normalizeDeliveredRefs(raw, this.maxEntries);
           this.loaded = true;
+        } finally {
           this.loading = null;
-          return;
         }
-        this.entriesList = normalizeDeliveredRefs(raw, this.maxEntries);
-        this.loaded = true;
-        this.loading = null;
       })();
+      this.loading = pending;
     }
     await this.loading;
   }
@@ -142621,7 +142644,7 @@ var DeliveredRefStore = class {
       while (next.length > this.maxEntries) next.shift();
       this.entriesList = next;
       if (this.retired) {
-        this.entriesList = previous;
+        this.entriesList = [];
         return;
       }
       try {
@@ -142630,7 +142653,7 @@ var DeliveredRefStore = class {
           next.map((item) => ({ ...item }))
         );
       } catch (error) {
-        this.entriesList = previous;
+        this.entriesList = this.retired ? [] : previous;
         throw error;
       }
     });
@@ -147635,6 +147658,7 @@ var Bridge = class {
     let baseline = emptyTranscriptSnapshot();
     let sentAt;
     let runTtlMs = this.asyncWatches.ttlMs;
+    let runStartedAt;
     if (!orcaChatId) {
       const beforeIds = new Set(chats.map((chat) => chat.id));
       if (this.turnCancelled(item, control)) return;
@@ -147678,6 +147702,7 @@ var Bridge = class {
             sentAt
           );
           runTtlMs = persisted.ttlMs;
+          runStartedAt = persisted.startedAt;
           if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref);
         }
       }
@@ -147707,6 +147732,7 @@ var Bridge = class {
           sentAt
         );
         runTtlMs = persisted.ttlMs;
+        runStartedAt = persisted.startedAt;
         if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref);
       }
     }
@@ -147824,7 +147850,7 @@ var Bridge = class {
             control.progress = null;
           }
         }
-        if (!this.turnCancelled(item, control)) {
+        if (!this.turnCancelled(item, control) && !this.hasDeliveredRef(ref)) {
           await this.notify(
             item,
             this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
@@ -147870,6 +147896,7 @@ var Bridge = class {
           handoffRef: ref,
           baseline,
           turnStartedAt: sentAt,
+          startedAt: runStartedAt,
           ttlMs: runTtlMs,
           // A timed-out card is updated to "done" when the late reply lands,
           // but only after `deliverAsyncReply` re-checks stopped/switch/policy.
@@ -147956,6 +147983,9 @@ var Bridge = class {
     if (ref) await this.forgetOpenRunRef(ref);
     else await this.forgetOpenRunKey(watch.key);
   }
+  hasDeliveredRef(ref) {
+    return Boolean(ref) && this.deliveredRefs?.has(ref) === true;
+  }
   async rememberDelivered(ref, messageId) {
     if (!this.deliveredRefs || !ref) return;
     try {
@@ -148000,16 +148030,31 @@ ${detail}` : notice;
     try {
       await this.deliveredRefs?.load();
     } catch {
+      return 0;
     }
     if (!this.active()) return 0;
     const now = this.now();
+    const foregroundBusy = (key) => this.activeKeys.has(key) || (this.pendingKeys.get(key) ?? 0) > 0 || this.switchGate.isSwitching(key);
     let recovered = 0;
     for (const run of this.openRuns.entries()) {
       if (!this.active()) break;
+      if (foregroundBusy(run.key)) continue;
       if (isExpiredOpenRun(run, now)) {
         await this.forgetOpenRunRef(run.handoffRef);
         continue;
       }
+      let mapping;
+      try {
+        mapping = await this.mappings.get(run.key);
+      } catch {
+        continue;
+      }
+      if (!mapping || mapping.orcaChatId !== run.orcaChatId) {
+        await this.forgetOpenRunRef(run.handoffRef);
+        continue;
+      }
+      if (!this.active()) break;
+      if (foregroundBusy(run.key)) continue;
       const config = this.getConfig();
       if (!config.asyncPushEnabled) {
         await this.forgetOpenRunRef(run.handoffRef);
@@ -148025,6 +148070,7 @@ ${detail}` : notice;
         continue;
       }
       if (!this.active()) break;
+      if (foregroundBusy(run.key)) continue;
       if (this.asyncWatches.has(run.key)) continue;
       const item = {
         ...policyMessage,
@@ -148060,6 +148106,8 @@ ${detail}` : notice;
       this.logActive("\u5F02\u6B65\u5931\u8D25\u63D0\u793A\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
       return;
     }
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
+    if (this.hasDeliveredRef(ref)) return;
     const target = this.replyTarget(watch.item, config);
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, "warn");
@@ -148083,8 +148131,8 @@ ${detail}` : notice;
     const config = this.getConfig();
     const blocked = () => !this.active() || this.recalls.has(watch.item.messageId);
     const settleDone = () => this.forgetOpenRunForWatch(watch);
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
     const settleDelivered = async () => {
-      const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
       await this.rememberDelivered(ref, watch.item.messageId);
       await settleDone();
     };
@@ -148097,6 +148145,10 @@ ${detail}` : notice;
       return false;
     };
     if (await bail()) return;
+    if (this.hasDeliveredRef(ref)) {
+      await settleDone();
+      return;
+    }
     if (!config.asyncPushEnabled) {
       await settleDone();
       return;
@@ -148116,6 +148168,10 @@ ${detail}` : notice;
     if (await bail()) return;
     const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
     if (await bail()) return;
+    if (this.hasDeliveredRef(ref)) {
+      await settleDone();
+      return;
+    }
     const hasText = withFiles.text.trim() !== "";
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
       await settleDone();
@@ -148659,9 +148715,15 @@ ${cleanBody}` : cleanBody;
   /** Forwards the reply in chunks to the turn's reply target. */
   async forward(item, reply, config, isCancelled, streaming = null, meta) {
     const blocked = () => !this.active() || isCancelled?.() === true;
+    const ref = handoffRefFor(item);
+    const alreadyDelivered = () => this.hasDeliveredRef(ref);
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return false;
+    }
+    if (alreadyDelivered()) {
+      if (streaming) await streaming.cancel();
+      return true;
     }
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
@@ -148678,6 +148740,10 @@ ${cleanBody}` : cleanBody;
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return false;
+    }
+    if (alreadyDelivered()) {
+      if (streaming) await streaming.cancel();
+      return true;
     }
     const hasText = withFiles.text.trim() !== "";
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
@@ -152014,6 +152080,7 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
     }
     if (!updatedMapping) return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
+    await this.clearOpenRunsForKey(instance, mappingKey2);
     void this.syncActiveBindings(instance);
     return {
       ok: true,
@@ -152052,6 +152119,7 @@ var FeishuBridgeRuntime = class {
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
       }
+      await this.clearOpenRunsForKey(instance, mappingKey2);
       void this.syncActiveBindings(instance);
       return { ok: true };
     } catch (error) {
@@ -152059,6 +152127,23 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
     } finally {
       lease.release();
+    }
+  }
+  /**
+   * Removes pending recovery rows for a binding that was reset or rebound,
+   * including while no channel is connected. Cleanup is best effort so a
+   * failed storage write never reports a successful mapping mutation as failed.
+   */
+  async clearOpenRunsForKey(instance, key) {
+    try {
+      await instance.openRuns.removeByKey(key);
+    } catch (error) {
+      this.logEvent(
+        "warn",
+        "mapping",
+        `\u6E05\u7406\u4F1A\u8BDD\u5F85\u6062\u590D\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`,
+        instance.profile.id
+      );
     }
   }
   prunePanelSendDedup(instance, now) {

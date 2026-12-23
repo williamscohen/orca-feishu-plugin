@@ -11,7 +11,7 @@ import {
   openRunPolicyMessage,
   type OpenRunRecord
 } from '../src/open-runs'
-import { MAX_ASYNC_WATCHES } from '../src/async-watch'
+import { ASYNC_WATCH_TTL_MS, MAX_ASYNC_WATCHES } from '../src/async-watch'
 import { deliveredRefsKeyForProfile, openRunsKeyForProfile } from '../src/config'
 import { memoryStorage } from './helpers'
 
@@ -88,6 +88,31 @@ test('normalizeOpenRun rejects missing ids, bad hashes, negative counts and non-
   assert.equal(normalizeOpenRun({ ...record(), startedAt: Number.NaN }), null)
   assert.equal(normalizeOpenRun({ ...record(), chatType: 'other' }), null)
   assert.equal(normalizeOpenRun({ ...record(), senderId: 'bad\nid' }), null)
+  for (const bad of ['bad\u0085id', 'bad\u009fid', 'bad\u2028id', 'bad\u2029id']) {
+    assert.equal(
+      normalizeOpenRun({ ...record(), senderId: bad }),
+      null,
+      `expected senderId ${JSON.stringify(bad)} to fail`
+    )
+  }
+  assert.equal(normalizeOpenRun({ ...record(), messageId: 'bad\u0085id' }), null)
+  assert.equal(normalizeOpenRun({ ...record(), chatId: 'bad\u2028id' }), null)
+})
+
+test('normalizeOpenRun clamps persisted TTL and rejects impossible future startedAt', () => {
+  const now = 1_000_000
+  const clamped = normalizeOpenRun(
+    record({ startedAt: now, ttlMs: ASYNC_WATCH_TTL_MS * 10 }),
+    { now }
+  )!
+  assert.equal(clamped.ttlMs, ASYNC_WATCH_TTL_MS)
+  const lowered = normalizeOpenRun(
+    record({ startedAt: now, ttlMs: ASYNC_WATCH_TTL_MS }),
+    { now, maxTtlMs: 5_000 }
+  )!
+  assert.equal(lowered.ttlMs, 5_000)
+  assert.ok(normalizeOpenRun(record({ startedAt: now + 60_000 }), { now }))
+  assert.equal(normalizeOpenRun(record({ startedAt: now + 60_001 }), { now }), null)
 })
 
 test('normalizeOpenRuns dedupes by key newest wins and caps at the configured limit', () => {
@@ -296,6 +321,16 @@ test('normalizeOpenRun accepts multi-bot and group-topic mapping keys and reject
     'oc_chat\u0000thread:',
     'oc_chat\u0000thread:   ',
     'oc_chat\u0000Helper\u0000thread:',
+    'oc_chat\u0000thread:om_root\u0000thread:om_root',
+    'oc_chat\u0000thread:a\u0000thread:b',
+    'oc_chat\u0000 Helper',
+    'oc_chat\u0000Helper ',
+    ' oc_chat',
+    'oc_chat ',
+    'oc_chat\u0085',
+    'oc_chat\u009f',
+    'oc_chat\u2028',
+    'oc_chat\u2029',
     'oc_chat\nbad',
     '__proto__',
     'constructor',
@@ -351,5 +386,186 @@ test('OpenRunStore persists, recovers and removes multi-bot and threaded session
   )
   assert.equal(await reloaded.removeByKey('oc_chat\u0000'), false)
   assert.equal(await reloaded.removeByKey('oc_chat\u0000__proto__'), false)
+})
+
+test('OpenRunStore filters expired rows before applying maxRuns on load', async () => {
+  const now = 10_000
+  const active = (index: number) =>
+    record({
+      key: `active-${index}`,
+      messageId: `m-active-${index}`,
+      handoffRef: `ref-active-${index}`,
+      startedAt: 9_800,
+      ttlMs: 600
+    })
+  const expired = (index: number) =>
+    record({
+      key: `expired-${index}`,
+      messageId: `m-expired-${index}`,
+      handoffRef: `ref-expired-${index}`,
+      startedAt: 9_000,
+      ttlMs: 500
+    })
+  const storage = memoryStorage({
+    openRuns: [active(1), active(2), active(3), expired(1), expired(2)]
+  })
+  const store = new OpenRunStore(storage, 'default', { now: () => now, maxRuns: 3 })
+  await store.load()
+  assert.deepEqual(
+    store.entries().map((run) => run.key),
+    ['active-1', 'active-2', 'active-3']
+  )
+  assert.deepEqual(
+    (storage.data.get('openRuns') as OpenRunRecord[]).map((run) => run.key),
+    ['active-1', 'active-2', 'active-3']
+  )
+})
+
+test('OpenRunStore put drops expired overflow rows before evicting active rows', async () => {
+  const now = 10_000
+  const storage = memoryStorage()
+  const store = new OpenRunStore(storage, 'default', { now: () => now, maxRuns: 3 })
+  const active = (index: number) =>
+    record({
+      key: `active-${index}`,
+      messageId: `m-active-${index}`,
+      handoffRef: `ref-active-${index}`,
+      startedAt: 9_800,
+      ttlMs: 1_000
+    })
+  const expired = (index: number) =>
+    record({
+      key: `expired-${index}`,
+      messageId: `m-expired-${index}`,
+      handoffRef: `ref-expired-${index}`,
+      startedAt: 9_000,
+      ttlMs: 500
+    })
+  await store.put(active(1))
+  await store.put(expired(1))
+  await store.put(active(2))
+  await store.put(expired(2))
+  await store.put(active(3))
+  await store.put(active(4))
+  assert.deepEqual(
+    store.entries().map((run) => run.key),
+    ['active-2', 'active-3', 'active-4']
+  )
+})
+
+test('OpenRunStore read failure stays unloaded and never overwrites persisted rows', async () => {
+  const now = 10_000
+  const old = [record({ key: 'old', startedAt: 9_800, ttlMs: 1_000 })]
+  const base = memoryStorage({ openRuns: old })
+  let failRead = true
+  let writes = 0
+  const storage = {
+    ...base,
+    async get(key: string) {
+      if (failRead) throw new Error('read failed')
+      return base.get(key)
+    },
+    async set(key: string, value: unknown) {
+      writes += 1
+      return base.set(key, value)
+    }
+  }
+  const store = new OpenRunStore(storage, 'default', { now: () => now })
+  await assert.rejects(() => store.load(), /read failed/)
+  assert.equal(writes, 0)
+  assert.deepEqual(base.data.get('openRuns'), old)
+  await assert.rejects(
+    () =>
+      store.put(
+        record({
+          key: 'new',
+          messageId: 'm-new',
+          handoffRef: 'r-new',
+          startedAt: now,
+          ttlMs: 1_000
+        })
+      ),
+    /read failed/
+  )
+  await assert.rejects(() => store.removeByKey('old'), /read failed/)
+  assert.equal(writes, 0)
+  assert.deepEqual(base.data.get('openRuns'), old)
+  failRead = false
+  await store.load()
+  assert.deepEqual(store.entries().map((run) => run.key), ['old'])
+})
+
+test('DeliveredRefStore read failure stays unloaded and never overwrites persisted entries', async () => {
+  const old = [{ ref: 'old-ref', messageId: 'm-old' }]
+  const base = memoryStorage({ deliveredRefs: old })
+  let failRead = true
+  let writes = 0
+  const storage = {
+    ...base,
+    async get(key: string) {
+      if (failRead) throw new Error('read failed')
+      return base.get(key)
+    },
+    async set(key: string, value: unknown) {
+      writes += 1
+      return base.set(key, value)
+    }
+  }
+  const store = new DeliveredRefStore(storage)
+  await assert.rejects(() => store.load(), /read failed/)
+  assert.equal(writes, 0)
+  assert.deepEqual(base.data.get('deliveredRefs'), old)
+  await assert.rejects(() => store.remember('new-ref', 'm-new'), /read failed/)
+  assert.equal(writes, 0)
+  assert.deepEqual(base.data.get('deliveredRefs'), old)
+  failRead = false
+  await store.load()
+  assert.equal(store.has('old-ref'), true)
+  assert.equal(store.has('new-ref'), false)
+})
+
+test('OpenRunStore pruneExpired returns 0 and rolls back when the write fails', async () => {
+  const now = 10_000
+  const storage = memoryStorage()
+  const store = new OpenRunStore(storage, 'default', { now: () => now })
+  await store.put(record({ startedAt: 9_000, ttlMs: 500 }))
+  storage.set = async () => {
+    throw new Error('write failed')
+  }
+  assert.equal(await store.pruneExpired(now), 0)
+  assert.equal(store.size, 1)
+})
+
+test('OpenRunStore keeps an empty snapshot when retire races a failing write', async () => {
+  const storage = memoryStorage()
+  const store = new OpenRunStore(storage, 'default', { now: () => 10_000 })
+  await store.put(record({ startedAt: 10_000, ttlMs: 1_000 }))
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  storage.set = async () => {
+    entered()
+    await gate
+    throw new Error('write failed')
+  }
+  const pending = store.put(
+    record({
+      key: 'k2',
+      handoffRef: 'r2',
+      messageId: 'm2',
+      startedAt: 10_000,
+      ttlMs: 1_000
+    })
+  )
+  await enteredPromise
+  store.retire()
+  release()
+  await assert.rejects(pending, /write failed/)
+  assert.equal(store.size, 0)
 })
 
