@@ -547,6 +547,11 @@ test('button, /answer and a second DM card share one handoff per question round'
     cardMessageId: 'om_a'
   })
   assert.equal(first.ok, true)
+  assert.ok(first.answeredCard)
+  assert.equal(
+    (first.answeredCard as { header: { template: string } }).header.template,
+    'green'
+  )
   assert.equal(ctx.handoffs.length, 1)
   // Both owner DMs' cards turn green, not only the one that was clicked.
   assert.deepEqual(
@@ -565,6 +570,38 @@ test('button, /answer and a second DM card share one handoff per question round'
   assert.match(second.message, /已答复/)
   assert.equal(ctx.handoffs.length, 1)
   assert.equal(ctx.updates.length, 2)
+})
+
+test('answeredCard reports the legacy shape when the Card 2.0 update falls back', async () => {
+  const ctx = service(async () => detail(), { failUpdateCardTimes: 1 })
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 1,
+    cardMessageId: 'om_legacy'
+  })
+  assert.equal(result.ok, true)
+  assert.ok(result.answeredCard)
+  const legacy = result.answeredCard as {
+    config?: { wide_screen_mode?: boolean }
+    header: { template: string }
+    elements: unknown[]
+  }
+  assert.equal(legacy.config?.wide_screen_mode, true)
+  assert.equal(legacy.header.template, 'green')
+  assert.equal(ctx.updates.length, 1)
+  assert.equal(ctx.updates[0]!.messageId, 'om_legacy')
+
+  // If both updates fail no answered card is claimed, while the answer succeeds.
+  const failed = service(async () => detail(), { failAllUpdateCards: true })
+  const noCard = await failed.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_failed'
+  })
+  assert.equal(noCard.ok, true)
+  assert.equal(noCard.answeredCard, undefined)
 })
 
 test('a concurrent answer from another channel never sends a second handoff', async () => {
@@ -767,4 +804,25 @@ test('sendDecisionCard logs send failures at error level', async () => {
   assert.equal(logEntries.length, 1)
   assert.match(logEntries[0]!.message, /card send down/)
   assert.equal(logEntries[0]!.level, 'error')
+})
+
+
+test('sendDecisionCard awaits remember and logs a persistence failure without losing the card', async () => {
+  const logs: Array<{ message: string; level?: string }> = []
+  let seen = ''
+  const delivered = await sendDecisionCard(
+    ['ou_a'],
+    async () => ({ messageId: 'om_async' }),
+    async (messageId) => {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      seen = messageId
+      throw new Error('storage down')
+    },
+    (message, level) => logs.push({ message, level })
+  )
+  assert.equal(delivered, true)
+  assert.equal(seen, 'om_async')
+  assert.equal(logs.length, 1)
+  assert.match(logs[0]!.message, /storage down/)
+  assert.equal(logs[0]!.level, 'error')
 })

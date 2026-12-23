@@ -206,6 +206,21 @@ export interface BridgeConfig {
    * global setting stays a hard upper bound.
    */
   groupRecentContextOverrides: string[]
+  /**
+   * How group context is read for `@Bot` turns when `groupRecentContextMessages`
+   * is enabled. `incremental` (default) fetches one bounded recent page and
+   * only injects messages newer than this session's last cursor; `window`
+   * keeps the pre-0.9 behavior of injecting the recent window every turn.
+   * Topic mode still skips group history entirely.
+   */
+  groupContextMode?: GroupContextMode
+}
+
+export type GroupContextMode = 'incremental' | 'window'
+
+/** Only the explicit `window` mode is distinct; absent or damaged means incremental. */
+export function normalizeGroupContextMode(value: unknown): GroupContextMode {
+  return value === 'window' ? 'window' : 'incremental'
 }
 
 export const STORAGE_KEYS = {
@@ -216,6 +231,11 @@ export const STORAGE_KEYS = {
   lastStatus: 'lastStatus',
   /** Bounded `"<itemNumber>:<askEventId>"` history; never part of a backup. */
   pushedItems: 'pushedItems',
+  /**
+   * Bounded metadata of sent decision cards (message id -> item/ask/title
+   * references only; no option text or message body); never part of a backup.
+   */
+  decisionCards: 'decisionCards',
   /** Last fetched bot avatar (`data:image/...;base64,...`); never part of a backup. */
   avatar: 'avatar'
 } as const
@@ -424,7 +444,8 @@ export function cloneDefaultConfig(): BridgeConfig {
     groupAllowlist: [...DEFAULT_CONFIG.groupAllowlist],
     groupSenderAllowlist: [...DEFAULT_CONFIG.groupSenderAllowlist],
     routableBots: [...DEFAULT_CONFIG.routableBots],
-    groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides]
+    groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides],
+    groupContextMode: 'incremental'
   }
 }
 
@@ -518,7 +539,10 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     ),
     groupRecentContextOverrides: normalizeGroupRecentContextOverrides(
       value.groupRecentContextOverrides
-    )
+    ),
+    // Incremental by default: an older config (field absent) gets the bounded
+    // cursor behavior without any migration; `window` restores the old window.
+    groupContextMode: normalizeGroupContextMode(value.groupContextMode)
   }
 }
 
@@ -718,6 +742,13 @@ export function pushedItemsKeyForProfile(profileId: string): string {
   return profileId === DEFAULT_PROFILE_ID
     ? STORAGE_KEYS.pushedItems
     : `${STORAGE_KEYS.pushedItems}.${profileId}`
+}
+
+/** Per-profile decision-card metadata; never exported and cleaned on profile delete. */
+export function decisionCardsKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.decisionCards
+    : `${STORAGE_KEYS.decisionCards}.${profileId}`
 }
 
 /** Per-profile cached bot avatar; never exported and cleaned on profile delete. */

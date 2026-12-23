@@ -5,6 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { hostError, mockHost, mountWorker } from 'orca/testing'
+import type { JsonValue } from 'orca'
 import type { ActionResult } from '../src/protocol'
 import type { QrRegisterOptions, QrRegisterResult } from '../src/qr'
 
@@ -24,6 +25,7 @@ interface RuntimeOverrides {
   avatar?: Record<string, unknown>
   updateChecker?: Record<string, unknown>
   now?: () => number
+  cardActionBudgetMs?: number
 }
 
 const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
@@ -85,6 +87,7 @@ const EMPTY_PROFILE = {
   replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
+  groupContextMode: 'incremental',
   hasSecret: false,
   revision: 1
 }
@@ -1666,13 +1669,20 @@ function fakeCli(row: Record<string, unknown>, options: { questionCount?: number
 async function connectedWorker(options: {
   itemCards?: boolean
   channel: ReturnType<typeof fakeChannel>
-  cli: ReturnType<typeof fakeCli>
+  cli: ReturnType<typeof fakeCli> | { cli: Record<string, unknown>; calls?: unknown }
+  storage?: Record<string, JsonValue>
+  overrides?: Record<string, unknown>
+  config?: Record<string, unknown>
 }) {
-  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    ...(options.storage ? { storage: options.storage } : {})
+  })
   const worker = await mountWorker(main, { host })
   main.setRuntimeOverrides({
     channelFactory: () => options.channel.channel,
-    cli: () => options.cli.cli
+    cli: () => options.cli.cli,
+    ...(options.overrides ? options.overrides : {})
   })
   await worker.request('config.save', {
     appId: 'cli_worker_test',
@@ -1685,7 +1695,8 @@ async function connectedWorker(options: {
     showProgress: false,
     itemCardsEnabled: options.itemCards !== false,
     replyTimeoutMinutes: 2,
-    skipReconnect: true
+    skipReconnect: true,
+    ...(options.config ? options.config : {})
   })
   await worker.request('secret.set', { value: 'worker-secret-value' })
   await worker.request('bridge.connect', { profileId: 'default' })
@@ -1856,6 +1867,373 @@ test('card actions reject strangers, stale cards and malformed payloads without 
     assert.equal(stale?.toast?.type, 'info')
     assert.match(stale?.toast?.content ?? '', /已处理/)
   } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('decision-card metadata survives a worker restart for quoted replies and same-round DM cards', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship the release?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const updates: Array<{ messageId: string; card: Record<string, unknown> }> = []
+  channel.channel.updateCard = async (messageId: string, card: Record<string, unknown>) => {
+    updates.push({ messageId, card })
+  }
+  const baseCli = fakeCli(row)
+  const cli = {
+    ...baseCli.cli,
+    async listChats() {
+      return [{ id: 'chat-open', title: 'Open chat', lastActivityAt: 1, closed: false }]
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli: { cli },
+    storage: {
+      mappings: {
+        oc_dm_owner: {
+          orcaChatId: 'chat-open',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      },
+      decisionCards: {
+        om_persisted_a: {
+          itemNumber: 42,
+          botName: 'TestBot',
+          chatId: 'chat-1',
+          askEventId: 'evt-1',
+          title: 'Persisted A',
+          createdAt: 1,
+          options: [{ label: 'leaked-option-should-not-matter' }]
+        },
+        om_persisted_b: {
+          itemNumber: 42,
+          botName: 'TestBot',
+          chatId: 'chat-2',
+          askEventId: 'evt-1',
+          title: 'Persisted B',
+          createdAt: 2
+        }
+      }
+    }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'm_quote_card',
+      chatId: 'oc_dm_owner',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: 'Ship it',
+      mentionedBot: false,
+      replyToMessageId: 'om_persisted_a',
+      createTime: Date.now()
+    })
+    await waitFor(() => baseCli.calls.handoffs.length >= 1)
+    await waitFor(() => updates.length >= 2)
+    assert.match(baseCli.calls.handoffs[0]!.body, /答复：Ship it/)
+    assert.match(baseCli.calls.handoffs[0]!.body, /askEventId：evt-1/)
+    assert.deepEqual(
+      updates.map((update) => update.messageId).sort(),
+      ['om_persisted_a', 'om_persisted_b']
+    )
+    for (const update of updates) {
+      assert.equal(
+        (update.card as { header: { template: string } }).header.template,
+        'green'
+      )
+    }
+    // The persisted option text was not used or echoed by the restart path.
+    assert.equal(JSON.stringify(baseCli.calls.handoffs).includes('leaked-option'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a card action within the immediate budget returns the green raw card for the clicked message', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship the release?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'event-1',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const updates: Array<{ messageId: string; card: Record<string, unknown> }> = []
+  channel.channel.updateCard = async (messageId: string, card: Record<string, unknown>) => {
+    updates.push({ messageId, card })
+  }
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({ channel, cli })
+  try {
+    const response = (await main.dispatchCardActionForTest('default', {
+      messageId: 'om_clicked',
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })) as {
+      toast?: { type: string; content: string }
+      card?: { type: string; data: Record<string, unknown> }
+    } | undefined
+    assert.equal(response?.toast?.type, 'success')
+    assert.ok(response?.card)
+    assert.equal(response.card.type, 'raw')
+    const raw = response.card.data as {
+      header: { template: string }
+      body: { elements: unknown[] }
+    }
+    assert.equal(raw.header.template, 'green')
+    assert.match(JSON.stringify(raw), /已回复 · #42/)
+    assert.match(JSON.stringify(raw), /答复：Yes/)
+    assert.equal(updates.length, 1)
+    assert.equal(updates[0]!.messageId, 'om_clicked')
+    assert.equal(cli.calls.handoffs.length, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a slow card answer returns a loading toast and finishes the green card in the background', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Slow?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-slow-ok',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const updates: Array<{ messageId: string; card: Record<string, unknown> }> = []
+  channel.channel.updateCard = async (messageId: string, card: Record<string, unknown>) => {
+    updates.push({ messageId, card })
+  }
+  const baseCli = fakeCli(row)
+  const entered = deferred()
+  const release = deferred()
+  const cli = {
+    ...baseCli.cli,
+    async sendHandoff(input: { bot: string; subject: string; body: string }) {
+      baseCli.calls.handoffs.push(input)
+      entered.resolve()
+      await release.promise
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli: { cli },
+    overrides: { cardActionBudgetMs: 20 }
+  })
+  try {
+    const pending = main.dispatchCardActionForTest('default', {
+      messageId: 'om_slow_ok',
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    }) as Promise<{ toast?: { type: string; content: string } } | undefined>
+    await entered.promise
+    const response = await pending
+    assert.equal(response?.toast?.type, 'loading')
+    assert.equal(response?.toast?.content, '正在提交答复…')
+    assert.equal(updates.length, 0)
+    release.resolve()
+    await waitFor(() => updates.length >= 1)
+    assert.equal(
+      (updates[0]!.card as { header: { template: string } }).header.template,
+      'green'
+    )
+    await flushAsyncWork()
+    assert.equal(
+      channel.sent.some(
+        (record) => record.chatId === 'ou_user' && (record.input.text ?? '').includes('答复失败')
+      ),
+      false
+    )
+    assert.equal(baseCli.calls.handoffs.length, 1)
+  } finally {
+    release.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a failed slow card answer privately notifies the operator with a brief generic hint', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Slow fail?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-slow-fail',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const baseCli = fakeCli(row)
+  const entered = deferred()
+  const release = deferred()
+  const cli = {
+    ...baseCli.cli,
+    async sendHandoff(input: { bot: string; subject: string; body: string }) {
+      baseCli.calls.handoffs.push(input)
+      entered.resolve()
+      await release.promise
+      throw new Error('handoff down {{SECRET_slowfail}}')
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli: { cli },
+    overrides: { cardActionBudgetMs: 20 }
+  })
+  try {
+    const pending = main.dispatchCardActionForTest('default', {
+      messageId: 'om_slow_fail',
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 1,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    }) as Promise<{ toast?: { type: string; content: string } } | undefined>
+    await entered.promise
+    const response = await pending
+    assert.equal(response?.toast?.type, 'loading')
+    release.resolve()
+    await waitFor(() =>
+      channel.sent.some(
+        (record) => record.chatId === 'ou_user' && (record.input.text ?? '').includes('答复失败')
+      )
+    )
+    const notice = channel.sent.find((record) => record.chatId === 'ou_user')!
+    assert.ok('text' in notice.input)
+    assert.match(notice.input.text ?? '', /答复失败/)
+    assert.match(notice.input.text ?? '', /发送答复失败/)
+    assert.equal((notice.input.text ?? '').includes('handoff down'), false)
+    assert.equal((notice.input.text ?? '').includes('slowfail'), false)
+  } finally {
+    release.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a late card-answer failure after profile deletion never DMs the operator', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Deleted?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-delete',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const baseCli = fakeCli(row)
+  const entered = deferred()
+  const release = deferred()
+  const cli = {
+    ...baseCli.cli,
+    async sendHandoff(input: { bot: string; subject: string; body: string }) {
+      baseCli.calls.handoffs.push(input)
+      entered.resolve()
+      await release.promise
+      throw new Error('handoff down')
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli: { cli },
+    overrides: { cardActionBudgetMs: 20 }
+  })
+  try {
+    const pending = main.dispatchCardActionForTest('default', {
+      messageId: 'om_deleted',
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    }) as Promise<{ toast?: { type: string } } | undefined>
+    await entered.promise
+    const response = await pending
+    assert.equal(response?.toast?.type, 'loading')
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      ok: boolean
+      profile?: { id: string }
+    }
+    assert.equal(created.ok, true)
+    const deleted = (await worker.request('profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+    }
+    assert.equal(deleted.ok, true)
+    release.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+    assert.equal(
+      channel.sent.some(
+        (record) => record.chatId === 'ou_user' && (record.input.text ?? '').includes('答复失败')
+      ),
+      false
+    )
+  } finally {
+    release.resolve()
     main.resetRuntimeOverrides()
     await worker.deactivate()
   }
@@ -6165,6 +6543,211 @@ test('group history production wiring asks im.v1.message.list once and degrades 
       'd1-raw-response-detail'
     ]) {
       assert.equal(logs.includes(raw), false, `logs must not contain raw context/sender ${raw}`)
+    }
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('incremental group context cursor resets on /new, mapping.reset and reconnect without persisting history', async () => {
+  const chats = [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+  let newChatSeq = 0
+  const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
+  let handoffSignal = deferred()
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return chats.map((chat) => ({ ...chat }))
+    },
+    async sendHandoff(input: { bot: string; chat: string; subject: string; body: string }) {
+      handoffs.push(input)
+      if (input.chat === 'new') {
+        newChatSeq += 1
+        chats.push({
+          id: `chat-new-${newChatSeq}`,
+          title: input.subject,
+          lastActivityAt: handoffs.length + 1,
+          closed: false
+        })
+      }
+      handoffSignal.resolve()
+    },
+    async readReply() {
+      return { text: null, state: 'done', entries: [], limited: false }
+    }
+  }
+  type HistoryRow = {
+    message_id: string
+    msg_type: string
+    body: { content: string }
+    sender: { id: string; sender_type: string }
+    create_time: string
+  }
+  const historyRow = (id: string, text: string, createTime: number): HistoryRow => ({
+    message_id: id,
+    msg_type: 'text',
+    body: { content: JSON.stringify({ text }) },
+    sender: { id: 'ou_alice', sender_type: 'user' },
+    create_time: String(createTime)
+  })
+  let history: HistoryRow[] = [historyRow('inc-old', 'old note', 10)]
+  const calls: Array<Record<string, unknown>> = []
+  const channel = fakeChannel([])
+  channel.channel.rawClient = {
+    im: {
+      v1: {
+        message: {
+          async list(request: Record<string, unknown>) {
+            calls.push(request)
+            return { data: { items: history } }
+          }
+        }
+      }
+    }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_group: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'group', chatName: 'Group', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: ['ou_user'],
+      groupRecentContextMessages: 5,
+      asyncPushEnabled: false,
+      replyCardMode: 'classic'
+    },
+    bridgeOptions: { replyTimeoutMs: 0, newChatTimeoutMs: 100, newChatPollMs: 1 }
+  })
+  const groupEvent = (messageId: string, extra: Record<string, unknown> = {}) => ({
+    messageId,
+    chatId: 'oc_group',
+    chatType: 'group',
+    senderId: 'ou_user',
+    senderName: 'Owner',
+    senderType: 'user',
+    rawContentType: 'text',
+    content: 'hello group',
+    mentionedBot: true,
+    createTime: Date.now(),
+    ...extra
+  })
+  const turn = async (messageId: string): Promise<string> => {
+    const before = handoffs.length
+    handoffSignal = deferred()
+    channel.emit('message', groupEvent(messageId))
+    await handoffSignal.promise
+    await flushAsyncWork()
+    await new Promise<void>((resolve) => setTimeout(resolve, 5))
+    return handoffs[before]!.body
+  }
+  const storedMapping = (): string | undefined => {
+    const mappings = (host.data().storage.mappings ?? {}) as Record<
+      string,
+      { orcaChatId?: string }
+    >
+    return mappings.oc_group?.orcaChatId
+  }
+  try {
+    // First turn reads one bounded recent page; the cursor is memory-only.
+    let body = await turn('inc-1')
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], {
+      params: {
+        container_id_type: 'chat',
+        container_id: 'oc_group',
+        sort_type: 'ByCreateTimeDesc',
+        page_size: 6,
+        card_msg_content_type: 'user_card_content'
+      }
+    })
+    assert.match(body, /<<<GROUP_CONTEXT\n/)
+    assert.match(body, /old note/)
+
+    // Same page on the next turn: still one bounded call, but no block.
+    body = await turn('inc-2')
+    assert.equal(calls.length, 2)
+    assert.equal(body.includes('GROUP_CONTEXT'), false)
+
+    // A same-millisecond new message is kept; the already-seen same-ms row is not.
+    history = [...history, historyRow('inc-same-new', 'same millisecond new note', 10)]
+    body = await turn('inc-3')
+    assert.equal(calls.length, 3)
+    assert.match(body, /same millisecond new note/)
+    assert.equal(body.includes('old note'), false)
+
+    // `/new` clears the cursor; the next turn starts a new chat and reads a full page.
+    const sentBefore = channel.sent.length
+    channel.emit('message', groupEvent('inc-new', { content: '/new' }))
+    await waitFor(() =>
+      channel.sent
+        .slice(sentBefore)
+        .some((record) => JSON.stringify(record.input).includes('已重置当前会话映射'))
+    )
+    await flushAsyncWork()
+    history = [...history, historyRow('inc-newer', 'brand new note', 20)]
+    body = await turn('inc-4')
+    assert.match(body, /<<<GROUP_CONTEXT\n/)
+    assert.match(body, /old note/)
+    assert.match(body, /brand new note/)
+    await waitFor(() => storedMapping() === 'chat-new-1')
+
+    // A subsequent turn in the recreated session is incremental again.
+    body = await turn('inc-5')
+    assert.equal(calls.length, 5)
+    assert.equal(body.includes('GROUP_CONTEXT'), false)
+
+    // Panel mapping.reset clears both the binding and its in-memory cursor.
+    await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    const reset = (await worker.request('mapping.reset', { key: 'oc_group' })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(reset.ok, true, reset.error)
+    body = await turn('inc-6')
+    assert.match(body, /<<<GROUP_CONTEXT\n/)
+    assert.match(body, /old note/)
+    await waitFor(() => storedMapping() === 'chat-new-2')
+
+    // Reconnecting creates a new bridge and cursor; the persisted mapping survives.
+    await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+    const callsBeforeReconnect = calls.length
+    body = await turn('inc-7')
+    assert.equal(calls.length, callsBeforeReconnect + 1)
+    assert.match(body, /<<<GROUP_CONTEXT\n/)
+    assert.match(body, /brand new note/)
+
+    assert.equal(calls.length, 7)
+    for (const call of calls) {
+      assert.deepEqual(call, {
+        params: {
+          container_id_type: 'chat',
+          container_id: 'oc_group',
+          sort_type: 'ByCreateTimeDesc',
+          page_size: 6,
+          card_msg_content_type: 'user_card_content'
+        }
+      })
+    }
+    const stored = JSON.stringify(host.data().storage)
+    for (const leaked of ['old note', 'same millisecond new note', 'brand new note', 'lastCreateTime']) {
+      assert.equal(stored.includes(leaked), false, `storage must not contain ${leaked}`)
     }
   } finally {
     main.resetRuntimeOverrides()

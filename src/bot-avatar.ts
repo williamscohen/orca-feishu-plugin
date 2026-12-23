@@ -70,6 +70,21 @@ const DATA_URI_PREFIX: Record<AvatarMime, string> = {
   'image/webp': 'data:image/webp;base64,'
 }
 
+const STRICT_AVATAR_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/
+
+/**
+ * Strict four-MIME data-URI check shared by cache hits and downloads. Only
+ * PNG/JPEG/GIF/WebP base64 payloads within the bounded length are accepted, so
+ * a polluted cache entry or injected download can never surface SVG/HTML or a
+ * non-image URI to the panel.
+ */
+function isStrictAvatarDataUri(value: unknown): value is string {
+  if (typeof value !== 'string' || value === '' || value.length > AVATAR_MAX_DATA_URI_LENGTH) {
+    return false
+  }
+  return STRICT_AVATAR_DATA_URI.test(value)
+}
+
 /** The minimum bot-info client shape this module needs. */
 export interface BotInfoChannel {
   rawClient?: {
@@ -938,7 +953,7 @@ export class ChatAvatarCache {
     if (!chatId || !avatarUrl) return undefined
     const entry = this.entries.get(chatId)
     if (!entry) return undefined
-    if (entry.expiresAt <= now || entry.url !== avatarUrl) {
+    if (entry.expiresAt <= now || entry.url !== avatarUrl || !isStrictAvatarDataUri(entry.dataUri)) {
       this.entries.delete(chatId)
       return undefined
     }
@@ -949,7 +964,7 @@ export class ChatAvatarCache {
   }
 
   set(chatId: string, avatarUrl: string, dataUri: string, now = Date.now()): void {
-    if (!chatId || !avatarUrl || !dataUri) return
+    if (!chatId || !avatarUrl || !isStrictAvatarDataUri(dataUri)) return
     this.entries.delete(chatId)
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt <= now) this.entries.delete(key)
@@ -1047,7 +1062,7 @@ export async function fetchChatAvatars(
     // one of the per-list uncached slots.
     if (!validateAvatarUrl(avatarUrl)) continue
     const cached = options.cache?.get(item.id, avatarUrl, currentNow)
-    if (cached) {
+    if (cached && isStrictAvatarDataUri(cached)) {
       results.set(item.id, cached)
       continue
     }
@@ -1079,8 +1094,7 @@ export async function fetchChatAvatars(
       // non-data-URI value or an oversized image.
       if (
         downloaded.bytes > maxBytes ||
-        !downloaded.avatarDataUri.startsWith('data:image/') ||
-        downloaded.avatarDataUri.length > AVATAR_MAX_DATA_URI_LENGTH
+        !isStrictAvatarDataUri(downloaded.avatarDataUri)
       ) {
         continue
       }

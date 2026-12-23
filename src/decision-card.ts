@@ -10,29 +10,156 @@
 // `plain_text` after `sanitizeCliText(redactSecrets(...))`, so Markdown, links
 // and credential-shaped strings cannot style or leak through the card.
 import { sanitizeCliText } from './cli'
+import { decisionCardsKeyForProfile, DEFAULT_PROFILE_ID } from './config'
+import type { JsonStorage } from './mapping'
 import { redactSecrets } from './progress'
 import type { OrcaItemAskOption } from './item-format'
 
 /** Buttons rendered at most; further options need text or `/answer`. */
 export const MAX_DECISION_OPTIONS = 6
-/** Tracked cards kept in memory at once. */
+/** Tracked cards kept in memory and in local storage at once. */
 export const MAX_TRACKED_CARDS = 100
 
-export interface TrackedDecisionCard {
+/**
+ * The durable metadata kept for one sent card. Only references needed to turn
+ * a clicked or quoted card green are persisted: never option labels, prompts,
+ * contexts, message bodies or attachment paths.
+ */
+export interface PersistedDecisionCard {
   itemNumber: number
   botName: string
   chatId: string
   askEventId: string
-  options: OrcaItemAskOption[]
   title: string
   createdAt: number
 }
 
-/** Bounded insertion-ordered map of sent decision cards. */
-export class DecisionCardRegistry {
-  private readonly cards = new Map<string, TrackedDecisionCard>()
+export interface TrackedDecisionCard extends PersistedDecisionCard {
+  /** In-memory only; never written to storage. */
+  options?: OrcaItemAskOption[]
+}
 
-  remember(messageId: string, record: TrackedDecisionCard): void {
+function readPersistedDecisionCard(value: unknown): PersistedDecisionCard | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  if (
+    typeof record.itemNumber !== 'number' ||
+    !Number.isInteger(record.itemNumber) ||
+    record.itemNumber <= 0 ||
+    typeof record.botName !== 'string' ||
+    typeof record.chatId !== 'string' ||
+    typeof record.askEventId !== 'string' ||
+    record.askEventId === '' ||
+    typeof record.title !== 'string' ||
+    typeof record.createdAt !== 'number' ||
+    !Number.isFinite(record.createdAt)
+  ) {
+    return null
+  }
+  return {
+    itemNumber: record.itemNumber,
+    botName: record.botName,
+    chatId: record.chatId,
+    askEventId: record.askEventId,
+    title: record.title,
+    createdAt: record.createdAt
+  }
+}
+
+function persistedRecordOf(record: TrackedDecisionCard): PersistedDecisionCard {
+  return {
+    itemNumber: record.itemNumber,
+    botName: record.botName,
+    chatId: record.chatId,
+    askEventId: record.askEventId,
+    title: record.title,
+    createdAt: record.createdAt
+  }
+}
+
+function normalizeDecisionCards(raw: unknown): Map<string, PersistedDecisionCard> {
+  const cards = new Map<string, PersistedDecisionCard>()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cards
+  for (const [messageId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!messageId) continue
+    const record = readPersistedDecisionCard(value)
+    if (!record) continue
+    cards.delete(messageId)
+    while (cards.size >= MAX_TRACKED_CARDS) {
+      const oldest = cards.keys().next()
+      if (oldest.done) break
+      cards.delete(oldest.value)
+    }
+    cards.set(messageId, record)
+  }
+  return cards
+}
+
+/**
+ * Bounded insertion-ordered map of sent decision cards. When a `storage` is
+ * supplied, metadata is read on `load()` and each change is persisted through
+ * a serialized write chain so a worker restart can still turn an already-sent
+ * card green on a quoted reply or a second owner DM's card for the same round.
+ */
+export class DecisionCardRegistry {
+  private cards = new Map<string, TrackedDecisionCard>()
+  private loaded = false
+  private loading: Promise<void> | null = null
+  private writeChain: Promise<void> = Promise.resolve()
+  /** Set synchronously when the owning profile is deleted. */
+  private retired = false
+
+  constructor(
+    private readonly storage?: JsonStorage,
+    readonly profileId: string = DEFAULT_PROFILE_ID
+  ) {}
+
+  get key(): string {
+    return decisionCardsKeyForProfile(this.profileId)
+  }
+
+  /** Permanently disables persistence for this registry; its instance is being deleted. */
+  retire(): void {
+    this.retired = true
+  }
+
+  /** Loads persisted card metadata once; storage failures degrade to an empty map. */
+  async load(): Promise<void> {
+    if (this.loaded) return
+    if (!this.loading) {
+      this.loading = (async () => {
+        if (!this.storage) {
+          this.loading = null
+          this.loaded = true
+          return
+        }
+        let persisted = new Map<string, PersistedDecisionCard>()
+        try {
+          persisted = normalizeDecisionCards(await this.storage.get(this.key))
+        } catch {
+          persisted = new Map()
+        }
+        // A delete can commit while the read is in flight. Remembering it is
+        // pointless for a discarded instance and could race a same-id rebuild.
+        if (this.retired) {
+          this.cards.clear()
+          this.loaded = true
+          this.loading = null
+          return
+        }
+        // Keep any cards remembered before load completed, overlaying them on
+        // the persisted snapshot in their original insertion order.
+        const pending = [...this.cards.entries()]
+        this.cards = persisted
+        for (const [messageId, record] of pending) this.rememberInMemory(messageId, record)
+        this.loaded = true
+        this.loading = null
+      })()
+    }
+    await this.loading
+  }
+
+  private rememberInMemory(messageId: string, record: TrackedDecisionCard): void {
     if (!messageId) return
     if (this.cards.has(messageId)) this.cards.delete(messageId)
     while (this.cards.size >= MAX_TRACKED_CARDS) {
@@ -41,6 +168,40 @@ export class DecisionCardRegistry {
       this.cards.delete(oldest.value)
     }
     this.cards.set(messageId, record)
+  }
+
+  private enqueuePersist(): Promise<void> {
+    if (!this.storage) return Promise.resolve()
+    const run = async (): Promise<void> => {
+      if (this.retired) return
+      await this.load()
+      if (this.retired) return
+      const snapshot = Object.fromEntries(
+        [...this.cards.entries()].map(([messageId, record]) => [
+          messageId,
+          persistedRecordOf(record)
+        ])
+      )
+      await this.storage!.set(this.key, snapshot)
+    }
+    const next = this.writeChain.then(run, run)
+    // Keep the chain settled so one failed save never blocks later updates;
+    // the caller still receives its own rejection through `next`.
+    this.writeChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  remember(messageId: string, record: TrackedDecisionCard): Promise<void> {
+    if (!messageId || this.retired) return Promise.resolve()
+    const entry: TrackedDecisionCard = {
+      ...record,
+      ...(record.options ? { options: record.options } : {})
+    }
+    this.rememberInMemory(messageId, entry)
+    return this.enqueuePersist()
   }
 
   get(messageId: string): TrackedDecisionCard | null {
@@ -58,14 +219,18 @@ export class DecisionCardRegistry {
     return out
   }
 
-  forget(messageId: string): void {
-    this.cards.delete(messageId)
+  forget(messageId: string): Promise<void> {
+    if (!messageId) return Promise.resolve()
+    const existed = this.cards.delete(messageId)
+    if (!existed || this.retired) return Promise.resolve()
+    return this.enqueuePersist()
   }
 
   get size(): number {
     return this.cards.size
   }
 
+  /** Drops only the in-memory view; the storage key is removed by profile delete. */
   clear(): void {
     this.cards.clear()
   }

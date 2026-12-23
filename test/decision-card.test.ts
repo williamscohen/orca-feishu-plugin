@@ -8,6 +8,8 @@ import {
   buildDecisionCard,
   buildLegacyAnsweredDecisionCard
 } from '../src/decision-card'
+import { decisionCardsKeyForProfile } from '../src/config'
+import { memoryStorage } from './helpers'
 
 interface Element {
   tag: string
@@ -232,4 +234,186 @@ test('a multi-question or multi-select ask is explained instead of silently trun
   )
   assert.match(allText(multiSelect), /支持多选/)
   assert.match(allText(multiSelect), /顿号/)
+})
+
+
+test('tracked cards persist only bounded metadata and reload after a restart', async () => {
+  const storage = memoryStorage()
+  const key = decisionCardsKeyForProfile('default')
+  const registry = new DecisionCardRegistry(storage)
+  await registry.load()
+  assert.equal(registry.key, key)
+
+  await registry.remember('om_card_1', {
+    itemNumber: 7,
+    botName: 'TestBot',
+    chatId: 'oc_chat_1',
+    askEventId: 'evt-1',
+    title: 'Deploy?',
+    createdAt: 123,
+    options: [{ label: 'Secret option label must not persist' }]
+  })
+  assert.deepEqual(storage.data.get(key), {
+    om_card_1: {
+      itemNumber: 7,
+      botName: 'TestBot',
+      chatId: 'oc_chat_1',
+      askEventId: 'evt-1',
+      title: 'Deploy?',
+      createdAt: 123
+    }
+  })
+  assert.equal(JSON.stringify(storage.data.get(key)).includes('Secret option'), false)
+  assert.equal(JSON.stringify(storage.data.get(key)).includes('options'), false)
+
+  // A fresh registry (worker restart) reads the record synchronously after load.
+  const restarted = new DecisionCardRegistry(storage)
+  await restarted.load()
+  assert.equal(restarted.size, 1)
+  assert.deepEqual(restarted.get('om_card_1'), {
+    itemNumber: 7,
+    botName: 'TestBot',
+    chatId: 'oc_chat_1',
+    askEventId: 'evt-1',
+    title: 'Deploy?',
+    createdAt: 123
+  })
+  assert.deepEqual(
+    restarted.findByItem(7, 'evt-1').map(([messageId]) => messageId),
+    ['om_card_1']
+  )
+
+  await restarted.forget('om_card_1')
+  assert.equal(restarted.size, 0)
+  assert.deepEqual(storage.data.get(key), {})
+  const afterForget = new DecisionCardRegistry(storage)
+  await afterForget.load()
+  assert.equal(afterForget.size, 0)
+
+  // Profiles are isolated: another profile id uses its own storage key.
+  const other = new DecisionCardRegistry(storage, 'app_other')
+  await other.load()
+  assert.equal(other.key, decisionCardsKeyForProfile('app_other'))
+  await other.remember('om_other', {
+    itemNumber: 9,
+    botName: 'OtherBot',
+    chatId: 'oc_other',
+    askEventId: 'evt-9',
+    title: 'Other',
+    createdAt: 456
+  })
+  assert.equal(storage.data.has(decisionCardsKeyForProfile('default')), true)
+  assert.equal(storage.data.has(decisionCardsKeyForProfile('app_other')), true)
+  const defaultReload = new DecisionCardRegistry(storage)
+  await defaultReload.load()
+  assert.equal(defaultReload.get('om_other'), null)
+})
+
+test('persisted decision cards are bounded, defended against malformed rows, and retire cleanly', async () => {
+  const storage = memoryStorage({
+    [decisionCardsKeyForProfile('default')]: {
+      good: {
+        itemNumber: 3,
+        botName: 'TestBot',
+        chatId: 'oc_1',
+        askEventId: 'e3',
+        title: 'Good',
+        createdAt: 10
+      },
+      badNumber: {
+        itemNumber: '3',
+        botName: 'TestBot',
+        chatId: 'oc_1',
+        askEventId: 'e3',
+        title: 'Bad',
+        createdAt: 10
+      },
+      badEvent: {
+        itemNumber: 4,
+        botName: 'TestBot',
+        chatId: 'oc_1',
+        askEventId: '',
+        title: 'Bad',
+        createdAt: 10
+      },
+      badTime: {
+        itemNumber: 5,
+        botName: 'TestBot',
+        chatId: 'oc_1',
+        askEventId: 'e5',
+        title: 'Bad',
+        createdAt: Number.NaN
+      },
+      notObject: 'nope'
+    }
+  })
+  const registry = new DecisionCardRegistry(storage)
+  await registry.load()
+  assert.equal(registry.size, 1)
+  assert.ok(registry.get('good'))
+
+  for (let index = 0; index < MAX_TRACKED_CARDS + 10; index += 1) {
+    await registry.remember(`om_${index}`, {
+      itemNumber: index + 1,
+      botName: 'TestBot',
+      chatId: 'oc_1',
+      askEventId: `e${index}`,
+      title: `T${index}`,
+      createdAt: index
+    })
+  }
+  const persisted = storage.data.get(decisionCardsKeyForProfile('default')) as Record<
+    string,
+    unknown
+  >
+  assert.equal(Object.keys(persisted).length, MAX_TRACKED_CARDS)
+  assert.equal(Object.hasOwn(persisted, 'good'), false)
+  assert.ok(Object.hasOwn(persisted, `om_${MAX_TRACKED_CARDS + 9}`))
+
+  // A retired registry skips memory changes and never persists.
+  const retiredStorage = memoryStorage()
+  const retired = new DecisionCardRegistry(retiredStorage)
+  await retired.load()
+  retired.retire()
+  await retired.remember('om_after', {
+    itemNumber: 1,
+    botName: 'B',
+    chatId: 'c',
+    askEventId: 'e',
+    title: 'T',
+    createdAt: 1
+  })
+  assert.equal(retired.size, 0)
+  assert.equal(retiredStorage.data.has(decisionCardsKeyForProfile('default')), false)
+
+  // A storage failure rejects to the caller and does not block later saves.
+  const base = memoryStorage()
+  let fail = true
+  const flaky = {
+    async get(key: string) {
+      return base.get(key)
+    },
+    async set(key: string, value: unknown) {
+      if (fail) throw new Error('disk full')
+      await base.set(key, value)
+    },
+    async delete(key: string) {
+      await base.delete?.(key)
+    }
+  }
+  const flakyRegistry = new DecisionCardRegistry(flaky)
+  await flakyRegistry.load()
+  const record = {
+    itemNumber: 1,
+    botName: 'B',
+    chatId: 'c',
+    askEventId: 'e',
+    title: 'T',
+    createdAt: 1
+  }
+  await assert.rejects(flakyRegistry.remember('om_f', record), /disk full/)
+  assert.ok(flakyRegistry.get('om_f'))
+  fail = false
+  await flakyRegistry.remember('om_ok', record)
+  assert.ok(base.data.has(decisionCardsKeyForProfile('default')))
 })

@@ -20,13 +20,13 @@ test('rate limits and connection failures get actionable Chinese hints', () => {
   assert.match(describeChatListError(channelError('send_timeout', 'timeout')), /网络或长连接/)
 })
 
-test('unknown errors are redacted, sanitized and bounded', () => {
+test('unknown errors return a fixed generic message without backend detail', () => {
   const secret = 'raw-secret-value'
   const message = describeChatListError(new Error(`boom ${secret} \u0001‮`), [secret])
+  assert.equal(message, '读取群列表失败，请稍后重试。')
   assert.equal(message.includes(secret), false)
+  assert.equal(message.includes('boom'), false)
   assert.equal(message.includes('\u0001'), false)
   assert.equal(message.includes('‮'), false)
-  assert.match(message, /^读取群列表失败：/)
-  assert.ok(message.length <= 220)
   assert.equal(describeChatListError(new Error('')), '读取群列表失败，请稍后重试。')
 })

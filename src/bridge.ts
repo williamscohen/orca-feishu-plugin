@@ -12,6 +12,7 @@ import { discoverNewChat } from './discovery'
 import { MappingStore, type MappingScope } from './mapping'
 import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
 import {
+  GroupContextCursorStore,
   loadGroupContext,
   type GroupContextResult,
   type GroupHistorySource
@@ -628,6 +629,8 @@ export class Bridge {
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
   private readonly groupHistory: GroupHistorySource | null
+  /** Per-connection incremental `(chat, bot)` cursors; never persisted. */
+  private readonly groupContextCursors = new GroupContextCursorStore()
   private readonly switchGate: SessionSwitchGate
   private readonly ownMessages: OwnMessageIds | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
@@ -1388,7 +1391,7 @@ export class Bridge {
         // A recall (or stop) committed before the reset runs must skip the
         // MappingStore mutation entirely, leaving any existing binding intact.
         if (this.turnCancelled(item, control)) return
-        await this.resetMappingByKey(item, actualKey as string)
+        await this.resetMappingByKey(item, actualKey as string, bot)
         // Release the reset gate before a following turn re-checks it; the
         // active key marker keeps the binding busy for the rest of process().
         resetLease?.release()
@@ -1593,6 +1596,7 @@ export class Bridge {
       const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true)
       try {
         await this.mappings.remove(key)
+        this.groupContextCursors.clear(item.chatId, bot)
         this.notifyMappingChanged()
         if (this.turnCancelled(item, control)) return
         this.logActive(
@@ -1704,12 +1708,24 @@ export class Bridge {
     } else if (item.chatType === 'group' && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId)
       if (limit > 0) {
+        // `incremental` (default) fetches one bounded page and injects only
+        // messages newer than this `(chat, bot)` session's cursor; `window`
+        // keeps re-sending the recent page every turn. Both issue exactly one
+        // bounded `im.message.list` per turn, and a failed/timed-out fetch
+        // never advances the cursor.
+        const incremental = config.groupContextMode !== 'window'
         const result: GroupContextResult = await loadGroupContext(this.groupHistory, {
           chatId: item.chatId,
           messageId: item.messageId,
           senderId: item.senderId,
           limit,
-          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
+          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false,
+          ...(incremental
+            ? {
+                since: this.groupContextCursors.get(item.chatId, bot),
+                onFetched: (items) => this.groupContextCursors.remember(item.chatId, bot, items)
+              }
+            : {})
         })
         // A stop/delete/recall may have committed while the history read waited.
         if (this.turnCancelled(item, control)) return
@@ -2166,16 +2182,33 @@ export class Bridge {
    */
   private async resetMappingByKey(
     item: IncomingMessage,
-    key: string
+    key: string,
+    bot: string
   ): Promise<void> {
     this.asyncWatches.cancel(key)
     if (!this.active()) return
+    // A new Orca session starts from a fresh group-context window.
+    this.groupContextCursors.clear(item.chatId, bot)
     try {
       await this.mappings.remove(key)
       this.notifyMappingChanged()
     } catch (error) {
       this.logActive(`重置会话映射失败：${describeError(error)}`, 'error')
     }
+  }
+
+  /**
+   * Clears incremental group-context cursors when the panel resets or rebinds
+   * a session. With no bot every cursor for that chat is cleared; the next
+   * turn then reads a full bounded window again.
+   */
+  resetGroupContextCursor(chatId: string, bot?: string): void {
+    if (typeof chatId !== 'string' || !chatId) return
+    if (typeof bot === 'string' && bot !== '') {
+      this.groupContextCursors.clear(chatId, bot)
+      return
+    }
+    this.groupContextCursors.clear(chatId)
   }
 
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */

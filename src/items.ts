@@ -308,6 +308,8 @@ export class PushedItemsTracker {
 export interface ItemAnswerResult {
   ok: boolean
   message: string
+  /** The answered card actually applied to the clicked message, when any. */
+  answeredCard?: object
 }
 
 export interface ItemAnswerDeps {
@@ -520,6 +522,7 @@ export class ItemAnswerService {
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
     }
+    let answeredCard: object | undefined
     for (const [messageId, record] of updates) {
       const input = {
         itemNumber: item.number,
@@ -527,8 +530,10 @@ export class ItemAnswerService {
         title: record?.title || title,
         answer: label
       }
+      const card2 = buildAnsweredDecisionCard(input)
       try {
-        await this.deps.updateCard(messageId, buildAnsweredDecisionCard(input))
+        await this.deps.updateCard(messageId, card2)
+        if (messageId === cardMessageId) answeredCard = card2
       } catch (error) {
         // A card created before the v0.5.0 Card 2.0 upgrade may reject a
         // version change in place; retry once with the legacy Card 1.0 shape
@@ -538,7 +543,9 @@ export class ItemAnswerService {
           'warn'
         )
         try {
-          await this.deps.updateCard(messageId, buildLegacyAnsweredDecisionCard(input))
+          const legacy = buildLegacyAnsweredDecisionCard(input)
+          await this.deps.updateCard(messageId, legacy)
+          if (messageId === cardMessageId) answeredCard = legacy
         } catch (retryError) {
           this.deps.log(
             `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`,
@@ -546,12 +553,20 @@ export class ItemAnswerService {
           )
         }
       } finally {
-        this.deps.registry.forget(messageId)
+        try {
+          await this.deps.registry.forget(messageId)
+        } catch (forgetError) {
+          this.deps.log(
+            `保存决策卡记录失败：${forgetError instanceof Error ? forgetError.message : String(forgetError)}`,
+            'warn'
+          )
+        }
       }
     }
     return {
       ok: true,
-      message: `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
+      message: `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`,
+      ...(answeredCard ? { answeredCard } : {})
     }
   }
 }
@@ -564,7 +579,7 @@ export class ItemAnswerService {
 export async function sendDecisionCard(
   targets: readonly string[],
   send: (target: string) => Promise<unknown>,
-  remember: (messageId: string) => void,
+  remember: (messageId: string) => unknown,
   log: (message: string, level?: LogLevel) => void,
   shouldStop?: () => boolean
 ): Promise<boolean> {
@@ -581,7 +596,13 @@ export async function sendDecisionCard(
         result && typeof result === 'object' && 'messageId' in result
           ? (result as { messageId?: unknown }).messageId
           : undefined
-      if (typeof messageId === 'string' && messageId) remember(messageId)
+      if (typeof messageId === 'string' && messageId) {
+        try {
+          await remember(messageId)
+        } catch (error) {
+          log(error instanceof Error ? error.message : String(error), 'error')
+        }
+      }
     } catch (error) {
       log(error instanceof Error ? error.message : String(error), 'error')
     }

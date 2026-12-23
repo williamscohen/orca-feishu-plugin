@@ -51,13 +51,41 @@ function sameName(left: string, right: string): boolean {
 }
 
 /**
- * Recognizes `/pair ...` only as the first command token of `text`. Nesting
- * through an optional bot prefix or `/new` must not leak the code to a bot.
+ * Recognizes `/pair ...` at the head of a command or after any number of
+ * nested bot-prefix / `/new` / optional bot-target layers. Only exact slash
+ * tokens advance the walk, so `/pairing`, ordinary prose and `/help me` never
+ * match; every step consumes at least one token, and the walk is linear with
+ * no recursion. Returns the final pair command so `resolveRoute` and
+ * `isPairControlText` share the exact same boundary.
  */
-function pairCommand(text: string): { kind: 'pair'; code: string } | null {
-  const { token, rest } = splitToken(text)
-  if (!token.startsWith('/') || token.length < 2) return null
-  return sameName(token.slice(1), 'pair') ? { kind: 'pair', code: rest } : null
+function nestedPairCommand(text: string): { kind: 'pair'; code: string } | null {
+  let current = text.trim()
+  while (current !== '') {
+    const { token, rest } = splitToken(current)
+    if (!token.startsWith('/') || token.length < 2) return null
+    const name = token.slice(1)
+    if (sameName(name, 'pair')) return { kind: 'pair', code: rest }
+    if (!rest) return null
+    if (sameName(name, 'new')) {
+      if (rest.startsWith('/')) {
+        current = rest
+        continue
+      }
+      // `/new <bot> <nested...>`: skip the optional target token; without a
+      // trailing command there is no pair boundary left to reach.
+      const nested = splitToken(rest)
+      if (!nested.rest) return null
+      current = nested.rest
+      continue
+    }
+    // A bot-prefix layer only nests when another slash command follows.
+    if (rest.startsWith('/')) {
+      current = rest
+      continue
+    }
+    return null
+  }
+  return null
 }
 
 /** Matches the JS object-prototype key namespace used as mapping keys. */
@@ -138,6 +166,11 @@ export function resolveRoute(
   const text = content.trim()
   if (!text.startsWith('/')) return { kind: 'message', text }
 
+  // Nested `/pair` (through `/new`, bot prefixes or any depth of both) is
+  // consumed before any reset/route so a pairing code never reaches a bot.
+  const nestedPair = nestedPairCommand(text)
+  if (nestedPair) return nestedPair
+
   const { token, rest } = splitToken(text)
   if (!token.startsWith('/') || token.length < 2) return { kind: 'message', text }
 
@@ -148,9 +181,9 @@ export function resolveRoute(
     const nested = rest ? splitToken(rest) : { token: '', rest: '' }
     const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null
     if (routed) {
-      return pairCommand(nested.rest) ?? { kind: 'new', bot: routed, text: nested.rest }
+      return { kind: 'new', bot: routed, text: nested.rest }
     }
-    return pairCommand(rest) ?? { kind: 'new', bot: null, text: rest }
+    return { kind: 'new', bot: null, text: rest }
   }
   if (sameName(name, 'status')) {
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? '', routableBots) : null
@@ -165,9 +198,7 @@ export function resolveRoute(
     return { kind: 'items', bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null }
   }
   if (sameName(name, 'answer')) return { kind: 'answer', text: rest }
-  // `/pair` is a security boundary: it is always consumed here and never
-  // reaches a bot (a pairing code must not enter an LLM transcript).
-  if (sameName(name, 'pair')) return { kind: 'pair', code: rest }
+  // `/pair` at the head was already consumed above by `nestedPairCommand`.
 
   // A routable bot wins over the primary so an owner can also prefix the
   // primary explicitly; only configured names are ever matched.
@@ -179,12 +210,8 @@ export function resolveRoute(
     const nested = splitToken(rest)
     const nestedName = nested.token.slice(1)
     if (nested.token.startsWith('/') && sameName(nestedName, 'new')) {
-      return pairCommand(nested.rest) ?? { kind: 'new', bot, text: nested.rest }
+      return { kind: 'new', bot, text: nested.rest }
     }
-    // `/<Bot> /pair <code>` is the same security boundary as `/pair`: consume
-    // it here so a pairing code can never be forwarded to a bot turn.
-    const pair = pairCommand(rest)
-    if (pair) return pair
   }
   return { kind: 'route', bot, text: rest }
 }
@@ -304,26 +331,7 @@ export function isPairControlText(text: string): boolean {
   if (typeof text !== 'string') return false
   const body = stripLeadingMentions(text)
   if (!body.startsWith('/')) return false
-  if (pairCommand(body) !== null) return true
-
-  const { token, rest } = splitToken(body)
-  if (!token.startsWith('/') || token.length < 2 || !rest) return false
-  const name = token.slice(1)
-
-  if (sameName(name, 'new')) {
-    if (pairCommand(rest) !== null) return true
-    const nested = splitToken(rest)
-    return nested.rest !== '' && pairCommand(nested.rest) !== null
-  }
-
-  if (pairCommand(rest) !== null) return true
-  if (rest.startsWith('/')) {
-    const nested = splitToken(rest)
-    if (nested.token.startsWith('/') && sameName(nested.token.slice(1), 'new')) {
-      return nested.rest !== '' && pairCommand(nested.rest) !== null
-    }
-  }
-  return false
+  return nestedPairCommand(body) !== null
 }
 
 /** `true` when the text is exactly one of the built-ins (no bot prefix). */
