@@ -12,6 +12,7 @@ import { discoverNewChat } from './discovery'
 import { MappingStore, type MappingScope } from './mapping'
 import { SessionSwitchGate, type SessionSwitchLease } from './session-gate'
 import {
+  GroupContextCursorStore,
   loadGroupContext,
   type GroupContextResult,
   type GroupHistorySource
@@ -78,7 +79,12 @@ import {
   type TaskHandle,
   type TaskOutcome
 } from './panel-metrics'
-import { READ_ONLY_SUMMARY_INSTRUCTION, type ReferenceContext, type ReferenceRequest } from './reference'
+import {
+  READ_ONLY_SUMMARY_INSTRUCTION,
+  type RawReferenceItem,
+  type ReferenceContext,
+  type ReferenceRequest
+} from './reference'
 import {
   ProgressCard,
   ProgressCards,
@@ -628,6 +634,8 @@ export class Bridge {
   private readonly outboundImages: OutboundImagePort | null
   private readonly outboundFiles: OutboundFilePort | null
   private readonly groupHistory: GroupHistorySource | null
+  /** Per-connection incremental `(chat, bot)` cursors; never persisted. */
+  private readonly groupContextCursors = new GroupContextCursorStore()
   private readonly switchGate: SessionSwitchGate
   private readonly ownMessages: OwnMessageIds | null
   private readonly onPair?: (message: IncomingMessage) => Promise<boolean | 'cancelled'>
@@ -1388,7 +1396,7 @@ export class Bridge {
         // A recall (or stop) committed before the reset runs must skip the
         // MappingStore mutation entirely, leaving any existing binding intact.
         if (this.turnCancelled(item, control)) return
-        await this.resetMappingByKey(item, actualKey as string)
+        await this.resetMappingByKey(item, actualKey as string, bot)
         // Release the reset gate before a following turn re-checks it; the
         // active key marker keeps the binding busy for the rest of process().
         resetLease?.release()
@@ -1593,6 +1601,7 @@ export class Bridge {
       const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true)
       try {
         await this.mappings.remove(key)
+        this.groupContextCursors.clear(item.chatId, bot)
         this.notifyMappingChanged()
         if (this.turnCancelled(item, control)) return
         this.logActive(
@@ -1692,6 +1701,15 @@ export class Bridge {
     // history, because a chat-level request would cross topic boundaries. The
     // Feishu API contract has no verified thread-level query, so skip it.
     let groupContext = ''
+    // The fetched page is held only in this turn's closure until the handoff
+    // succeeds and the turn is still live. A failed handoff or a recall must
+    // not advance the incremental cursor, or the batch would be lost next turn.
+    let fetchedGroupItems: readonly RawReferenceItem[] | null = null
+    const commitGroupContextItems = (): void => {
+      if (!fetchedGroupItems) return
+      this.groupContextCursors.remember(item.chatId, bot, fetchedGroupItems)
+      fetchedGroupItems = null
+    }
     if (
       item.chatType === 'group' &&
       this.groupHistory &&
@@ -1704,12 +1722,26 @@ export class Bridge {
     } else if (item.chatType === 'group' && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId)
       if (limit > 0) {
+        // `incremental` (default) fetches one bounded page and injects only
+        // messages newer than this `(chat, bot)` session's cursor; `window`
+        // keeps re-sending the recent page every turn. Both issue exactly one
+        // bounded `im.message.list` per turn, and a failed/timed-out fetch
+        // never advances the cursor.
+        const incremental = config.groupContextMode !== 'window'
         const result: GroupContextResult = await loadGroupContext(this.groupHistory, {
           chatId: item.chatId,
           messageId: item.messageId,
           senderId: item.senderId,
           limit,
-          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
+          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false,
+          ...(incremental
+            ? {
+                since: this.groupContextCursors.get(item.chatId, bot),
+                onFetched: (items) => {
+                  fetchedGroupItems = items
+                }
+              }
+            : {})
         })
         // A stop/delete/recall may have committed while the history read waited.
         if (this.turnCancelled(item, control)) return
@@ -1795,6 +1827,9 @@ export class Bridge {
       // The handoff is now in flight; do not start discovery, write the
       // mapping, or send a failure notice for a turn that was stopped.
       if (this.turnCancelled(item, control)) return
+      // `sendHandoff` succeeded and the turn was not recalled: only now is
+      // this page safe to commit as observed group history.
+      commitGroupContextItems()
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -1848,6 +1883,9 @@ export class Bridge {
     // The handoff may have been the call that was already in flight; the card
     // and every later side effect stay behind the same synchronous gate.
     if (this.turnCancelled(item, control)) return
+    // A mapped-chat handoff that completed without a recall commits the
+    // fetched batch here (the new-chat path already committed after its send).
+    commitGroupContextItems()
     const progress = await this.startProgressCard(item, bot, sentAt, config, () =>
       this.turnCancelled(item, control)
     )
@@ -2166,16 +2204,33 @@ export class Bridge {
    */
   private async resetMappingByKey(
     item: IncomingMessage,
-    key: string
+    key: string,
+    bot: string
   ): Promise<void> {
     this.asyncWatches.cancel(key)
     if (!this.active()) return
+    // A new Orca session starts from a fresh group-context window.
+    this.groupContextCursors.clear(item.chatId, bot)
     try {
       await this.mappings.remove(key)
       this.notifyMappingChanged()
     } catch (error) {
       this.logActive(`重置会话映射失败：${describeError(error)}`, 'error')
     }
+  }
+
+  /**
+   * Clears incremental group-context cursors when the panel resets or rebinds
+   * a session. With no bot every cursor for that chat is cleared; the next
+   * turn then reads a full bounded window again.
+   */
+  resetGroupContextCursor(chatId: string, bot?: string): void {
+    if (typeof chatId !== 'string' || !chatId) return
+    if (typeof bot === 'string' && bot !== '') {
+      this.groupContextCursors.clear(chatId, bot)
+      return
+    }
+    this.groupContextCursors.clear(chatId)
   }
 
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */

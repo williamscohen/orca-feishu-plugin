@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  GROUP_CONTEXT_CURSOR_MAX_ENTRIES,
   GROUP_CONTEXT_MAX_CHARS_PER_ITEM,
   GROUP_CONTEXT_MAX_MESSAGES,
   GROUP_CONTEXT_MAX_TOTAL_CHARS,
+  GroupContextCursorStore,
   buildGroupContext,
+  filterGroupContextSince,
   isIsolatedGroupControlCommand,
   loadGroupContext,
   neutralizeGroupBoundary,
@@ -454,6 +457,8 @@ test('group context filters isolated zero-token control commands while preservin
     '/MyBot /pair 123456',
     '/new MyBot /pair 123456',
     '/MyBot /new /pair 123456',
+    '/new Claude /new /pair 123456',
+    '/MyBot /new /new /pair 123456',
     '@Bot /new /pair 123456',
     '/助手 /pair 123456',
     '@Bot /status',
@@ -498,4 +503,192 @@ test('group context filters isolated zero-token control commands while preservin
   assert.equal(result.text.includes('123456'), false)
   assert.equal(result.text.includes('ou_carol'), false)
   assert.equal(result.text.includes('ou_dave'), false)
+})
+
+
+test('GroupContextCursorStore keeps only bounded per-(chat, bot) cursor metadata', () => {
+  const store = new GroupContextCursorStore()
+  assert.equal(store.size, 0)
+  assert.equal(store.get('oc_group', 'TestBot'), null)
+  assert.equal(store.remember('', 'TestBot', [textItem('m1', 'u', 'x', 10)]), undefined)
+  assert.equal(store.size, 0)
+
+  store.remember('oc_group', 'TestBot', [
+    textItem('old', 'ou_a', 'old text never stored', 99),
+    textItem('m1', 'ou_a', 'secret body one', 100),
+    textItem('m2', 'ou_b', 'secret body two', 100)
+  ])
+  const cursor = store.get('oc_group', 'TestBot')
+  assert.deepEqual(cursor, { lastCreateTime: 100, lastMessageIds: ['m1', 'm2'] })
+  assert.equal(JSON.stringify(store.get('oc_group', 'TestBot')).includes('secret body'), false)
+  assert.equal(store.get('oc_group', 'OtherBot'), null)
+
+  // Same-millisecond new ids merge; an older page never regresses the cursor.
+  store.remember('oc_group', 'TestBot', [textItem('m3', 'ou_c', 'new', 100)])
+  assert.deepEqual(store.get('oc_group', 'TestBot'), {
+    lastCreateTime: 100,
+    lastMessageIds: ['m1', 'm2', 'm3']
+  })
+  store.remember('oc_group', 'TestBot', [textItem('ancient', 'ou_c', 'old', 50)])
+  assert.deepEqual(store.get('oc_group', 'TestBot'), {
+    lastCreateTime: 100,
+    lastMessageIds: ['m1', 'm2', 'm3']
+  })
+  // A newer millisecond replaces same-ms ids.
+  store.remember('oc_group', 'TestBot', [
+    textItem('m4', 'ou_c', 'newer', 101),
+    textItem('m5', 'ou_d', 'newer too', 101)
+  ])
+  assert.deepEqual(store.get('oc_group', 'TestBot'), {
+    lastCreateTime: 101,
+    lastMessageIds: ['m4', 'm5']
+  })
+
+  // Cursor values are defensive copies.
+  const copy = store.get('oc_group', 'TestBot')!
+  copy.lastMessageIds.push('mutated')
+  assert.deepEqual(store.get('oc_group', 'TestBot')?.lastMessageIds, ['m4', 'm5'])
+
+  store.remember('oc_group', 'SecondBot', [textItem('s1', 'ou_c', 'x', 5)])
+  store.remember('oc_other', 'TestBot', [textItem('o1', 'ou_c', 'x', 5)])
+  store.clear('oc_group', 'SecondBot')
+  assert.equal(store.get('oc_group', 'SecondBot'), null)
+  assert.ok(store.get('oc_group', 'TestBot'))
+  store.clear('oc_group')
+  assert.equal(store.get('oc_group', 'TestBot'), null)
+  assert.ok(store.get('oc_other', 'TestBot'))
+  store.clear()
+  assert.equal(store.size, 0)
+
+  // Bounded map: the oldest entry is evicted at the 500-key cap.
+  for (let index = 0; index <= GROUP_CONTEXT_CURSOR_MAX_ENTRIES; index += 1) {
+    store.remember(`oc_${index}`, 'TestBot', [textItem(`m${index}`, 'ou_a', 'x', index)])
+  }
+  assert.equal(store.size, GROUP_CONTEXT_CURSOR_MAX_ENTRIES)
+  assert.equal(store.get('oc_0', 'TestBot'), null)
+  assert.ok(store.get(`oc_${GROUP_CONTEXT_CURSOR_MAX_ENTRIES}`, 'TestBot'))
+  // A remember that misses the cursor's time bound does not create one.
+  const emptyStore = new GroupContextCursorStore()
+  emptyStore.remember('oc_empty', 'TestBot', [])
+  assert.equal(emptyStore.size, 0)
+  // Missing timestamps normalize to 0 rather than NaN.
+  emptyStore.remember('oc_zero', 'TestBot', [{ message_id: 'z1' }])
+  assert.deepEqual(emptyStore.get('oc_zero', 'TestBot'), {
+    lastCreateTime: 0,
+    lastMessageIds: ['z1']
+  })
+
+  // Bot keys are trimmed and case-normalized, so one bot has one cursor.
+  const normalized = new GroupContextCursorStore()
+  normalized.remember('oc_case', ' MixedBot ', [textItem('c1', 'ou_a', 'x', 10)])
+  assert.deepEqual(normalized.get('oc_case', 'mixedbot'), {
+    lastCreateTime: 10,
+    lastMessageIds: ['c1']
+  })
+  normalized.remember('oc_case', 'MIXEDBOT', [textItem('c2', 'ou_a', 'y', 20)])
+  assert.equal(normalized.size, 1)
+  assert.deepEqual(normalized.get('oc_case', 'MixedBot'), {
+    lastCreateTime: 20,
+    lastMessageIds: ['c2']
+  })
+  normalized.clear('oc_case', ' mixedBOT ')
+  assert.equal(normalized.get('oc_case', 'MixedBot'), null)
+})
+
+test('filterGroupContextSince drops older and same-millisecond seen messages only', () => {
+  const items = [
+    textItem('old', 'ou_a', 'old', 10),
+    textItem('seen', 'ou_a', 'seen', 20),
+    textItem('same-new', 'ou_b', 'new same ms', 20),
+    textItem('newer', 'ou_c', 'newer', 21)
+  ]
+  assert.deepEqual(
+    filterGroupContextSince(items, { lastCreateTime: 20, lastMessageIds: ['seen'] }).map(
+      (item) => item.message_id
+    ),
+    ['same-new', 'newer']
+  )
+  assert.deepEqual(
+    filterGroupContextSince(items, null).map((item) => item.message_id),
+    ['old', 'seen', 'same-new', 'newer']
+  )
+  assert.deepEqual(filterGroupContextSince(items, { lastCreateTime: 99, lastMessageIds: [] }), [])
+})
+
+test('loadGroupContext applies the cursor, advances only on success, and omits an empty block', async () => {
+  const items = [
+    textItem('m1', 'ou_alice', 'first note', 10),
+    textItem('m2', 'ou_bob', 'second note', 20)
+  ]
+  const calls: number[] = []
+  const fetched: string[][] = []
+  let mode: 'ok' | 'throw' | 'non-array' | 'slow' = 'ok'
+  let releaseSlow: () => void = () => {}
+  const source: GroupHistorySource = {
+    async fetchRecent(_chatId, limit) {
+      calls.push(limit)
+      if (mode === 'throw') throw new Error('no permission')
+      if (mode === 'non-array') return 'bad' as unknown as RawReferenceItem[]
+      if (mode === 'slow') {
+        await new Promise<void>((resolve) => {
+          releaseSlow = resolve
+        })
+        return items
+      }
+      return items
+    }
+  }
+  const onFetched = (list: readonly RawReferenceItem[]): void => {
+    fetched.push(list.map((item) => item.message_id ?? ''))
+  }
+
+  const first = await loadGroupContext(
+    source,
+    request({ limit: 5, since: null, onFetched })
+  )
+  assert.equal(first.failed, false)
+  assert.equal(first.messageCount, 2)
+  assert.match(first.text, /first note/)
+  assert.deepEqual(calls, [6])
+  assert.deepEqual(fetched, [['m1', 'm2']])
+
+  // No newer messages: the block is omitted and the callback still observes the page.
+  const none = await loadGroupContext(
+    source,
+    request({
+      limit: 5,
+      since: { lastCreateTime: 20, lastMessageIds: ['m1', 'm2'] },
+      onFetched
+    })
+  )
+  assert.deepEqual(none, { text: '', messageCount: 0, truncated: false, failed: false })
+  assert.deepEqual(fetched, [['m1', 'm2'], ['m1', 'm2']])
+
+  // Failure and non-array responses degrade without advancing the cursor.
+  const fetchedBeforeFailure = fetched.length
+  mode = 'throw'
+  const thrown = await loadGroupContext(
+    source,
+    request({ limit: 5, since: null, onFetched })
+  )
+  assert.deepEqual(thrown, { text: '', messageCount: 0, truncated: false, failed: true })
+  mode = 'non-array'
+  const bad = await loadGroupContext(
+    source,
+    request({ limit: 5, since: null, onFetched })
+  )
+  assert.deepEqual(bad, { text: '', messageCount: 0, truncated: false, failed: true })
+  assert.equal(fetched.length, fetchedBeforeFailure)
+
+  // A read that resolves after the timeout must not invoke onFetched either.
+  mode = 'slow'
+  const slow = await loadGroupContext(
+    source,
+    request({ limit: 5, since: null, onFetched }),
+    5
+  )
+  assert.deepEqual(slow, { text: '', messageCount: 0, truncated: false, failed: true })
+  releaseSlow()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(fetched.length, fetchedBeforeFailure)
 })

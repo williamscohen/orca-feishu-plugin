@@ -928,3 +928,98 @@ test('fetchChatAvatars respects cancellation and does not write into a cleared c
   assert.equal(result.size, 0)
   assert.equal(cache.size, 0)
 })
+
+
+test('ChatAvatarCache and fetchChatAvatars enforce strict four-MIME data URIs on cache hits and results', async () => {
+  const cache = new ChatAvatarCache()
+  const now = 2_000_000
+  const valid: Array<[string, string]> = [
+    ['image/png', 'data:image/png;base64,AAAA'],
+    ['image/jpeg', 'data:image/jpeg;base64,AAAA'],
+    ['image/gif', 'data:image/gif;base64,AAAA'],
+    ['image/webp', 'data:image/webp;base64,AAAA']
+  ]
+  for (const [mime, uri] of valid) {
+    const url = `https://a.feishucdn.com/${mime}.img`
+    cache.set(`oc_${mime}`, url, uri, now)
+    assert.equal(cache.get(`oc_${mime}`, url, now), uri, mime)
+  }
+
+  // Non-whitelisted, empty-payload, non-base64, non-data and oversized values
+  // are refused before they can enter the cache.
+  const badValues = [
+    'data:image/svg+xml;base64,AAAA',
+    'data:image/svg+xml,<svg></svg>',
+    'data:image/jpg;base64,AAAA',
+    'data:image/png;base64,',
+    'data:image/png;base64,AA!A',
+    'data:text/html;base64,AAAA',
+    'https://a.feishucdn.com/a.png',
+    `data:image/png;base64,${'A'.repeat(AVATAR_MAX_DATA_URI_LENGTH)}`
+  ]
+  for (const [index, bad] of badValues.entries()) {
+    const url = `https://a.feishucdn.com/bad-${index}.png`
+    cache.set(`oc_bad_${index}`, url, bad, now)
+    assert.equal(cache.get(`oc_bad_${index}`, url, now), undefined, bad.slice(0, 60))
+  }
+
+  // A polluted internal entry is deleted on read rather than returned.
+  const internals = cache as unknown as {
+    entries: Map<string, { url: string; dataUri: string; expiresAt: number }>
+  }
+  internals.entries.set('oc_poison', {
+    url: 'https://a.feishucdn.com/poison.png',
+    dataUri: 'data:image/svg+xml;base64,AAAA',
+    expiresAt: now + 60_000
+  })
+  assert.equal(cache.get('oc_poison', 'https://a.feishucdn.com/poison.png', now), undefined)
+  assert.equal(internals.entries.has('oc_poison'), false)
+
+  // Downloads returning a non-whitelisted MIME/prefixed value are dropped and
+  // never cached or returned to the panel.
+  for (const [index, bad] of badValues.entries()) {
+    const downloadCache = new ChatAvatarCache()
+    const result = await fetchChatAvatars(
+      [{ id: `oc_dl_${index}`, avatarUrl: `https://a.feishucdn.com/dl-${index}.png` }],
+      {
+        cache: downloadCache,
+        download: async () => ({
+          ok: true,
+          avatarDataUri: bad,
+          mime: 'image/png',
+          bytes: 3
+        })
+      }
+    )
+    assert.equal(result.size, 0, bad.slice(0, 60))
+    assert.equal(downloadCache.size, 0)
+  }
+
+  // An injected cache hit with a bad URI is ignored, while each of the four
+  // strict prefixes is served from cache without downloading again.
+  let downloaded = 0
+  const cached = await fetchChatAvatars(
+    valid.map(([mime]) => ({
+      id: `oc_${mime}`,
+      avatarUrl: `https://a.feishucdn.com/${mime}.img`
+    })),
+    {
+      cache,
+      now: () => now,
+      download: async () => {
+        downloaded += 1
+        return {
+          ok: true,
+          avatarDataUri: 'data:image/png;base64,AAAA',
+          mime: 'image/png',
+          bytes: 3
+        }
+      }
+    }
+  )
+  assert.equal(cached.size, 4)
+  assert.equal(downloaded, 0)
+  for (const [, uri] of valid) {
+    assert.equal([...cached.values()].includes(uri), true)
+  }
+})

@@ -547,6 +547,11 @@ test('button, /answer and a second DM card share one handoff per question round'
     cardMessageId: 'om_a'
   })
   assert.equal(first.ok, true)
+  assert.ok(first.answeredCard)
+  assert.equal(
+    (first.answeredCard as { header: { template: string } }).header.template,
+    'green'
+  )
   assert.equal(ctx.handoffs.length, 1)
   // Both owner DMs' cards turn green, not only the one that was clicked.
   assert.deepEqual(
@@ -565,6 +570,152 @@ test('button, /answer and a second DM card share one handoff per question round'
   assert.match(second.message, /已答复/)
   assert.equal(ctx.handoffs.length, 1)
   assert.equal(ctx.updates.length, 2)
+})
+
+test('the deferred clicked-card path returns the raw green card without updating the clicked message', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_a', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM A',
+    createdAt: 1
+  })
+  registry.remember('om_b', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-2',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM B',
+    createdAt: 2
+  })
+  const ctx = service(async () => detail(), { registry })
+
+  let stillInBudget = true
+  let deferChecks = 0
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 1,
+    cardMessageId: 'om_a',
+    deferClickedCardUpdate: () => {
+      deferChecks += 1
+      return stillInBudget
+    }
+  })
+  assert.equal(result.ok, true)
+  assert.equal(deferChecks, 1)
+  assert.ok(result.answeredCard)
+  assert.equal(
+    (result.answeredCard as { header: { template: string } }).header.template,
+    'green'
+  )
+  assert.equal(ctx.handoffs.length, 1)
+  // Let the background update/forget work settle.
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    ctx.updates.some((update) => update.messageId === 'om_a'),
+    false,
+    'clicked card must not be updated through updateCard on the deferred path'
+  )
+  assert.deepEqual(
+    ctx.updates.map((update) => update.messageId),
+    ['om_b'],
+    'other same-round cards still turn green asynchronously'
+  )
+  assert.equal(registry.size, 0)
+
+  // Once the 2.2s budget has elapsed the callback reports false and the
+  // clicked card is updated in the background like every other card.
+  const lateRegistry = new DecisionCardRegistry()
+  lateRegistry.remember('om_c', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-3',
+    askEventId: 'e9',
+    options: [],
+    title: 'From DM C',
+    createdAt: 3
+  })
+  const lateCtx = service(async () => detail(), { registry: lateRegistry })
+  stillInBudget = false
+  const late = await lateCtx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_c',
+    deferClickedCardUpdate: () => stillInBudget
+  })
+  assert.equal(late.ok, true)
+  assert.ok(late.answeredCard)
+  assert.ok(lateCtx.updates.some((update) => update.messageId === 'om_c'))
+  assert.equal(lateRegistry.size, 0)
+})
+
+test('an untracked legacy card skips the deferred fast path and uses the Card 1.0 fallback', async () => {
+  // A card clicked after the worker restarted has no registry record proving
+  // it is Card 2.0, so it must not take the raw fast path and skip updateCard.
+  const ctx = service(async () => detail(), { failUpdateCardTimes: 1 })
+  let deferChecks = 0
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_untracked_old',
+    deferClickedCardUpdate: () => {
+      deferChecks += 1
+      return true
+    }
+  })
+  assert.equal(result.ok, true)
+  assert.equal(deferChecks, 0, 'untracked clicked card must not enter the deferred fast path')
+  assert.equal(ctx.updates.length, 1)
+  assert.equal(ctx.updates[0]!.messageId, 'om_untracked_old')
+  const legacy = ctx.updates[0]!.card as {
+    config?: { wide_screen_mode?: boolean }
+    header: { template: string }
+    elements: Array<{ tag: string }>
+  }
+  assert.equal(legacy.config?.wide_screen_mode, true)
+  assert.equal(legacy.header.template, 'green')
+  assert.equal(legacy.elements.some((element) => element.tag === 'note'), true)
+  assert.match(ctx.logs.join('\n'), /Card 2\.0/)
+  assert.equal(ctx.logEntries.find((entry) => entry.level === 'warn') !== undefined, true)
+})
+
+test('answeredCard reports the legacy shape when the Card 2.0 update falls back', async () => {
+  const ctx = service(async () => detail(), { failUpdateCardTimes: 1 })
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 1,
+    cardMessageId: 'om_legacy'
+  })
+  assert.equal(result.ok, true)
+  assert.ok(result.answeredCard)
+  const legacy = result.answeredCard as {
+    config?: { wide_screen_mode?: boolean }
+    header: { template: string }
+    elements: unknown[]
+  }
+  assert.equal(legacy.config?.wide_screen_mode, true)
+  assert.equal(legacy.header.template, 'green')
+  assert.equal(ctx.updates.length, 1)
+  assert.equal(ctx.updates[0]!.messageId, 'om_legacy')
+
+  // If both updates fail no answered card is claimed, while the answer succeeds.
+  const failed = service(async () => detail(), { failAllUpdateCards: true })
+  const noCard = await failed.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_failed'
+  })
+  assert.equal(noCard.ok, true)
+  assert.equal(noCard.answeredCard, undefined)
 })
 
 test('a concurrent answer from another channel never sends a second handoff', async () => {
@@ -767,4 +918,25 @@ test('sendDecisionCard logs send failures at error level', async () => {
   assert.equal(logEntries.length, 1)
   assert.match(logEntries[0]!.message, /card send down/)
   assert.equal(logEntries[0]!.level, 'error')
+})
+
+
+test('sendDecisionCard awaits remember and logs a persistence failure without losing the card', async () => {
+  const logs: Array<{ message: string; level?: string }> = []
+  let seen = ''
+  const delivered = await sendDecisionCard(
+    ['ou_a'],
+    async () => ({ messageId: 'om_async' }),
+    async (messageId) => {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      seen = messageId
+      throw new Error('storage down')
+    },
+    (message, level) => logs.push({ message, level })
+  )
+  assert.equal(delivered, true)
+  assert.equal(seen, 'om_async')
+  assert.equal(logs.length, 1)
+  assert.match(logs[0]!.message, /storage down/)
+  assert.equal(logs[0]!.level, 'error')
 })

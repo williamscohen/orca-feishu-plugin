@@ -4213,7 +4213,7 @@ test('a DM never reads group history even when the feature is enabled', async ()
   }
 })
 
-test('group context is fetched per turn and never cached or persisted', async () => {
+test('window mode fetches group context per turn and never caches or persists it', async () => {
   const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'old note', 1)])
   const scripted = scriptedGateway()
   const ctx = setup(
@@ -4221,7 +4221,7 @@ test('group context is fetched per turn and never cached or persisted', async ()
     {
       gateway: scripted.gateway,
       groupHistory: source,
-      config: { groupRecentContextMessages: 5 }
+      config: { groupRecentContextMessages: 5, groupContextMode: 'window' }
     }
   )
   try {
@@ -4242,6 +4242,171 @@ test('group context is fetched per turn and never cached or persisted', async ()
     assert.deepEqual([...ctx.storage.data.keys()], ['mappings'])
     assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('old note'), false)
   } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('incremental group context fetches once per turn, injects only newer messages, and resets on /new or panel reset', async () => {
+  let items = [
+    historyItem('g-old', 'ou_alice', 'old note', 10),
+    historyItem('g-second', 'ou_bob', 'second note', 20)
+  ]
+  const calls: Array<{ chatId: string; limit: number }> = []
+  const source: GroupHistorySource = {
+    async fetchRecent(chatId, limit) {
+      calls.push({ chatId, limit })
+      return items
+    }
+  }
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  const bodyAt = (index: number): string => scripted.handoffs[index] ?? ''
+  try {
+    // First turn in this session reads the recent window.
+    await ctx.bridge.handleMessage(group('g-turn-1'))
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, [{ chatId: 'oc_group', limit: 6 }])
+    assert.match(bodyAt(0), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(0), /old note/)
+    assert.match(bodyAt(0), /second note/)
+
+    // Same page, no newer messages: still exactly one bounded list call, but no block.
+    await ctx.bridge.handleMessage(group('g-turn-2'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 2)
+    assert.match(bodyAt(1), /\[ref: g-turn-2\]/)
+    assert.equal(bodyAt(1).includes('GROUP_CONTEXT'), false)
+
+    // A new id at the cursor's last millisecond is kept; older/same-ms seen rows are filtered.
+    items = [
+      historyItem('g-old', 'ou_alice', 'old note', 10),
+      historyItem('g-second', 'ou_bob', 'second note', 20),
+      historyItem('g-same-new', 'ou_carol', 'same millisecond new note', 20)
+    ]
+    await ctx.bridge.handleMessage(group('g-turn-3'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 3)
+    assert.match(bodyAt(2), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(2), /same millisecond new note/)
+    assert.equal(bodyAt(2).includes('old note'), false)
+    assert.equal(bodyAt(2).includes('second note'), false)
+
+    // A newer timestamp keeps only messages after the cursor.
+    items = [
+      ...items,
+      historyItem('g-newer', 'ou_carol', 'brand new note', 30)
+    ]
+    await ctx.bridge.handleMessage(group('g-turn-4'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 4)
+    assert.match(bodyAt(3), /brand new note/)
+    assert.equal(bodyAt(3).includes('same millisecond new note'), false)
+
+    // `/new` clears the cursor so the next turn reads a full window again.
+    await ctx.bridge.handleMessage(group('g-new', 'ou_stranger', '/new'))
+    await settle(ctx.bridge)
+    await ctx.bridge.handleMessage(group('g-turn-5'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 5)
+    assert.match(bodyAt(4), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(4), /old note/)
+    assert.match(bodyAt(4), /brand new note/)
+
+    // A panel-side session reset clears the same in-memory cursor.
+    await ctx.bridge.handleMessage(group('g-turn-6'))
+    await settle(ctx.bridge)
+    assert.equal(bodyAt(5).includes('GROUP_CONTEXT'), false)
+    ctx.bridge.resetGroupContextCursor('oc_group', 'TestBot')
+    await ctx.bridge.handleMessage(group('g-turn-7'))
+    await settle(ctx.bridge)
+    assert.match(bodyAt(6), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(6), /old note/)
+    assert.equal(calls.length, 7)
+    for (const call of calls) assert.deepEqual(call, { chatId: 'oc_group', limit: 6 })
+    // Nothing about the history (or cursor) is persisted in plugin storage.
+    assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('old note'), false)
+    assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('lastCreateTime'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a recalled or failed handoff does not advance the incremental group-context cursor', async () => {
+  const { calls, source } = historySpy([historyItem('g-old', 'ou_alice', 'old note', 10)])
+  let mode: 'hold' | 'fail' | 'ok' = 'hold'
+  const attempts: string[] = []
+  const entered = deferred()
+  const release = deferred()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff({ body }) {
+      attempts.push(body)
+      if (mode === 'hold') {
+        entered.resolve(undefined)
+        await release.promise
+      }
+      if (mode === 'fail') throw new Error('handoff down')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    // Turn 1: handoff starts, then the triggering message is recalled before
+    // the send resolves. The fetched page must not become the cursor yet.
+    await ctx.bridge.handleMessage(group('g-recall', 'ou_stranger', 'recall me'))
+    await entered.promise
+    await ctx.bridge.handleRecall('g-recall', 'oc_group')
+    release.resolve(undefined)
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 1)
+    assert.equal(attempts.length, 1)
+    assert.match(attempts[0]!, /old note/)
+
+    // Turn 2: the handoff fails. The previous batch is still injected and the
+    // failed turn leaves the cursor unmoved too.
+    mode = 'fail'
+    await ctx.bridge.handleMessage(group('g-fail', 'ou_stranger', 'fail me'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 2)
+    assert.equal(attempts.length, 2)
+    assert.match(attempts[1]!, /<<<GROUP_CONTEXT\n/)
+    assert.match(attempts[1]!, /old note/)
+
+    // Turn 3 finally succeeds: the same batch is still present, then commits.
+    mode = 'ok'
+    await ctx.bridge.handleMessage(group('g-ok', 'ou_stranger', 'ok'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 3)
+    assert.equal(attempts.length, 3)
+    assert.match(attempts[2]!, /<<<GROUP_CONTEXT\n/)
+    assert.match(attempts[2]!, /old note/)
+
+    // Turn 4 has no new messages, so the cursor committed by turn 3 applies.
+    await ctx.bridge.handleMessage(group('g-after', 'ou_stranger', 'after'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 4)
+    assert.equal(attempts[3]!.includes('GROUP_CONTEXT'), false)
+  } finally {
+    release.resolve(undefined)
     ctx.stateFile.cleanup()
   }
 })

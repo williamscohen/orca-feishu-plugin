@@ -37,6 +37,148 @@ export const GROUP_CONTEXT_MAX_CHARS_PER_ITEM = 300
 export const GROUP_CONTEXT_MAX_TOTAL_CHARS = 4000
 /** A hung history read never holds the reply longer than this. */
 export const GROUP_CONTEXT_TIMEOUT_MS = 4000
+/** Maximum in-memory `(chat, bot)` incremental cursors per Bridge instance. */
+export const GROUP_CONTEXT_CURSOR_MAX_ENTRIES = 500
+/** Bound for same-millisecond message ids remembered on one cursor. */
+export const GROUP_CONTEXT_CURSOR_MAX_IDS = 200
+
+/**
+ * The only incremental state kept for one `(chat, bot)` session: the newest
+ * observed `create_time` and the ids at that exact millisecond. No message
+ * body, sender or title is stored, and it lives only in memory.
+ */
+export interface GroupContextCursor {
+  lastCreateTime: number
+  lastMessageIds: string[]
+}
+
+/**
+ * Bounded in-memory cursor store for incremental group-context reads. A
+ * Bridge owns one; a reconnect creates a new Bridge and therefore starts from
+ * a fresh window, while `/new` and panel resets clear the affected entries.
+ */
+export class GroupContextCursorStore {
+  private readonly entries = new Map<string, GroupContextCursor>()
+
+  private static keyFor(chatId: string, bot: string): string {
+    const normalizedBot = typeof bot === 'string' ? bot.trim().toLowerCase() : ''
+    return `${chatId}\u0000${normalizedBot}`
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  /** Returns a defensive copy, or null when this session has no cursor yet. */
+  get(chatId: string, bot: string = ''): GroupContextCursor | null {
+    if (typeof chatId !== 'string' || !chatId) return null
+    const key = GroupContextCursorStore.keyFor(chatId, bot)
+    const entry = this.entries.get(key)
+    if (!entry) return null
+    // Refresh insertion order for LRU eviction.
+    this.entries.delete(key)
+    this.entries.set(key, entry)
+    return {
+      lastCreateTime: entry.lastCreateTime,
+      lastMessageIds: [...entry.lastMessageIds]
+    }
+  }
+
+  /**
+   * Advances the cursor from one successful fetch. Timestamps only move
+   * forward; ids are kept only for the newest millisecond already seen.
+   */
+  remember(chatId: string, bot: string, items: readonly RawReferenceItem[]): void {
+    if (typeof chatId !== 'string' || !chatId || !Array.isArray(items) || items.length === 0) {
+      return
+    }
+    const key = GroupContextCursorStore.keyFor(chatId, bot)
+    const previous = this.entries.get(key)
+    let newest = previous ? previous.lastCreateTime : -Infinity
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const time = createTimeOf(item)
+      if (time > newest) newest = time
+    }
+    if (!Number.isFinite(newest)) return
+    if (previous && newest < previous.lastCreateTime) return
+
+    const ids: string[] = []
+    const seen = new Set<string>()
+    if (previous && newest === previous.lastCreateTime) {
+      for (const id of previous.lastMessageIds) {
+        if (typeof id === 'string' && id && !seen.has(id)) {
+          seen.add(id)
+          ids.push(id)
+        }
+      }
+    }
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      if (createTimeOf(item) !== newest) continue
+      const id = typeof item.message_id === 'string' ? item.message_id : ''
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      ids.push(id)
+    }
+    const boundedIds = ids.slice(-GROUP_CONTEXT_CURSOR_MAX_IDS)
+    this.entries.delete(key)
+    while (this.entries.size >= GROUP_CONTEXT_CURSOR_MAX_ENTRIES) {
+      const oldest = this.entries.keys().next()
+      if (oldest.done) break
+      this.entries.delete(oldest.value)
+    }
+    this.entries.set(key, { lastCreateTime: newest, lastMessageIds: boundedIds })
+  }
+
+  /** Alias for `remember`, emphasizing a successful fetch advanced the cursor. */
+  advance(chatId: string, bot: string, items: readonly RawReferenceItem[]): void {
+    this.remember(chatId, bot, items)
+  }
+
+  /** Clears one `(chat, bot)` entry, every bot of one chat, or everything. */
+  clear(chatId?: string, bot?: string): void {
+    if (typeof chatId !== 'string' || !chatId) {
+      this.entries.clear()
+      return
+    }
+    if (typeof bot === 'string') {
+      this.entries.delete(GroupContextCursorStore.keyFor(chatId, bot))
+      return
+    }
+    const prefix = `${chatId}\u0000`
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(prefix)) this.entries.delete(key)
+    }
+  }
+}
+
+/**
+ * Drops messages already represented by a session cursor: anything strictly
+ * older than the newest observed millisecond, and any already-seen id at that
+ * same millisecond. Newer messages and new same-millisecond ids are kept.
+ */
+export function filterGroupContextSince(
+  items: readonly RawReferenceItem[],
+  since: GroupContextCursor | null | undefined
+): RawReferenceItem[] {
+  if (!since || !Number.isFinite(since.lastCreateTime)) return [...items]
+  const seen = new Set(
+    Array.isArray(since.lastMessageIds)
+      ? since.lastMessageIds.filter((id): id is string => typeof id === 'string' && id !== '')
+      : []
+  )
+  return items.filter((item) => {
+    if (!item || typeof item !== 'object') return false
+    const time = createTimeOf(item)
+    if (time < since.lastCreateTime) return false
+    if (time === since.lastCreateTime) {
+      const id = typeof item.message_id === 'string' ? item.message_id : ''
+      if (id && seen.has(id)) return false
+    }
+    return true
+  })
+}
 
 export interface GroupHistorySource {
   /**
@@ -56,6 +198,15 @@ export interface GroupContextRequest {
   limit: number
   /** Message ids this app itself sent; progress/decision cards are skipped. */
   isOwnMessage?: (messageId: string) => boolean
+  /** Incremental cursor for this `(chat, bot)` session, when already primed. */
+  since?: GroupContextCursor | null
+  /**
+   * Called with the raw fetched page after a successful, non-timed-out read.
+   * The caller decides whether to commit a cursor from it: `Bridge` only
+   * remembers the page after the handoff succeeds and the turn was not
+   * cancelled, so a recalled or failed turn still sees that batch next time.
+   */
+  onFetched?: (items: readonly RawReferenceItem[]) => void
 }
 
 export interface GroupContextResult {
@@ -276,7 +427,12 @@ export async function loadGroupContext(
       // does not consume the owner's budget.
       const items = await source.fetchRecent(request.chatId, limit + 1)
       if (!Array.isArray(items)) return { ...EMPTY, failed: true }
-      return buildGroupContext(items, request)
+      // A timed-out read must not advance the cursor: the slow page was never
+      // used, and its caller already degraded to no context.
+      if (timedOut) return { ...EMPTY, failed: true }
+      request.onFetched?.(items)
+      const visible = request.since ? filterGroupContextSince(items, request.since) : items
+      return buildGroupContext(visible, request)
     } catch {
       return { ...EMPTY, failed: true }
     }

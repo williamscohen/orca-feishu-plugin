@@ -21,6 +21,7 @@ import {
   normalizeAsyncReplyTitleMode,
   normalizeAsyncWaitNotice,
   normalizeConfig,
+  normalizeGroupContextMode,
   normalizeRefused,
   normalizeReplyTimeoutMinutes,
   normalizeStringList,
@@ -31,7 +32,8 @@ import {
   secretKeyForProfile,
   shouldReconnectOnSave,
   shouldReconnectProfileChange,
-  STORAGE_KEYS
+  STORAGE_KEYS,
+  decisionCardsKeyForProfile
 } from '../src/config'
 
 test('allowlist text is trimmed, de-duplicated and comments are dropped', () => {
@@ -41,9 +43,10 @@ test('allowlist text is trimmed, de-duplicated and comments are dropped', () => 
 })
 
 test('a damaged config falls back to defaults', () => {
-  assert.deepEqual(normalizeConfig(null), DEFAULT_CONFIG)
-  assert.deepEqual(normalizeConfig('nope'), DEFAULT_CONFIG)
-  assert.deepEqual(normalizeConfig({ appId: 42, groupsEnabled: 'yes' }), DEFAULT_CONFIG)
+  const expected = { ...DEFAULT_CONFIG, groupContextMode: 'incremental' }
+  assert.deepEqual(normalizeConfig(null), expected)
+  assert.deepEqual(normalizeConfig('nope'), expected)
+  assert.deepEqual(normalizeConfig({ appId: 42, groupsEnabled: 'yes' }), expected)
 })
 
 test('a valid config is normalised, including string textareas', () => {
@@ -83,7 +86,8 @@ test('a valid config is normalised, including string textareas', () => {
       streamingReplyEnabled: true,
       replyCardMetaFooter: false,
       groupRecentContextMessages: 0,
-      groupRecentContextOverrides: []
+      groupRecentContextOverrides: [],
+      groupContextMode: 'incremental'
     }
   )
 })
@@ -628,4 +632,26 @@ test('the four async notice/title fields never trigger a reconnect on change', (
     }),
     true
   )
+})
+
+
+test('group context mode defaults to incremental and accepts only explicit window', () => {
+  assert.equal(normalizeConfig(null).groupContextMode, 'incremental')
+  assert.equal(normalizeConfig({}).groupContextMode, 'incremental')
+  assert.equal(emptyAppProfile('app_1').groupContextMode, 'incremental')
+  assert.equal(normalizeGroupContextMode(undefined), 'incremental')
+  assert.equal(normalizeGroupContextMode('window'), 'window')
+  assert.equal(normalizeGroupContextMode('window '), 'incremental')
+  assert.equal(normalizeGroupContextMode('WINDOW'), 'incremental')
+  assert.equal(normalizeGroupContextMode('incremental'), 'incremental')
+  assert.equal(normalizeGroupContextMode('other'), 'incremental')
+  assert.equal(normalizeConfig({ groupContextMode: 'window' }).groupContextMode, 'window')
+  assert.equal(normalizeConfig({ groupContextMode: 'bogus' }).groupContextMode, 'incremental')
+  assert.equal(isBlankAppProfile(emptyAppProfile('app_1')), true)
+})
+
+test('decision card metadata storage keys are profile-scoped', () => {
+  assert.equal(STORAGE_KEYS.decisionCards, 'decisionCards')
+  assert.equal(decisionCardsKeyForProfile(DEFAULT_PROFILE_ID), 'decisionCards')
+  assert.equal(decisionCardsKeyForProfile('app_x'), 'decisionCards.app_x')
 })
