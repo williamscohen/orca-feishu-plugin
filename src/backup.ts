@@ -91,7 +91,11 @@ const FORBIDDEN_FIELDS = [
   // A pairing code lives only in worker memory; it must never round-trip
   // through a backup file.
   'pairing',
-  'pairingCode'
+  'pairingCode',
+  // Restart-recovery metadata and the delivered-reply dedupe ring are local
+  // runtime state, never portable settings.
+  'openRuns',
+  'deliveredRefs'
 ] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {

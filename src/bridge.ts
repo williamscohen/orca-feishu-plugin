@@ -29,7 +29,11 @@ import {
   HANDOFF_STATIC_PREFIX,
   appendHandoffRef,
   emptyTranscriptSnapshot,
+  extractTurnFailureSummary,
+  handoffRef,
   handoffReplyText,
+  handoffReplyTextByRef,
+  hashTranscriptAnchor,
   progressView,
   transcriptChanged,
   transcriptSnapshot,
@@ -60,8 +64,18 @@ import type { OwnMessageIds } from './own-message'
 import {
   AsyncWatchRegistry,
   asyncPushStillAllowed,
-  type AsyncWatch
+  resolveTerminalOutcome,
+  type AsyncTerminalFailure,
+  type AsyncWatch,
+  type AsyncWatchItem
 } from './async-watch'
+import {
+  DeliveredRefStore,
+  OpenRunStore,
+  isExpiredOpenRun,
+  openRunPolicyMessage,
+  type OpenRunRecord
+} from './open-runs'
 import {
   configuredBots,
   normalizeItemStatus,
@@ -291,6 +305,8 @@ export const NOTIFY = {
   itemsUnavailable: '事项查询暂不可用，请稍后重试。',
   answerUsage: '请使用 /answer <编号> <内容> 回答待确认事项。',
   forwardFailed: '机器人回复转发失败，请稍后在 Orca 中查看。',
+  asyncFailed: '任务执行失败，请在 Orca 中查看详情。',
+  asyncChatClosed: '对应的 Orca 会话已关闭，无法回推结果，请在 Orca 中查看。',
   queueFull: '当前消息较多，请稍后再试。',
   senderRateLimited: '发送过于频繁，请稍后再试。',
   bindingSwitching: '该会话的绑定正在切换，请稍后重试。',
@@ -579,7 +595,28 @@ export interface BridgeDeps {
    * can never affect admission or a turn.
    */
   observer?: BridgeObserver
+  /**
+   * Optional persisted recovery metadata for sent handoffs. Absent keeps the
+   * Bridge purely in-memory (existing tests/fakes); production always passes
+   * the per-profile store.
+   */
+  openRuns?: OpenRunStore
+  /** Optional bounded delivered-ref ring used for restart idempotency. */
+  deliveredRefs?: DeliveredRefStore
 }
+
+/** One foreground wait's classified terminal/pending result. */
+type WaitForReplyResult =
+  | { kind: 'reply'; text: string; basic: ProgressView; detail: ProgressView | null }
+  | {
+      kind: 'failed'
+      outcome: AsyncTerminalFailure
+      summary: string
+      basic: ProgressView
+      detail: ProgressView | null
+    }
+  | { kind: 'expired'; basic: ProgressView; detail: ProgressView | null }
+  | null
 
 /** One in-flight task's completion handle as tracked by the Bridge. */
 interface ObservedTask {
@@ -639,6 +676,9 @@ export class Bridge {
   /** Every outbound send goes through this one seam. */
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
+  private readonly openRuns: OpenRunStore | null
+  private readonly deliveredRefs: DeliveredRefStore | null
+  private recoveryInFlight: Promise<number> | null = null
   private readonly docReader: DocReaderPort | null
   /** Bounded in-memory recalled message ids (idempotency + out-of-order). */
   private readonly recalls: RecallRegistry
@@ -717,6 +757,8 @@ export class Bridge {
       log: (message, level) => this.logActive(message, level)
     })
     this.journal = deps.journal ?? null
+    this.openRuns = deps.openRuns ?? null
+    this.deliveredRefs = deps.deliveredRefs ?? null
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
       getConfig: this.getConfig,
@@ -730,6 +772,15 @@ export class Bridge {
         }
       },
       onReply: (watch, text) => this.deliverAsyncReply(watch, text),
+      isChatClosed: async (orcaChatId, bot) => {
+        const chats = await this.listChats(bot)
+        return !chats.some((chat) => chat.id === orcaChatId && !chat.closed)
+      },
+      onTerminal: (watch, outcome, summary) =>
+        this.deliverAsyncTerminal(watch, outcome, summary),
+      onExpired: (watch) => {
+        void this.forgetOpenRunKey(watch.key)
+      },
       pollIntervalMs: deps.options?.asyncPollIntervalMs,
       ttlMs: deps.options?.asyncTtlMs,
       maxWatches: deps.options?.asyncMaxWatches,
@@ -928,6 +979,9 @@ export class Bridge {
     const id = typeof messageId === 'string' ? messageId.trim() : ''
     if (!id) return
     this.recalls.mark(id, typeof chatId === 'string' ? chatId.trim() || undefined : undefined)
+    // A recalled message can never be recovered or pushed later. Remove its
+    // persisted recovery row now; the store write is serialized independently.
+    void this.forgetOpenRunMessage(id)
 
     let removedQueued = false
     // eslint-disable-next-line unicorn/no-useless-spread
@@ -1557,6 +1611,7 @@ export class Bridge {
     // A new foreground turn supersedes a background watch for this exact
     // conversation; otherwise the late answer would be pushed twice.
     this.asyncWatches.cancel(key)
+    void this.forgetOpenRunKey(key)
     const mapping = await this.mappings.get(key)
     // The mapping read may have waited behind a delete commit (or the owner was
     // retired meanwhile). Re-check before any notice or network side effect.
@@ -1771,15 +1826,17 @@ export class Bridge {
         : requestText
     // Anchor replies to this exact message: a repeated Feishu text produces the
     // same body, and only the ref distinguishes this turn from an earlier one.
+    const ref = handoffRefFor(item)
     const body = appendHandoffRef(
       buildBody(item, turnRequestText, reference, attachment, groupContext, docContext),
-      handoffRefFor(item)
+      ref
     )
     // Snapshot the transcript before sending: a reply is only forwarded when
     // the transcript changes after this point, so an older reply still in the
     // window can never be mistaken for the current turn's answer.
     let baseline: TranscriptSnapshot = emptyTranscriptSnapshot()
     let sentAt: number
+    let runTtlMs = this.asyncWatches.ttlMs
 
     if (!orcaChatId) {
       // The successful read above is the pre-send baseline; never guess one.
@@ -1825,7 +1882,19 @@ export class Bridge {
           : ''
       if (thread) scope.threadKey = thread
       const written = await this.mappings.set(key, orcaChatId, this.now(), scope)
-      if (written.ok) this.notifyMappingChanged()
+      if (written.ok) {
+        this.notifyMappingChanged()
+        const persisted = await this.persistOpenRun(
+          item,
+          bot,
+          key,
+          orcaChatId,
+          ref,
+          baseline,
+          sentAt
+        )
+        runTtlMs = persisted.ttlMs
+      }
       if (this.turnCancelled(item, control)) return
       if (!written.ok) {
         if (written.reason === 'conflict') {
@@ -1843,6 +1912,18 @@ export class Bridge {
       // body references from here on.
       mediaState.handoffStarted = true
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body })
+      // Persist immediately (even if a stop committed while the handoff was in
+      // flight) so a crash/restart can still recover this turn.
+      const persisted = await this.persistOpenRun(
+        item,
+        bot,
+        key,
+        orcaChatId,
+        ref,
+        baseline,
+        sentAt
+      )
+      runTtlMs = persisted.ttlMs
     }
 
     // The handoff may have been the call that was already in flight; the card
@@ -1881,9 +1962,9 @@ export class Bridge {
           })
         : null
     control.streaming = streaming
-    let reply: { text: string; basic: ProgressView; detail: ProgressView | null } | null = null
+    let waitResult: WaitForReplyResult = null
     try {
-      reply = await this.waitForReply(
+      waitResult = await this.waitForReply(
         bot,
         orcaChatId,
         baseline,
@@ -1920,7 +2001,7 @@ export class Bridge {
         return
       }
 
-      if (reply) {
+      if (waitResult && waitResult.kind === 'reply') {
         const meta: ReplyMetaFooterInput | undefined = config.replyCardMetaFooter
           ? {
               enabled: true,
@@ -1930,13 +2011,19 @@ export class Bridge {
           : undefined
         const forwarded = await this.forward(
           item,
-          reply.text,
+          waitResult.text,
           config,
           () => this.turnCancelled(item, control),
           streaming,
           meta
         )
         if (control.streaming === streaming) control.streaming = null
+        // A successful forward is terminal: record the delivered ref before
+        // clearing the open run so a crash between the writes still dedupes.
+        if (forwarded) {
+          await this.rememberDelivered(ref, item.messageId)
+          await this.forgetOpenRunRef(ref)
+        }
         // The forward itself may have been stopped/recalled midway; never mark
         // the card done/failed or send a fallback notice for a retired turn.
         if (this.turnCancelled(item, control)) {
@@ -1944,11 +2031,12 @@ export class Bridge {
           progress?.dispose()
           return
         }
+        if (!forwarded) await this.forgetOpenRunRef(ref)
         if (progress) {
           const finished = await progress.finish(
             forwarded ? 'done' : 'failed',
-            reply.basic,
-            reply.detail
+            waitResult.basic,
+            waitResult.detail
           )
           control.progress = null
           // The card already says it failed; a second Feishu message would be noise.
@@ -1957,6 +2045,45 @@ export class Bridge {
           await this.notify(item, NOTIFY.forwardFailed, false)
         }
         task.finish(forwarded ? 'done' : 'error')
+        return
+      }
+
+      if (waitResult && waitResult.kind === 'failed') {
+        // A settled failure or closed chat ends the wait early; nothing will
+        // arrive later, so the recovery row is removed now.
+        await this.forgetOpenRunRef(ref)
+        if (control.streaming === streaming) control.streaming = null
+        if (streaming) await streaming.cancel()
+        if (this.turnCancelled(item, control)) {
+          control.progress = null
+          progress?.dispose()
+          return
+        }
+        if (progress) {
+          try {
+            await progress.finish('failed', waitResult.basic, waitResult.detail)
+          } finally {
+            control.progress = null
+          }
+        }
+        if (!this.turnCancelled(item, control)) {
+          await this.notify(
+            item,
+            this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
+            false
+          )
+        }
+        task.finish('error')
+        return
+      }
+
+      if (!waitResult) {
+        // Cancelled between polls without a terminal result: keep recovery
+        // metadata for a restart and release local resources.
+        control.progress = null
+        progress?.dispose()
+        if (control.streaming === streaming) control.streaming = null
+        if (streaming) await streaming.cancel()
         return
       }
 
@@ -1983,26 +2110,33 @@ export class Bridge {
       await this.notify(item, timeoutNotice, true)
     }
 
-    if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
-      // Keep watching in the background. Registration replaces any older watch
-      // for this same (Feishu chat, bot) pair, so a later turn cannot cause two
-      // pushes, and `Bridge.stop()`/a recall drops every timer.
-      this.asyncWatches.register({
-        key,
-        bot,
-        orcaChatId,
-        item,
-        body,
-        baseline,
-        turnStartedAt: sentAt,
-        // A timed-out card is updated to "done" when the late reply lands, but
-        // only after `deliverAsyncReply` re-checks stopped/switch/policy.
-        completeProgress: progress
-          ? async () => {
-              await progress.complete(lastBasic, lastDetail)
-            }
-          : undefined
-      })
+    if (!this.turnCancelled(item, control)) {
+      if (config.asyncPushEnabled) {
+        // Keep watching in the background. Registration replaces any older
+        // watch for this same (Feishu chat, bot) pair, so a later turn cannot
+        // cause two pushes, and `Bridge.stop()`/a recall drops every timer.
+        this.asyncWatches.register({
+          key,
+          bot,
+          orcaChatId,
+          item,
+          body,
+          handoffRef: ref,
+          baseline,
+          turnStartedAt: sentAt,
+          ttlMs: runTtlMs,
+          // A timed-out card is updated to "done" when the late reply lands,
+          // but only after `deliverAsyncReply` re-checks stopped/switch/policy.
+          completeProgress: progress
+            ? async () => {
+                await progress.complete(lastBasic, lastDetail)
+              }
+            : undefined
+        })
+      } else {
+        // No background push will ever happen: the timeout is terminal.
+        await this.forgetOpenRunRef(ref)
+      }
     }
     task.finish('timeout')
   }
@@ -2035,6 +2169,222 @@ export class Bridge {
     this.asyncWatches.cancel(this.sessionKey(item, bot, primaryBot, config))
   }
 
+  /**
+   * Persists the minimal recovery metadata for a handoff that just became
+   * visible to Orca. Never stores body text, sender/chat names, previews or
+   * attachment paths; only ids, the ref marker and a transcript hash anchor.
+   */
+  private async persistOpenRun(
+    item: IncomingMessage,
+    bot: string,
+    key: string,
+    orcaChatId: string,
+    ref: string,
+    baseline: TranscriptSnapshot,
+    sentAt: number
+  ): Promise<{ startedAt: number; ttlMs: number }> {
+    const startedAt = this.now()
+    const ttlMs = this.asyncWatches.ttlMs
+    if (!this.openRuns) return { startedAt, ttlMs }
+    const record: OpenRunRecord = {
+      key,
+      bot,
+      orcaChatId,
+      messageId: item.messageId,
+      handoffRef: ref,
+      chatId: item.chatId,
+      chatType: item.chatType,
+      senderId: item.senderId,
+      mentioned: item.mentionedBot === true,
+      ...(item.threadId ? { threadId: item.threadId } : {}),
+      ...(item.rootId ? { rootId: item.rootId } : {}),
+      baselineCount: baseline.count,
+      baselineEntryHash: hashTranscriptAnchor(baseline),
+      startedAt,
+      turnStartedAt: sentAt,
+      ttlMs
+    }
+    try {
+      await this.openRuns.put(record)
+    } catch (error) {
+      this.logActive(`保存待恢复任务失败：${describeError(error)}`, 'warn')
+    }
+    return { startedAt, ttlMs }
+  }
+
+  private async forgetOpenRunRef(ref: string): Promise<void> {
+    if (!this.openRuns || !ref) return
+    try {
+      await this.openRuns.removeByRef(ref)
+    } catch {
+      // Recovery metadata cleanup is best effort; a later TTL prunes it.
+    }
+  }
+
+  private async forgetOpenRunKey(key: string): Promise<void> {
+    if (!this.openRuns || !key) return
+    try {
+      await this.openRuns.removeByKey(key)
+    } catch {
+      // Recovery metadata cleanup is best effort.
+    }
+  }
+
+  private async forgetOpenRunMessage(messageId: string): Promise<void> {
+    if (!this.openRuns || !messageId) return
+    try {
+      await this.openRuns.removeByMessageId(messageId)
+    } catch {
+      // Recovery metadata cleanup is best effort.
+    }
+  }
+
+  private async forgetOpenRunForWatch(watch: AsyncWatch): Promise<void> {
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null)
+    if (ref) await this.forgetOpenRunRef(ref)
+    else await this.forgetOpenRunKey(watch.key)
+  }
+
+  private async rememberDelivered(ref: string, messageId: string): Promise<void> {
+    if (!this.deliveredRefs || !ref) return
+    try {
+      await this.deliveredRefs.remember({ ref, messageId })
+    } catch (error) {
+      this.logActive(`记录已推送任务失败：${describeError(error)}`, 'warn')
+    }
+  }
+
+  /**
+   * Sanitized failure notice: a group always gets the generic line only. A
+   * private chat may append a credential-redacted, CLI-sanitized summary.
+   */
+  private terminalFailureNotice(
+    item: Pick<IncomingMessage, 'chatType'>,
+    outcome: AsyncTerminalFailure,
+    summary: string
+  ): string {
+    const notice = outcome === 'chat_closed' ? NOTIFY.asyncChatClosed : NOTIFY.asyncFailed
+    if (item.chatType !== 'p2p') return notice
+    const detail = sanitizeCliText(redactSecrets(summary ?? ''), 200).trim()
+    return detail ? `${notice}\n${detail}` : notice
+  }
+
+  /**
+   * Re-registers persisted unexpired open runs after a connect or reconnect.
+   * Four gates, in order: TTL, async push switch, current access policy, and
+   * delivered/recalled idempotency. A run failing any gate is dropped from
+   * persistence instead of being watched.
+   */
+  async recoverOpenRuns(): Promise<number> {
+    if (!this.openRuns || !this.active()) return 0
+    if (this.recoveryInFlight) return this.recoveryInFlight
+    const recovery = this.doRecoverOpenRuns().finally(() => {
+      if (this.recoveryInFlight === recovery) this.recoveryInFlight = null
+    })
+    this.recoveryInFlight = recovery
+    return recovery
+  }
+
+  private async doRecoverOpenRuns(): Promise<number> {
+    if (!this.openRuns || !this.active()) return 0
+    try {
+      await this.openRuns.load()
+    } catch {
+      return 0
+    }
+    try {
+      await this.deliveredRefs?.load()
+    } catch {
+      // Unknown delivered ring: fail closed only on actual entries; continue.
+    }
+    if (!this.active()) return 0
+    const now = this.now()
+    let recovered = 0
+    for (const run of this.openRuns.entries()) {
+      if (!this.active()) break
+      // Gate 1: TTL.
+      if (isExpiredOpenRun(run, now)) {
+        await this.forgetOpenRunRef(run.handoffRef)
+        continue
+      }
+      const config = this.getConfig()
+      // Gate 2: async push switch.
+      if (!config.asyncPushEnabled) {
+        await this.forgetOpenRunRef(run.handoffRef)
+        continue
+      }
+      // Gate 3: current allowlist/policy (constant placeholder text only).
+      const policyMessage = openRunPolicyMessage(run)
+      if (!asyncPushStillAllowed(policyMessage, config, now)) {
+        await this.forgetOpenRunRef(run.handoffRef)
+        continue
+      }
+      // Gate 4: already delivered or recalled.
+      if (
+        (this.deliveredRefs?.has(run.handoffRef) ?? false) ||
+        this.recalls.has(run.messageId)
+      ) {
+        await this.forgetOpenRunRef(run.handoffRef)
+        continue
+      }
+      if (!this.active()) break
+      if (this.asyncWatches.has(run.key)) continue
+      const item: AsyncWatchItem = {
+        ...policyMessage,
+        messageId: run.messageId
+      }
+      this.asyncWatches.register({
+        key: run.key,
+        bot: run.bot,
+        orcaChatId: run.orcaChatId,
+        item,
+        handoffRef: run.handoffRef,
+        baselineCount: run.baselineCount,
+        baselineEntryHash: run.baselineEntryHash,
+        turnStartedAt: run.turnStartedAt,
+        startedAt: run.startedAt,
+        ttlMs: run.ttlMs
+      })
+      recovered += 1
+    }
+    return recovered
+  }
+
+  /**
+   * Sends a sanitized terminal notice for a watch that failed or whose Orca
+   * chat closed, then clears its recovery metadata. Group chats never receive
+   * any error detail, path, command or stack trace.
+   */
+  private async deliverAsyncTerminal(
+    watch: AsyncWatch,
+    outcome: AsyncTerminalFailure,
+    summary: string
+  ): Promise<void> {
+    await this.forgetOpenRunForWatch(watch)
+    const config = this.getConfig()
+    if (!this.active() || !config.asyncPushEnabled) return
+    if (this.recalls.has(watch.item.messageId)) return
+    if (!asyncPushStillAllowed(watch.item, config, this.now())) {
+      this.logActive('异步失败提示已取消：访问策略已变更。', 'warn')
+      return
+    }
+    const target = this.replyTarget(watch.item, config)
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, 'warn')
+      return
+    }
+    const text = this.terminalFailureNotice(watch.item, outcome, summary)
+    const body = target.appendLink ? `${text}\n\n回到原群：${target.appendLink}` : text
+    const result = await this.delivery.send(
+      target.chatId,
+      { text: body },
+      { replyTo: target.replyTo, replyInThread: target.replyInThread }
+    )
+    if (!result.delivered && this.active()) {
+      this.logActive('异步失败提示发送失败。', 'error')
+    }
+  }
+
   /** Pushes a late reply after re-checking the *current* access policy. */
   private async deliverAsyncReply(watch: AsyncWatch, reply: string): Promise<void> {
     const config = this.getConfig()
@@ -2043,30 +2393,58 @@ export class Bridge {
     // across the awaits below because a recall can arrive between sends.
     const blocked = (): boolean =>
       !this.active() || this.recalls.has(watch.item.messageId)
+    const settleDone = (): Promise<void> => this.forgetOpenRunForWatch(watch)
+    const settleDelivered = async (): Promise<void> => {
+      const ref =
+        watch.handoffRef ??
+        (watch.body ? handoffRef(watch.body) : null) ??
+        watch.item.messageId
+      await this.rememberDelivered(ref, watch.item.messageId)
+      await settleDone()
+    }
+    // Stop/retire keeps the persisted open run for restart recovery; a recall
+    // or a permanent policy refusal ends it.
+    const bail = async (): Promise<boolean> => {
+      if (!this.active()) return true
+      if (this.recalls.has(watch.item.messageId)) {
+        await settleDone()
+        return true
+      }
+      return false
+    }
     // Re-check the live switch: a user who turns "auto async push" off (or a
     // bridge that is shutting down) must not receive a task result that was
     // still in flight when the setting changed.
-    if (blocked() || !config.asyncPushEnabled) return
+    if (await bail()) return
+    if (!config.asyncPushEnabled) {
+      await settleDone()
+      return
+    }
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
       // The sender/group was removed while the task ran: never widen access.
       this.logActive('异步回推已取消：访问策略已变更。', 'warn')
+      await settleDone()
       return
     }
     const target = this.replyTarget(watch.item, config)
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
+      await settleDone()
       return
     }
     const prepared = config.imageTransferEnabled
       ? await this.prepareOutboundImages(stripAnsi(reply))
       : { text: stripAnsi(reply), images: [] as Buffer[] }
-    if (blocked()) return
+    if (await bail()) return
     const withFiles = config.fileTransferEnabled
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
-    if (blocked()) return
+    if (await bail()) return
     const hasText = withFiles.text.trim() !== ''
-    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
+      await settleDone()
+      return
+    }
     const mode = normalizeReplyCardMode(config.replyCardMode)
     const header = resolveAsyncReplyHeader(config, watch.bot)
     const meta: ReplyMetaFooterInput | undefined = config.replyCardMetaFooter
@@ -2084,24 +2462,26 @@ export class Bridge {
       const text = header !== '' ? `${header}\n\n${cleanBody}` : cleanBody
       if (!(await this.sendReplyText(target, text, mode, blocked, meta))) {
         if (!blocked()) this.logActive('异步回推发送失败。', 'error')
+        if (this.active()) await settleDone()
         return
       }
-      if (blocked()) return
+      if (await bail()) return
       // Message-level key: `watch.key` is conversation-level, so reusing it
       // would silently drop every later async image/file in the same chat.
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
-      if (blocked()) return
+      if (await bail()) return
       await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked)
     } else if (header !== '') {
       // An attachment-only late reply still carries the push header, so the
       // owner sees which task finished before the pictures/files.
       if (!(await this.sendReplyText(target, header, mode, blocked, meta))) {
         if (!blocked()) this.logActive('异步回推发送失败。', 'error')
+        if (this.active()) await settleDone()
         return
       }
-      if (blocked()) return
+      if (await bail()) return
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked)
-      if (blocked()) return
+      if (await bail()) return
       await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked)
     } else {
       // Hidden header with no text: never send an empty text reply, only the
@@ -2112,14 +2492,14 @@ export class Bridge {
         `async:${watch.item.messageId}`,
         blocked
       )
-      if (blocked()) return
+      if (await bail()) return
       const filesOk = await this.sendFiles(
         target,
         withFiles.files,
         `async:${watch.item.messageId}`,
         blocked
       )
-      if (blocked()) return
+      if (await bail()) return
       let linkOk = true
       if (target.appendLink) {
         linkOk = await this.sendWithFallback(
@@ -2129,7 +2509,7 @@ export class Bridge {
           target.replyInThread
         )
       }
-      if (blocked()) return
+      if (await bail()) return
       if (!imagesOk || !filesOk || !linkOk) {
         if (!blocked()) {
           this.logActive(
@@ -2139,12 +2519,14 @@ export class Bridge {
             'error'
           )
         }
+        if (this.active()) await settleDone()
         return
       }
     }
     // The sends above may have been the last work before a stop/delete/recall.
-    // The entry check is not enough: the push can complete after the stop
-    // commits, and `completeProgress` writes the card through `updateCard`.
+    // Record the delivered ref as soon as the full send succeeded so a restart
+    // cannot push the same answer twice, regardless of a concurrent stop.
+    await settleDelivered()
     if (blocked()) return
     // The result arrived after the foreground wait timed out: turn the stale
     // "timeout" progress card into a completed one. Only reached after the
@@ -2169,6 +2551,7 @@ export class Bridge {
     key: string
   ): Promise<void> {
     this.asyncWatches.cancel(key)
+    void this.forgetOpenRunKey(key)
     if (!this.active()) return
     try {
       await this.mappings.remove(key)
@@ -2572,7 +2955,7 @@ export class Bridge {
     bot: string,
     orcaChatId: string,
     baseline: TranscriptSnapshot,
-    sentAt: number,
+    _sentAt: number,
     body: string,
     onProgress?: (
       basic: ProgressView,
@@ -2582,10 +2965,14 @@ export class Bridge {
     wantDetail = false,
     isCancelled?: () => boolean,
     onPartialReply?: (text: string) => void | Promise<void>
-  ): Promise<{ text: string; basic: ProgressView; detail: ProgressView | null } | null> {
+  ): Promise<WaitForReplyResult> {
     const stopped = (): boolean => !this.active() || isCancelled?.() === true
     const deadline = this.now() + this.resolveReplyTimeoutMs()
+    const ref = handoffRef(body) ?? ''
+    const anchor = ref || body
     let warned = false
+    let lastBasic: ProgressView = { steps: [] }
+    let lastDetail: ProgressView | null = null
     while (!stopped() && this.now() < deadline) {
       // `listChats` only confirms the chat is still open; a failure here must
       // not stop us from reading the transcript.
@@ -2619,13 +3006,12 @@ export class Bridge {
       if (reply) {
         // The basic view never reads the journal: it is safe for a group card.
         // Only a detail card pays for `journal.read()`.
-        let basic: ProgressView = { steps: [] }
-        let detail: ProgressView | null = null
-        if (onProgress) {
-          basic = progressView(reply.entries, 8, false)
-          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries)
-          onProgress(basic, detail, reply.state)
-        }
+        const basic = progressView(reply.entries, 8, false)
+        const detail =
+          wantDetail && onProgress ? this.progressFor(orcaChatId, reply.entries) : null
+        lastBasic = basic
+        lastDetail = detail
+        if (onProgress) onProgress(basic, detail, reply.state)
         // Stream incremental assistant text anchored strictly to this turn's
         // handoff (`handoffReplyText`) while the bot is still working, so a
         // previous turn's reply can never leak into a streaming card.
@@ -2635,31 +3021,55 @@ export class Bridge {
           onPartialReply &&
           transcriptChanged(baseline, reply.entries)
         ) {
-          const partial = handoffReplyText(reply.entries, body)
+          const partial = ref
+            ? handoffReplyTextByRef(reply.entries, ref)
+            : handoffReplyText(reply.entries, body)
           if (typeof partial === 'string' && partial.trim() && !stopped()) {
             await onPartialReply(partial)
             if (stopped()) return null
           }
         }
-        // A transcript that changed after the send, in a settled state, with a
-        // new assistant text after our own handoff entry (prefix + ref). The
-        // same text twice in a row still counts because the entry count/signature
-        // moved. When the matched handoff has no assistant text after it we keep
-        // waiting and eventually time out: forwarding the newest assistant text
-        // instead could hand back the previous turn's answer.
+        // Shared terminal classification: completed > failed > chat_closed >
+        // pending. A completed reply still requires a changed transcript and a
+        // settled state so a live partial never finalizes the foreground turn.
+        const outcome = resolveTerminalOutcome({
+          entries: reply.entries,
+          state: reply.state,
+          anchor,
+          chatClosed
+        })
         if (
-          !chatClosed &&
-          reply.state !== 'working' &&
+          outcome === 'failed' &&
           transcriptChanged(baseline, reply.entries)
         ) {
-          const text = handoffReplyText(reply.entries, body)
-          if (typeof text === 'string' && text.trim()) return { text, basic, detail }
+          const summary =
+            extractTurnFailureSummary(reply.entries, anchor) ||
+            (reply.state === 'error' || reply.state === 'failed' ? reply.state : '')
+          return { kind: 'failed', outcome: 'failed', summary, basic, detail }
         }
+        if (
+          outcome === 'completed' &&
+          reply.state !== 'working' &&
+          reply.state !== 'running' &&
+          transcriptChanged(baseline, reply.entries)
+        ) {
+          const text = ref
+            ? handoffReplyTextByRef(reply.entries, ref)
+            : handoffReplyText(reply.entries, body)
+          if (typeof text === 'string' && text.trim()) {
+            return { kind: 'reply', text, basic, detail }
+          }
+        }
+        if (chatClosed) {
+          return { kind: 'failed', outcome: 'chat_closed', summary: '', basic, detail }
+        }
+      } else if (chatClosed) {
+        return { kind: 'failed', outcome: 'chat_closed', summary: '', basic: lastBasic, detail: lastDetail }
       }
       await this.sleep(this.pollIntervalMs)
       if (stopped()) return null
     }
-    return null
+    return { kind: 'expired', basic: lastBasic, detail: lastDetail }
   }
 
   /**

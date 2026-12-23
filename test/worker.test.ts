@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { hostError, mockHost, mountWorker } from 'orca/testing'
 import type { ActionResult } from '../src/protocol'
 import type { QrRegisterOptions, QrRegisterResult } from '../src/qr'
+import { emptyTranscriptSnapshot, hashTranscriptAnchor } from '../src/replies'
 
 /** The QR flow's side effects, replaced so tests never open a browser or a connection. */
 interface QrOverrides {
@@ -408,6 +409,8 @@ test('deleting a profile cleans its secret, mappings and refused history', async
     // Preload scoped mapping/history so deletion has something to clean.
     host.respond('storage.get', null)
     host.data().storage[`pushedItems.${id}`] = ['1:e1']
+    host.data().storage[`openRuns.${id}`] = [{ key: 'oc_dm_1' }]
+    host.data().storage[`deliveredRefs.${id}`] = [{ ref: 'r1', messageId: 'm1' }]
     const deleted = (await worker.request('profile.delete', { profileId: id })) as {
       ok: boolean
       config?: { apps: unknown[] }
@@ -418,6 +421,8 @@ test('deleting a profile cleans its secret, mappings and refused history', async
     assert.equal(host.data().storage[`mappings.${id}`], undefined)
     assert.equal(host.data().storage[`refusedHistory.${id}`], undefined)
     assert.equal(host.data().storage[`pushedItems.${id}`], undefined)
+    assert.equal(host.data().storage[`openRuns.${id}`], undefined)
+    assert.equal(host.data().storage[`deliveredRefs.${id}`], undefined)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -10660,6 +10665,238 @@ test('mapping.send validates ownership/connection/text, deduplicates clientReque
       clientRequestId: 'cap-0'
     })
     assert.equal(sentCalls.length, beforeCap + 206)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+// --- v0.9.0 Phase 1: worker restart recovery and status snapshot ------------
+
+function workerOpenRun(
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+  const now = Date.now()
+  return {
+    key: 'oc_dm_1',
+    bot: 'TestBot',
+    orcaChatId: 'chat-1',
+    messageId: 'm1',
+    handoffRef: 'r1',
+    chatId: 'oc_dm_1',
+    chatType: 'p2p',
+    senderId: 'ou_user',
+    mentioned: false,
+    baselineCount: 0,
+    baselineEntryHash: hashTranscriptAnchor(emptyTranscriptSnapshot()),
+    startedAt: now,
+    turnStartedAt: now,
+    ttlMs: 30 * 60_000,
+    ...overrides
+  }
+}
+
+test('worker startup recovers an unexpired open run, exposes recoveredRuns and pushes the late answer once', async () => {
+  const channel = fakeChannel([])
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return {
+        text: null,
+        state: 'done',
+        entries: [
+          { kind: 'message', role: 'user', text: 'handoff [ref: r1]' },
+          { kind: 'message', role: 'assistant', text: 'worker recovered answer' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      },
+      openRuns: [workerOpenRun()]
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' }
+  })
+  try {
+    const status = await waitForStatus(
+      worker,
+      (view) => view.profiles[0]?.recoveredRuns === 1
+    )
+    assert.equal((status as { recoveredRuns?: number }).recoveredRuns, 1)
+    await main.pollAsyncOnceForTest()
+    assert.ok(
+      channel.sent.some((record) =>
+        JSON.stringify(record.input).includes('worker recovered answer')
+      )
+    )
+    const data = host.data().storage
+    assert.deepEqual(data.openRuns, [])
+    assert.equal(
+      (data.deliveredRefs as Array<{ ref: string }>).some((entry) => entry.ref === 'r1'),
+      true
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('worker startup recovery drops expired, disallowed and already-delivered open runs', async () => {
+  const channel = fakeChannel([])
+  const now = Date.now()
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [
+        { id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false },
+        { id: 'chat-2', title: 'Chat 2', lastActivityAt: 1, closed: false },
+        { id: 'chat-3', title: 'Chat 3', lastActivityAt: 1, closed: false }
+      ]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return {
+        text: null,
+        state: 'done',
+        entries: [{ kind: 'message', role: 'assistant', text: 'must not push' }],
+        limited: false
+      }
+    }
+  }
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {},
+      openRuns: [
+        workerOpenRun({
+          key: 'oc_dm_expired',
+          orcaChatId: 'chat-1',
+          chatId: 'oc_dm_expired',
+          messageId: 'm-exp',
+          handoffRef: 'r-exp',
+          startedAt: now - 600_000,
+          ttlMs: 300_000
+        }),
+        workerOpenRun({
+          key: 'oc_dm_policy',
+          orcaChatId: 'chat-2',
+          chatId: 'oc_dm_policy',
+          messageId: 'm-pol',
+          handoffRef: 'r-pol',
+          senderId: 'ou_stranger'
+        }),
+        workerOpenRun({
+          key: 'oc_dm_delivered',
+          orcaChatId: 'chat-3',
+          chatId: 'oc_dm_delivered',
+          messageId: 'm-del',
+          handoffRef: 'r-del'
+        })
+      ],
+      deliveredRefs: [{ ref: 'r-del', messageId: 'm-del' }]
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' }
+  })
+  try {
+    const status = (await worker.request('status.get')) as {
+      recoveredRuns?: number
+      profiles: Array<{ recoveredRuns?: number }>
+    }
+    assert.equal(status.recoveredRuns, undefined)
+    assert.equal(status.profiles[0]?.recoveredRuns, undefined)
+    const data = host.data().storage
+    assert.deepEqual(data.openRuns, [])
+    await main.pollAsyncOnceForTest()
+    assert.equal(channel.sent.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('an SDK reconnected event keeps a pending watch recoverable and the late answer is pushed once', async () => {
+  let handoffBody = ''
+  let state = 'working'
+  let entries: Array<Record<string, unknown>> = []
+  const cli = {
+    async listBots() {
+      return []
+    },
+    chatSubject(subject: string) {
+      return subject
+    },
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat 1', lastActivityAt: 1, closed: false }]
+    },
+    async sendHandoff(input: { body: string }) {
+      handoffBody = input.body
+    },
+    async readReply() {
+      return { text: null, state, entries, limited: false }
+    }
+  }
+  const channel = fakeChannel([])
+  const { worker, host } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_dm_1: {
+          orcaChatId: 'chat-1',
+          updatedAt: 1,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    cli,
+    channel,
+    config: { asyncPushEnabled: true, replyCardMode: 'classic' },
+    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 60_000 }
+  })
+  try {
+    channel.emit('message', dmEvent('m-reconnected-1', 'oc_dm_1'))
+    await waitFor(() => {
+      const runs = host.data().storage.openRuns
+      return Array.isArray(runs) && runs.length === 1
+    })
+    channel.emit('reconnected', {})
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+    assert.equal((host.data().storage.openRuns as unknown[]).length, 1)
+
+    entries = [
+      { kind: 'message', role: 'user', text: handoffBody },
+      { kind: 'message', role: 'assistant', text: 'reconnected late answer' }
+    ]
+    state = 'done'
+    await main.pollAsyncOnceForTest()
+    const pushes = channel.sent.filter((record) =>
+      JSON.stringify(record.input).includes('reconnected late answer')
+    )
+    assert.equal(pushes.length, 1)
+    assert.deepEqual(host.data().storage.openRuns, [])
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()

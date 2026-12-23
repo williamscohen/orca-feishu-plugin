@@ -30,6 +30,7 @@ import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
+import { DeliveredRefStore, OpenRunStore } from '../src/open-runs'
 import type { BridgeObserver } from '../src/panel-metrics'
 import { SessionSwitchGate } from '../src/session-gate'
 import { MediaStore } from '../src/media'
@@ -41,8 +42,13 @@ import {
 import type { GroupHistorySource } from '../src/group-context'
 import type { LastRefused } from '../src/protocol'
 import { DOC_ERROR_MESSAGES, DOC_UNTRUSTED_NOTICE, type DocReaderPort } from '../src/doc-reader'
-import type { BotChatView, TranscriptEntry } from '../src/replies'
-import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
+import {
+  emptyTranscriptSnapshot,
+  hashTranscriptAnchor,
+  type BotChatView,
+  type TranscriptEntry
+} from '../src/replies'
+import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage, type MemoryStorage } from './helpers'
 import { makePng } from './png-fixture'
 
 let DatabaseSync: any = null
@@ -134,6 +140,11 @@ interface SetupOverrides {
   switchGate?: SessionSwitchGate
   /** Observability observer capturing task outcomes. */
   observer?: BridgeObserver
+  /** Shared storage (for restart-recovery tests that reuse the same store). */
+  storage?: MemoryStorage
+  /** Opt-in persisted recovery stores; absent keeps existing tests in-memory. */
+  openRuns?: OpenRunStore
+  deliveredRefs?: DeliveredRefStore
 }
 
 interface ReactionRecord {
@@ -145,7 +156,9 @@ interface ReactionRecord {
 function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   const stateFile = createStateFile(state)
   const cli = new OrcaCli({ command: fakeOrcaScript, env: fakeEnv(stateFile.path) })
-  const storage = memoryStorage(overrides.mappings ? { mappings: overrides.mappings } : {})
+  const storage =
+    overrides.storage ??
+    memoryStorage(overrides.mappings ? { mappings: overrides.mappings } : {})
   const mappings = new MappingStore(storage)
   const sent: SentRecord[] = []
   const updates: CardUpdate[] = []
@@ -271,6 +284,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     docReader: overrides.docReader,
     switchGate: overrides.switchGate,
     observer: overrides.observer,
+    openRuns: overrides.openRuns,
+    deliveredRefs: overrides.deliveredRefs,
     now,
     sleep
   })
@@ -7736,4 +7751,545 @@ test('bound session auto-reset does not log self-heal info when mappings.remove 
     'info self-heal log must not fire when remove() failed'
   )
   assert.ok(logEntries.some((entry) => entry.level === 'error' && entry.message.includes('删除失效会话映射失败')))
+})
+
+// --- v0.9.0 Phase 1: restart recovery, open runs and terminal outcomes ------
+
+function recoveryRecord(
+  overrides: Partial<import('../src/open-runs').OpenRunRecord> = {}
+): import('../src/open-runs').OpenRunRecord {
+  return {
+    key: 'oc_dm_1',
+    bot: 'TestBot',
+    orcaChatId: 'chat-1',
+    messageId: 'm1',
+    handoffRef: 'm1',
+    chatId: 'oc_dm_1',
+    chatType: 'p2p',
+    senderId: 'ou_user',
+    mentioned: false,
+    baselineCount: 0,
+    baselineEntryHash: hashTranscriptAnchor(emptyTranscriptSnapshot()),
+    startedAt: 1_000_000,
+    turnStartedAt: 1_000_000,
+    ttlMs: 30 * 60_000,
+    ...overrides
+  }
+}
+
+test('a sent handoff persists only minimal metadata across stop and a restart recovers and delivers once', async () => {
+  const clock = { now: 1_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const readEntered = deferred()
+  const releaseRead = deferred()
+  let handoffBody = ''
+  let readCalls = 0
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+    },
+    async readReply() {
+      readCalls += 1
+      // First read is the pre-send snapshot; the foreground wait parks next.
+      if (readCalls === 1) return { text: null, state: 'done', entries: [], limited: false }
+      readEntered.resolve()
+      await releaseRead.promise
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(
+      await ctx.bridge.handleMessage({ ...dm('m1', 'TOP-SECRET-PROMPT'), senderName: 'Alice' }),
+      { allowed: true }
+    )
+    await readEntered.promise
+    const stored = openRuns.entries()
+    assert.equal(stored.length, 1)
+    assert.equal(stored[0]!.messageId, 'm1')
+    assert.equal(stored[0]!.handoffRef, 'm1')
+    assert.equal(stored[0]!.orcaChatId, 'chat-1')
+    assert.deepEqual(Object.keys(stored[0]!).sort(), [
+      'baselineCount',
+      'baselineEntryHash',
+      'bot',
+      'chatId',
+      'chatType',
+      'handoffRef',
+      'key',
+      'mentioned',
+      'messageId',
+      'orcaChatId',
+      'senderId',
+      'startedAt',
+      'ttlMs',
+      'turnStartedAt'
+    ])
+    const raw = JSON.stringify(storage.data.get('openRuns'))
+    for (const secret of ['TOP-SECRET-PROMPT', 'Alice', 'user-1']) {
+      assert.equal(raw.includes(secret), false, `openRuns leaked ${secret}`)
+    }
+
+    // stop() only ends timers/in-flight work; the persisted open run survives.
+    ctx.bridge.stop()
+    releaseRead.resolve()
+    await drainUntil(async () => false, 5)
+    assert.equal(openRuns.entries().length, 1)
+    const persistedRaw = JSON.stringify(storage.data.get('openRuns'))
+    assert.equal(persistedRaw.includes('TOP-SECRET-PROMPT'), false)
+
+    // Restart: a new store instance reads the same storage, passes the gates,
+    // registers one ref-only watch and delivers the late answer once.
+    const dynamic = handoffBody
+      .replace(HANDOFF_STATIC_PREFIX, '')
+      .replace(/\n\[ref: m1\]$/, '')
+    const recoveredAnswer: TranscriptEntry[] = [
+      handoffEntry(dynamic, 'user-1', 'm1'),
+      { kind: 'message', role: 'assistant', text: 'recovered late answer' }
+    ]
+    const gateway2: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff() {},
+      async readReply() {
+        return { text: null, state: 'done', entries: recoveredAnswer, limited: false }
+      }
+    }
+    const openRuns2 = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs2 = new DeliveredRefStore(storage, 'default')
+    const ctx2 = setup(
+      { bots: [], chats: [] },
+      {
+        gateway: gateway2,
+        storage,
+        openRuns: openRuns2,
+        deliveredRefs: deliveredRefs2,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.equal(await ctx2.bridge.recoverOpenRuns(), 1)
+      assert.equal(ctx2.bridge.asyncWatcher.size, 1)
+      await ctx2.bridge.asyncWatcher.pollOnce()
+      assert.equal(
+        ctx2.sent.some((record) => JSON.stringify(record.input).includes('recovered late answer')),
+        true
+      )
+      assert.equal(openRuns2.entries().length, 0)
+      assert.equal(deliveredRefs2.has('m1'), true)
+
+      // A second recovery over the same storage must not re-register or push
+      // the already delivered run again.
+      const openRuns3 = new OpenRunStore(storage, 'default', { now: () => clock.now })
+      const deliveredRefs3 = new DeliveredRefStore(storage, 'default')
+      const ctx3 = setup(
+        { bots: [], chats: [] },
+        {
+          gateway: gateway2,
+          storage,
+          openRuns: openRuns3,
+          deliveredRefs: deliveredRefs3,
+          now: () => clock.now,
+          sleep: async (ms) => {
+            clock.now += ms
+          }
+        }
+      )
+      try {
+        assert.equal(await ctx3.bridge.recoverOpenRuns(), 0)
+        assert.equal(ctx3.bridge.asyncWatcher.size, 0)
+      } finally {
+        ctx3.stateFile.cleanup()
+      }
+    } finally {
+      ctx2.stateFile.cleanup()
+    }
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('foreground timeout persists an open run; recall, /new and TTL expiry clear it', async () => {
+  const clock = { now: 2_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const turn = asyncTurnGateway('chat-1')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 30, asyncTtlMs: 1_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'first')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(openRuns.entries().length, 1)
+
+    await ctx.bridge.handleRecall('m1', 'oc_dm_1')
+    await drainUntil(async () => openRuns.entries().length === 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+
+    // A second timed-out turn is cleared when its watch expires by TTL.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'second')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(openRuns.entries().length, 1)
+    clock.now += 1_001
+    await ctx.bridge.asyncWatcher.pollOnce()
+    await drainUntil(async () => openRuns.entries().length === 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+
+    // A third timed-out turn is cleared by `/new`.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3', 'third')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(openRuns.entries().length, 1)
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4', '/new')), { allowed: true })
+    await settle(ctx.bridge)
+    await drainUntil(async () => openRuns.entries().length === 0)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('startup recovery applies TTL, async switch, policy and delivered gates in order', async () => {
+  const clock = { now: 1_000_000 }
+  const storage = memoryStorage()
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  await openRuns.put(recoveryRecord({ key: 'oc_dm_1', messageId: 'm-valid', handoffRef: 'r-valid' }))
+  await openRuns.put(
+    recoveryRecord({
+      key: 'oc_dm_expired',
+      chatId: 'oc_dm_expired',
+      messageId: 'm-expired',
+      handoffRef: 'r-expired',
+      startedAt: clock.now - 200_000,
+      ttlMs: 100_000
+    })
+  )
+  await openRuns.put(
+    recoveryRecord({
+      key: 'oc_dm_policy',
+      chatId: 'oc_dm_policy',
+      messageId: 'm-policy',
+      handoffRef: 'r-policy',
+      senderId: 'ou_stranger'
+    })
+  )
+  await openRuns.put(
+    recoveryRecord({
+      key: 'oc_dm_delivered',
+      chatId: 'oc_dm_delivered',
+      messageId: 'm-delivered',
+      handoffRef: 'r-delivered'
+    })
+  )
+  await deliveredRefs.remember('r-delivered', 'm-delivered')
+
+  const answerEntries: TranscriptEntry[] = [
+    { kind: 'message', role: 'user', text: 'handoff [ref: r-valid]' },
+    { kind: 'message', role: 'assistant', text: 'recovered after gates' }
+  ]
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff() {},
+    async readReply() {
+      return { text: null, state: 'done', entries: answerEntries, limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 1)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    const kept = openRuns.entries()
+    assert.deepEqual(kept.map((run) => run.handoffRef), ['r-valid'])
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(
+      ctx.sent.some((record) => JSON.stringify(record.input).includes('recovered after gates')),
+      true
+    )
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(deliveredRefs.has('r-valid'), true)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+
+  // Gate 2: async push disabled drops every pending run instead of watching.
+  const storage2 = memoryStorage()
+  const openRuns2 = new OpenRunStore(storage2, 'default', { now: () => clock.now })
+  const deliveredRefs2 = new DeliveredRefStore(storage2, 'default')
+  await openRuns2.put(recoveryRecord({ key: 'oc_dm_1', messageId: 'm-off', handoffRef: 'r-off' }))
+  const ctx2 = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage: storage2,
+      openRuns: openRuns2,
+      deliveredRefs: deliveredRefs2,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      config: { asyncPushEnabled: false }
+    }
+  )
+  try {
+    assert.equal(await ctx2.bridge.recoverOpenRuns(), 0)
+    assert.equal(ctx2.bridge.asyncWatcher.size, 0)
+    assert.equal(openRuns2.entries().length, 0)
+  } finally {
+    ctx2.stateFile.cleanup()
+  }
+})
+
+function failingForegroundGateway(options: {
+  chatClosed?: boolean
+  errorText?: string
+  chatId?: string
+}): BridgeGateway {
+  let handoffSent = false
+  return {
+    async listChats() {
+      if (handoffSent && options.chatClosed) return []
+      return [openChat(options.chatId ?? 'chat-1')]
+    },
+    async sendHandoff() {
+      handoffSent = true
+    },
+    async readReply() {
+      if (!handoffSent) return { text: null, state: 'done', entries: [], limited: false }
+      return {
+        text: null,
+        state: options.chatClosed ? 'working' : 'error',
+        entries: [
+          { kind: 'message', role: 'user', text: 'handoff [ref: m1]' },
+          ...(options.chatClosed
+            ? []
+            : [{ kind: 'error', text: options.errorText ?? 'failed' }])
+        ],
+        limited: false
+      }
+    }
+  }
+}
+
+const BAD_TOKEN = 'sk-badfixture-1234'
+test('a foreground failed turn stops waiting early with a sanitized DM notice and clears recovery', async () => {
+  const clock = { now: 3_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: failingForegroundGateway({
+        errorText: `token=${BAD_TOKEN} failed at /tmp/private/stack.txt`
+      }),
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(texts.length, 1)
+    assert.ok(texts[0]!.startsWith(NOTIFY.asyncFailed))
+    assert.equal(texts[0]!.includes(NOTIFY.timedOut), false)
+    assert.equal(texts[0]!.includes(BAD_TOKEN), false)
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(deliveredRefs.has('m1'), false)
+    // Early stop: the 60s virtual wait budget was never consumed.
+    assert.equal(clock.now, 3_000_000)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a foreground failure in a group sends only the generic notice without error details', async () => {
+  const clock = { now: 4_000_000 }
+  const storage = memoryStorage({ mappings: GROUP_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: failingForegroundGateway({
+        chatId: 'chat-group',
+        errorText: `token=${BAD_TOKEN} failed at /tmp/private/stack.txt`
+      }),
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user', 'hello')), {
+      allowed: true
+    })
+    await settle(ctx.bridge)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(texts.length, 1)
+    assert.equal(texts[0], NOTIFY.asyncFailed)
+    assert.equal(texts[0]!.includes(BAD_TOKEN), false)
+    assert.equal(texts[0]!.includes('/tmp'), false)
+    assert.equal(openRuns.entries().length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a foreground chat_closed ends the wait early with the generic closed notice', async () => {
+  const clock = { now: 5_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: failingForegroundGateway({ chatClosed: true }),
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.equal(texts.length, 1)
+    assert.ok(texts[0]!.startsWith(NOTIFY.asyncChatClosed))
+    assert.equal(openRuns.entries().length, 0)
+    assert.equal(clock.now, 5_000_000)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a background watch that later fails sends one sanitized notice and removes its open run', async () => {
+  const clock = { now: 6_000_000 }
+  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  let handoffBody = ''
+  let state = 'working'
+  const entries: TranscriptEntry[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff(options) {
+      handoffBody = options.body
+    },
+    async readReply() {
+      return { text: null, state, entries: [...entries], limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 30, asyncTtlMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    assert.equal(openRuns.entries().length, 1)
+    assert.ok(handoffBody.includes('[ref: m1]'))
+    entries.push(
+      { kind: 'message', role: 'user', text: handoffBody },
+      { kind: 'error', text: `runner crashed: token=${BAD_TOKEN}` }
+    )
+    state = 'error'
+    await ctx.bridge.asyncWatcher.pollOnce()
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    const failure = texts.find((text) => text.includes(NOTIFY.asyncFailed))
+    assert.ok(failure)
+    assert.equal(failure!.includes(BAD_TOKEN), false)
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    await drainUntil(async () => openRuns.entries().length === 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
 })

@@ -217,7 +217,14 @@ export const STORAGE_KEYS = {
   /** Bounded `"<itemNumber>:<askEventId>"` history; never part of a backup. */
   pushedItems: 'pushedItems',
   /** Last fetched bot avatar (`data:image/...;base64,...`); never part of a backup. */
-  avatar: 'avatar'
+  avatar: 'avatar',
+  /**
+   * Recovery metadata for handoffs sent but not yet answered (no message
+   * text, names, paths or secrets). Never part of a backup.
+   */
+  openRuns: 'openRuns',
+  /** Bounded `messageId`/ref ring of delivered replies; never part of a backup. */
+  deliveredRefs: 'deliveredRefs'
 } as const
 
 /**
@@ -725,6 +732,20 @@ export function avatarKeyForProfile(profileId: string): string {
   return profileId === DEFAULT_PROFILE_ID
     ? STORAGE_KEYS.avatar
     : `${STORAGE_KEYS.avatar}.${profileId}`
+}
+
+/** Per-profile restart-recovery metadata; never exported and cleaned on delete. */
+export function openRunsKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.openRuns
+    : `${STORAGE_KEYS.openRuns}.${profileId}`
+}
+
+/** Per-profile delivered-reply ref ring; never exported and cleaned on delete. */
+export function deliveredRefsKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.deliveredRefs
+    : `${STORAGE_KEYS.deliveredRefs}.${profileId}`
 }
 
 /** Display name: the configured name, else the bound bot, else a generic label. */

@@ -3,9 +3,14 @@ import assert from 'node:assert/strict'
 import {
   HANDOFF_STATIC_PREFIX,
   emptyTranscriptSnapshot,
+  extractTurnFailureSummary,
+  extractTurnOutcome,
   handoffEntryIndex,
+  handoffEntryIndexByRef,
   handoffPrefix,
   handoffReplyText,
+  handoffReplyTextByRef,
+  hashTranscriptAnchor,
   newestAssistantText,
   progressView,
   transcriptChanged,
@@ -338,4 +343,88 @@ test('the static prefix is stripped so a ref-less body anchors on its own turn',
   assert.equal(handoffEntryIndex(entries, first), 0)
   // No `[ref: …]`: the distinct dynamic prefix is the only discriminator.
   assert.equal(handoffEntryIndex(entries, second), -1)
+})
+
+test('ref-only anchoring finds the handoff entry and reply without the original body', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: `${HANDOFF_STATIC_PREFIX}[Feishu DM] a: same\n[ref: r-old]` },
+    { kind: 'message', role: 'assistant', text: 'old reply' },
+    { kind: 'message', role: 'user', text: `${HANDOFF_STATIC_PREFIX}[Feishu DM] a: same\n[ref: r-new]` },
+    { kind: 'message', role: 'assistant', text: 'new reply' }
+  ]
+  assert.equal(handoffEntryIndexByRef(entries, 'r-new'), 2)
+  assert.equal(handoffReplyTextByRef(entries, 'r-new'), 'new reply')
+  assert.equal(handoffReplyTextByRef(entries, 'r-missing'), null)
+  assert.equal(handoffEntryIndexByRef(entries, '   '), -1)
+  assert.equal(
+    handoffEntryIndexByRef([{ kind: 'message', role: 'assistant', text: '[ref: r-new]' }], 'r-new'),
+    -1
+  )
+  assert.equal(handoffEntryIndexByRef(entries, 'r-new\n') , 2)
+})
+
+test('hashTranscriptAnchor is deterministic, 64-hex and changes with every snapshot component', () => {
+  const base = { count: 2, newestAssistant: 'answer', newestEntry: 'message|assistant||answer' }
+  const hash = hashTranscriptAnchor(base)
+  assert.match(hash, /^[a-f0-9]{64}$/)
+  assert.equal(hashTranscriptAnchor({ ...base }), hash)
+  assert.notEqual(hashTranscriptAnchor({ ...base, count: 3 }), hash)
+  assert.notEqual(hashTranscriptAnchor({ ...base, newestAssistant: 'other' }), hash)
+  assert.notEqual(hashTranscriptAnchor({ ...base, newestEntry: 'different' }), hash)
+  assert.notEqual(hashTranscriptAnchor({ ...base, newestAssistant: null }), hash)
+  assert.equal(hash.includes('answer'), false)
+})
+
+test('extractTurnOutcome distinguishes completed, failed and pending anchored to the handoff', () => {
+  const handoff = { kind: 'message', role: 'user', text: `${HANDOFF_STATIC_PREFIX}[Feishu DM] a: hi\n[ref: r1]` }
+  const oldReply = [
+    { kind: 'message', role: 'assistant', text: 'older answer' },
+    handoff
+  ]
+  assert.equal(extractTurnOutcome(oldReply, 'error', 'r1'), 'failed')
+  assert.equal(
+    extractTurnOutcome(
+      [handoff, { kind: 'message', role: 'assistant', text: 'done' }],
+      'error',
+      'r1'
+    ),
+    'completed'
+  )
+  assert.equal(extractTurnOutcome([handoff], 'done', 'r1'), 'pending')
+  assert.equal(extractTurnOutcome([handoff], 'working', 'r1'), 'pending')
+  assert.equal(extractTurnOutcome([handoff], 'error', 'r1'), 'failed')
+  assert.equal(extractTurnOutcome([handoff], 'failed', 'r1'), 'failed')
+  assert.equal(
+    extractTurnOutcome([handoff, { kind: 'error', text: 'boom' }], 'done', 'r1'),
+    'failed'
+  )
+  assert.equal(
+    extractTurnOutcome([handoff, { kind: 'error', text: 'boom' }], 'working', 'r1'),
+    'pending'
+  )
+  assert.equal(
+    extractTurnOutcome(
+      [{ kind: 'error', text: 'old' }, handoff, { kind: 'message', role: 'assistant', text: 'pending' }],
+      'done',
+      'r1'
+    ),
+    'completed'
+  )
+  // No handoff entry yet (or a different ref) is always pending, even on error.
+  assert.equal(extractTurnOutcome([{ kind: 'error', text: 'boom' }], 'error', 'r1'), 'pending')
+  assert.equal(extractTurnOutcome([handoff], 'error', 'r-other'), 'pending')
+})
+
+test('extractTurnFailureSummary returns only a sanitized error after this handoff', () => {
+  const handoff = { kind: 'message', role: 'user', text: `${HANDOFF_STATIC_PREFIX}[Feishu DM] a: hi\n[ref: r1]` }
+  const entries = [
+    { kind: 'error', text: 'old error before handoff' },
+    handoff,
+    { kind: 'error', text: '  token=abc123 failure\n\x1b[31mred\x1b[0m  ' }
+  ]
+  const summary = extractTurnFailureSummary(entries, 'r1')
+  assert.ok(summary.length > 0)
+  assert.equal(summary.includes('\u001b'), false)
+  assert.equal(extractTurnFailureSummary([handoff], 'r1'), '')
+  assert.equal(extractTurnFailureSummary(entries, 'r-missing'), '')
 })
