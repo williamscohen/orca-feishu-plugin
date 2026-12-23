@@ -97,6 +97,7 @@ const EMPTY_PROFILE: AppProfileView = {
   replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
+  groupContextMode: 'incremental',
   hasSecret: false,
   revision: 0
 }

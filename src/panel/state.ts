@@ -18,7 +18,8 @@ import {
   normalizeAsyncReplyTitleMode,
   normalizeAsyncWaitNotice,
   normalizeGroupRecentContextOverrides,
-  type AsyncReplyTitleMode
+  type AsyncReplyTitleMode,
+  type GroupContextMode
 } from '../config'
 
 export type PanelView = 'setup' | 'settings'
@@ -27,7 +28,7 @@ export type PanelView = 'setup' | 'settings'
  * Installed plugin version displayed by the panel before an on-demand update
  * check completes. Tested against `orca-plugin.json` in `test/update-checker.test.ts`.
  */
-export const INSTALLED_PLUGIN_VERSION = '0.8.0'
+export const INSTALLED_PLUGIN_VERSION = '0.9.0'
 
 /** Setup is the first-run view until an app id and a stored secret both exist. */
 export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>): PanelView {
@@ -139,6 +140,8 @@ export interface DraftConfig {
   groupRecentContextMessages: number
   /** Per-group overrides, one canonical `oc_xxx=n` line each. */
   groupRecentContextOverrides: string
+  /** Incremental cursor mode or the fixed window from v0.8. */
+  groupContextMode: GroupContextMode
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
@@ -176,6 +179,7 @@ export type DiscreteDraftKey =
   | 'streamingReplyEnabled'
   | 'replyCardMetaFooter'
   | 'groupRecentContextMessages'
+  | 'groupContextMode'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
@@ -207,7 +211,8 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'replyCardMode',
   'streamingReplyEnabled',
   'replyCardMetaFooter',
-  'groupRecentContextMessages'
+  'groupRecentContextMessages',
+  'groupContextMode'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -244,7 +249,8 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     streamingReplyEnabled: config.streamingReplyEnabled,
     replyCardMetaFooter: config.replyCardMetaFooter,
     groupRecentContextMessages: config.groupRecentContextMessages,
-    groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides)
+    groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides),
+    groupContextMode: config.groupContextMode
   }
 }
 
@@ -421,7 +427,8 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     groupRecentContextMessages: draft.groupRecentContextMessages,
     groupRecentContextOverrides: parseGroupRecentContextOverrideText(
       draft.groupRecentContextOverrides
-    )
+    ),
+    groupContextMode: draft.groupContextMode
   }
 }
 
@@ -456,6 +463,7 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     draft.streamingReplyEnabled !== saved.streamingReplyEnabled ||
     draft.replyCardMetaFooter !== saved.replyCardMetaFooter ||
     draft.groupRecentContextMessages !== saved.groupRecentContextMessages ||
+    draft.groupContextMode !== saved.groupContextMode ||
     !sameList(
       parseGroupRecentContextOverrideText(draft.groupRecentContextOverrides),
       saved.groupRecentContextOverrides
@@ -560,6 +568,9 @@ export function buildDiscreteSaveInput(
   }
   if (patch.groupRecentContextMessages !== undefined) {
     merged.groupRecentContextMessages = patch.groupRecentContextMessages
+  }
+  if (patch.groupContextMode !== undefined) {
+    merged.groupContextMode = patch.groupContextMode
   }
   return draftToInput(merged)
 }
@@ -699,6 +710,9 @@ export function mergeConfigIntoDraft(
   if (pendingDiscreteKeys.has('groupRecentContextMessages')) {
     merged.groupRecentContextMessages = draft.groupRecentContextMessages
   }
+  if (pendingDiscreteKeys.has('groupContextMode')) {
+    merged.groupContextMode = draft.groupContextMode
+  }
   return merged
 }
 
@@ -748,6 +762,8 @@ function discreteValueMatches(
       return draft.replyCardMetaFooter === values.replyCardMetaFooter
     case 'groupRecentContextMessages':
       return draft.groupRecentContextMessages === values.groupRecentContextMessages
+    case 'groupContextMode':
+      return draft.groupContextMode === values.groupContextMode
   }
 }
 
@@ -824,6 +840,9 @@ export function rollbackDiscreteDraft(
         break
       case 'groupRecentContextMessages':
         next = { ...next, groupRecentContextMessages: saved.groupRecentContextMessages }
+        break
+      case 'groupContextMode':
+        next = { ...next, groupContextMode: saved.groupContextMode }
         break
     }
   }

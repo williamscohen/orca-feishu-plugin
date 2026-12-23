@@ -166,6 +166,7 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
   const messagesToday = metricCount(metrics?.messagesToday)
   const activeBindings = metricCount(metrics?.activeBindings)
   const activeCount = metricCount(metrics?.activeCount)
+  const recoveredRuns = metricCount(profileStatus?.recoveredRuns) ?? 0
   const refusedCount = metricCount(metrics?.refusedCount) ?? 0
   const pendingCount = metricCount(profileStatus?.pendingItemsCount) ?? 0
   const tasks = profileStatus?.recentTasks ?? []
@@ -221,8 +222,14 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
         <div class="kpi-card">
           <div class="kpi-label">{tr('kpiActive')}</div>
           <div class="kpi-value">{activeCount ?? '—'}</div>
-          <div class={`kpi-sub${(activeCount ?? 0) > 0 ? ' is-up' : ''}`}>
-            {(activeCount ?? 0) > 0 ? tr('kpiActiveSub') : '—'}
+          <div class={`kpi-sub${(activeCount ?? 0) > 0 || recoveredRuns > 0 ? ' is-up' : ''}`}>
+            {(activeCount ?? 0) > 0
+              ? recoveredRuns > 0
+                ? tr('kpiActiveSubWithRecovered', { count: recoveredRuns })
+                : tr('kpiActiveSub')
+              : recoveredRuns > 0
+                ? tr('kpiRecovered', { count: recoveredRuns })
+                : '—'}
           </div>
         </div>
         <button

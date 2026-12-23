@@ -92,6 +92,13 @@ export interface AsyncWatch extends AsyncWatchRegistration {
 /** The four terminal outcomes recognized by foreground and background waits. */
 export type AsyncTerminalOutcome = 'completed' | 'failed' | 'chat_closed' | 'expired'
 
+/**
+ * What an `onReply` call settled. `retry` keeps (or re-registers) the watch so
+ * a transient failure — such as an unreadable delivered-ref ring — is retried
+ * by the next poll instead of silently dropping the late reply.
+ */
+export type AsyncReplyOutcome = 'settled' | 'retry'
+
 /** Failure outcomes that stop a wait early and trigger a sanitized notice. */
 export type AsyncTerminalFailure = Extract<AsyncTerminalOutcome, 'failed' | 'chat_closed'>
 
@@ -128,8 +135,11 @@ export interface AsyncWatchDeps {
    * are swallowed and never disrupt the watch path.
    */
   onChange?(): void
-  /** Delivers the reply. Return false when policy now forbids the push. */
-  onReply(watch: AsyncWatch, text: string): Promise<void>
+  /**
+   * Delivers the reply. Return `'retry'` when a transient store read failed
+   * and the watch must stay eligible for the next poll.
+   */
+  onReply(watch: AsyncWatch, text: string): Promise<AsyncReplyOutcome | void>
   /**
    * Optional chat-closed probe used by restart recovery and open watches. A
    * successful read that omits the chat (or marks it closed) is terminal.
@@ -393,8 +403,9 @@ export class AsyncWatchRegistry {
                 this.watches.delete(watch.key)
                 this.notifyChange()
                 this.markDelivering(watch.key, 1)
+                let retry = false
                 try {
-                  await this.deps.onReply(watch, text)
+                  retry = (await this.deps.onReply(watch, text)) === 'retry'
                 } catch (error) {
                   this.deps.log(
                     `异步回推失败：${error instanceof Error ? error.message : String(error)}`,
@@ -402,6 +413,18 @@ export class AsyncWatchRegistry {
                   )
                 } finally {
                   this.markDelivering(watch.key, -1)
+                }
+                // A transient store failure must not lose the late reply: put
+                // the same watch back unless a replacement already took its key.
+                if (retry && !this.stopped && !this.watches.has(watch.key)) {
+                  while (this.watches.size >= this.maxWatches) {
+                    const oldest = this.watches.keys().next()
+                    if (oldest.done) break
+                    this.watches.delete(oldest.value)
+                  }
+                  this.watches.set(watch.key, watch)
+                  this.ensureTimer()
+                  this.notifyChange()
                 }
                 continue
               }

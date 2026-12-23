@@ -483,6 +483,33 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
           <p class="field-hint">{tr('groupContextHint')}</p>
         </div>
 
+        <div>
+          <div class="setting-label field-label">{tr('groupContextModeLabel')}</div>
+          <div class="choice-2col" role="group" aria-label={tr('groupContextModeLabel')}>
+            <button
+              type="button"
+              class={`choice-card${draft.groupContextMode === 'incremental' ? ' is-selected' : ''}`}
+              aria-pressed={draft.groupContextMode === 'incremental' ? 'true' : 'false'}
+              disabled={!draft.groupsEnabled || draft.groupRecentContextMessages === 0 || busy}
+              onClick={() => props.onAutoSave({ groupContextMode: 'incremental' })}
+            >
+              <strong class="choice-title">{tr('groupContextIncremental')}</strong>
+              <span class="setting-hint">{tr('groupContextIncrementalDesc')}</span>
+            </button>
+            <button
+              type="button"
+              class={`choice-card${draft.groupContextMode === 'window' ? ' is-selected' : ''}`}
+              aria-pressed={draft.groupContextMode === 'window' ? 'true' : 'false'}
+              disabled={!draft.groupsEnabled || draft.groupRecentContextMessages === 0 || busy}
+              onClick={() => props.onAutoSave({ groupContextMode: 'window' })}
+            >
+              <strong class="choice-title">{tr('groupContextWindow')}</strong>
+              <span class="setting-hint">{tr('groupContextWindowDesc')}</span>
+            </button>
+          </div>
+          <p class="field-hint">{tr('groupContextModeHint')}</p>
+        </div>
+
         <details class="fb-details nested-details">
           <summary class="fb-details-summary">
             <span class="fb-details-left">

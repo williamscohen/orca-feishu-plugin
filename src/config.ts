@@ -213,7 +213,7 @@ export interface BridgeConfig {
    * keeps the pre-0.9 behavior of injecting the recent window every turn.
    * Topic mode still skips group history entirely.
    */
-  groupContextMode?: GroupContextMode
+  groupContextMode: GroupContextMode
 }
 
 export type GroupContextMode = 'incremental' | 'window'
@@ -440,7 +440,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   streamingReplyEnabled: true,
   replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
-  groupRecentContextOverrides: []
+  groupRecentContextOverrides: [],
+  groupContextMode: 'incremental'
 }
 
 /** A copy of the defaults with fresh arrays, so callers never share `DEFAULT_CONFIG` state. */
@@ -617,7 +618,8 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
     app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled &&
     app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter &&
     app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages &&
-    app.groupRecentContextOverrides.length === 0
+    app.groupRecentContextOverrides.length === 0 &&
+    app.groupContextMode === DEFAULT_CONFIG.groupContextMode
   )
 }
 

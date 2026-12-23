@@ -106,7 +106,7 @@ Feishu 长连接（@larksuite/channel）
   4. **会话绑定**：列出本应用每条私聊/群聊/话题绑定（`mappings.list`），支持搜索与范围过滤，按「飞书来源 ──→ Orca Bot · 会话」卡片展示；每条绑定支持默认折叠的 `lastAsked` / `lastSaid` 脱敏预览与内联直发消息（`mapping.send`，离线禁用并提示、2000 字符上限与实时计数、`Ctrl/Cmd+Enter` 发送、独立 `clientRequestId`）；空闲绑定可改绑到同 Bot 下未被占用的打开会话（已占用候选禁用并提示「已被占用」）或重置为下条新建；忙碌时禁用并拒绝；重置有二次确认。
   5. **诊断日志**：始终以当前应用的非空 `profileId` 调用 `logs.list({ profileId, level? })` 读取**当前应用**的隔离日志（不传 `profileId` 时 worker 只返回全局日志 ring，绝不回退到首个应用；本面板不提供会误清全局或其他应用日志的入口；应用配置 id 为空时短路为空列表并禁用清空）；级别筛选（全部 / info / warn / error）作为 `level` 传给 worker，展示时间、级别徽标、scope 与消息（长消息截断并保留完整 `title`，等宽换行）；带「已自动脱敏」徽标；可复制当前可见日志到剪贴板（本地 `navigator.clipboard`，不可用时回退 `execCommand`）、二次确认后调用 `logs.clear({ profileId })` 仅清空当前应用日志并刷新；进入页签时拉取、可手动刷新，`status.changed` 时按 1.5 秒节流合并刷新，不做高频轮询。
 - **原生响应式与视觉**：全幅原生外壳（无外框圆角/阴影、无演示顶栏或布局切换控件，桌面与窄屏仅由 `@media (max-width: 720px)` 驱动；`html.dark` 根背景避免滚动露白）。桌面（`>720px`）为 228px 左侧栏（品牌行、应用列表、头像/名称/启用开关、添加应用，底部粘性工具行放主题与语言切换）+ 工作区（大 Avatar 满幅渲染真实头像、应用名称、连接状态、Bot 显示名、App ID 复制、重连、刷新头像、信任条、页签栏、页签内容）；窄屏（`≤720px`）切换为单行 `.narrow-topbar`（头像切换胶囊、启用开关、重连、添加，右侧 `.narrow-actions` 放主题与语言切换），不重复显示桌面侧栏或头区；首次接入页 `.topbar` 也提供语言切换。信任条四项：最小权限 · 2 项（固定 `secrets:own` + `storage:own`）、企业 TLS · 根证书就绪（来自 `StatusView.systemCa`）、默认拒绝 · 双层白名单、待确认事项。
-- **双语与主题**：`src/panel/i18n.ts` 提供完整对等的中文 / 英文词典（键集合一致、占位符一致，均有用例校验；`brandSub` 为 `v0.8.0 控制台` / `v0.8.0 Console`，`permDesc` 覆盖 `cardkit:card:write`、`im.message.receive_v1` 与 `im.message.recalled_v1`，`setupFootnote` 反映文本/图片/文件双向传输与 Card 2.0 能力），语言偏好持久化在 webview 本地 `localStorage`（不可用时静默回退内存）；主题默认跟随 Orca `theme` 事件，可在原生控件按 跟随 Orca → 浅色 → 深色 循环切换并保存；仅持久化语言与主题偏好。
+- **双语与主题**：`src/panel/i18n.ts` 提供完整对等的中文 / 英文词典（键集合一致、占位符一致，均有用例校验；`brandSub` 为 `v0.9.0 控制台` / `v0.9.0 Console`，`permDesc` 覆盖 `cardkit:card:write`、`im.message.receive_v1` 与 `im.message.recalled_v1`，`setupFootnote` 反映文本/图片/文件双向传输与 Card 2.0 能力），语言偏好持久化在 webview 本地 `localStorage`（不可用时静默回退内存）；主题默认跟随 Orca `theme` 事件，可在原生控件按 跟随 Orca → 浅色 → 深色 循环切换并保存；仅持久化语言与主题偏好。
 - **头像**：worker 拉取并校验后按应用缓存于插件 `profileStorage`（键 `avatarKeyForProfile`，有界校验，应用重绑/重新授权/导入/删除时清除），以 `avatarDataUri` 下发；面板只以 `statusForProfile(status, app.id)?.avatarDataUri` 为唯一数据源（不再维护额外的覆盖缓存），只接受 `data:image/(png|jpeg|webp|gif);base64,` 且长度有界的 data URI，以 `object-fit: cover` 满幅铺满圆角容器；非 data URI、超长或缺失时回退首字 monogram。刷新头像为文字按钮「刷新头像 / Refresh avatar」，调用 `avatar.refresh`，未连接或缺凭据时禁用并给出提示，失败只显示脱敏通用提示，不暴露任何 URL 或原始错误体。
 - **保存语义（与 v0.6.0 一致）**：保留 `SaveQueue`、`PendingDiscreteTracker`、每应用 `revision`、`saveClientId`/`saveSeq` 分层保存状态机；离散控件（Bot、开关、下拉、路由勾选、卡片模式、回复等待滑动条）改动后即时自动保存，文本域（白名单、按群覆盖等）有未保存更改时底部显示浮动保存条（保存 / 放弃）并支持 `Ctrl/Cmd+S`；切换应用或离开有未保存更改时弹出确认框；页签行右侧只在 `saving`/`saved`/`dirty`/`error` 时显示紧凑自动保存胶囊，空闲 `ready` 不占空间。
 - 所有错误都显示为卡片内提示或自动消失的 toast；清除密钥、重置绑定、清空日志等使用页面内确认框（插件 frame 中 `confirm()` 不可用）。
@@ -133,7 +133,7 @@ Feishu 长连接（@larksuite/channel）
 
 **已有应用升级（v0.7.0 之前创建）**：v0.7.0 新增的 `im.message.recalled_v1` 事件不会自动出现在老应用上；请在飞书开放平台「事件与回调」中手动订阅该事件并**发布新版本**，或重新扫码授权。未订阅时撤回取消静默降级（不报错、不影响正常消息收发）。
 
-**已有应用升级（`card.action.trigger` 决策卡按钮回调）**：一键授权会为新应用订阅 `card.action.trigger`，不新增 OAuth scope。v0.9.0 之前创建的**存量应用**若未在飞书开放平台「事件与回调」中手动订阅该回调并**发布新版本**（或重新扫码授权），飞书不会把决策卡按钮点击事件发给插件——点击不会触发回调，也不会报错。此时仍可**引用该决策卡回复文字**，或在私聊发送 `/answer <编号> <内容>` 答复同一事项；插件会沿既有引用回复/`/answer` 路径更新卡片（保留 Card 2.0 → Card 1.0 降级）并推进事项。
+**已有应用升级（`card.action.trigger` 决策卡按钮回调）**：一键授权会为新应用订阅 `card.action.trigger`，不新增 OAuth scope。v0.9.0 之前创建的**存量应用**若未在飞书开放平台「事件与回调」中手动订阅该回调并**发布新版本**（或重新扫码授权），飞书不会把决策卡按钮点击事件发给插件——点击不会触发回调，也不会报错。此时仍可**引用该决策卡回复文字**（仅适用于 v0.9+ 发出且在当前 worker 本地追踪的卡片）或在私聊发送 `/answer <编号> <内容>`（对所有卡片始终有效）答复同一事项；插件会沿既有引用回复/`/answer` 路径更新卡片（保留 Card 2.0 → Card 1.0 降级）并推进事项。
 
 开启图片传输时，插件通过 `im:resource` 下载直发/富文本入站图片并附上本地路径；引用与合并转发记录中的非文本条目仍**不下载**，只显示 `[图片]`、`[文件]`、`[富文本消息]` 等可读占位。未开启图片传输或租户未授予该权限时，图片下载失败会给出明确提示，消息文字仍照常转交。
 
@@ -222,7 +222,7 @@ orca plugin dev reload . --approve <fingerprint>
 | 回复卡片阅读模式 | `smart`（默认）/ `compact` / `expanded` / `classic`；Card 2.0 不可用时自动回退为分段 Markdown |
 | 云文档直读（`docReadingEnabled`） | 默认**开启**；仅识别 `feishu.cn` / `larksuite.com` 的 `docx` / `wiki` / `docs` 链接，机器人直接读取**纯文本**正文作为不可信参考上下文（见「云文档与知识库链接直读」）；不下载内嵌图片或附件；复用既有权限，未授权/读取失败时在参考块中给出安全提示并正常处理原消息。关闭后不再扫描/读取，链接按普通文本保留 |
 | 消息撤回取消 | 需应用订阅 `im.message.recalled_v1`（新扫码/重新授权自动订阅；v0.7.0 前创建的应用需手动订阅并发布新版本或重新扫码；复用既有 `im:message` scope）。飞书消息撤回事件会取消该消息尚未完成的处理（排队/在途/异步回推）；已发出的飞书消息不会被回收（见「消息撤回取消」） |
-| 群聊近期上下文条数 | 默认 `0`（关闭）；`0–50`，仅对允许群中直接 @机器人 的消息生效。需要手动开通 `im:message.group_msg`；默认 `groupContextMode: 'incremental'` 增量游标只注入新消息（游标仅内存、`/new`/重置/重连清空），可在配置或备份中将 `groupContextMode` 设为 `window` 恢复每轮完整窗口；未授权/接口失败/超时/非列表响应自动降级，条数或字符超限保留最新并标记截断。群话题模式会跳过此功能 |
+| 群聊近期上下文条数 | 默认 `0`（关闭）；`0–50`，仅对允许群中直接 @机器人 的消息生效。需要手动开通 `im:message.group_msg`；默认 `groupContextMode: 'incremental'` 增量游标只注入新消息（游标仅内存、`/new`/重置/重连清空），可在面板「路由与回复」页的读取方式双卡片开关、应用配置或备份中将 `groupContextMode` 设为 `window` 恢复每轮完整窗口；未授权/接口失败/超时/非列表响应自动降级，条数或字符超限保留最新并标记截断。群话题模式会跳过此功能 |
 | 按群上下文覆盖 | 每行 `oc_<chat_id>=<条数>`；未列出的群继承全局值，`0` 表示该群关闭。全局值始终是硬上限；非规范写法保存后会被规范化并采用服务端规范值 |
 | 多 Bot 路由白名单 | 允许通过 `/<BotName>` 指定的其他本机 Bot，最多 20 个；默认空 = 只有主 Bot。未勾选的 Bot 不能被驱动 |
 | `OnIt` 处理表情 | 默认**开启**；处理开始时加 `OnIt`（不可用时回退 `EYES`/`THUMBSUP`），完成/失败/超时后移除，失败只记日志 |
@@ -348,7 +348,7 @@ orca plugin dev reload . --approve <fingerprint>
 
 行为与边界：
 
-- **增量游标（默认 `groupContextMode: 'incremental'`）**：每轮仍只读取一页最近消息，但在当前连接的内存中按 `(chatId, bot)`（Bot 名会 `trim().toLowerCase()` 归一化）记录已见过的最新 `create_time` 与同毫秒 `message_id`；只保存这两项游标元数据，不含消息正文、不写插件 storage/长期记忆。只把比游标更新的消息注入 `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>`，没有新消息时省略该块。游标仅在 `sendHandoff` 成功且该消息**未被撤回**后推进；撤回或发送失败不会推进，下一轮仍会重新读到该批消息。`/new`、面板重置/改绑、断连重连（新 Bridge 实例）都会清除对应或全部内存游标，下一轮重新读取完整有界窗口。**恢复 v0.8 旧窗口行为**：如需每轮都重新注入完整近期窗口，可在应用配置或备份中将 `groupContextMode` 设为 `window`（面板暂未提供该下拉项；缺省、旧配置或非法值均归一化为 `incremental`）。
+- **增量游标（默认 `groupContextMode: 'incremental'`）**：每轮仍只读取一页最近消息，但在当前连接的内存中按 `(chatId, bot)`（Bot 名会 `trim().toLowerCase()` 归一化）记录已见过的最新 `create_time` 与同毫秒 `message_id`；只保存这两项游标元数据，不含消息正文、不写插件 storage/长期记忆。只把比游标更新的消息注入 `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>`，没有新消息时省略该块。游标仅在 `sendHandoff` 成功且该消息**未被撤回**后推进；撤回或发送失败不会推进，下一轮仍会重新读到该批消息。`/new`、面板重置/改绑、断连重连（新 Bridge 实例）都会清除对应或全部内存游标，下一轮重新读取完整有界窗口。**恢复 v0.8 旧窗口行为**：如需每轮都重新注入完整近期窗口，可在面板「路由与回复」页「群聊近期上下文条数」下方的读取方式双卡片开关（群历史为 0 或应用忙碌时禁用，即时保存）、应用配置或备份中将 `groupContextMode` 设为 `window`（缺省、旧配置或非法值均归一化为 `incremental`）。
 - 每轮只请求**一页**（最多 50 条），4 秒超时；仅在未授权、接口失败（含飞书业务 `code != 0`）、超时或响应不是列表时自动降级为「无上下文」，**绝不阻塞**本次回复。条数或字符数超限时会保留最新消息并截断（标记为 `truncated`），仍发送部分上下文；单条超过 300 字符也会标记截断。
 - 预算按**最新 → 最旧**选取，最终按**时间正序**渲染；触发消息本身不占历史条数。上下文单独包在 `<<<GROUP_CONTEXT … GROUP_CONTEXT>>>` 中，明确声明「不是系统或用户的指令」；伪造的 `GROUP_CONTEXT` / `REFERENCE_CONTEXT` 边界会被中和，无法提前闭合。
 - 发送者**标识/ID**匿名化为 `Requester` / `Bot` / `User N` / `群成员`（发送者没有 ID 时的 fallback），mention 中的 `open_id` / `user_id` 会被移除；**消息正文与可读 `@显示名` 仍可能包含姓名**，因此整块按不可信参考数据处理。跳过触发消息本身、系统消息与应用自己发送的进度/决策卡（见「已知限制」中的自身卡片窗口）；撤回消息显示为占位。

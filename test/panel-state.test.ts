@@ -83,6 +83,7 @@ const CONFIG: AppProfileView = {
   replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
+  groupContextMode: 'incremental',
   hasSecret: true,
   revision: 1
 }
@@ -179,7 +180,8 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     streamingReplyEnabled: true,
     replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
-    groupRecentContextOverrides: []
+    groupRecentContextOverrides: [],
+    groupContextMode: 'incremental'
   })
 })
 
@@ -960,6 +962,40 @@ test('group recent context: the cap is discrete, the overrides textarea is text'
   )
 })
 
+test('group context mode is a discrete auto-saved control with rollback and pending merge', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(draft.groupContextMode, 'incremental')
+  assert.equal(isDiscreteDraftKey('groupContextMode'), true)
+  assert.equal(isConfigDirty({ ...draft, groupContextMode: 'window' }, CONFIG), true)
+
+  const input = buildDiscreteSaveInput(CONFIG, { groupContextMode: 'window' })
+  assert.equal(input.groupContextMode, 'window')
+  // Unrelated fields still come from the saved profile.
+  assert.equal(input.groupRecentContextMessages, CONFIG.groupRecentContextMessages)
+
+  const pending = mergeConfigIntoDraft(
+    { ...CONFIG, groupContextMode: 'incremental' },
+    { ...draft, groupContextMode: 'window' },
+    CONFIG,
+    new Set(['groupContextMode'])
+  )
+  assert.equal(pending.groupContextMode, 'window')
+  const settled = mergeConfigIntoDraft(
+    { ...CONFIG, groupContextMode: 'incremental' },
+    { ...draft, groupContextMode: 'window' },
+    CONFIG,
+    new Set()
+  )
+  assert.equal(settled.groupContextMode, 'incremental')
+  const rolledBack = rollbackDiscreteDraft(
+    { ...draft, groupContextMode: 'window' },
+    { groupContextMode: 'window' },
+    CONFIG,
+    ['groupContextMode']
+  )
+  assert.equal(rolledBack.groupContextMode, 'incremental')
+})
+
 test('a failed switch rollback restores only the failed keys', () => {
   const failed = {
     ...draftFromConfig(CONFIG),
@@ -1122,7 +1158,8 @@ test('a profile is blank only when untouched and secret-free', () => {
     ['streamingReplyEnabled', { streamingReplyEnabled: false }],
     ['replyCardMetaFooter', { replyCardMetaFooter: true }],
     ['groupRecentContextMessages', { groupRecentContextMessages: 5 }],
-    ['groupRecentContextOverrides', { groupRecentContextOverrides: ['oc_x=5'] }]
+    ['groupRecentContextOverrides', { groupRecentContextOverrides: ['oc_x=5'] }],
+    ['groupContextMode', { groupContextMode: 'window' }]
   ]
   for (const [field, patch] of edits) {
     assert.equal(isBlankProfile({ ...BLANK, ...patch }), false, `${field} must be non-blank`)

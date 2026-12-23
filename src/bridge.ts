@@ -66,6 +66,7 @@ import {
   AsyncWatchRegistry,
   asyncPushStillAllowed,
   resolveTerminalOutcome,
+  type AsyncReplyOutcome,
   type AsyncTerminalFailure,
   type AsyncWatch,
   type AsyncWatchItem
@@ -625,6 +626,16 @@ type WaitForReplyResult =
     }
   | { kind: 'expired'; basic: ProgressView; detail: ProgressView | null }
   | null
+
+/**
+ * Delivered-state check for one handoff ref: a missing store or ref means it
+ * was never delivered; a store read failure is `unknown` so every caller can
+ * fail closed instead of risking a duplicate send.
+ */
+type DeliveredCheck = 'delivered' | 'not_delivered' | 'unknown'
+
+/** How one foreground forward ended. */
+type ForwardOutcome = 'sent' | 'delivered' | 'unknown' | 'failed'
 
 /** One in-flight task's completion handle as tracked by the Bridge. */
 interface ObservedTask {
@@ -2080,10 +2091,13 @@ export class Bridge {
           meta
         )
         if (control.streaming === streaming) control.streaming = null
-        // A successful forward is terminal: record the delivered ref before
-        // clearing the open run so a crash between the writes still dedupes.
-        if (forwarded) {
+        // A real send is terminal: record the delivered ref before clearing the
+        // open run so a crash between the writes still dedupes. An already
+        // delivered ref only clears its stale row; never re-record it.
+        if (forwarded === 'sent') {
           await this.rememberDelivered(ref, item.messageId)
+          await this.forgetOpenRunRef(ref)
+        } else if (forwarded === 'delivered') {
           await this.forgetOpenRunRef(ref)
         }
         // The forward itself may have been stopped/recalled midway; never mark
@@ -2093,20 +2107,55 @@ export class Bridge {
           progress?.dispose()
           return
         }
-        if (!forwarded) await this.forgetOpenRunRef(ref)
+        if (forwarded === 'unknown') {
+          // The delivered-ref store could not be read: fail closed (no send, no
+          // rememberDelivered, no forgetOpenRunRef) and never mark the turn
+          // done. With async push enabled, keep the reply retryable through a
+          // background watch; otherwise the persisted open run waits for the
+          // next reconnect recovery.
+          const finalBasic = waitResult.basic
+          const finalDetail = waitResult.detail
+          if (progress) {
+            await progress.finish('timeout', finalBasic, finalDetail)
+            control.progress = null
+          }
+          if (config.asyncPushEnabled && asyncPushStillAllowed(item, config, this.now())) {
+            this.asyncWatches.register({
+              key,
+              bot,
+              orcaChatId,
+              item,
+              body,
+              handoffRef: ref,
+              baseline,
+              turnStartedAt: sentAt,
+              startedAt: runStartedAt,
+              ttlMs: runTtlMs,
+              completeProgress: progress
+                ? async () => {
+                    await progress.complete(finalBasic, finalDetail)
+                  }
+                : undefined
+            })
+          }
+          task.finish('timeout')
+          return
+        }
+        if (forwarded === 'failed') await this.forgetOpenRunRef(ref)
+        const delivered = forwarded === 'sent' || forwarded === 'delivered'
         if (progress) {
           const finished = await progress.finish(
-            forwarded ? 'done' : 'failed',
+            delivered ? 'done' : 'failed',
             waitResult.basic,
             waitResult.detail
           )
           control.progress = null
           // The card already says it failed; a second Feishu message would be noise.
-          if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
-        } else if (!forwarded) {
+          if (!delivered && !finished) await this.notify(item, NOTIFY.forwardFailed, false)
+        } else if (!delivered) {
           await this.notify(item, NOTIFY.forwardFailed, false)
         }
-        task.finish(forwarded ? 'done' : 'error')
+        task.finish(delivered ? 'done' : 'error')
         return
       }
 
@@ -2128,7 +2177,10 @@ export class Bridge {
             control.progress = null
           }
         }
-        if (!this.turnCancelled(item, control) && !(await this.hasDeliveredRef(ref))) {
+        if (
+          !this.turnCancelled(item, control) &&
+          (await this.checkDeliveredRef(ref)) === 'not_delivered'
+        ) {
           await this.notify(
             item,
             this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
@@ -2308,17 +2360,17 @@ export class Bridge {
     else await this.forgetOpenRunKey(watch.key)
   }
 
-  private async hasDeliveredRef(ref: string): Promise<boolean> {
-    if (!ref || !this.deliveredRefs) return false
+  private async checkDeliveredRef(ref: string): Promise<DeliveredCheck> {
+    if (!ref || !this.deliveredRefs) return 'not_delivered'
     try {
       // A loaded store returns immediately; an unloaded store reads once here.
       await this.deliveredRefs.load()
     } catch (error) {
       // Unknown deliver ring: fail closed rather than risk a duplicate send.
       this.logActive(`读取已推送任务失败：${describeError(error)}`, 'warn')
-      return true
+      return 'unknown'
     }
-    return this.deliveredRefs.has(ref)
+    return this.deliveredRefs.has(ref) ? 'delivered' : 'not_delivered'
   }
 
   private async rememberDelivered(ref: string, messageId: string): Promise<void> {
@@ -2463,6 +2515,18 @@ export class Bridge {
     outcome: AsyncTerminalFailure,
     summary: string
   ): Promise<void> {
+    const ref =
+      watch.handoffRef ??
+      (watch.body ? handoffRef(watch.body) : null) ??
+      watch.item.messageId
+    const delivered = await this.checkDeliveredRef(ref)
+    if (delivered === 'delivered') {
+      await this.forgetOpenRunForWatch(watch)
+      return
+    }
+    // Unknown deliver ring: fail closed. Keep the open run for recovery and
+    // send no failure notice that could duplicate an already delivered reply.
+    if (delivered === 'unknown') return
     await this.forgetOpenRunForWatch(watch)
     const config = this.getConfig()
     if (!this.active() || !config.asyncPushEnabled) return
@@ -2471,11 +2535,6 @@ export class Bridge {
       this.logActive('异步失败提示已取消：访问策略已变更。', 'warn')
       return
     }
-    const ref =
-      watch.handoffRef ??
-      (watch.body ? handoffRef(watch.body) : null) ??
-      watch.item.messageId
-    if (await this.hasDeliveredRef(ref)) return
     const target = this.replyTarget(watch.item, config)
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, 'warn')
@@ -2494,7 +2553,10 @@ export class Bridge {
   }
 
   /** Pushes a late reply after re-checking the *current* access policy. */
-  private async deliverAsyncReply(watch: AsyncWatch, reply: string): Promise<void> {
+  private async deliverAsyncReply(
+    watch: AsyncWatch,
+    reply: string
+  ): Promise<AsyncReplyOutcome | void> {
     const config = this.getConfig()
     // A recall of the originating message cancels its late push too: nothing
     // from a recalled message may reach the conversation. Checked repeatedly
@@ -2524,10 +2586,12 @@ export class Bridge {
     // bridge that is shutting down) must not receive a task result that was
     // still in flight when the setting changed.
     if (await bail()) return
-    if (await this.hasDeliveredRef(ref)) {
+    const firstCheck = await this.checkDeliveredRef(ref)
+    if (firstCheck === 'delivered') {
       await settleDone()
       return
     }
+    if (firstCheck === 'unknown') return 'retry'
     if (!config.asyncPushEnabled) {
       await settleDone()
       return
@@ -2552,10 +2616,12 @@ export class Bridge {
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
     if (await bail()) return
-    if (await this.hasDeliveredRef(ref)) {
+    const finalCheck = await this.checkDeliveredRef(ref)
+    if (finalCheck === 'delivered') {
       await settleDone()
       return
     }
+    if (finalCheck === 'unknown') return 'retry'
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
       await settleDone()
@@ -3277,24 +3343,28 @@ export class Bridge {
     isCancelled?: () => boolean,
     streaming: StreamingReplyController | null = null,
     meta?: ReplyMetaFooterInput
-  ): Promise<boolean> {
+  ): Promise<ForwardOutcome> {
     const blocked = (): boolean => !this.active() || isCancelled?.() === true
     const ref = handoffRefFor(item)
-    const alreadyDelivered = async (): Promise<boolean> => this.hasDeliveredRef(ref)
     // A reply found in the last poll can be returned after a stop/recall.
     if (blocked()) {
       if (streaming) await streaming.cancel()
-      return false
+      return 'failed'
     }
-    if (await alreadyDelivered()) {
+    const firstCheck = await this.checkDeliveredRef(ref)
+    if (firstCheck === 'delivered') {
       if (streaming) await streaming.cancel()
-      return true
+      return 'delivered'
+    }
+    if (firstCheck === 'unknown') {
+      if (streaming) await streaming.cancel()
+      return 'unknown'
     }
     const target = this.replyTarget(item, config)
     if (!target.chatId) {
       if (streaming) await streaming.cancel()
       this.logActive(NOTIFY.privateUnavailable, 'warn')
-      return false
+      return 'failed'
     }
     // Outbound images are parsed only from the current assistant answer (the
     // caller passes that text, never untrusted reference material), and only
@@ -3304,23 +3374,28 @@ export class Bridge {
       : { text: stripAnsi(reply), images: [] as Buffer[] }
     if (blocked()) {
       if (streaming) await streaming.cancel()
-      return false
+      return 'failed'
     }
     const withFiles = config.fileTransferEnabled
       ? await this.prepareOutboundFiles(prepared.text)
       : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
     if (blocked()) {
       if (streaming) await streaming.cancel()
-      return false
+      return 'failed'
     }
-    if (await alreadyDelivered()) {
+    const laterCheck = await this.checkDeliveredRef(ref)
+    if (laterCheck === 'delivered') {
       if (streaming) await streaming.cancel()
-      return true
+      return 'delivered'
+    }
+    if (laterCheck === 'unknown') {
+      if (streaming) await streaming.cancel()
+      return 'unknown'
     }
     const hasText = withFiles.text.trim() !== ''
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
       if (streaming) await streaming.cancel()
-      return false
+      return 'failed'
     }
     const mode = normalizeReplyCardMode(config.replyCardMode)
     const cardFooter = formatReplyCardFooter({ appendLink: target.appendLink, meta })
@@ -3345,21 +3420,21 @@ export class Bridge {
         await streaming.cancel()
       }
     }
-    if (blocked()) return false
+    if (blocked()) return 'failed'
     const imagesOk = await this.sendImages(
       target,
       prepared.images,
       `forward:${item.messageId}`,
       blocked
     )
-    if (blocked()) return false
+    if (blocked()) return 'failed'
     const filesOk = await this.sendFiles(
       target,
       withFiles.files,
       `forward:${item.messageId}`,
       blocked
     )
-    if (blocked()) return false
+    if (blocked()) return 'failed'
     // A pure-attachment reply has no text to carry the owner-dm AppLink, so
     // send it as its own short message after the uploads.
     if (
@@ -3379,7 +3454,8 @@ export class Bridge {
     // reported to the user by sendImages/sendFiles) and must not turn a
     // delivered reply into "转发失败". A pure-attachment reply has nothing
     // else to fall back on, so its upload result is the result.
-    return hasText ? textOk : imagesOk && filesOk
+    const sent = hasText ? textOk : imagesOk && filesOk
+    return sent ? 'sent' : 'failed'
   }
 
   /**

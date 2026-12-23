@@ -139026,7 +139026,8 @@ var DEFAULT_CONFIG = {
   streamingReplyEnabled: true,
   replyCardMetaFooter: false,
   groupRecentContextMessages: 0,
-  groupRecentContextOverrides: []
+  groupRecentContextOverrides: [],
+  groupContextMode: "incremental"
 };
 function cloneDefaultConfig() {
   return {
@@ -139137,7 +139138,7 @@ function sanitizeAppName(value) {
   return truncateUtf16(cleaned, MAX_APP_NAME_LENGTH).trimEnd();
 }
 function isBlankAppProfile(app) {
-  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled && app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0;
+  return app.appId.trim() === "" && app.name.trim() === DEFAULT_APP_NAME && app.enabled === true && app.domain === DEFAULT_CONFIG.domain && app.botName.trim() === "" && app.dmAllowlist.length === 0 && app.groupsEnabled === DEFAULT_CONFIG.groupsEnabled && app.groupAllowlist.length === 0 && app.groupSenderAllowlist.length === 0 && app.groupReplyMode === DEFAULT_CONFIG.groupReplyMode && app.groupThreadMode === DEFAULT_CONFIG.groupThreadMode && app.routableBots.length === 0 && app.onItReaction === DEFAULT_CONFIG.onItReaction && app.showProgress === DEFAULT_CONFIG.showProgress && app.replyTimeoutMinutes === DEFAULT_CONFIG.replyTimeoutMinutes && app.asyncPushEnabled === DEFAULT_CONFIG.asyncPushEnabled && app.asyncWaitNoticeDm === "" && app.asyncWaitNoticeGroup === "" && app.asyncReplyTitleMode === "default" && app.asyncReplyTitleCustom === "" && app.itemCardsEnabled === DEFAULT_CONFIG.itemCardsEnabled && app.imageTransferEnabled === DEFAULT_CONFIG.imageTransferEnabled && app.fileTransferEnabled === DEFAULT_CONFIG.fileTransferEnabled && app.docReadingEnabled === DEFAULT_CONFIG.docReadingEnabled && app.replyCardMode === DEFAULT_CONFIG.replyCardMode && app.streamingReplyEnabled === DEFAULT_CONFIG.streamingReplyEnabled && app.replyCardMetaFooter === DEFAULT_CONFIG.replyCardMetaFooter && app.groupRecentContextMessages === DEFAULT_CONFIG.groupRecentContextMessages && app.groupRecentContextOverrides.length === 0 && app.groupContextMode === DEFAULT_CONFIG.groupContextMode;
 }
 function emptyAppProfile(id, name = "") {
   return {
@@ -142290,8 +142291,9 @@ var AsyncWatchRegistry = class {
                 this.watches.delete(watch.key);
                 this.notifyChange();
                 this.markDelivering(watch.key, 1);
+                let retry2 = false;
                 try {
-                  await this.deps.onReply(watch, text2);
+                  retry2 = await this.deps.onReply(watch, text2) === "retry";
                 } catch (error) {
                   this.deps.log(
                     `\u5F02\u6B65\u56DE\u63A8\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
@@ -142299,6 +142301,16 @@ var AsyncWatchRegistry = class {
                   );
                 } finally {
                   this.markDelivering(watch.key, -1);
+                }
+                if (retry2 && !this.stopped && !this.watches.has(watch.key)) {
+                  while (this.watches.size >= this.maxWatches) {
+                    const oldest = this.watches.keys().next();
+                    if (oldest.done) break;
+                    this.watches.delete(oldest.value);
+                  }
+                  this.watches.set(watch.key, watch);
+                  this.ensureTimer();
+                  this.notifyChange();
                 }
                 continue;
               }
@@ -148179,8 +148191,10 @@ var Bridge = class {
           meta
         );
         if (control.streaming === streaming) control.streaming = null;
-        if (forwarded) {
+        if (forwarded === "sent") {
           await this.rememberDelivered(ref, item.messageId);
+          await this.forgetOpenRunRef(ref);
+        } else if (forwarded === "delivered") {
           await this.forgetOpenRunRef(ref);
         }
         if (this.turnCancelled(item, control)) {
@@ -148188,19 +148202,47 @@ var Bridge = class {
           progress?.dispose();
           return;
         }
-        if (!forwarded) await this.forgetOpenRunRef(ref);
+        if (forwarded === "unknown") {
+          const finalBasic = waitResult.basic;
+          const finalDetail = waitResult.detail;
+          if (progress) {
+            await progress.finish("timeout", finalBasic, finalDetail);
+            control.progress = null;
+          }
+          if (config.asyncPushEnabled && asyncPushStillAllowed(item, config, this.now())) {
+            this.asyncWatches.register({
+              key,
+              bot,
+              orcaChatId,
+              item,
+              body,
+              handoffRef: ref,
+              baseline,
+              turnStartedAt: sentAt,
+              startedAt: runStartedAt,
+              ttlMs: runTtlMs,
+              completeProgress: progress ? async () => {
+                await progress.complete(finalBasic, finalDetail);
+              } : void 0
+            });
+          }
+          task.finish("timeout");
+          return;
+        }
+        if (forwarded === "failed") await this.forgetOpenRunRef(ref);
+        const delivered = forwarded === "sent" || forwarded === "delivered";
         if (progress) {
           const finished = await progress.finish(
-            forwarded ? "done" : "failed",
+            delivered ? "done" : "failed",
             waitResult.basic,
             waitResult.detail
           );
           control.progress = null;
-          if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
-        } else if (!forwarded) {
+          if (!delivered && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
+        } else if (!delivered) {
           await this.notify(item, NOTIFY.forwardFailed, false);
         }
-        task.finish(forwarded ? "done" : "error");
+        task.finish(delivered ? "done" : "error");
         return;
       }
       if (waitResult && waitResult.kind === "failed") {
@@ -148219,7 +148261,7 @@ var Bridge = class {
             control.progress = null;
           }
         }
-        if (!this.turnCancelled(item, control) && !await this.hasDeliveredRef(ref)) {
+        if (!this.turnCancelled(item, control) && await this.checkDeliveredRef(ref) === "not_delivered") {
           await this.notify(
             item,
             this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
@@ -148352,15 +148394,15 @@ var Bridge = class {
     if (ref) await this.forgetOpenRunRef(ref);
     else await this.forgetOpenRunKey(watch.key);
   }
-  async hasDeliveredRef(ref) {
-    if (!ref || !this.deliveredRefs) return false;
+  async checkDeliveredRef(ref) {
+    if (!ref || !this.deliveredRefs) return "not_delivered";
     try {
       await this.deliveredRefs.load();
     } catch (error) {
       this.logActive(`\u8BFB\u53D6\u5DF2\u63A8\u9001\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
-      return true;
+      return "unknown";
     }
-    return this.deliveredRefs.has(ref);
+    return this.deliveredRefs.has(ref) ? "delivered" : "not_delivered";
   }
   async rememberDelivered(ref, messageId) {
     if (!this.deliveredRefs || !ref) return;
@@ -148476,6 +148518,13 @@ ${detail}` : notice;
    * any error detail, path, command or stack trace.
    */
   async deliverAsyncTerminal(watch, outcome, summary) {
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
+    const delivered = await this.checkDeliveredRef(ref);
+    if (delivered === "delivered") {
+      await this.forgetOpenRunForWatch(watch);
+      return;
+    }
+    if (delivered === "unknown") return;
     await this.forgetOpenRunForWatch(watch);
     const config = this.getConfig();
     if (!this.active() || !config.asyncPushEnabled) return;
@@ -148484,8 +148533,6 @@ ${detail}` : notice;
       this.logActive("\u5F02\u6B65\u5931\u8D25\u63D0\u793A\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
       return;
     }
-    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
-    if (await this.hasDeliveredRef(ref)) return;
     const target = this.replyTarget(watch.item, config);
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, "warn");
@@ -148523,10 +148570,12 @@ ${detail}` : notice;
       return false;
     };
     if (await bail()) return;
-    if (await this.hasDeliveredRef(ref)) {
+    const firstCheck = await this.checkDeliveredRef(ref);
+    if (firstCheck === "delivered") {
       await settleDone();
       return;
     }
+    if (firstCheck === "unknown") return "retry";
     if (!config.asyncPushEnabled) {
       await settleDone();
       return;
@@ -148546,10 +148595,12 @@ ${detail}` : notice;
     if (await bail()) return;
     const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
     if (await bail()) return;
-    if (await this.hasDeliveredRef(ref)) {
+    const finalCheck = await this.checkDeliveredRef(ref);
+    if (finalCheck === "delivered") {
       await settleDone();
       return;
     }
+    if (finalCheck === "unknown") return "retry";
     const hasText = withFiles.text.trim() !== "";
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
       await settleDone();
@@ -149108,39 +149159,48 @@ ${cleanBody}` : cleanBody;
   async forward(item, reply, config, isCancelled, streaming = null, meta) {
     const blocked = () => !this.active() || isCancelled?.() === true;
     const ref = handoffRefFor(item);
-    const alreadyDelivered = async () => this.hasDeliveredRef(ref);
     if (blocked()) {
       if (streaming) await streaming.cancel();
-      return false;
+      return "failed";
     }
-    if (await alreadyDelivered()) {
+    const firstCheck = await this.checkDeliveredRef(ref);
+    if (firstCheck === "delivered") {
       if (streaming) await streaming.cancel();
-      return true;
+      return "delivered";
+    }
+    if (firstCheck === "unknown") {
+      if (streaming) await streaming.cancel();
+      return "unknown";
     }
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
       if (streaming) await streaming.cancel();
       this.logActive(NOTIFY.privateUnavailable, "warn");
-      return false;
+      return "failed";
     }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
     if (blocked()) {
       if (streaming) await streaming.cancel();
-      return false;
+      return "failed";
     }
     const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
     if (blocked()) {
       if (streaming) await streaming.cancel();
-      return false;
+      return "failed";
     }
-    if (await alreadyDelivered()) {
+    const laterCheck = await this.checkDeliveredRef(ref);
+    if (laterCheck === "delivered") {
       if (streaming) await streaming.cancel();
-      return true;
+      return "delivered";
+    }
+    if (laterCheck === "unknown") {
+      if (streaming) await streaming.cancel();
+      return "unknown";
     }
     const hasText = withFiles.text.trim() !== "";
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
       if (streaming) await streaming.cancel();
-      return false;
+      return "failed";
     }
     const mode = normalizeReplyCardMode(config.replyCardMode);
     const cardFooter = formatReplyCardFooter({ appendLink: target.appendLink, meta });
@@ -149163,21 +149223,21 @@ ${cleanBody}` : cleanBody;
         await streaming.cancel();
       }
     }
-    if (blocked()) return false;
+    if (blocked()) return "failed";
     const imagesOk = await this.sendImages(
       target,
       prepared.images,
       `forward:${item.messageId}`,
       blocked
     );
-    if (blocked()) return false;
+    if (blocked()) return "failed";
     const filesOk = await this.sendFiles(
       target,
       withFiles.files,
       `forward:${item.messageId}`,
       blocked
     );
-    if (blocked()) return false;
+    if (blocked()) return "failed";
     if (!hasText && (prepared.images.length > 0 || withFiles.files.length > 0) && target.appendLink && !blocked()) {
       await this.sendWithFallback(
         target.chatId,
@@ -149186,7 +149246,8 @@ ${cleanBody}` : cleanBody;
         target.replyInThread
       );
     }
-    return hasText ? textOk : imagesOk && filesOk;
+    const sent = hasText ? textOk : imagesOk && filesOk;
+    return sent ? "sent" : "failed";
   }
   /**
    * Sends one reply body as Card 2.0 (or chunked Markdown/text in `classic`
