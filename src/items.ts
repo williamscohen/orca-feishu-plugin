@@ -584,13 +584,21 @@ export class ItemAnswerService {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
     }
     const message = `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
-    if (cardMessageId !== undefined && deferClickedCardUpdate?.() === true) {
+    const clicked = cardMessageId === undefined ? null : updates.get(cardMessageId) ?? null
+    // Only a tracked Card 2.0 card may use the deferred raw fast path. An
+    // untracked click (e.g. a card sent before the worker restarted) has no
+    // record confirming Card 2.0 and must go through updateTrackedCard's
+    // Card 2.0 -> legacy Card 1.0 fallback instead.
+    if (
+      cardMessageId !== undefined &&
+      clicked !== null &&
+      deferClickedCardUpdate?.() === true
+    ) {
       // Still inside the callback budget: skip the serial updateCard for the
       // clicked card and hand its green raw card straight back to the callback
       // for an immediate in-place update. Other same-round cards and every
       // registry forget run in the background; failures are logged and
       // swallowed so they can never surface as an unhandled rejection.
-      const clicked = updates.get(cardMessageId) ?? null
       const answeredCard = buildAnsweredDecisionCard({
         itemNumber: item.number,
         botName: bot,

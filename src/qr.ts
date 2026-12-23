@@ -125,8 +125,11 @@ const TENANT_SCOPES = [
 // event was added must subscribe to it (or re-run QR authorization) in the
 // Feishu developer console for recall cancellation to take effect.
 const TENANT_EVENTS = ['im.message.receive_v1', 'im.message.recalled_v1'] as const
-// Card action callbacks are subscribed without adding any OAuth scope; older
-// apps that lack the callback subscription simply fall back to card refresh.
+// Card action callbacks are subscribed without adding any OAuth scope. Existing
+// apps that have not subscribed to `card.action.trigger` cannot receive button
+// callback events at all; they degrade to replying to the decision card as a
+// quoted message text, or `/answer <number> <content>`, which still answer the
+// same item round through the text paths.
 const CALLBACK_EVENTS = ['card.action.trigger'] as const
 
 const CANCELLED_MESSAGE = '授权已取消。'

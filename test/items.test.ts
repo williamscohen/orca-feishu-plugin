@@ -595,14 +595,19 @@ test('the deferred clicked-card path returns the raw green card without updating
   const ctx = service(async () => detail(), { registry })
 
   let stillInBudget = true
+  let deferChecks = 0
   const result = await ctx.svc.answerByOption({
     itemNumber: 42,
     askEventId: 'e9',
     optionIndex: 1,
     cardMessageId: 'om_a',
-    deferClickedCardUpdate: () => stillInBudget
+    deferClickedCardUpdate: () => {
+      deferChecks += 1
+      return stillInBudget
+    }
   })
   assert.equal(result.ok, true)
+  assert.equal(deferChecks, 1)
   assert.ok(result.answeredCard)
   assert.equal(
     (result.answeredCard as { header: { template: string } }).header.template,
@@ -648,6 +653,37 @@ test('the deferred clicked-card path returns the raw green card without updating
   assert.ok(late.answeredCard)
   assert.ok(lateCtx.updates.some((update) => update.messageId === 'om_c'))
   assert.equal(lateRegistry.size, 0)
+})
+
+test('an untracked legacy card skips the deferred fast path and uses the Card 1.0 fallback', async () => {
+  // A card clicked after the worker restarted has no registry record proving
+  // it is Card 2.0, so it must not take the raw fast path and skip updateCard.
+  const ctx = service(async () => detail(), { failUpdateCardTimes: 1 })
+  let deferChecks = 0
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_untracked_old',
+    deferClickedCardUpdate: () => {
+      deferChecks += 1
+      return true
+    }
+  })
+  assert.equal(result.ok, true)
+  assert.equal(deferChecks, 0, 'untracked clicked card must not enter the deferred fast path')
+  assert.equal(ctx.updates.length, 1)
+  assert.equal(ctx.updates[0]!.messageId, 'om_untracked_old')
+  const legacy = ctx.updates[0]!.card as {
+    config?: { wide_screen_mode?: boolean }
+    header: { template: string }
+    elements: Array<{ tag: string }>
+  }
+  assert.equal(legacy.config?.wide_screen_mode, true)
+  assert.equal(legacy.header.template, 'green')
+  assert.equal(legacy.elements.some((element) => element.tag === 'note'), true)
+  assert.match(ctx.logs.join('\n'), /Card 2\.0/)
+  assert.equal(ctx.logEntries.find((entry) => entry.level === 'warn') !== undefined, true)
 })
 
 test('answeredCard reports the legacy shape when the Card 2.0 update falls back', async () => {

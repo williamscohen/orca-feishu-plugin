@@ -2740,8 +2740,9 @@ class FeishuBridgeRuntime {
     const now = nowFn()
     const rawReqId = typeof clientRequestId === 'string' ? clientRequestId.trim() : ''
     const rawDedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : ''
-    // Namespace by the validated session key: two profiles may legitimately
-    // use the same panel-generated request id without colliding.
+    // Namespace by the validated session key within this profile's instance:
+    // different session keys in the same profile may legitimately use the same
+    // panel-generated request id without colliding (dedup is per profile).
     const dedupeId = rawDedupeId ? `${key as string}\u0000${rawDedupeId}` : ''
     if (dedupeId) {
       this.prunePanelSendDedup(instance, now)

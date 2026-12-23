@@ -143252,8 +143252,8 @@ var ItemAnswerService = class {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
     }
     const message = `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
-    if (cardMessageId !== void 0 && deferClickedCardUpdate?.() === true) {
-      const clicked = updates.get(cardMessageId) ?? null;
+    const clicked = cardMessageId === void 0 ? null : updates.get(cardMessageId) ?? null;
+    if (cardMessageId !== void 0 && clicked !== null && deferClickedCardUpdate?.() === true) {
       const answeredCard2 = buildAnsweredDecisionCard({
         itemNumber: item.number,
         botName: bot,

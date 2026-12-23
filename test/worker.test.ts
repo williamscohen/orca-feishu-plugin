@@ -1984,7 +1984,22 @@ test('a card action within the immediate budget returns the green raw card for t
     updates.push({ messageId, card })
   }
   const cli = fakeCli(row)
-  const { worker } = await connectedWorker({ channel, cli })
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    storage: {
+      decisionCards: {
+        om_clicked: {
+          itemNumber: 42,
+          botName: 'TestBot',
+          chatId: 'chat-1',
+          askEventId: 'evt-1',
+          title: 'Ship the release?',
+          createdAt: 1
+        }
+      }
+    }
+  })
   try {
     const response = (await main.dispatchCardActionForTest('default', {
       messageId: 'om_clicked',
@@ -11250,6 +11265,85 @@ test('mapping.send validates ownership/connection/text, deduplicates clientReque
       clientRequestId: 'cap-0'
     })
     assert.equal(sentCalls.length, beforeCap + 206)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.send dedup is scoped per session key within one profile', async () => {
+  const storage = {
+    mappings: {
+      oc_dm_a: {
+        orcaChatId: 'chat-a',
+        updatedAt: 100,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      },
+      oc_dm_b: {
+        orcaChatId: 'chat-b',
+        updatedAt: 200,
+        scope: { chatType: 'p2p', botName: 'TestBot' }
+      }
+    }
+  }
+  const baseChannel = fakeChannel([])
+  const sentCalls: Array<{ chatId: string; text: string }> = []
+  ;(baseChannel.channel as unknown as Record<string, unknown>).send = async (
+    chatId: string,
+    input: { text?: string }
+  ) => {
+    sentCalls.push({ chatId, text: input.text ?? '' })
+    return { messageId: `om_sent_${sentCalls.length}` }
+  }
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } }, storage })
+  const worker = await mountWorker(main, { host })
+  main.setRuntimeOverrides({
+    channelFactory: () => baseChannel.channel,
+    cli: () => mappingCli([]).cli
+  })
+  try {
+    await worker.request('config.save', {
+      appId: 'cli_dedup_session_test',
+      enabled: true,
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      itemCardsEnabled: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })
+    await worker.request('secret.set', { value: 'worker-secret-value' })
+    await worker.request('bridge.connect', { profileId: 'default' })
+
+    // One profile: two different session keys sharing one clientRequestId.
+    const first = (await worker.request('mapping.send', {
+      key: 'oc_dm_a',
+      text: 'session A',
+      clientRequestId: 'req-shared'
+    })) as { ok: boolean }
+    const second = (await worker.request('mapping.send', {
+      key: 'oc_dm_b',
+      text: 'session B',
+      clientRequestId: 'req-shared'
+    })) as { ok: boolean }
+    assert.equal(first.ok, true)
+    assert.equal(second.ok, true)
+    assert.deepEqual(
+      sentCalls.map((call) => call.chatId),
+      ['oc_dm_a', 'oc_dm_b']
+    )
+
+    // The same session key still dedupes its own repeated request id.
+    const duplicate = (await worker.request('mapping.send', {
+      key: 'oc_dm_a',
+      text: 'session A repeated',
+      clientRequestId: 'req-shared'
+    })) as { ok: boolean }
+    assert.equal(duplicate.ok, true)
+    assert.equal(sentCalls.length, 2)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()
