@@ -126,7 +126,8 @@ function resolvedMaxTtlMs(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     return ASYNC_WATCH_TTL_MS
   }
-  return Math.min(Math.trunc(value), ASYNC_WATCH_TTL_MS)
+  const truncated = Math.trunc(value)
+  return truncated < 1 ? ASYNC_WATCH_TTL_MS : Math.min(truncated, ASYNC_WATCH_TTL_MS)
 }
 
 function optionalText(value: unknown): string | undefined {
@@ -176,7 +177,10 @@ export function normalizeOpenRun(
   const startedAt = finiteTime(value.startedAt)
   const turnStartedAt = finiteTime(value.turnStartedAt)
   const rawTtlMs =
-    typeof value.ttlMs === 'number' && Number.isFinite(value.ttlMs) && value.ttlMs > 0
+    typeof value.ttlMs === 'number' &&
+    Number.isFinite(value.ttlMs) &&
+    value.ttlMs > 0 &&
+    Math.trunc(value.ttlMs) >= 1
       ? Math.trunc(value.ttlMs)
       : null
   if (startedAt === null || turnStartedAt === null || rawTtlMs === null) return null

@@ -1,7 +1,7 @@
 // The panel <-> worker contract, declared once and imported by both sides.
 // Everything here is plain JSON data; the worker never sends the app secret back.
 import type { ReplyCardMode } from './reply-card'
-import type { AsyncReplyTitleMode } from './config'
+import type { AsyncReplyTitleMode, GroupContextMode } from './config'
 
 export interface BotView {
   id: string
@@ -140,6 +140,11 @@ export interface AppProfileView {
   groupRecentContextMessages: number
   /** Canonical `"<chat_id>=<count>"` entries; see `groupRecentContextLimit`. */
   groupRecentContextOverrides: string[]
+  /**
+   * `incremental` sends only new messages; `window` re-sends the recent window.
+   * Optional so older panel snapshots remain structurally assignable.
+   */
+  groupContextMode?: GroupContextMode
   hasSecret: boolean
   /**
    * Monotonic per-profile revision. It is assigned once per id and survives a
@@ -191,6 +196,7 @@ export interface ConfigInput {
   /** Absent keeps the stored value, matching the other optional switches. */
   groupRecentContextMessages?: number
   groupRecentContextOverrides?: string[]
+  groupContextMode?: GroupContextMode
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.

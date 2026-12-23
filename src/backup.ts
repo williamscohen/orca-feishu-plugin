@@ -74,7 +74,8 @@ const APP_FIELDS = [
   'streamingReplyEnabled',
   'replyCardMetaFooter',
   'groupRecentContextMessages',
-  'groupRecentContextOverrides'
+  'groupRecentContextOverrides',
+  'groupContextMode'
 ] as const
 
 const TOP_LEVEL_FIELDS = ['schemaVersion', 'exportedAt', 'apps'] as const
@@ -88,6 +89,8 @@ const FORBIDDEN_FIELDS = [
   // Runtime dedupe history for pushed decision cards: local state, never a
   // portable setting, so neither direction accepts it.
   'pushedItems',
+  // Sent decision-card metadata (message ids/titles) stays local profile state.
+  'decisionCards',
   // A pairing code lives only in worker memory; it must never round-trip
   // through a backup file.
   'pairing',
@@ -138,7 +141,8 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     streamingReplyEnabled: app.streamingReplyEnabled,
     replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
-    groupRecentContextOverrides: [...app.groupRecentContextOverrides]
+    groupRecentContextOverrides: [...app.groupRecentContextOverrides],
+    groupContextMode: app.groupContextMode ?? 'incremental'
   }
 }
 

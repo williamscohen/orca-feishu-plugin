@@ -9,8 +9,9 @@
 // - A rejection is a plain `{ code, description }`, not an `Error`.
 // - `onQRCodeReady` has no timeout: a QR code that never arrives would wait
 //   forever, so a 15 s guard aborts the flow.
-// - `addons` (scopes/events) only takes effect while the platform gray-scale is
-//   enabled; otherwise it is silently ignored and the default template is used.
+// - `addons` (scopes/events/callbacks) only takes effect while the platform
+//   gray-scale is enabled; otherwise it is silently ignored and the default
+//   template is used.
 //   The event subscription type, request URL and encrypt key cannot be set
 //   through `addons` at all, so the owner still confirms those on the page.
 //
@@ -40,6 +41,7 @@ export interface QrRegisterOptions {
     preset?: boolean
     scopes?: { tenant?: string[] }
     events?: { items?: { tenant?: string[] } }
+    callbacks?: { items?: string[] }
   }
 }
 
@@ -100,9 +102,10 @@ const APP_PRESET = {
   desc: 'Connect Feishu / Lark messages to an Orca Bot chat'
 } as const
 // `preset: false` keeps the created app on the minimal base: only the scopes
-// and event below, never the platform's default template. No callbacks: the
-// bridge does not use card actions. `im:resource` is requested only for the
-// bounded image/file read/send path; `cardkit:card:write` enables CardKit 2.0
+// events and callback below, never the platform's default template.
+// `card.action.trigger` makes decision-card button taps reach the worker (no
+// extra OAuth scope). `im:resource` is requested only for the bounded
+// image/file read/send path; `cardkit:card:write` enables CardKit 2.0
 // streaming replies (older apps without this scope degrade silently to standard
 // Card 2.0 replies). Audio and video remain absent, and non-text references
 // still degrade to placeholders.
@@ -122,6 +125,12 @@ const TENANT_SCOPES = [
 // event was added must subscribe to it (or re-run QR authorization) in the
 // Feishu developer console for recall cancellation to take effect.
 const TENANT_EVENTS = ['im.message.receive_v1', 'im.message.recalled_v1'] as const
+// Card action callbacks are subscribed without adding any OAuth scope. Existing
+// apps that have not subscribed to `card.action.trigger` cannot receive button
+// callback events at all; they degrade to replying to the decision card as a
+// quoted message text, or `/answer <number> <content>`, which still answer the
+// same item round through the text paths.
+const CALLBACK_EVENTS = ['card.action.trigger'] as const
 
 const CANCELLED_MESSAGE = '授权已取消。'
 const TIMEOUT_MESSAGE = '生成授权二维码超时，请重试。'
@@ -276,7 +285,8 @@ export class QrAuthManager {
       addons: {
         preset: false,
         scopes: { tenant: [...TENANT_SCOPES] },
-        events: { items: { tenant: [...TENANT_EVENTS] } }
+        events: { items: { tenant: [...TENANT_EVENTS] } },
+        callbacks: { items: [...CALLBACK_EVENTS] }
       },
       signal: session.controller.signal,
       onQRCodeReady: (info) => {

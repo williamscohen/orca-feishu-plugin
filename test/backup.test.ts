@@ -454,19 +454,22 @@ test('recent group context settings survive an export/import round-trip', () => 
     [
       profile('default', 'cli_1', {
         groupRecentContextMessages: 8,
-        groupRecentContextOverrides: ['oc_group=3', 'oc_off=0']
+        groupRecentContextOverrides: ['oc_group=3', 'oc_off=0'],
+        groupContextMode: 'window'
       })
     ],
     Date.UTC(2026, 0, 1)
   )
   assert.equal(exported.apps[0].groupRecentContextMessages, 8)
   assert.deepEqual(exported.apps[0].groupRecentContextOverrides, ['oc_group=3', 'oc_off=0'])
+  assert.equal(exported.apps[0].groupContextMode, 'window')
 
   const parsed = parseBackup(serializeBackup(exported))
   assert.equal(parsed.ok, true)
   if (!parsed.ok) return
   assert.equal(parsed.apps[0].groupRecentContextMessages, 8)
   assert.deepEqual(parsed.apps[0].groupRecentContextOverrides, ['oc_group=3', 'oc_off=0'])
+  assert.equal(parsed.apps[0].groupContextMode, 'window')
 
   const merged = mergeBackupIntoProfiles(
     [profile('default', 'cli_1')],
@@ -477,6 +480,7 @@ test('recent group context settings survive an export/import round-trip', () => 
   if (!merged.ok) return
   assert.equal(merged.apps[0].groupRecentContextMessages, 8)
   assert.deepEqual(merged.apps[0].groupRecentContextOverrides, ['oc_group=3', 'oc_off=0'])
+  assert.equal(merged.apps[0].groupContextMode, 'window')
 
   // An older backup imports with the feature off and no overrides.
   const legacy = parseBackup(payload([{ appId: 'cli_2' }]))
@@ -484,6 +488,7 @@ test('recent group context settings survive an export/import round-trip', () => 
   if (!legacy.ok) return
   assert.equal(legacy.apps[0].groupRecentContextMessages, 0)
   assert.deepEqual(legacy.apps[0].groupRecentContextOverrides, [])
+  assert.equal(legacy.apps[0].groupContextMode, 'incremental')
 
   // Damaged values are normalized rather than failing the whole import.
   const damaged = parseBackup(
@@ -499,6 +504,12 @@ test('recent group context settings survive an export/import round-trip', () => 
   if (!damaged.ok) return
   assert.equal(damaged.apps[0].groupRecentContextMessages, 50)
   assert.deepEqual(damaged.apps[0].groupRecentContextOverrides, ['oc_group=4'])
+  assert.equal(damaged.apps[0].groupContextMode, 'incremental')
+
+  const damagedMode = parseBackup(payload([{ appId: 'cli_4', groupContextMode: 'bogus' }]))
+  assert.equal(damagedMode.ok, true)
+  if (!damagedMode.ok) return
+  assert.equal(damagedMode.apps[0].groupContextMode, 'incremental')
 })
 
 test('local pushed-item history is never exported or accepted from a backup', () => {
@@ -652,4 +663,32 @@ test('open-run recovery metadata and delivered refs are never exported or accept
     assert.equal(topLevel.ok, false)
     assert.match((topLevel as { error: string }).error, new RegExp(`敏感字段 ${field}`))
   }
+})
+
+test('decision card metadata is local state and never exported or accepted from a backup', () => {
+  const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
+  app.decisionCards = {
+    om_card: {
+      itemNumber: 42,
+      botName: 'TestBot',
+      chatId: 'chat-1',
+      askEventId: 'e9',
+      title: 'Decision',
+      createdAt: 1
+    }
+  }
+  const json = serializeBackup(exportBackup([app], Date.UTC(2026, 0, 1)))
+  assert.equal(json.includes('decisionCards'), false)
+  assert.equal(json.includes('om_card'), false)
+  assert.equal(json.includes('Decision'), false)
+
+  const nested = parseBackup(payload([{ appId: 'cli_1', decisionCards: { om_card: {} } }]))
+  assert.equal(nested.ok, false)
+  assert.match((nested as { error: string }).error, /敏感字段 decisionCards/)
+
+  const topLevel = parseBackup(
+    JSON.stringify({ schemaVersion: 1, exportedAt: 'x', apps: [{ appId: 'cli_1' }], decisionCards: {} })
+  )
+  assert.equal(topLevel.ok, false)
+  assert.match((topLevel as { error: string }).error, /敏感字段 decisionCards/)
 })

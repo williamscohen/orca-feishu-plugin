@@ -138718,10 +138718,31 @@ function splitToken(content) {
 function sameName(left, right) {
   return left.toLowerCase() === right.toLowerCase();
 }
-function pairCommand(text2) {
-  const { token, rest } = splitToken(text2);
-  if (!token.startsWith("/") || token.length < 2) return null;
-  return sameName(token.slice(1), "pair") ? { kind: "pair", code: rest } : null;
+function nestedPairCommand(text2) {
+  let current = text2.trim();
+  while (current !== "") {
+    const { token, rest } = splitToken(current);
+    if (!token.startsWith("/") || token.length < 2) return null;
+    const name = token.slice(1);
+    if (sameName(name, "pair")) return { kind: "pair", code: rest };
+    if (!rest) return null;
+    if (sameName(name, "new")) {
+      if (rest.startsWith("/")) {
+        current = rest;
+        continue;
+      }
+      const nested = splitToken(rest);
+      if (!nested.rest) return null;
+      current = nested.rest;
+      continue;
+    }
+    if (rest.startsWith("/")) {
+      current = rest;
+      continue;
+    }
+    return null;
+  }
+  return null;
 }
 var OBJECT_RESERVED_NAMES = /* @__PURE__ */ new Set([
   "__proto__",
@@ -138766,6 +138787,8 @@ function resolveRoute(content, primaryBot, routableBots) {
   const primary = primaryBot.trim();
   const text2 = content.trim();
   if (!text2.startsWith("/")) return { kind: "message", text: text2 };
+  const nestedPair = nestedPairCommand(text2);
+  if (nestedPair) return nestedPair;
   const { token, rest } = splitToken(text2);
   if (!token.startsWith("/") || token.length < 2) return { kind: "message", text: text2 };
   const name = token.slice(1);
@@ -138773,9 +138796,9 @@ function resolveRoute(content, primaryBot, routableBots) {
     const nested = rest ? splitToken(rest) : { token: "", rest: "" };
     const routed = nested.token ? knownBot(nested.token, primary, routableBots) : null;
     if (routed) {
-      return pairCommand(nested.rest) ?? { kind: "new", bot: routed, text: nested.rest };
+      return { kind: "new", bot: routed, text: nested.rest };
     }
-    return pairCommand(rest) ?? { kind: "new", bot: null, text: rest };
+    return { kind: "new", bot: null, text: rest };
   }
   if (sameName(name, "status")) {
     const requested = rest ? matchBot(rest.split(/\s+/)[0] ?? "", routableBots) : null;
@@ -138788,17 +138811,14 @@ function resolveRoute(content, primaryBot, routableBots) {
     return { kind: "items", bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null };
   }
   if (sameName(name, "answer")) return { kind: "answer", text: rest };
-  if (sameName(name, "pair")) return { kind: "pair", code: rest };
   const bot = knownBot(name, primary, routableBots);
   if (!bot) return { kind: "message", text: text2 };
   if (rest.startsWith("/")) {
     const nested = splitToken(rest);
     const nestedName = nested.token.slice(1);
     if (nested.token.startsWith("/") && sameName(nestedName, "new")) {
-      return pairCommand(nested.rest) ?? { kind: "new", bot, text: nested.rest };
+      return { kind: "new", bot, text: nested.rest };
     }
-    const pair = pairCommand(rest);
-    if (pair) return pair;
   }
   return { kind: "route", bot, text: rest };
 }
@@ -138853,23 +138873,7 @@ function isPairControlText(text2) {
   if (typeof text2 !== "string") return false;
   const body = stripLeadingMentions(text2);
   if (!body.startsWith("/")) return false;
-  if (pairCommand(body) !== null) return true;
-  const { token, rest } = splitToken(body);
-  if (!token.startsWith("/") || token.length < 2 || !rest) return false;
-  const name = token.slice(1);
-  if (sameName(name, "new")) {
-    if (pairCommand(rest) !== null) return true;
-    const nested = splitToken(rest);
-    return nested.rest !== "" && pairCommand(nested.rest) !== null;
-  }
-  if (pairCommand(rest) !== null) return true;
-  if (rest.startsWith("/")) {
-    const nested = splitToken(rest);
-    if (nested.token.startsWith("/") && sameName(nested.token.slice(1), "new")) {
-      return nested.rest !== "" && pairCommand(nested.rest) !== null;
-    }
-  }
-  return false;
+  return nestedPairCommand(body) !== null;
 }
 
 // src/config.ts
@@ -138902,6 +138906,9 @@ function normalizeAsyncReplyTitleCustom(value) {
   );
   return text2.trimEnd();
 }
+function normalizeGroupContextMode(value) {
+  return value === "window" ? "window" : "incremental";
+}
 var STORAGE_KEYS = {
   config: "config",
   mappings: "mappings",
@@ -138910,6 +138917,11 @@ var STORAGE_KEYS = {
   lastStatus: "lastStatus",
   /** Bounded `"<itemNumber>:<askEventId>"` history; never part of a backup. */
   pushedItems: "pushedItems",
+  /**
+   * Bounded metadata of sent decision cards (message id -> item/ask/title
+   * references only; no option text or message body); never part of a backup.
+   */
+  decisionCards: "decisionCards",
   /** Last fetched bot avatar (`data:image/...;base64,...`); never part of a backup. */
   avatar: "avatar",
   /**
@@ -139023,7 +139035,8 @@ function cloneDefaultConfig() {
     groupAllowlist: [...DEFAULT_CONFIG.groupAllowlist],
     groupSenderAllowlist: [...DEFAULT_CONFIG.groupSenderAllowlist],
     routableBots: [...DEFAULT_CONFIG.routableBots],
-    groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides]
+    groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides],
+    groupContextMode: "incremental"
   };
 }
 function normalizeStringList(raw) {
@@ -139110,7 +139123,10 @@ function normalizeConfig(raw) {
     ),
     groupRecentContextOverrides: normalizeGroupRecentContextOverrides(
       value.groupRecentContextOverrides
-    )
+    ),
+    // Incremental by default: an older config (field absent) gets the bounded
+    // cursor behavior without any migration; `window` restores the old window.
+    groupContextMode: normalizeGroupContextMode(value.groupContextMode)
   };
 }
 var DEFAULT_APP_NAME = "Feishu App";
@@ -139199,6 +139215,9 @@ function refusedHistoryKeyForProfile(profileId) {
 function pushedItemsKeyForProfile(profileId) {
   return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.pushedItems : `${STORAGE_KEYS.pushedItems}.${profileId}`;
 }
+function decisionCardsKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.decisionCards : `${STORAGE_KEYS.decisionCards}.${profileId}`;
+}
 function avatarKeyForProfile(profileId) {
   return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.avatar : `${STORAGE_KEYS.avatar}.${profileId}`;
 }
@@ -139245,7 +139264,8 @@ var APP_FIELDS = [
   "streamingReplyEnabled",
   "replyCardMetaFooter",
   "groupRecentContextMessages",
-  "groupRecentContextOverrides"
+  "groupRecentContextOverrides",
+  "groupContextMode"
 ];
 var TOP_LEVEL_FIELDS = ["schemaVersion", "exportedAt", "apps"];
 var FORBIDDEN_FIELDS = [
@@ -139256,6 +139276,8 @@ var FORBIDDEN_FIELDS = [
   // Runtime dedupe history for pushed decision cards: local state, never a
   // portable setting, so neither direction accepts it.
   "pushedItems",
+  // Sent decision-card metadata (message ids/titles) stays local profile state.
+  "decisionCards",
   // A pairing code lives only in worker memory; it must never round-trip
   // through a backup file.
   "pairing",
@@ -139302,7 +139324,8 @@ function exportApp(app) {
     streamingReplyEnabled: app.streamingReplyEnabled,
     replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
-    groupRecentContextOverrides: [...app.groupRecentContextOverrides]
+    groupRecentContextOverrides: [...app.groupRecentContextOverrides],
+    groupContextMode: app.groupContextMode ?? "incremental"
   };
 }
 function exportBackup(apps, now = Date.now()) {
@@ -139502,6 +139525,13 @@ var DATA_URI_PREFIX = {
   "image/gif": "data:image/gif;base64,",
   "image/webp": "data:image/webp;base64,"
 };
+var STRICT_AVATAR_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+function isStrictAvatarDataUri(value) {
+  if (typeof value !== "string" || value === "" || value.length > AVATAR_MAX_DATA_URI_LENGTH) {
+    return false;
+  }
+  return STRICT_AVATAR_DATA_URI.test(value);
+}
 function normalizeAvatarHostname(raw) {
   if (typeof raw !== "string") return null;
   let host = raw.trim().toLowerCase();
@@ -140033,7 +140063,7 @@ var ChatAvatarCache = class {
     if (!chatId || !avatarUrl) return void 0;
     const entry = this.entries.get(chatId);
     if (!entry) return void 0;
-    if (entry.expiresAt <= now || entry.url !== avatarUrl) {
+    if (entry.expiresAt <= now || entry.url !== avatarUrl || !isStrictAvatarDataUri(entry.dataUri)) {
       this.entries.delete(chatId);
       return void 0;
     }
@@ -140042,7 +140072,7 @@ var ChatAvatarCache = class {
     return entry.dataUri;
   }
   set(chatId, avatarUrl, dataUri, now = Date.now()) {
-    if (!chatId || !avatarUrl || !dataUri) return;
+    if (!chatId || !avatarUrl || !isStrictAvatarDataUri(dataUri)) return;
     this.entries.delete(chatId);
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt <= now) this.entries.delete(key);
@@ -140101,7 +140131,7 @@ async function fetchChatAvatars(items, options = {}) {
     if (!avatarUrl) continue;
     if (!validateAvatarUrl(avatarUrl)) continue;
     const cached = options.cache?.get(item.id, avatarUrl, currentNow);
-    if (cached) {
+    if (cached && isStrictAvatarDataUri(cached)) {
       results.set(item.id, cached);
       continue;
     }
@@ -140127,7 +140157,7 @@ async function fetchChatAvatars(items, options = {}) {
       }
       if (options.isCancelled?.()) return;
       if (!downloaded.ok || !downloaded.avatarDataUri) continue;
-      if (downloaded.bytes > maxBytes || !downloaded.avatarDataUri.startsWith("data:image/") || downloaded.avatarDataUri.length > AVATAR_MAX_DATA_URI_LENGTH) {
+      if (downloaded.bytes > maxBytes || !isStrictAvatarDataUri(downloaded.avatarDataUri)) {
         continue;
       }
       options.cache?.set(task.id, task.avatarUrl, downloaded.avatarDataUri, now());
@@ -140814,6 +140844,111 @@ var GROUP_CONTEXT_MAX_MESSAGES = 50;
 var GROUP_CONTEXT_MAX_CHARS_PER_ITEM = 300;
 var GROUP_CONTEXT_MAX_TOTAL_CHARS = 4e3;
 var GROUP_CONTEXT_TIMEOUT_MS = 4e3;
+var GROUP_CONTEXT_CURSOR_MAX_ENTRIES = 500;
+var GROUP_CONTEXT_CURSOR_MAX_IDS = 200;
+var GroupContextCursorStore = class _GroupContextCursorStore {
+  entries = /* @__PURE__ */ new Map();
+  static keyFor(chatId, bot) {
+    const normalizedBot = typeof bot === "string" ? bot.trim().toLowerCase() : "";
+    return `${chatId}\0${normalizedBot}`;
+  }
+  get size() {
+    return this.entries.size;
+  }
+  /** Returns a defensive copy, or null when this session has no cursor yet. */
+  get(chatId, bot = "") {
+    if (typeof chatId !== "string" || !chatId) return null;
+    const key = _GroupContextCursorStore.keyFor(chatId, bot);
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return {
+      lastCreateTime: entry.lastCreateTime,
+      lastMessageIds: [...entry.lastMessageIds]
+    };
+  }
+  /**
+   * Advances the cursor from one successful fetch. Timestamps only move
+   * forward; ids are kept only for the newest millisecond already seen.
+   */
+  remember(chatId, bot, items) {
+    if (typeof chatId !== "string" || !chatId || !Array.isArray(items) || items.length === 0) {
+      return;
+    }
+    const key = _GroupContextCursorStore.keyFor(chatId, bot);
+    const previous = this.entries.get(key);
+    let newest = previous ? previous.lastCreateTime : -Infinity;
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const time = createTimeOf(item);
+      if (time > newest) newest = time;
+    }
+    if (!Number.isFinite(newest)) return;
+    if (previous && newest < previous.lastCreateTime) return;
+    const ids = [];
+    const seen = /* @__PURE__ */ new Set();
+    if (previous && newest === previous.lastCreateTime) {
+      for (const id of previous.lastMessageIds) {
+        if (typeof id === "string" && id && !seen.has(id)) {
+          seen.add(id);
+          ids.push(id);
+        }
+      }
+    }
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      if (createTimeOf(item) !== newest) continue;
+      const id = typeof item.message_id === "string" ? item.message_id : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    const boundedIds = ids.slice(-GROUP_CONTEXT_CURSOR_MAX_IDS);
+    this.entries.delete(key);
+    while (this.entries.size >= GROUP_CONTEXT_CURSOR_MAX_ENTRIES) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      this.entries.delete(oldest.value);
+    }
+    this.entries.set(key, { lastCreateTime: newest, lastMessageIds: boundedIds });
+  }
+  /** Alias for `remember`, emphasizing a successful fetch advanced the cursor. */
+  advance(chatId, bot, items) {
+    this.remember(chatId, bot, items);
+  }
+  /** Clears one `(chat, bot)` entry, every bot of one chat, or everything. */
+  clear(chatId, bot) {
+    if (typeof chatId !== "string" || !chatId) {
+      this.entries.clear();
+      return;
+    }
+    if (typeof bot === "string") {
+      this.entries.delete(_GroupContextCursorStore.keyFor(chatId, bot));
+      return;
+    }
+    const prefix = `${chatId}\0`;
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(prefix)) this.entries.delete(key);
+    }
+  }
+};
+function filterGroupContextSince(items, since) {
+  if (!since || !Number.isFinite(since.lastCreateTime)) return [...items];
+  const seen = new Set(
+    Array.isArray(since.lastMessageIds) ? since.lastMessageIds.filter((id) => typeof id === "string" && id !== "") : []
+  );
+  return items.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const time = createTimeOf(item);
+    if (time < since.lastCreateTime) return false;
+    if (time === since.lastCreateTime) {
+      const id = typeof item.message_id === "string" ? item.message_id : "";
+      if (id && seen.has(id)) return false;
+    }
+    return true;
+  });
+}
 var EMPTY2 = {
   text: "",
   messageCount: 0,
@@ -140963,7 +141098,10 @@ async function loadGroupContext(source, request3, timeoutMs = GROUP_CONTEXT_TIME
     try {
       const items = await source.fetchRecent(request3.chatId, limit + 1);
       if (!Array.isArray(items)) return { ...EMPTY2, failed: true };
-      return buildGroupContext(items, request3);
+      if (timedOut) return { ...EMPTY2, failed: true };
+      request3.onFetched?.(items);
+      const visible = request3.since ? filterGroupContextSince(items, request3.since) : items;
+      return buildGroupContext(visible, request3);
     } catch {
       return { ...EMPTY2, failed: true };
     }
@@ -142269,7 +142407,8 @@ function resolvedMaxTtlMs(value) {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     return ASYNC_WATCH_TTL_MS;
   }
-  return Math.min(Math.trunc(value), ASYNC_WATCH_TTL_MS);
+  const truncated = Math.trunc(value);
+  return truncated < 1 ? ASYNC_WATCH_TTL_MS : Math.min(truncated, ASYNC_WATCH_TTL_MS);
 }
 function optionalText(value) {
   const cleaned = cleanText(value, MAX_ID_LENGTH);
@@ -142299,7 +142438,7 @@ function normalizeOpenRun(raw, options = {}) {
   if (baselineCount < 0 || !HASH_PATTERN.test(baselineEntryHash)) return null;
   const startedAt = finiteTime(value.startedAt);
   const turnStartedAt = finiteTime(value.turnStartedAt);
-  const rawTtlMs = typeof value.ttlMs === "number" && Number.isFinite(value.ttlMs) && value.ttlMs > 0 ? Math.trunc(value.ttlMs) : null;
+  const rawTtlMs = typeof value.ttlMs === "number" && Number.isFinite(value.ttlMs) && value.ttlMs > 0 && Math.trunc(value.ttlMs) >= 1 ? Math.trunc(value.ttlMs) : null;
   if (startedAt === null || turnStartedAt === null || rawTtlMs === null) return null;
   if (startedAt > now + MAX_FUTURE_START_SKEW_MS) return null;
   const ttlMs = Math.min(rawTtlMs, maxTtlMs);
@@ -143008,9 +143147,111 @@ var ProgressCards = class {
 // src/decision-card.ts
 var MAX_DECISION_OPTIONS = 6;
 var MAX_TRACKED_CARDS = 100;
+var MAX_PERSISTED_TITLE_LENGTH = 120;
+var MAX_PERSISTED_BOT_NAME_LENGTH = 80;
+var MAX_PERSISTED_ID_LENGTH = 120;
+function sanitizePersistedTitle(value) {
+  return sanitizeCliText(redactSecrets(value), MAX_PERSISTED_TITLE_LENGTH);
+}
+function sanitizePersistedId(value, maxLength) {
+  return sanitizeCliText(value, maxLength);
+}
+function readPersistedDecisionCard(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value;
+  if (typeof record.itemNumber !== "number" || !Number.isInteger(record.itemNumber) || record.itemNumber <= 0 || typeof record.botName !== "string" || typeof record.chatId !== "string" || typeof record.askEventId !== "string" || record.askEventId === "" || typeof record.title !== "string" || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) {
+    return null;
+  }
+  const askEventId = sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH);
+  if (!askEventId) return null;
+  return {
+    itemNumber: record.itemNumber,
+    botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+    chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+    askEventId,
+    title: sanitizePersistedTitle(record.title),
+    createdAt: record.createdAt
+  };
+}
+function persistedRecordOf(record) {
+  return {
+    itemNumber: record.itemNumber,
+    botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+    chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+    askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
+    title: sanitizePersistedTitle(record.title),
+    createdAt: record.createdAt
+  };
+}
+function normalizeDecisionCards(raw) {
+  const cards = /* @__PURE__ */ new Map();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return cards;
+  for (const [messageId, value] of Object.entries(raw)) {
+    if (!messageId || isReservedObjectKey(messageId)) continue;
+    const record = readPersistedDecisionCard(value);
+    if (!record) continue;
+    cards.delete(messageId);
+    while (cards.size >= MAX_TRACKED_CARDS) {
+      const oldest = cards.keys().next();
+      if (oldest.done) break;
+      cards.delete(oldest.value);
+    }
+    cards.set(messageId, record);
+  }
+  return cards;
+}
 var DecisionCardRegistry = class {
+  constructor(storage, profileId = DEFAULT_PROFILE_ID) {
+    this.storage = storage;
+    this.profileId = profileId;
+  }
+  storage;
+  profileId;
   cards = /* @__PURE__ */ new Map();
-  remember(messageId, record) {
+  loaded = false;
+  loading = null;
+  writeChain = Promise.resolve();
+  /** Set synchronously when the owning profile is deleted. */
+  retired = false;
+  get key() {
+    return decisionCardsKeyForProfile(this.profileId);
+  }
+  /** Permanently disables persistence for this registry; its instance is being deleted. */
+  retire() {
+    this.retired = true;
+  }
+  /** Loads persisted card metadata once; storage failures degrade to an empty map. */
+  async load() {
+    if (this.loaded) return;
+    if (!this.loading) {
+      this.loading = (async () => {
+        if (!this.storage) {
+          this.loading = null;
+          this.loaded = true;
+          return;
+        }
+        let persisted = /* @__PURE__ */ new Map();
+        try {
+          persisted = normalizeDecisionCards(await this.storage.get(this.key));
+        } catch {
+          persisted = /* @__PURE__ */ new Map();
+        }
+        if (this.retired) {
+          this.cards.clear();
+          this.loaded = true;
+          this.loading = null;
+          return;
+        }
+        const pending = [...this.cards.entries()];
+        this.cards = persisted;
+        for (const [messageId, record] of pending) this.rememberInMemory(messageId, record);
+        this.loaded = true;
+        this.loading = null;
+      })();
+    }
+    await this.loading;
+  }
+  rememberInMemory(messageId, record) {
     if (!messageId) return;
     if (this.cards.has(messageId)) this.cards.delete(messageId);
     while (this.cards.size >= MAX_TRACKED_CARDS) {
@@ -143019,6 +143260,42 @@ var DecisionCardRegistry = class {
       this.cards.delete(oldest.value);
     }
     this.cards.set(messageId, record);
+  }
+  enqueuePersist(deleteMessageId) {
+    if (!this.storage) return Promise.resolve();
+    const run = async () => {
+      if (this.retired) return;
+      await this.load();
+      if (this.retired) return;
+      if (deleteMessageId !== void 0) this.cards.delete(deleteMessageId);
+      const snapshot = Object.fromEntries(
+        [...this.cards.entries()].map(([messageId, record]) => [
+          messageId,
+          persistedRecordOf(record)
+        ])
+      );
+      await this.storage.set(this.key, snapshot);
+    };
+    const next = this.writeChain.then(run, run);
+    this.writeChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  remember(messageId, record) {
+    if (!messageId || this.retired || isReservedObjectKey(messageId)) return Promise.resolve();
+    const entry = {
+      itemNumber: record.itemNumber,
+      botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
+      chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
+      askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
+      title: sanitizePersistedTitle(record.title),
+      createdAt: record.createdAt,
+      ...record.options ? { options: record.options } : {}
+    };
+    this.rememberInMemory(messageId, entry);
+    return this.enqueuePersist();
   }
   get(messageId) {
     return this.cards.get(messageId) ?? null;
@@ -143034,11 +143311,20 @@ var DecisionCardRegistry = class {
     return out;
   }
   forget(messageId) {
-    this.cards.delete(messageId);
+    if (!messageId || isReservedObjectKey(messageId)) return Promise.resolve();
+    if (this.retired) {
+      this.cards.delete(messageId);
+      return Promise.resolve();
+    }
+    if (this.storage && !this.loaded) return this.enqueuePersist(messageId);
+    const existed = this.cards.delete(messageId);
+    if (!existed) return Promise.resolve();
+    return this.enqueuePersist();
   }
   get size() {
     return this.cards.size;
   }
+  /** Drops only the in-memory view; the storage key is removed by profile delete. */
   clear() {
     this.cards.clear();
   }
@@ -143430,13 +143716,20 @@ var ItemAnswerService = class {
       cardMessageId
     });
   }
-  /** A button click: the option is re-resolved by `showItem`, never trusted. */
+  /**
+   * A button click: the option is re-resolved by `showItem`, never trusted.
+   * `deferClickedCardUpdate` is supplied by the 2.2 s callback budget so the
+   * clicked card is returned raw for an immediate in-place update instead of
+   * waiting on the serial `updateCard` call; other same-round cards still
+   * update asynchronously.
+   */
   async answerByOption(input) {
     return this.answer(input.itemNumber, {
       kind: "option",
       optionIndex: input.optionIndex,
       askEventId: input.askEventId,
-      cardMessageId: input.cardMessageId
+      cardMessageId: input.cardMessageId,
+      ...input.deferClickedCardUpdate ? { deferClickedCardUpdate: input.deferClickedCardUpdate } : {}
     });
   }
   async answer(itemNumber, input) {
@@ -143493,7 +143786,8 @@ var ItemAnswerService = class {
         ask,
         label,
         bot,
-        "cardMessageId" in input ? input.cardMessageId : void 0
+        "cardMessageId" in input ? input.cardMessageId : void 0,
+        input.kind === "option" ? input.deferClickedCardUpdate : void 0
       );
     } finally {
       this.inFlight.delete(key);
@@ -143509,7 +143803,42 @@ var ItemAnswerService = class {
       this.answered.delete(oldest.value);
     }
   }
-  async deliver(item, ask, label, bot, cardMessageId) {
+  async updateTrackedCard(messageId, input) {
+    const card2 = buildAnsweredDecisionCard(input);
+    try {
+      await this.deps.updateCard(messageId, card2);
+      return card2;
+    } catch (error) {
+      this.deps.log(
+        `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF08Card 2.0\uFF09\uFF0C\u5C1D\u8BD5\u65E7\u7248\u5361\u7247\uFF1A${error instanceof Error ? error.message : String(error)}`,
+        "warn"
+      );
+      try {
+        const legacy = buildLegacyAnsweredDecisionCard(input);
+        await this.deps.updateCard(messageId, legacy);
+        return legacy;
+      } catch (retryError) {
+        this.deps.log(
+          `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${retryError instanceof Error ? retryError.message : String(retryError)}`,
+          "error"
+        );
+        return void 0;
+      }
+    } finally {
+      await this.forgetTrackedCard(messageId);
+    }
+  }
+  async forgetTrackedCard(messageId) {
+    try {
+      await this.deps.registry.forget(messageId);
+    } catch (forgetError) {
+      this.deps.log(
+        `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${forgetError instanceof Error ? forgetError.message : String(forgetError)}`,
+        "warn"
+      );
+    }
+  }
+  async deliver(item, ask, label, bot, cardMessageId, deferClickedCardUpdate) {
     const title = clean(item.title, 120);
     const body = [
       `\u4E8B\u9879 #${item.number}${title ? `\u300C${title}\u300D` : ""}`,
@@ -143536,35 +143865,51 @@ var ItemAnswerService = class {
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
     }
+    const message = `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
+    const clicked = cardMessageId === void 0 ? null : updates.get(cardMessageId) ?? null;
+    if (cardMessageId !== void 0 && clicked !== null && deferClickedCardUpdate?.() === true) {
+      const answeredCard2 = buildAnsweredDecisionCard({
+        itemNumber: item.number,
+        botName: bot,
+        title: clicked?.title || title,
+        answer: label
+      });
+      const remaining = [...updates.entries()].filter(
+        ([messageId]) => messageId !== cardMessageId
+      );
+      void (async () => {
+        const clickedForgotten = this.forgetTrackedCard(cardMessageId);
+        for (const [messageId, record] of remaining) {
+          await this.updateTrackedCard(messageId, {
+            itemNumber: item.number,
+            botName: bot,
+            title: record?.title || title,
+            answer: label
+          });
+        }
+        await clickedForgotten;
+      })().catch((error) => {
+        this.deps.log(
+          `\u540E\u53F0\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+          "warn"
+        );
+      });
+      return { ok: true, message, answeredCard: answeredCard2 };
+    }
+    let answeredCard;
     for (const [messageId, record] of updates) {
-      const input = {
+      const applied = await this.updateTrackedCard(messageId, {
         itemNumber: item.number,
         botName: bot,
         title: record?.title || title,
         answer: label
-      };
-      try {
-        await this.deps.updateCard(messageId, buildAnsweredDecisionCard(input));
-      } catch (error) {
-        this.deps.log(
-          `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF08Card 2.0\uFF09\uFF0C\u5C1D\u8BD5\u65E7\u7248\u5361\u7247\uFF1A${error instanceof Error ? error.message : String(error)}`,
-          "warn"
-        );
-        try {
-          await this.deps.updateCard(messageId, buildLegacyAnsweredDecisionCard(input));
-        } catch (retryError) {
-          this.deps.log(
-            `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${retryError instanceof Error ? retryError.message : String(retryError)}`,
-            "error"
-          );
-        }
-      } finally {
-        this.deps.registry.forget(messageId);
-      }
+      });
+      if (messageId === cardMessageId) answeredCard = applied;
     }
     return {
       ok: true,
-      message: `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`
+      message,
+      ...answeredCard ? { answeredCard } : {}
     };
   }
 };
@@ -143577,7 +143922,13 @@ async function sendDecisionCard(targets, send, remember, log, shouldStop) {
       if (shouldStop?.()) break;
       delivered = true;
       const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
-      if (typeof messageId === "string" && messageId) remember(messageId);
+      if (typeof messageId === "string" && messageId) {
+        try {
+          await remember(messageId);
+        } catch (error) {
+          log(error instanceof Error ? error.message : String(error), "error");
+        }
+      }
     } catch (error) {
       log(error instanceof Error ? error.message : String(error), "error");
     }
@@ -146788,6 +147139,8 @@ var Bridge = class {
   outboundImages;
   outboundFiles;
   groupHistory;
+  /** Per-connection incremental `(chat, bot)` cursors; never persisted. */
+  groupContextCursors = new GroupContextCursorStore();
   switchGate;
   ownMessages;
   onPair;
@@ -147421,7 +147774,7 @@ var Bridge = class {
           return;
         }
         if (this.turnCancelled(item, control)) return;
-        await this.resetMappingByKey(item, actualKey);
+        await this.resetMappingByKey(item, actualKey, bot);
         resetLease?.release();
         resetLease = null;
         if (this.turnCancelled(item, control)) return;
@@ -147543,6 +147896,7 @@ var Bridge = class {
       const closed = chats.some((chat) => chat.id === orcaChatId && chat.closed === true);
       try {
         await this.mappings.remove(key);
+        this.groupContextCursors.clear(item.chatId, bot);
         this.notifyMappingChanged();
         if (this.turnCancelled(item, control)) return;
         this.logActive(
@@ -147605,6 +147959,12 @@ var Bridge = class {
     const attachment = attachmentParts.join("\n\n");
     if (this.turnCancelled(item, control)) return;
     let groupContext = "";
+    let fetchedGroupItems = null;
+    const commitGroupContextItems = () => {
+      if (!fetchedGroupItems) return;
+      this.groupContextCursors.remember(item.chatId, bot, fetchedGroupItems);
+      fetchedGroupItems = null;
+    };
     if (item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
       if (!this.threadContextSkipLogged) {
         this.threadContextSkipLogged = true;
@@ -147613,12 +147973,19 @@ var Bridge = class {
     } else if (item.chatType === "group" && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId);
       if (limit > 0) {
+        const incremental = config.groupContextMode !== "window";
         const result = await loadGroupContext(this.groupHistory, {
           chatId: item.chatId,
           messageId: item.messageId,
           senderId: item.senderId,
           limit,
-          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false
+          isOwnMessage: (messageId) => this.ownMessages?.has(messageId) ?? false,
+          ...incremental ? {
+            since: this.groupContextCursors.get(item.chatId, bot),
+            onFetched: (items) => {
+              fetchedGroupItems = items;
+            }
+          } : {}
         });
         if (this.turnCancelled(item, control)) return;
         if (result.failed) {
@@ -147666,6 +148033,7 @@ var Bridge = class {
       mediaState.handoffStarted = true;
       await this.gateway.sendHandoff({ bot, chat: "new", subject, body });
       if (this.turnCancelled(item, control)) return;
+      commitGroupContextItems();
       const discovered = await discoverNewChat({
         listChats: () => this.listChats(bot),
         beforeIds,
@@ -147737,6 +148105,7 @@ var Bridge = class {
       }
     }
     if (this.turnCancelled(item, control)) return;
+    commitGroupContextItems();
     const progress = await this.startProgressCard(
       item,
       bot,
@@ -147850,7 +148219,7 @@ var Bridge = class {
             control.progress = null;
           }
         }
-        if (!this.turnCancelled(item, control) && !this.hasDeliveredRef(ref)) {
+        if (!this.turnCancelled(item, control) && !await this.hasDeliveredRef(ref)) {
           await this.notify(
             item,
             this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
@@ -147983,8 +148352,15 @@ var Bridge = class {
     if (ref) await this.forgetOpenRunRef(ref);
     else await this.forgetOpenRunKey(watch.key);
   }
-  hasDeliveredRef(ref) {
-    return Boolean(ref) && this.deliveredRefs?.has(ref) === true;
+  async hasDeliveredRef(ref) {
+    if (!ref || !this.deliveredRefs) return false;
+    try {
+      await this.deliveredRefs.load();
+    } catch (error) {
+      this.logActive(`\u8BFB\u53D6\u5DF2\u63A8\u9001\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
+      return true;
+    }
+    return this.deliveredRefs.has(ref);
   }
   async rememberDelivered(ref, messageId) {
     if (!this.deliveredRefs || !ref) return;
@@ -148022,16 +148398,18 @@ ${detail}` : notice;
   }
   async doRecoverOpenRuns() {
     if (!this.openRuns || !this.active()) return 0;
+    let openRunsLoaded = true;
     try {
       await this.openRuns.load();
     } catch {
-      return 0;
+      openRunsLoaded = false;
     }
     try {
       await this.deliveredRefs?.load();
     } catch {
       return 0;
     }
+    if (!openRunsLoaded) return 0;
     if (!this.active()) return 0;
     const now = this.now();
     const foregroundBusy = (key) => this.activeKeys.has(key) || (this.pendingKeys.get(key) ?? 0) > 0 || this.switchGate.isSwitching(key);
@@ -148107,7 +148485,7 @@ ${detail}` : notice;
       return;
     }
     const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
-    if (this.hasDeliveredRef(ref)) return;
+    if (await this.hasDeliveredRef(ref)) return;
     const target = this.replyTarget(watch.item, config);
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, "warn");
@@ -148145,7 +148523,7 @@ ${detail}` : notice;
       return false;
     };
     if (await bail()) return;
-    if (this.hasDeliveredRef(ref)) {
+    if (await this.hasDeliveredRef(ref)) {
       await settleDone();
       return;
     }
@@ -148168,7 +148546,7 @@ ${detail}` : notice;
     if (await bail()) return;
     const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
     if (await bail()) return;
-    if (this.hasDeliveredRef(ref)) {
+    if (await this.hasDeliveredRef(ref)) {
       await settleDone();
       return;
     }
@@ -148260,16 +148638,30 @@ ${cleanBody}` : cleanBody;
    * Forgets one (Feishu chat, bot[, topic]) session mapping by the exact key
    * frozen when the `/new` turn started; never recomputed after an await.
    */
-  async resetMappingByKey(item, key) {
+  async resetMappingByKey(item, key, bot) {
     this.asyncWatches.cancel(key);
     void this.forgetOpenRunKey(key);
     if (!this.active()) return;
+    this.groupContextCursors.clear(item.chatId, bot);
     try {
       await this.mappings.remove(key);
       this.notifyMappingChanged();
     } catch (error) {
       this.logActive(`\u91CD\u7F6E\u4F1A\u8BDD\u6620\u5C04\u5931\u8D25\uFF1A${describeError3(error)}`, "error");
     }
+  }
+  /**
+   * Clears incremental group-context cursors when the panel resets or rebinds
+   * a session. With no bot every cursor for that chat is cleared; the next
+   * turn then reads a full bounded window again.
+   */
+  resetGroupContextCursor(chatId, bot) {
+    if (typeof chatId !== "string" || !chatId) return;
+    if (typeof bot === "string" && bot !== "") {
+      this.groupContextCursors.clear(chatId, bot);
+      return;
+    }
+    this.groupContextCursors.clear(chatId);
   }
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
   async reportHelp(item, config) {
@@ -148716,12 +149108,12 @@ ${cleanBody}` : cleanBody;
   async forward(item, reply, config, isCancelled, streaming = null, meta) {
     const blocked = () => !this.active() || isCancelled?.() === true;
     const ref = handoffRefFor(item);
-    const alreadyDelivered = () => this.hasDeliveredRef(ref);
+    const alreadyDelivered = async () => this.hasDeliveredRef(ref);
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return false;
     }
-    if (alreadyDelivered()) {
+    if (await alreadyDelivered()) {
       if (streaming) await streaming.cancel();
       return true;
     }
@@ -148741,7 +149133,7 @@ ${cleanBody}` : cleanBody;
       if (streaming) await streaming.cancel();
       return false;
     }
-    if (alreadyDelivered()) {
+    if (await alreadyDelivered()) {
       if (streaming) await streaming.cancel();
       return true;
     }
@@ -149000,26 +149392,8 @@ function describeError3(error) {
   return sanitizeCliText(String(error));
 }
 
-// src/redact.ts
-var MIN_REDACTABLE_SECRET_LENGTH = 4;
-var REDACTED_PLACEHOLDER = "[\u5DF2\u9690\u85CF]";
-function redactSecrets2(text2, secrets) {
-  if (!text2) return text2;
-  let redacted = text2;
-  for (const secret of secrets) {
-    if (typeof secret !== "string" || secret.length < MIN_REDACTABLE_SECRET_LENGTH) continue;
-    if (!redacted.includes(secret)) continue;
-    redacted = redacted.split(secret).join(REDACTED_PLACEHOLDER);
-  }
-  return redacted;
-}
-
 // src/chat-error.ts
-function describeFailure2(error) {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-function describeChatListError(error, secrets = []) {
+function describeChatListError(error, _secrets = []) {
   const code = error?.code;
   switch (code) {
     case "permission_denied":
@@ -149032,8 +149406,7 @@ function describeChatListError(error, secrets = []) {
     default:
       break;
   }
-  const detail = sanitizeCliText(redactSecrets2(describeFailure2(error), secrets), 200);
-  return detail ? `\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF1A${detail}` : "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+  return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
 }
 
 // src/logger.ts
@@ -149522,6 +149895,7 @@ var TENANT_SCOPES = [
   "cardkit:card:write"
 ];
 var TENANT_EVENTS = ["im.message.receive_v1", "im.message.recalled_v1"];
+var CALLBACK_EVENTS = ["card.action.trigger"];
 var CANCELLED_MESSAGE = "\u6388\u6743\u5DF2\u53D6\u6D88\u3002";
 var TIMEOUT_MESSAGE = "\u751F\u6210\u6388\u6743\u4E8C\u7EF4\u7801\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5\u3002";
 var FALLBACK_MESSAGE = "\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002";
@@ -149627,7 +150001,8 @@ var QrAuthManager = class {
       addons: {
         preset: false,
         scopes: { tenant: [...TENANT_SCOPES] },
-        events: { items: { tenant: [...TENANT_EVENTS] } }
+        events: { items: { tenant: [...TENANT_EVENTS] } },
+        callbacks: { items: [...CALLBACK_EVENTS] }
       },
       signal: session.controller.signal,
       onQRCodeReady: (info) => {
@@ -149766,6 +150141,20 @@ var QrAuthManager = class {
     }
   }
 };
+
+// src/redact.ts
+var MIN_REDACTABLE_SECRET_LENGTH = 4;
+var REDACTED_PLACEHOLDER = "[\u5DF2\u9690\u85CF]";
+function redactSecrets2(text2, secrets) {
+  if (!text2) return text2;
+  let redacted = text2;
+  for (const secret of secrets) {
+    if (typeof secret !== "string" || secret.length < MIN_REDACTABLE_SECRET_LENGTH) continue;
+    if (!redacted.includes(secret)) continue;
+    redacted = redacted.split(secret).join(REDACTED_PLACEHOLDER);
+  }
+  return redacted;
+}
 
 // src/session.ts
 function sessionScopeOf(mapping, parsed) {
@@ -150373,6 +150762,7 @@ function setQrRuntimeOverrides(overrides) {
 function resetQrRuntimeOverrides() {
   qrRuntimeOverrides = {};
 }
+var CARD_ACTION_IMMEDIATE_BUDGET_MS = 2200;
 var runtimeOverrides = {};
 var systemCaStatus;
 function setRuntimeOverrides(overrides) {
@@ -150704,7 +151094,8 @@ var FeishuBridgeRuntime = class {
     } catch {
       cachedAvatar = null;
     }
-    const decisionCards = new DecisionCardRegistry();
+    const decisionCards = new DecisionCardRegistry(this.profileStorage, profile.id);
+    await decisionCards.load();
     const openRuns = new OpenRunStore(
       this.profileStorage,
       profile.id,
@@ -151257,8 +151648,15 @@ var FeishuBridgeRuntime = class {
           (target) => channel.send(target, { card }),
           (messageId) => {
             if (!stillCurrent()) return;
-            instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() });
             instance.ownMessages.add(messageId);
+            return instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() }).catch((error) => {
+              this.logEvent(
+                "warn",
+                "items",
+                `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${describeError3(error)}`,
+                instance.profile.id
+              );
+            });
           },
           (message, level = "error") => this.logEvent(level, "items", `\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(message)}`, instance.profile.id),
           () => !stillCurrent()
@@ -151291,9 +151689,10 @@ var FeishuBridgeRuntime = class {
    * `ItemAnswerService` re-reads it from `showItem` and enforces the
    * `(itemNumber, askEventId)` idempotence gate before anything is sent.
    *
-   * A restart empties `decisionCards`, but the card in the owner's DM is still
-   * valid: it is not rejected for that reason alone. A *tracked* card whose
-   * item/round no longer matches is stale, so it is refused.
+   * Card metadata survives a restart in local storage when available, but an
+   * untracked card in the owner's DM is still valid: it is not rejected for
+   * that reason alone. A *tracked* card whose item/round no longer matches is
+   * stale, so it is refused.
    */
   async onCardAction(instance, event) {
     if (!this.isCurrentInstance(instance)) return;
@@ -151315,21 +151714,114 @@ var FeishuBridgeRuntime = class {
     if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
       return { toast: { type: "info", content: "\u8BE5\u4E8B\u9879\u5DF2\u5904\u7406\u3002" } };
     }
-    try {
-      const result = await instance.itemAnswers.answerByOption({
+    const operatorOpenId = typeof event?.operator?.openId === "string" ? event.operator.openId : "";
+    const channel = instance.channel;
+    const budgetOverride = runtimeOverrides.cardActionBudgetMs;
+    const budgetMs = typeof budgetOverride === "number" && Number.isFinite(budgetOverride) && budgetOverride > 0 ? budgetOverride : CARD_ACTION_IMMEDIATE_BUDGET_MS;
+    let timedOut = false;
+    const answer = Promise.resolve().then(
+      () => instance.itemAnswers.answerByOption({
         itemNumber: parsed.itemNumber,
         askEventId: parsed.askEventId,
         optionIndex: parsed.optionIndex,
-        cardMessageId: messageId
-      });
-      if (!result.ok) {
-        this.logEvent("warn", "items", `\u51B3\u7B56\u5361\u7B54\u590D\u5931\u8D25\uFF1A${result.message}`, instance.profile.id);
-        return { toast: { type: "error", content: result.message } };
-      }
-      return { toast: { type: "success", content: result.message } };
-    } catch (error) {
-      this.logEvent("error", "items", `\u51B3\u7B56\u5361\u7B54\u590D\u5F02\u5E38\uFF1A${describeError3(error)}`, instance.profile.id);
+        cardMessageId: messageId,
+        // The clicked card is only handed back raw while the callback is
+        // still inside the immediate budget. After the timeout, deliver must
+        // update it (and other same-round cards) in the background as usual.
+        deferClickedCardUpdate: () => !timedOut
+      })
+    ).then(
+      (result2) => ({ kind: "result", result: result2 }),
+      (error) => ({ kind: "error", error })
+    );
+    let timer;
+    const timeout = new Promise((resolve2) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve2({ kind: "timeout" });
+      }, budgetMs);
+      timer.unref?.();
+    });
+    let outcome;
+    try {
+      outcome = await Promise.race([answer, timeout]);
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+    }
+    if (outcome.kind === "timeout") {
+      void answer.then(
+        (settled) => this.finishLateCardAction(instance, channel, operatorOpenId, settled)
+      );
+      return { toast: { type: "loading", content: "\u6B63\u5728\u63D0\u4EA4\u7B54\u590D\u2026" } };
+    }
+    if (outcome.kind === "error") {
+      this.logEvent("error", "items", `\u51B3\u7B56\u5361\u7B54\u590D\u5F02\u5E38\uFF1A${describeError3(outcome.error)}`, instance.profile.id);
       return { toast: { type: "error", content: "\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" } };
+    }
+    const result = outcome.result;
+    if (!result.ok) {
+      this.logEvent("warn", "items", `\u51B3\u7B56\u5361\u7B54\u590D\u5931\u8D25\uFF1A${result.message}`, instance.profile.id);
+      return { toast: { type: "error", content: result.message } };
+    }
+    return {
+      toast: { type: "success", content: result.message },
+      ...result.answeredCard ? { card: { type: "raw", data: result.answeredCard } } : {}
+    };
+  }
+  /** Background completion of a card answer that exceeded the immediate budget. */
+  finishLateCardAction(instance, channel, operatorOpenId, outcome) {
+    if (!this.isCurrentInstance(instance)) return;
+    if (outcome.kind === "error") {
+      this.logEvent(
+        "error",
+        "items",
+        `\u51B3\u7B56\u5361\u540E\u53F0\u7B54\u590D\u5F02\u5E38\uFF1A${describeError3(outcome.error)}`,
+        instance.profile.id
+      );
+      this.notifyLateCardActionFailure(
+        instance,
+        channel,
+        operatorOpenId,
+        "\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"
+      );
+      return;
+    }
+    const result = outcome.result;
+    if (!result.ok) {
+      this.logEvent(
+        "warn",
+        "items",
+        `\u51B3\u7B56\u5361\u540E\u53F0\u7B54\u590D\u5931\u8D25\uFF1A${result.message}`,
+        instance.profile.id
+      );
+      this.notifyLateCardActionFailure(instance, channel, operatorOpenId, result.message);
+    }
+  }
+  /** Privately tells the clicking operator when a late background answer failed. */
+  notifyLateCardActionFailure(instance, channel, operatorOpenId, message) {
+    if (!this.isCurrentInstance(instance)) return;
+    if (!channel || !operatorOpenId) return;
+    if (instance.channel !== channel || instance.state !== "connected") return;
+    if (!this.isCurrentChannel(instance, channel)) return;
+    const detail = sanitizeCliText(this.redactSecrets(message), 160) || "\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+    try {
+      void channel.send(operatorOpenId, { text: `\u7B54\u590D\u5931\u8D25\uFF1A${detail}` }).catch((error) => {
+        if (!this.isCurrentInstance(instance)) return;
+        this.logEvent(
+          "warn",
+          "items",
+          `\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\u63D0\u793A\u5931\u8D25\uFF1A${describeError3(error)}`,
+          instance.profile.id
+        );
+      });
+    } catch (error) {
+      if (!this.isCurrentInstance(instance)) return;
+      this.logEvent(
+        "warn",
+        "items",
+        `\u53D1\u9001\u51B3\u7B56\u5361\u5931\u8D25\u63D0\u793A\u5931\u8D25\uFF1A${describeError3(error)}`,
+        instance.profile.id
+      );
     }
   }
   async saveConfig(input) {
@@ -151395,7 +151887,8 @@ var FeishuBridgeRuntime = class {
           streamingReplyEnabled: payload.streamingReplyEnabled ?? target2?.streamingReplyEnabled,
           replyCardMetaFooter: payload.replyCardMetaFooter ?? target2?.replyCardMetaFooter,
           groupRecentContextMessages: payload.groupRecentContextMessages ?? target2?.groupRecentContextMessages,
-          groupRecentContextOverrides: payload.groupRecentContextOverrides ?? target2?.groupRecentContextOverrides
+          groupRecentContextOverrides: payload.groupRecentContextOverrides ?? target2?.groupRecentContextOverrides,
+          groupContextMode: payload.groupContextMode ?? target2?.groupContextMode
         },
         id
       );
@@ -151562,6 +152055,7 @@ var FeishuBridgeRuntime = class {
         instance.pushedItems.retire();
         instance.openRuns.retire();
         instance.deliveredRefs.retire();
+        instance.decisionCards.retire();
         instance.chatAvatars.clear();
         instance.panelSendDedup.clear();
         try {
@@ -151589,6 +152083,7 @@ var FeishuBridgeRuntime = class {
           await this.profileStorage.delete(pushedItemsKeyForProfile(target.id));
           await this.profileStorage.delete(openRunsKeyForProfile(target.id));
           await this.profileStorage.delete(deliveredRefsKeyForProfile(target.id));
+          await this.profileStorage.delete(decisionCardsKeyForProfile(target.id));
           await this.profileStorage.delete(avatarKeyForProfile(target.id));
           if (target.id === DEFAULT_PROFILE_ID) {
             await this.profileStorage.delete(STORAGE_KEYS.lastRefused);
@@ -152070,6 +152565,10 @@ var FeishuBridgeRuntime = class {
       });
       if (!written.ok) return { ok: false, error: written.error };
       updatedMapping = written.mapping ?? null;
+      if (this.isCurrentInstance(instance) && updatedMapping) {
+        await this.clearOpenRunsForKey(instance, mappingKey2);
+        instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot);
+      }
     } catch (error) {
       this.logEvent("error", "mapping", `\u6539\u7ED1\u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
       return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
@@ -152080,7 +152579,6 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
     }
     if (!updatedMapping) return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
-    await this.clearOpenRunsForKey(instance, mappingKey2);
     void this.syncActiveBindings(instance);
     return {
       ok: true,
@@ -152103,7 +152601,7 @@ var FeishuBridgeRuntime = class {
   async resetMappingBinding(profileId, key) {
     const resolved = await this.resolveMapping(profileId, key, false);
     if (!resolved.ok) return { ok: false, error: resolved.error };
-    const { instance, mapping } = resolved;
+    const { instance, mapping, parsed, bot } = resolved;
     const mappingKey2 = key;
     const begun = this.beginMappingSwitch(instance, mappingKey2);
     if ("result" in begun) return begun.result;
@@ -152120,6 +152618,8 @@ var FeishuBridgeRuntime = class {
         return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
       }
       await this.clearOpenRunsForKey(instance, mappingKey2);
+      if (bot) instance.bridge?.resetGroupContextCursor(parsed.chatId, bot);
+      else instance.bridge?.resetGroupContextCursor(parsed.chatId);
       void this.syncActiveBindings(instance);
       return { ok: true };
     } catch (error) {
@@ -152225,7 +152725,8 @@ var FeishuBridgeRuntime = class {
     const nowFn = runtimeOverrides.now ?? Date.now;
     const now = nowFn();
     const rawReqId = typeof clientRequestId === "string" ? clientRequestId.trim() : "";
-    const dedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : "";
+    const rawDedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : "";
+    const dedupeId = rawDedupeId ? `${key}\0${rawDedupeId}` : "";
     if (dedupeId) {
       this.prunePanelSendDedup(instance, now);
       const existing = instance.panelSendDedup.get(dedupeId);
@@ -153306,6 +153807,7 @@ async function deactivate() {
   await current?.dispose();
 }
 export {
+  CARD_ACTION_IMMEDIATE_BUDGET_MS,
   deactivate,
   activate as default,
   describeChatListError,

@@ -5,22 +5,15 @@
 // The channel SDK's `LarkChannelError` carries a `code` string; reading it
 // structurally keeps this module loadable everywhere (including tests) without
 // coupling the mapping to a class identity.
-import { sanitizeCliText } from './cli'
-import { redactSecrets } from './redact'
-
-function describeFailure(error: unknown): string {
-  if (error instanceof Error) return error.message
-  return String(error)
-}
-
 /**
- * Maps a `listChats` failure to a short, actionable Chinese hint. The raw
- * message is still redacted/sanitized and appended, but never trusted to be
- * display-safe on its own.
+ * Maps a `listChats` failure to a short, actionable Chinese hint. Only known
+ * error codes get a specific hint; unknown failures return a fixed generic
+ * message so backend error text (which may carry URLs, ids or secrets) never
+ * reaches the panel.
  */
 export function describeChatListError(
   error: unknown,
-  secrets: Iterable<string> = []
+  _secrets: Iterable<string> = []
 ): string {
   const code = (error as { code?: unknown } | null | undefined)?.code
   switch (code) {
@@ -34,6 +27,5 @@ export function describeChatListError(
     default:
       break
   }
-  const detail = sanitizeCliText(redactSecrets(describeFailure(error), secrets), 200)
-  return detail ? `读取群列表失败：${detail}` : '读取群列表失败，请稍后重试。'
+  return '读取群列表失败，请稍后重试。'
 }

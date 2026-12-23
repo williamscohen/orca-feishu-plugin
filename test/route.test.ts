@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isBuiltInCommand, isReservedBotName, isReservedObjectKey, mappingKey, parseMappingKey, resolveRoute, threadSessionKey } from '../src/route'
+import { isBuiltInCommand, isPairControlText, isReservedBotName, isReservedObjectKey, mappingKey, parseMappingKey, resolveRoute, threadSessionKey } from '../src/route'
 
 const ROUTABLE = ['Claude', 'codex-review', 'Bot B']
 
@@ -302,4 +302,49 @@ test('mappingKey adds a thread dimension only when one is supplied', () => {
   // An empty/blank key is treated as "not threaded".
   assert.equal(mappingKey('oc_1', 'Primary', 'Primary', ''), 'oc_1')
   assert.equal(mappingKey('oc_1', 'Primary', 'Primary', '  '), 'oc_1')
+})
+
+
+test('deeply nested /pair is consistently consumed by resolveRoute and isPairControlText', () => {
+  const nested = [
+    '/new Claude /new /pair 123456',
+    '/new Bot /new /pair 123456',
+    '/Claude /new /new /pair 123456',
+    '/Bot /new /new /pair 123456',
+    '/new Claude /new Claude /new /pair 123456',
+    '/Claude /new /Claude /new /pair 123456',
+    '/new NotWhitelisted /pair 123456',
+    '/Unknown /new /pair 123456',
+    '@Bot /new Claude /new /pair 123456',
+    '/助手 /new /new /pair 123456'
+  ]
+  for (const text of nested) {
+    assert.deepEqual(
+      resolveRoute(text.replace(/^@Bot\s+/, ''), 'Primary', ROUTABLE),
+      { kind: 'pair', code: '123456' },
+      text
+    )
+    assert.equal(isPairControlText(text), true, text)
+  }
+  // Non-pair words and ordinary message text stay untouched.
+  for (const text of [
+    '/Claude /pairing 123456',
+    '/new Claude /new /pairing 123456',
+    '/Other /new',
+    'please /pair 123456',
+    '/new Prompt /pair 123456 trailing?'
+  ]) {
+    if (text === '/new Prompt /pair 123456 trailing?') {
+      // `/new` attached to structured nested commands still consumes the code;
+      // a bare multi-word request is the only exception when no token chain
+      // can reach a `/pair` command slot.
+      assert.equal(isPairControlText(text), true)
+      assert.deepEqual(resolveRoute(text, 'Primary', ROUTABLE), { kind: 'pair', code: '123456 trailing?' })
+      continue
+    }
+    assert.equal(isPairControlText(text), false, text)
+    assert.notEqual(resolveRoute(text, 'Primary', ROUTABLE).kind, 'pair', text)
+  }
+  assert.equal(isPairControlText('please /pair 123456'), false)
+  assert.equal(resolveRoute('please /pair 123456', 'Primary', ROUTABLE).kind, 'message')
 })

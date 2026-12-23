@@ -53,10 +53,12 @@ import {
   ITEM_POLL_INTERVAL_MS,
   parseCardAnswerAction,
   sendDecisionCard,
+  type ItemAnswerResult,
   type OrcaItem
 } from './items'
 import {
   avatarKeyForProfile,
+  decisionCardsKeyForProfile,
   DEFAULT_APP_NAME,
   DEFAULT_PROFILE_ID,
   deliveredRefsKeyForProfile,
@@ -214,7 +216,17 @@ interface RuntimeOverrides {
   updateChecker?: UpdateCheckerOptions
   /** Test-only clock override for deterministic TTL caches. */
   now?: () => number
+  /** Test-only override of the card-action immediate response budget. */
+  cardActionBudgetMs?: number
 }
+
+/** Feishu card callbacks time out after 3 s; answer immediately within this budget. */
+export const CARD_ACTION_IMMEDIATE_BUDGET_MS = 2200
+
+type CardActionOutcome =
+  | { kind: 'result'; result: ItemAnswerResult }
+  | { kind: 'error'; error: unknown }
+  | { kind: 'timeout' }
 
 let runtimeOverrides: RuntimeOverrides = {}
 
@@ -692,7 +704,10 @@ class FeishuBridgeRuntime {
       cachedAvatar = null
     }
 
-    const decisionCards = new DecisionCardRegistry()
+    const decisionCards = new DecisionCardRegistry(this.profileStorage, profile.id)
+    // Restore bounded card metadata before the instance can serve callbacks or
+    // quoted-card replies; unreadable storage degrades to an empty registry.
+    await decisionCards.load()
     // The downloader resolves the live channel at call time, so a reconnect
     // never leaves this profile bound to a closed connection.
     const openRuns = new OpenRunStore(
@@ -1353,8 +1368,17 @@ class FeishuBridgeRuntime {
           (target) => channel.send(target, { card }),
           (messageId) => {
             if (!stillCurrent()) return
-            instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() })
             instance.ownMessages.add(messageId)
+            return instance.decisionCards
+              .remember(messageId, { ...record, createdAt: Date.now() })
+              .catch((error) => {
+                this.logEvent(
+                  'warn',
+                  'items',
+                  `保存决策卡记录失败：${describeError(error)}`,
+                  instance.profile.id
+                )
+              })
           },
           (message, level = 'error') =>
             this.logEvent(level, 'items', `发送决策卡失败：${describeError(message)}`, instance.profile.id),
@@ -1401,9 +1425,10 @@ class FeishuBridgeRuntime {
    * `ItemAnswerService` re-reads it from `showItem` and enforces the
    * `(itemNumber, askEventId)` idempotence gate before anything is sent.
    *
-   * A restart empties `decisionCards`, but the card in the owner's DM is still
-   * valid: it is not rejected for that reason alone. A *tracked* card whose
-   * item/round no longer matches is stale, so it is refused.
+   * Card metadata survives a restart in local storage when available, but an
+   * untracked card in the owner's DM is still valid: it is not rejected for
+   * that reason alone. A *tracked* card whose item/round no longer matches is
+   * stale, so it is refused.
    */
   private async onCardAction(
     instance: AppInstance,
@@ -1430,21 +1455,145 @@ class FeishuBridgeRuntime {
     if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
       return { toast: { type: 'info', content: '该事项已处理。' } }
     }
+    const operatorOpenId =
+      typeof event?.operator?.openId === 'string' ? event.operator.openId : ''
+    const channel = instance.channel
+    const budgetOverride = runtimeOverrides.cardActionBudgetMs
+    const budgetMs =
+      typeof budgetOverride === 'number' && Number.isFinite(budgetOverride) && budgetOverride > 0
+        ? budgetOverride
+        : CARD_ACTION_IMMEDIATE_BUDGET_MS
+    // Attach handlers immediately: a timed-out request leaves the answer
+    // running in the background, and an eventual rejection must be observed.
+    let timedOut = false
+    const answer: Promise<Exclude<CardActionOutcome, { kind: 'timeout' }>> = Promise.resolve()
+      .then(() =>
+        instance.itemAnswers.answerByOption({
+          itemNumber: parsed.itemNumber,
+          askEventId: parsed.askEventId,
+          optionIndex: parsed.optionIndex,
+          cardMessageId: messageId,
+          // The clicked card is only handed back raw while the callback is
+          // still inside the immediate budget. After the timeout, deliver must
+          // update it (and other same-round cards) in the background as usual.
+          deferClickedCardUpdate: () => !timedOut
+        })
+      )
+      .then(
+        (result) => ({ kind: 'result' as const, result }),
+        (error) => ({ kind: 'error' as const, error })
+      )
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<CardActionOutcome>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve({ kind: 'timeout' })
+      }, budgetMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    let outcome: CardActionOutcome
     try {
-      const result = await instance.itemAnswers.answerByOption({
-        itemNumber: parsed.itemNumber,
-        askEventId: parsed.askEventId,
-        optionIndex: parsed.optionIndex,
-        cardMessageId: messageId
-      })
-      if (!result.ok) {
-        this.logEvent('warn', 'items', `决策卡答复失败：${result.message}`, instance.profile.id)
-        return { toast: { type: 'error', content: result.message } }
-      }
-      return { toast: { type: 'success', content: result.message } }
-    } catch (error) {
-      this.logEvent('error', 'items', `决策卡答复异常：${describeError(error)}`, instance.profile.id)
+      outcome = await Promise.race([answer, timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+    if (outcome.kind === 'timeout') {
+      // Feishu aborts callbacks after 3 s. Acknowledge with a loading toast so
+      // the click is not reported as failed; handoff and card updates continue
+      // in the background, and a failure privately notifies the operator only
+      // while this exact instance is still live.
+      void answer.then((settled) =>
+        this.finishLateCardAction(instance, channel, operatorOpenId, settled)
+      )
+      return { toast: { type: 'loading', content: '正在提交答复…' } }
+    }
+    if (outcome.kind === 'error') {
+      this.logEvent('error', 'items', `决策卡答复异常：${describeError(outcome.error)}`, instance.profile.id)
       return { toast: { type: 'error', content: '答复失败，请稍后重试。' } }
+    }
+    const result = outcome.result
+    if (!result.ok) {
+      this.logEvent('warn', 'items', `决策卡答复失败：${result.message}`, instance.profile.id)
+      return { toast: { type: 'error', content: result.message } }
+    }
+    // Returning the green card raw turns the clicked card in place immediately;
+    // the same answer's updates to other owner DMs are ordinary API updates.
+    return {
+      toast: { type: 'success', content: result.message },
+      ...(result.answeredCard
+        ? { card: { type: 'raw', data: result.answeredCard } }
+        : {})
+    }
+  }
+
+  /** Background completion of a card answer that exceeded the immediate budget. */
+  private finishLateCardAction(
+    instance: AppInstance,
+    channel: LarkChannel | null,
+    operatorOpenId: string,
+    outcome: Exclude<CardActionOutcome, { kind: 'timeout' }>
+  ): void {
+    if (!this.isCurrentInstance(instance)) return
+    if (outcome.kind === 'error') {
+      this.logEvent(
+        'error',
+        'items',
+        `决策卡后台答复异常：${describeError(outcome.error)}`,
+        instance.profile.id
+      )
+      this.notifyLateCardActionFailure(
+        instance,
+        channel,
+        operatorOpenId,
+        '答复失败，请稍后重试。'
+      )
+      return
+    }
+    const result = outcome.result
+    if (!result.ok) {
+      this.logEvent(
+        'warn',
+        'items',
+        `决策卡后台答复失败：${result.message}`,
+        instance.profile.id
+      )
+      this.notifyLateCardActionFailure(instance, channel, operatorOpenId, result.message)
+    }
+  }
+
+  /** Privately tells the clicking operator when a late background answer failed. */
+  private notifyLateCardActionFailure(
+    instance: AppInstance,
+    channel: LarkChannel | null,
+    operatorOpenId: string,
+    message: string
+  ): void {
+    // Strict lifecycle gate: a deleted profile must never receive this DM.
+    if (!this.isCurrentInstance(instance)) return
+    if (!channel || !operatorOpenId) return
+    if (instance.channel !== channel || instance.state !== 'connected') return
+    if (!this.isCurrentChannel(instance, channel)) return
+    const detail = sanitizeCliText(this.redactSecrets(message), 160) || '请稍后重试。'
+    try {
+      void channel
+        .send(operatorOpenId, { text: `答复失败：${detail}` })
+        .catch((error: unknown) => {
+          if (!this.isCurrentInstance(instance)) return
+          this.logEvent(
+            'warn',
+            'items',
+            `发送决策卡失败提示失败：${describeError(error)}`,
+            instance.profile.id
+          )
+        })
+    } catch (error) {
+      if (!this.isCurrentInstance(instance)) return
+      this.logEvent(
+        'warn',
+        'items',
+        `发送决策卡失败提示失败：${describeError(error)}`,
+        instance.profile.id
+      )
     }
   }
 
@@ -1555,7 +1704,8 @@ class FeishuBridgeRuntime {
           groupRecentContextMessages:
             payload.groupRecentContextMessages ?? target?.groupRecentContextMessages,
           groupRecentContextOverrides:
-            payload.groupRecentContextOverrides ?? target?.groupRecentContextOverrides
+            payload.groupRecentContextOverrides ?? target?.groupRecentContextOverrides,
+          groupContextMode: payload.groupContextMode ?? target?.groupContextMode
         },
         id
       )
@@ -1772,6 +1922,7 @@ class FeishuBridgeRuntime {
         instance.pushedItems.retire()
         instance.openRuns.retire()
         instance.deliveredRefs.retire()
+        instance.decisionCards.retire()
         instance.chatAvatars.clear()
         instance.panelSendDedup.clear()
         try {
@@ -1812,6 +1963,7 @@ class FeishuBridgeRuntime {
           // deleted profile only; a same-id rebuild starts with neither.
           await this.profileStorage.delete(openRunsKeyForProfile(target.id))
           await this.profileStorage.delete(deliveredRefsKeyForProfile(target.id))
+          await this.profileStorage.delete(decisionCardsKeyForProfile(target.id))
           // Cached bot avatar is per-profile plugin storage; delete it with
           // the profile so a same-id rebuild never inherits a stale image.
           await this.profileStorage.delete(avatarKeyForProfile(target.id))
@@ -2446,6 +2598,12 @@ class FeishuBridgeRuntime {
       // A delete may have retired the profile while the write was queued; the
       // write itself succeeded, but the panel must not claim a live binding.
       updatedMapping = written.mapping ?? null
+      if (this.isCurrentInstance(instance) && updatedMapping) {
+        await this.clearOpenRunsForKey(instance, mappingKey)
+        // A rebind starts a fresh Orca session, so the next turn reads a full
+        // bounded group-context window instead of continuing the old cursor.
+        instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot)
+      }
     } catch (error) {
       this.logEvent('error', 'mapping', `改绑会话失败：${describeError(error)}`, instance.profile.id)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
@@ -2456,7 +2614,6 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '应用已删除，操作已取消。' }
     }
     if (!updatedMapping) return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
-    await this.clearOpenRunsForKey(instance, mappingKey)
     void this.syncActiveBindings(instance)
     // Built after releasing the lease so the panel receives the real live
     // busy state (false unless another switch already started).
@@ -2488,7 +2645,7 @@ class FeishuBridgeRuntime {
     // empty primary must remain resettable from the panel).
     const resolved = await this.resolveMapping(profileId, key, false)
     if (!resolved.ok) return { ok: false, error: resolved.error }
-    const { instance, mapping } = resolved
+    const { instance, mapping, parsed, bot } = resolved
     const mappingKey = key as string
     // One synchronous segment: idleness check + claiming the switch gate,
     // immediately after resolveMapping returns.
@@ -2510,6 +2667,10 @@ class FeishuBridgeRuntime {
         return { ok: false, error: '应用已删除，操作已取消。' }
       }
       await this.clearOpenRunsForKey(instance, mappingKey)
+      // A reset starts a new Orca session on the next message: drop the
+      // group-context cursor for this `(chat, bot)` so it reads a full window.
+      if (bot) instance.bridge?.resetGroupContextCursor(parsed.chatId, bot)
+      else instance.bridge?.resetGroupContextCursor(parsed.chatId)
       void this.syncActiveBindings(instance)
       return { ok: true }
     } catch (error) {
@@ -2631,7 +2792,11 @@ class FeishuBridgeRuntime {
     const nowFn = runtimeOverrides.now ?? Date.now
     const now = nowFn()
     const rawReqId = typeof clientRequestId === 'string' ? clientRequestId.trim() : ''
-    const dedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : ''
+    const rawDedupeId = rawReqId ? rawReqId.slice(0, PANEL_SEND_CLIENT_ID_MAX_LENGTH) : ''
+    // Namespace by the validated session key within this profile's instance:
+    // different session keys in the same profile may legitimately use the same
+    // panel-generated request id without colliding (dedup is per profile).
+    const dedupeId = rawDedupeId ? `${key as string}\u0000${rawDedupeId}` : ''
     if (dedupeId) {
       this.prunePanelSendDedup(instance, now)
       const existing = instance.panelSendDedup.get(dedupeId)

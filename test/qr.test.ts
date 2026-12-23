@@ -107,6 +107,10 @@ test('a successful scan hands the secret to the caller but never to a panel even
     'im.message.receive_v1',
     'im.message.recalled_v1'
   ])
+  // Decision-card taps reach the worker through the callback subscription;
+  // no extra OAuth scope or event is added for it.
+  assert.deepEqual(options?.addons?.callbacks?.items, ['card.action.trigger'])
+  assert.equal(options?.addons?.scopes?.tenant?.includes('im:message.group_msg'), false)
 })
 
 test('tenant_brand lark selects the international domain', async () => {

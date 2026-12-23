@@ -4228,7 +4228,7 @@ test('a DM never reads group history even when the feature is enabled', async ()
   }
 })
 
-test('group context is fetched per turn and never cached or persisted', async () => {
+test('window mode fetches group context per turn and never caches or persists it', async () => {
   const { calls, source } = historySpy([historyItem('g0', 'ou_alice', 'old note', 1)])
   const scripted = scriptedGateway()
   const ctx = setup(
@@ -4236,7 +4236,7 @@ test('group context is fetched per turn and never cached or persisted', async ()
     {
       gateway: scripted.gateway,
       groupHistory: source,
-      config: { groupRecentContextMessages: 5 }
+      config: { groupRecentContextMessages: 5, groupContextMode: 'window' }
     }
   )
   try {
@@ -4257,6 +4257,171 @@ test('group context is fetched per turn and never cached or persisted', async ()
     assert.deepEqual([...ctx.storage.data.keys()], ['mappings'])
     assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('old note'), false)
   } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('incremental group context fetches once per turn, injects only newer messages, and resets on /new or panel reset', async () => {
+  let items = [
+    historyItem('g-old', 'ou_alice', 'old note', 10),
+    historyItem('g-second', 'ou_bob', 'second note', 20)
+  ]
+  const calls: Array<{ chatId: string; limit: number }> = []
+  const source: GroupHistorySource = {
+    async fetchRecent(chatId, limit) {
+      calls.push({ chatId, limit })
+      return items
+    }
+  }
+  const scripted = scriptedGateway()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: scripted.gateway,
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  const bodyAt = (index: number): string => scripted.handoffs[index] ?? ''
+  try {
+    // First turn in this session reads the recent window.
+    await ctx.bridge.handleMessage(group('g-turn-1'))
+    await settle(ctx.bridge)
+    assert.deepEqual(calls, [{ chatId: 'oc_group', limit: 6 }])
+    assert.match(bodyAt(0), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(0), /old note/)
+    assert.match(bodyAt(0), /second note/)
+
+    // Same page, no newer messages: still exactly one bounded list call, but no block.
+    await ctx.bridge.handleMessage(group('g-turn-2'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 2)
+    assert.match(bodyAt(1), /\[ref: g-turn-2\]/)
+    assert.equal(bodyAt(1).includes('GROUP_CONTEXT'), false)
+
+    // A new id at the cursor's last millisecond is kept; older/same-ms seen rows are filtered.
+    items = [
+      historyItem('g-old', 'ou_alice', 'old note', 10),
+      historyItem('g-second', 'ou_bob', 'second note', 20),
+      historyItem('g-same-new', 'ou_carol', 'same millisecond new note', 20)
+    ]
+    await ctx.bridge.handleMessage(group('g-turn-3'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 3)
+    assert.match(bodyAt(2), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(2), /same millisecond new note/)
+    assert.equal(bodyAt(2).includes('old note'), false)
+    assert.equal(bodyAt(2).includes('second note'), false)
+
+    // A newer timestamp keeps only messages after the cursor.
+    items = [
+      ...items,
+      historyItem('g-newer', 'ou_carol', 'brand new note', 30)
+    ]
+    await ctx.bridge.handleMessage(group('g-turn-4'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 4)
+    assert.match(bodyAt(3), /brand new note/)
+    assert.equal(bodyAt(3).includes('same millisecond new note'), false)
+
+    // `/new` clears the cursor so the next turn reads a full window again.
+    await ctx.bridge.handleMessage(group('g-new', 'ou_stranger', '/new'))
+    await settle(ctx.bridge)
+    await ctx.bridge.handleMessage(group('g-turn-5'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 5)
+    assert.match(bodyAt(4), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(4), /old note/)
+    assert.match(bodyAt(4), /brand new note/)
+
+    // A panel-side session reset clears the same in-memory cursor.
+    await ctx.bridge.handleMessage(group('g-turn-6'))
+    await settle(ctx.bridge)
+    assert.equal(bodyAt(5).includes('GROUP_CONTEXT'), false)
+    ctx.bridge.resetGroupContextCursor('oc_group', 'TestBot')
+    await ctx.bridge.handleMessage(group('g-turn-7'))
+    await settle(ctx.bridge)
+    assert.match(bodyAt(6), /<<<GROUP_CONTEXT\n/)
+    assert.match(bodyAt(6), /old note/)
+    assert.equal(calls.length, 7)
+    for (const call of calls) assert.deepEqual(call, { chatId: 'oc_group', limit: 6 })
+    // Nothing about the history (or cursor) is persisted in plugin storage.
+    assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('old note'), false)
+    assert.equal(JSON.stringify([...ctx.storage.data.values()]).includes('lastCreateTime'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a recalled or failed handoff does not advance the incremental group-context cursor', async () => {
+  const { calls, source } = historySpy([historyItem('g-old', 'ou_alice', 'old note', 10)])
+  let mode: 'hold' | 'fail' | 'ok' = 'hold'
+  const attempts: string[] = []
+  const entered = deferred()
+  const release = deferred()
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async readReply() {
+      return emptyRead()
+    },
+    async sendHandoff({ body }) {
+      attempts.push(body)
+      if (mode === 'hold') {
+        entered.resolve(undefined)
+        await release.promise
+      }
+      if (mode === 'fail') throw new Error('handoff down')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_group: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      groupHistory: source,
+      config: { groupRecentContextMessages: 5 }
+    }
+  )
+  try {
+    // Turn 1: handoff starts, then the triggering message is recalled before
+    // the send resolves. The fetched page must not become the cursor yet.
+    await ctx.bridge.handleMessage(group('g-recall', 'ou_stranger', 'recall me'))
+    await entered.promise
+    await ctx.bridge.handleRecall('g-recall', 'oc_group')
+    release.resolve(undefined)
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 1)
+    assert.equal(attempts.length, 1)
+    assert.match(attempts[0]!, /old note/)
+
+    // Turn 2: the handoff fails. The previous batch is still injected and the
+    // failed turn leaves the cursor unmoved too.
+    mode = 'fail'
+    await ctx.bridge.handleMessage(group('g-fail', 'ou_stranger', 'fail me'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 2)
+    assert.equal(attempts.length, 2)
+    assert.match(attempts[1]!, /<<<GROUP_CONTEXT\n/)
+    assert.match(attempts[1]!, /old note/)
+
+    // Turn 3 finally succeeds: the same batch is still present, then commits.
+    mode = 'ok'
+    await ctx.bridge.handleMessage(group('g-ok', 'ou_stranger', 'ok'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 3)
+    assert.equal(attempts.length, 3)
+    assert.match(attempts[2]!, /<<<GROUP_CONTEXT\n/)
+    assert.match(attempts[2]!, /old note/)
+
+    // Turn 4 has no new messages, so the cursor committed by turn 3 applies.
+    await ctx.bridge.handleMessage(group('g-after', 'ou_stranger', 'after'))
+    await settle(ctx.bridge)
+    assert.equal(calls.length, 4)
+    assert.equal(attempts[3]!.includes('GROUP_CONTEXT'), false)
+  } finally {
+    release.resolve(undefined)
     ctx.stateFile.cleanup()
   }
 })
@@ -7991,7 +8156,14 @@ test('foreground timeout persists an open run; recall, /new and TTL expiry clear
 
 test('startup recovery applies TTL, async switch, policy and delivered gates in order', async () => {
   const clock = { now: 1_000_000 }
-  const storage = memoryStorage({ mappings: DM_MAPPING })
+  const storage = memoryStorage({
+    mappings: {
+      ...DM_MAPPING,
+      oc_dm_expired: { orcaChatId: 'chat-1', updatedAt: 1 },
+      oc_dm_policy: { orcaChatId: 'chat-1', updatedAt: 1 },
+      oc_dm_delivered: { orcaChatId: 'chat-1', updatedAt: 1 }
+    }
+  })
   const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
   const deliveredRefs = new DeliveredRefStore(storage, 'default')
   await openRuns.put(recoveryRecord({ key: 'oc_dm_1', messageId: 'm-valid', handoffRef: 'r-valid' }))
@@ -8069,7 +8241,7 @@ test('startup recovery applies TTL, async switch, policy and delivered gates in 
   }
 
   // Gate 2: async push disabled drops every pending run instead of watching.
-  const storage2 = memoryStorage()
+  const storage2 = memoryStorage({ mappings: DM_MAPPING })
   const openRuns2 = new OpenRunStore(storage2, 'default', { now: () => clock.now })
   const deliveredRefs2 = new DeliveredRefStore(storage2, 'default')
   await openRuns2.put(recoveryRecord({ key: 'oc_dm_1', messageId: 'm-off', handoffRef: 'r-off' }))
@@ -8946,6 +9118,151 @@ test('recovery fails closed when delivered refs cannot be read and retries once 
     )
     assert.equal(openRuns.entries().length, 0)
     assert.equal(deliveredRefs.has('r-retry'), true)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a first openRuns read failure still loads delivered refs and blocks duplicate foreground delivery', async () => {
+  const clock = { now: 12_500_000 }
+  const base = memoryStorage({ mappings: DM_MAPPING })
+  await new DeliveredRefStore(base, 'default').remember('m-fg-dup', 'm-fg-dup')
+  let openReadFailures = 0
+  let deliveredReads = 0
+  const storage: MemoryStorage = {
+    data: base.data,
+    async get(key) {
+      if (key.startsWith('openRuns') && openReadFailures === 0) {
+        openReadFailures += 1
+        throw new Error('openRuns read failed')
+      }
+      if (key.startsWith('deliveredRefs')) deliveredReads += 1
+      return base.get(key)
+    },
+    async set(key, value) {
+      return base.set(key, value)
+    },
+    async delete(key) {
+      base.data.delete(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  let handoffBody = ''
+  let handoffSent = false
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffBody = body
+      handoffSent = true
+    },
+    async readReply() {
+      if (!handoffSent) return { text: null, state: 'done', entries: [], limited: false }
+      const dynamic = handoffBody
+        .replace(HANDOFF_STATIC_PREFIX, '')
+        .replace(/\n\[ref: m-fg-dup\]$/, '')
+      return {
+        text: null,
+        state: 'done',
+        entries: [
+          handoffEntry(dynamic, 'user-1', 'm-fg-dup'),
+          { kind: 'message', role: 'assistant', text: 'duplicate foreground reply' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
+    assert.equal(openReadFailures, 1)
+    assert.equal(deliveredReads, 1, 'delivered refs must still load when openRuns fails')
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-dup', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(
+      ctx.sent.some((record) => JSON.stringify(record.input).includes('duplicate foreground reply')),
+      false
+    )
+    assert.equal(deliveredReads, 1, 'a loaded delivered-ref ring must not re-read storage')
+    assert.equal(openRuns.entries().length, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('a first openRuns read failure still loads delivered refs and blocks duplicate background delivery', async () => {
+  const clock = { now: 13_500_000 }
+  const base = memoryStorage({ mappings: DM_MAPPING })
+  await new DeliveredRefStore(base, 'default').remember('m-bg-dup', 'm-bg-dup')
+  let openReadFailures = 0
+  let deliveredReads = 0
+  const storage: MemoryStorage = {
+    data: base.data,
+    async get(key) {
+      if (key.startsWith('openRuns') && openReadFailures === 0) {
+        openReadFailures += 1
+        throw new Error('openRuns read failed')
+      }
+      if (key.startsWith('deliveredRefs')) deliveredReads += 1
+      return base.get(key)
+    },
+    async set(key, value) {
+      return base.set(key, value)
+    },
+    async delete(key) {
+      base.data.delete(key)
+    }
+  }
+  const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+  const deliveredRefs = new DeliveredRefStore(storage, 'default')
+  const turn = asyncTurnGateway('chat-1')
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway: turn.gateway,
+      storage,
+      openRuns,
+      deliveredRefs,
+      now: () => clock.now,
+      sleep: async (ms) => {
+        clock.now += ms
+      },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 30, asyncTtlMs: 60_000 },
+      config: { asyncPushEnabled: true }
+    }
+  )
+  try {
+    assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
+    assert.equal(openReadFailures, 1)
+    assert.equal(deliveredReads, 1, 'delivered refs must still load when openRuns fails')
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-bg-dup', 'hello')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    turn.answer('duplicate background reply', 'm-bg-dup', 'user-1')
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(
+      ctx.sent.some((record) => JSON.stringify(record.input).includes('duplicate background reply')),
+      false
+    )
+    assert.equal(deliveredReads, 1, 'a loaded delivered-ref ring must not re-read storage')
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(openRuns.entries().length, 0)
   } finally {
     ctx.stateFile.cleanup()
   }

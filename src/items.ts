@@ -308,6 +308,8 @@ export class PushedItemsTracker {
 export interface ItemAnswerResult {
   ok: boolean
   message: string
+  /** The answered card actually applied to the clicked message, when any. */
+  answeredCard?: object
 }
 
 export interface ItemAnswerDeps {
@@ -383,18 +385,28 @@ export class ItemAnswerService {
     })
   }
 
-  /** A button click: the option is re-resolved by `showItem`, never trusted. */
+  /**
+   * A button click: the option is re-resolved by `showItem`, never trusted.
+   * `deferClickedCardUpdate` is supplied by the 2.2 s callback budget so the
+   * clicked card is returned raw for an immediate in-place update instead of
+   * waiting on the serial `updateCard` call; other same-round cards still
+   * update asynchronously.
+   */
   async answerByOption(input: {
     itemNumber: number
     askEventId: string
     optionIndex: number
     cardMessageId: string
+    deferClickedCardUpdate?: () => boolean
   }): Promise<ItemAnswerResult> {
     return this.answer(input.itemNumber, {
       kind: 'option',
       optionIndex: input.optionIndex,
       askEventId: input.askEventId,
-      cardMessageId: input.cardMessageId
+      cardMessageId: input.cardMessageId,
+      ...(input.deferClickedCardUpdate
+        ? { deferClickedCardUpdate: input.deferClickedCardUpdate }
+        : {})
     })
   }
 
@@ -402,7 +414,13 @@ export class ItemAnswerService {
     itemNumber: number,
     input:
       | { kind: 'text'; text: string; askEventId?: string; cardMessageId?: string }
-      | { kind: 'option'; optionIndex: number; askEventId: string; cardMessageId: string }
+      | {
+          kind: 'option'
+          optionIndex: number
+          askEventId: string
+          cardMessageId: string
+          deferClickedCardUpdate?: () => boolean
+        }
   ): Promise<ItemAnswerResult> {
     if (!Number.isInteger(itemNumber) || itemNumber <= 0) {
       return { ok: false, message: '请提供有效的事项编号。' }
@@ -462,7 +480,8 @@ export class ItemAnswerService {
         ask,
         label,
         bot,
-        'cardMessageId' in input ? input.cardMessageId : undefined
+        'cardMessageId' in input ? input.cardMessageId : undefined,
+        input.kind === 'option' ? input.deferClickedCardUpdate : undefined
       )
     } finally {
       this.inFlight.delete(key)
@@ -480,12 +499,56 @@ export class ItemAnswerService {
     }
   }
 
+  private async updateTrackedCard(
+    messageId: string,
+    input: { itemNumber: number; botName: string; title: string; answer: string }
+  ): Promise<object | undefined> {
+    const card2 = buildAnsweredDecisionCard(input)
+    try {
+      await this.deps.updateCard(messageId, card2)
+      return card2
+    } catch (error) {
+      // A card created before the v0.5.0 Card 2.0 upgrade may reject a
+      // version change in place; retry once with the legacy Card 1.0 shape
+      // so the older card still turns green. Never block the answer itself.
+      this.deps.log(
+        `更新决策卡失败（Card 2.0），尝试旧版卡片：${error instanceof Error ? error.message : String(error)}`,
+        'warn'
+      )
+      try {
+        const legacy = buildLegacyAnsweredDecisionCard(input)
+        await this.deps.updateCard(messageId, legacy)
+        return legacy
+      } catch (retryError) {
+        this.deps.log(
+          `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`,
+          'error'
+        )
+        return undefined
+      }
+    } finally {
+      await this.forgetTrackedCard(messageId)
+    }
+  }
+
+  private async forgetTrackedCard(messageId: string): Promise<void> {
+    try {
+      await this.deps.registry.forget(messageId)
+    } catch (forgetError) {
+      this.deps.log(
+        `保存决策卡记录失败：${forgetError instanceof Error ? forgetError.message : String(forgetError)}`,
+        'warn'
+      )
+    }
+  }
+
   private async deliver(
     item: OrcaItem,
     ask: OrcaItemAsk,
     label: string,
     bot: string,
-    cardMessageId: string | undefined
+    cardMessageId: string | undefined,
+    deferClickedCardUpdate?: () => boolean
   ): Promise<ItemAnswerResult> {
     const title = clean(item.title, 120)
     const body = [
@@ -520,38 +583,66 @@ export class ItemAnswerService {
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
     }
+    const message = `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
+    const clicked = cardMessageId === undefined ? null : updates.get(cardMessageId) ?? null
+    // Only a tracked Card 2.0 card may use the deferred raw fast path. An
+    // untracked click (e.g. a card sent before the worker restarted) has no
+    // record confirming Card 2.0 and must go through updateTrackedCard's
+    // Card 2.0 -> legacy Card 1.0 fallback instead.
+    if (
+      cardMessageId !== undefined &&
+      clicked !== null &&
+      deferClickedCardUpdate?.() === true
+    ) {
+      // Still inside the callback budget: skip the serial updateCard for the
+      // clicked card and hand its green raw card straight back to the callback
+      // for an immediate in-place update. Other same-round cards and every
+      // registry forget run in the background; failures are logged and
+      // swallowed so they can never surface as an unhandled rejection.
+      const answeredCard = buildAnsweredDecisionCard({
+        itemNumber: item.number,
+        botName: bot,
+        title: clicked?.title || title,
+        answer: label
+      })
+      const remaining = [...updates.entries()].filter(
+        ([messageId]) => messageId !== cardMessageId
+      )
+      void (async () => {
+        // Start the clicked card's forget immediately; a slow update to a
+        // different DM card must not keep the stale clicked record around.
+        const clickedForgotten = this.forgetTrackedCard(cardMessageId)
+        for (const [messageId, record] of remaining) {
+          await this.updateTrackedCard(messageId, {
+            itemNumber: item.number,
+            botName: bot,
+            title: record?.title || title,
+            answer: label
+          })
+        }
+        await clickedForgotten
+      })().catch((error) => {
+        this.deps.log(
+          `后台更新决策卡失败：${error instanceof Error ? error.message : String(error)}`,
+          'warn'
+        )
+      })
+      return { ok: true, message, answeredCard }
+    }
+    let answeredCard: object | undefined
     for (const [messageId, record] of updates) {
-      const input = {
+      const applied = await this.updateTrackedCard(messageId, {
         itemNumber: item.number,
         botName: bot,
         title: record?.title || title,
         answer: label
-      }
-      try {
-        await this.deps.updateCard(messageId, buildAnsweredDecisionCard(input))
-      } catch (error) {
-        // A card created before the v0.5.0 Card 2.0 upgrade may reject a
-        // version change in place; retry once with the legacy Card 1.0 shape
-        // so the older card still turns green. Never block the answer itself.
-        this.deps.log(
-          `更新决策卡失败（Card 2.0），尝试旧版卡片：${error instanceof Error ? error.message : String(error)}`,
-          'warn'
-        )
-        try {
-          await this.deps.updateCard(messageId, buildLegacyAnsweredDecisionCard(input))
-        } catch (retryError) {
-          this.deps.log(
-            `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`,
-            'error'
-          )
-        }
-      } finally {
-        this.deps.registry.forget(messageId)
-      }
+      })
+      if (messageId === cardMessageId) answeredCard = applied
     }
     return {
       ok: true,
-      message: `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
+      message,
+      ...(answeredCard ? { answeredCard } : {})
     }
   }
 }
@@ -564,7 +655,7 @@ export class ItemAnswerService {
 export async function sendDecisionCard(
   targets: readonly string[],
   send: (target: string) => Promise<unknown>,
-  remember: (messageId: string) => void,
+  remember: (messageId: string) => unknown,
   log: (message: string, level?: LogLevel) => void,
   shouldStop?: () => boolean
 ): Promise<boolean> {
@@ -581,7 +672,13 @@ export async function sendDecisionCard(
         result && typeof result === 'object' && 'messageId' in result
           ? (result as { messageId?: unknown }).messageId
           : undefined
-      if (typeof messageId === 'string' && messageId) remember(messageId)
+      if (typeof messageId === 'string' && messageId) {
+        try {
+          await remember(messageId)
+        } catch (error) {
+          log(error instanceof Error ? error.message : String(error), 'error')
+        }
+      }
     } catch (error) {
       log(error instanceof Error ? error.message : String(error), 'error')
     }

@@ -17,6 +17,8 @@
 014d0b96668b730abb70824b96dcf692f8ebcbcf:test/progress.test.ts:aws-access-token:196
 014d0b96668b730abb70824b96dcf692f8ebcbcf:test/progress.test.ts:aws-access-token:206
 
-# Fake fixture in test/bridge.test.ts introduced by 8aa8c34.
-# The current tree uses a low-entropy placeholder instead.
+# Fake fixture in test/bridge.test.ts introduced by 8aa8c34 on the parallel
+# feat/v0.9-open-runs branch. `fetch-depth: 0` scans every branch, while the
+# current tree uses a low-entropy placeholder that matches no rule. Drop this
+# line once that branch is deleted.
 8aa8c3425cf49c8000828a162241f07db33e30d6:test/bridge.test.ts:generic-api-key:8128

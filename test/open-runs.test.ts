@@ -85,6 +85,7 @@ test('normalizeOpenRun rejects missing ids, bad hashes, negative counts and non-
   assert.equal(normalizeOpenRun({ ...record(), baselineEntryHash: 'not-a-hash' }), null)
   assert.equal(normalizeOpenRun({ ...record(), baselineCount: -1 }), null)
   assert.equal(normalizeOpenRun({ ...record(), ttlMs: 0 }), null)
+  assert.equal(normalizeOpenRun({ ...record(), ttlMs: 0.5 }), null)
   assert.equal(normalizeOpenRun({ ...record(), startedAt: Number.NaN }), null)
   assert.equal(normalizeOpenRun({ ...record(), chatType: 'other' }), null)
   assert.equal(normalizeOpenRun({ ...record(), senderId: 'bad\nid' }), null)
