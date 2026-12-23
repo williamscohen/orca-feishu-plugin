@@ -61,6 +61,7 @@ import {
   decisionCardsKeyForProfile,
   DEFAULT_APP_NAME,
   DEFAULT_PROFILE_ID,
+  deliveredRefsKeyForProfile,
   findDuplicateAppId,
   isBlankAppProfile,
   isValidProfileId,
@@ -68,6 +69,7 @@ import {
   MAX_APPS,
   nextProfileId,
   normalizeAppProfile,
+  openRunsKeyForProfile,
   pushedItemsKeyForProfile,
   normalizeAppProfiles,
   normalizeStringList,
@@ -104,6 +106,7 @@ import {
   RefusedRecorder
 } from './refused'
 import { ReferenceExpander, type RawReferenceItem } from './reference'
+import { DeliveredRefStore, OpenRunStore } from './open-runs'
 import { parseMappingKey, resolveRoute } from './route'
 import {
   buildSessionBinding,
@@ -316,6 +319,12 @@ interface AppInstance {
   itemAnswers: ItemAnswerService
   /** Persistent dedupe of pushed `(itemNumber, askEventId)` rounds. */
   pushedItems: PushedItemsTracker
+  /** Persisted minimal recovery metadata for sent handoffs awaiting a reply. */
+  openRuns: OpenRunStore
+  /** Bounded delivered `(messageId, ref)` ring for restart idempotency. */
+  deliveredRefs: DeliveredRefStore
+  /** Pending runs recovered by the most recent connect/reconnect pass. */
+  recoveredRuns?: number
   /**
    * Bounded set of card ids this app sent (progress/decision cards). Reference
    * expansion skips them so quoting our own card never grows the reference chain.
@@ -701,6 +710,12 @@ class FeishuBridgeRuntime {
     await decisionCards.load()
     // The downloader resolves the live channel at call time, so a reconnect
     // never leaves this profile bound to a closed connection.
+    const openRuns = new OpenRunStore(
+      this.profileStorage,
+      profile.id,
+      runtimeOverrides.now ? { now: runtimeOverrides.now } : undefined
+    )
+    const deliveredRefs = new DeliveredRefStore(this.profileStorage, profile.id)
     let instance: AppInstance
     const media = new MediaStore({
       profileId: profile.id,
@@ -804,6 +819,8 @@ class FeishuBridgeRuntime {
           this.logEvent(level, 'items', message, instance.profile.id)
       }),
       pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
+      openRuns,
+      deliveredRefs,
       ownMessages: new OwnMessageIds(),
       itemSnapshots: new Map<string, string>(),
       observability: new ProfileObservability(),
@@ -885,11 +902,18 @@ class FeishuBridgeRuntime {
         recentTasks: snapshot.recentTasks,
         ...(instance?.pendingItemsCount !== undefined
           ? { pendingItemsCount: instance.pendingItemsCount }
+          : {}),
+        ...(instance?.recoveredRuns !== undefined && instance.recoveredRuns > 0
+          ? { recoveredRuns: instance.recoveredRuns }
           : {})
       }
     })
     const primary = profiles[0]
     const newest = primary?.refusedHistory[0]
+    const recoveredRuns = profiles.reduce(
+      (sum, profile) => sum + (profile.recoveredRuns ?? 0),
+      0
+    )
     return {
       state: aggregateState(profiles.map((profile) => profile.state)),
       error: profiles.find((profile) => profile.error)?.error ?? null,
@@ -900,6 +924,7 @@ class FeishuBridgeRuntime {
       profiles,
       connectedCount: profiles.filter((profile) => profile.state === 'connected').length,
       totalCount: profiles.length,
+      ...(recoveredRuns > 0 ? { recoveredRuns } : {}),
       ...(systemCaStatus ? { systemCa: { ...systemCaStatus } } : {})
     }
   }
@@ -1895,6 +1920,8 @@ class FeishuBridgeRuntime {
         instance.mappings.retire()
         instance.refusedRecorder.retire()
         instance.pushedItems.retire()
+        instance.openRuns.retire()
+        instance.deliveredRefs.retire()
         instance.decisionCards.retire()
         instance.chatAvatars.clear()
         instance.panelSendDedup.clear()
@@ -1932,6 +1959,10 @@ class FeishuBridgeRuntime {
           // Local runtime state: the next (possibly new) profile with this id
           // must start with a clean item history.
           await this.profileStorage.delete(pushedItemsKeyForProfile(target.id))
+          // Pending recovery metadata and the delivered-ref ring belong to the
+          // deleted profile only; a same-id rebuild starts with neither.
+          await this.profileStorage.delete(openRunsKeyForProfile(target.id))
+          await this.profileStorage.delete(deliveredRefsKeyForProfile(target.id))
           await this.profileStorage.delete(decisionCardsKeyForProfile(target.id))
           // Cached bot avatar is per-profile plugin storage; delete it with
           // the profile so a same-id rebuild never inherits a stale image.
@@ -2567,6 +2598,12 @@ class FeishuBridgeRuntime {
       // A delete may have retired the profile while the write was queued; the
       // write itself succeeded, but the panel must not claim a live binding.
       updatedMapping = written.mapping ?? null
+      if (this.isCurrentInstance(instance) && updatedMapping) {
+        await this.clearOpenRunsForKey(instance, mappingKey)
+        // A rebind starts a fresh Orca session, so the next turn reads a full
+        // bounded group-context window instead of continuing the old cursor.
+        instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot)
+      }
     } catch (error) {
       this.logEvent('error', 'mapping', `改绑会话失败：${describeError(error)}`, instance.profile.id)
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
@@ -2577,9 +2614,6 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '应用已删除，操作已取消。' }
     }
     if (!updatedMapping) return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
-    // A rebind starts a fresh Orca session, so the next turn reads a full
-    // bounded group-context window instead of continuing the old cursor.
-    instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot)
     void this.syncActiveBindings(instance)
     // Built after releasing the lease so the panel receives the real live
     // busy state (false unless another switch already started).
@@ -2632,6 +2666,7 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: '应用已删除，操作已取消。' }
       }
+      await this.clearOpenRunsForKey(instance, mappingKey)
       // A reset starts a new Orca session on the next message: drop the
       // group-context cursor for this `(chat, bot)` so it reads a full window.
       if (bot) instance.bridge?.resetGroupContextCursor(parsed.chatId, bot)
@@ -2643,6 +2678,24 @@ class FeishuBridgeRuntime {
       return { ok: false, error: '保存会话绑定失败，旧绑定已保留。' }
     } finally {
       lease.release()
+    }
+  }
+
+  /**
+   * Removes pending recovery rows for a binding that was reset or rebound,
+   * including while no channel is connected. Cleanup is best effort so a
+   * failed storage write never reports a successful mapping mutation as failed.
+   */
+  private async clearOpenRunsForKey(instance: AppInstance, key: string): Promise<void> {
+    try {
+      await instance.openRuns.removeByKey(key)
+    } catch (error) {
+      this.logEvent(
+        'warn',
+        'mapping',
+        `清理会话待恢复任务失败：${describeError(error)}`,
+        instance.profile.id
+      )
     }
   }
 
@@ -3024,6 +3077,7 @@ class FeishuBridgeRuntime {
       }
       if (this.disposed) return { ok: false, error: '插件正在停止。' }
       this.setInstanceState(instance, 'connecting')
+      instance.recoveredRuns = undefined
       instance.bridge?.stop()
       instance.bridge = null
       instance.chatNames.clear()
@@ -3286,9 +3340,21 @@ class FeishuBridgeRuntime {
         media: instance.media,
         outboundImages: this.outboundImages,
         outboundFiles: this.outboundFiles,
-        onPair: (message) => this.attemptPair(instance, message)
+        onPair: (message) => this.attemptPair(instance, message),
+        openRuns: instance.openRuns,
+        deliveredRefs: instance.deliveredRefs,
+        ...(runtimeOverrides.now ? { now: runtimeOverrides.now } : {})
       })
       this.setInstanceState(instance, 'connected')
+      await this.recoverOpenRuns(instance, channel)
+      if (
+        this.disposed ||
+        !this.isCurrentInstance(instance) ||
+        instance.channel !== channel ||
+        instance.bridge === null
+      ) {
+        return { ok: false, error: '连接已取消。' }
+      }
       // Seed the cached binding count for the freshly connected profile and
       // start the async avatar sync. QR authorization persists credentials and
       // then calls `connect()`, so the scan flow reuses this same trigger.
@@ -3300,6 +3366,56 @@ class FeishuBridgeRuntime {
     const next = instance.connectChain.then(run, run)
     instance.connectChain = next.catch(() => ({ ok: false, error: '连接失败。' }))
     return next
+  }
+
+  /**
+   * Re-registers unexpired pending runs after startup connect or an SDK
+   * reconnect. Gated on plugin disposal, exact instance/channel identity and
+   * the bridge still belonging to this instance so a late recovery can never
+   * install a watch on a retired or replaced connection.
+   */
+  private async recoverOpenRuns(
+    instance: AppInstance,
+    expectedChannel?: LarkChannel,
+    accumulate = false
+  ): Promise<number> {
+    if (this.disposed || instance.retired || !this.isCurrentInstance(instance)) return 0
+    const bridge = instance.bridge
+    if (!bridge) return 0
+    if (
+      expectedChannel &&
+      (!this.isCurrentChannel(instance, expectedChannel) || instance.channel !== expectedChannel)
+    ) {
+      return 0
+    }
+    if (!instance.profile.enabled) return 0
+    let recovered = 0
+    try {
+      recovered = await bridge.recoverOpenRuns()
+    } catch {
+      recovered = 0
+    }
+    if (
+      this.disposed ||
+      instance.retired ||
+      !this.isCurrentInstance(instance) ||
+      instance.bridge !== bridge
+    ) {
+      return 0
+    }
+    if (expectedChannel && instance.channel !== expectedChannel) return 0
+    const nextRecovered = accumulate
+      ? recovered > 0
+        ? (instance.recoveredRuns ?? 0) + recovered
+        : instance.recoveredRuns
+      : recovered
+    const changed = instance.recoveredRuns !== nextRecovered
+    instance.recoveredRuns = nextRecovered
+    if (recovered > 0) {
+      this.logEvent('info', 'bridge', `已恢复 ${recovered} 个待回推任务。`, instance.profile.id)
+    }
+    if (changed) this.postStatus()
+    return recovered
   }
 
   private async disconnect(profileId?: string): Promise<ActionResult> {
@@ -3331,6 +3447,7 @@ class FeishuBridgeRuntime {
       // A Needs-you count belongs to the live connection; never leave a stale
       // number in the Trust Strip after disconnecting.
       instance.pendingItemsCount = undefined
+      instance.recoveredRuns = undefined
       const closeError = await this.closeChannel(instance)
       if (closeError) failure ??= closeError
       // Downloaded images outlive one turn but never a connection: drop this
@@ -3419,6 +3536,7 @@ class FeishuBridgeRuntime {
       // Reconnected channel gets a fresh avatar sync; the epoch gate discards
       // any refresh started on the previous connection.
       this.triggerAvatarRefresh(instance)
+      void this.recoverOpenRuns(instance, channel, true).catch(() => {})
     })
     // Message recall arrives as a raw IM event, not a normalized message.
     // The handler is defensive and never lets a malformed/foreign event throw

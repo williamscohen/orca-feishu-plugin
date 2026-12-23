@@ -644,6 +644,26 @@ test('the async fields do not widen the backup field whitelist', () => {
   }
 })
 
+test('open-run recovery metadata and delivered refs are never exported or accepted from a backup', () => {
+  const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>
+  app.openRuns = [{ key: 'oc_dm_1', handoffRef: 'SECRET-REF' }]
+  app.deliveredRefs = [{ ref: 'SECRET-DELIVERED', messageId: 'm1' }]
+  const result = exportBackup([app], Date.UTC(2026, 0, 1))
+  const json = serializeBackup(result)
+  for (const forbidden of ['openRuns', 'deliveredRefs', 'SECRET-REF', 'SECRET-DELIVERED']) {
+    assert.equal(json.includes(forbidden), false, `export leaked ${forbidden}`)
+  }
+  for (const field of ['openRuns', 'deliveredRefs']) {
+    const nested = parseBackup(payload([{ appId: 'cli_1', [field]: [{ key: 'k' }] }]))
+    assert.equal(nested.ok, false)
+    assert.match((nested as { error: string }).error, new RegExp(`敏感字段 ${field}`))
+    const topLevel = parseBackup(
+      JSON.stringify({ schemaVersion: 1, exportedAt: 'x', apps: [], [field]: [] })
+    )
+    assert.equal(topLevel.ok, false)
+    assert.match((topLevel as { error: string }).error, new RegExp(`敏感字段 ${field}`))
+  }
+})
 
 test('decision card metadata is local state and never exported or accepted from a backup', () => {
   const app = profile('default', 'cli_1') as AppProfileConfig & Record<string, unknown>

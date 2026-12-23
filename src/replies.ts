@@ -1,4 +1,5 @@
 // Reading `orca bot chats` and `orca agent read` output.
+import { createHash } from 'node:crypto'
 import { sanitizeCliText } from './cli'
 
 export interface BotChatView {
@@ -247,6 +248,117 @@ export function handoffReplyText(
   const start = handoffEntryIndex(entries, body)
   if (start < 0) return null
   return latestAssistantAfter(entries, start)
+}
+
+/**
+ * The newest transcript user entry anchored strictly by the `[ref: <ref>]`
+ * marker appended to every handoff. Recovery keeps only this ref (never the
+ * original prompt body), so the same turn can be resumed after a restart.
+ */
+export function handoffEntryIndexByRef(
+  entries: readonly TranscriptEntry[] | null | undefined,
+  ref: string | null | undefined
+): number {
+  if (!Array.isArray(entries)) return -1
+  const normalized = typeof ref === 'string' ? ref.trim() : ''
+  if (!normalized) return -1
+  const marker = `[ref: ${normalized}]`
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (!entry || entry.kind !== 'message' || entry.role !== 'user') continue
+    if (typeof entry.text !== 'string' || !entry.text.includes(marker)) continue
+    return index
+  }
+  return -1
+}
+
+/** The newest assistant reply after the handoff entry carrying `[ref: <ref>]`. */
+export function handoffReplyTextByRef(
+  entries: readonly TranscriptEntry[] | null | undefined,
+  ref: string | null | undefined
+): string | null {
+  if (!Array.isArray(entries)) return null
+  const start = handoffEntryIndexByRef(entries, ref)
+  if (start < 0) return null
+  return latestAssistantAfter(entries, start)
+}
+
+/**
+ * A one-way SHA-256 anchor over the pre-send transcript snapshot. Recovery
+ * stores only this digest (never `newestAssistant` plaintext) and compares it
+ * with a fresh snapshot hash to detect transcript changes after a restart.
+ */
+export function hashTranscriptAnchor(snapshot: TranscriptSnapshot): string {
+  const hash = createHash('sha256')
+  hash.update(
+    JSON.stringify([snapshot.count, snapshot.newestAssistant ?? null, snapshot.newestEntry])
+  )
+  return hash.digest('hex')
+}
+
+/** Resolve a ref-or-body input to the transcript entry index this turn owns. */
+function handoffIndexForRefOrBody(
+  entries: readonly TranscriptEntry[],
+  refOrBody: string | null | undefined
+): number {
+  if (typeof refOrBody !== 'string' || !refOrBody.trim()) return -1
+  const ref = handoffRef(refOrBody)
+  if (ref !== null) return handoffEntryIndexByRef(entries, ref)
+  const byRef = handoffEntryIndexByRef(entries, refOrBody)
+  if (byRef >= 0) return byRef
+  return handoffEntryIndex(entries, refOrBody)
+}
+
+export type TurnOutcome = 'completed' | 'failed' | 'pending'
+
+/**
+ * Classifies one polled turn anchored to this handoff (ref or full body).
+ *
+ * - `completed`: an assistant reply exists after our handoff entry.
+ * - `failed`: the state settled (not `working`/`running`), no assistant reply
+ *   followed our handoff, and the turn reports an error (`kind: 'error'`
+ *   entry after the handoff or state `error`/`failed`).
+ * - `pending`: everything else (still working, or settled without reply or
+ *   error yet).
+ */
+export function extractTurnOutcome(
+  entries: readonly TranscriptEntry[] | null | undefined,
+  state: string | null | undefined,
+  refOrBody: string | null | undefined
+): TurnOutcome {
+  if (!Array.isArray(entries)) return 'pending'
+  const start = handoffIndexForRefOrBody(entries, refOrBody)
+  if (start < 0) return 'pending'
+  const reply = latestAssistantAfter(entries, start)
+  if (typeof reply === 'string' && reply.trim()) return 'completed'
+  const settled = state !== 'working' && state !== 'running'
+  if (!settled) return 'pending'
+  if (state === 'error' || state === 'failed') return 'failed'
+  for (let index = entries.length - 1; index > start; index -= 1) {
+    if (entries[index]?.kind === 'error') return 'failed'
+  }
+  return 'pending'
+}
+
+/**
+ * The newest sanitized error summary after this handoff, used only for a
+ * private-chat failure notice (callers redact secrets and groups never see it).
+ */
+export function extractTurnFailureSummary(
+  entries: readonly TranscriptEntry[] | null | undefined,
+  refOrBody: string | null | undefined
+): string {
+  if (!Array.isArray(entries)) return ''
+  const start = handoffIndexForRefOrBody(entries, refOrBody)
+  if (start < 0) return ''
+  for (let index = entries.length - 1; index > start; index -= 1) {
+    const entry = entries[index]
+    if (!entry || entry.kind !== 'error') continue
+    if (typeof entry.text === 'string' && entry.text.trim()) {
+      return sanitizeCliText(entry.text, 240)
+    }
+  }
+  return ''
 }
 
 /**

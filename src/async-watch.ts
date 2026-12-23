@@ -1,13 +1,21 @@
-// Bounded, in-memory background watches for long Orca turns.
+// Bounded background watches for long Orca turns.
 //
 // When the foreground wait for a reply times out, the turn usually keeps
 // running in Orca. The bridge registers one watch per (Feishu chat, bot) and
 // polls `orca agent read` until the answer lands, then pushes it back through
-// the original reply target. Nothing is persisted: a worker restart must never
-// replay an old answer. Every watch is cancelled by a new foreground turn, by
-// `/new`, by its TTL, or by `Bridge.stop()`.
+// the original reply target. Watches live in memory; the minimal recovery
+// metadata is persisted separately by `src/open-runs.ts` so a worker restart
+// can re-register an unexpired watch without ever storing message text. Every
+// watch is cancelled by a new foreground turn, by `/new`, by its TTL, or by
+// `Bridge.stop()`.
 import {
+  emptyTranscriptSnapshot,
+  extractTurnFailureSummary,
+  extractTurnOutcome,
+  handoffRef,
   handoffReplyText,
+  handoffReplyTextByRef,
+  hashTranscriptAnchor,
   transcriptChanged,
   transcriptSnapshot,
   type TranscriptEntry,
@@ -45,14 +53,27 @@ export interface AsyncWatchRegistration {
   orcaChatId: string
   item: AsyncWatchItem
   /** The exact handoff body (with its `[ref: …]`) sent to the bot. */
-  body: string
+  body?: string
+  /** The handoff ref for a recovered watch whose original body is not stored. */
+  handoffRef?: string
   /** The transcript fingerprint taken before the handoff was sent. */
-  baseline: TranscriptSnapshot
+  baseline?: TranscriptSnapshot
+  /** Recovery anchor count (persisted instead of the snapshot text). */
+  baselineCount?: number
+  /** SHA-256 of the pre-send snapshot; recovery compares a fresh hash to it. */
+  baselineEntryHash?: string
   /**
    * When the original foreground turn sent its handoff. Used only for elapsed
    * time display in `replyCardMetaFooter`; watch TTL always uses `startedAt`.
    */
   turnStartedAt?: number
+  /**
+   * Overrides the watch start (used by restart recovery so TTL continues from
+   * the persisted `startedAt`). Defaults to `deps.now()` at registration.
+   */
+  startedAt?: number
+  /** Per-watch TTL override; defaults to the registry's `ttlMs`. */
+  ttlMs?: number
   /**
    * Marks the turn's timed-out progress card as completed after the late reply
    * is delivered. Called only after the stopped/switch/policy re-checks.
@@ -62,8 +83,37 @@ export interface AsyncWatchRegistration {
 
 export interface AsyncWatch extends AsyncWatchRegistration {
   startedAt: number
+  /** Effective TTL for this watch. */
+  ttlMs: number
   /** The newest transcript fingerprint, to detect two stable polls. */
   lastSignature: string | null
+}
+
+/** The four terminal outcomes recognized by foreground and background waits. */
+export type AsyncTerminalOutcome = 'completed' | 'failed' | 'chat_closed' | 'expired'
+
+/** Failure outcomes that stop a wait early and trigger a sanitized notice. */
+export type AsyncTerminalFailure = Extract<AsyncTerminalOutcome, 'failed' | 'chat_closed'>
+
+/**
+ * Resolves the turn's terminal outcome from the shared `extractTurnOutcome`
+ * plus the caller's chat-closed / deadline observations. A real assistant
+ * reply always wins over a closed chat; an explicit failure wins over a closed
+ * chat; `expired` is checked last.
+ */
+export function resolveTerminalOutcome(input: {
+  entries: readonly TranscriptEntry[] | null | undefined
+  state: string | null | undefined
+  anchor: string | null | undefined
+  chatClosed?: boolean
+  expired?: boolean
+}): AsyncTerminalOutcome | 'pending' {
+  const turn = extractTurnOutcome(input.entries, input.state, input.anchor)
+  if (turn === 'completed') return 'completed'
+  if (turn === 'failed') return 'failed'
+  if (input.chatClosed === true) return 'chat_closed'
+  if (input.expired === true) return 'expired'
+  return 'pending'
 }
 
 export interface AsyncWatchDeps {
@@ -80,6 +130,18 @@ export interface AsyncWatchDeps {
   onChange?(): void
   /** Delivers the reply. Return false when policy now forbids the push. */
   onReply(watch: AsyncWatch, text: string): Promise<void>
+  /**
+   * Optional chat-closed probe used by restart recovery and open watches. A
+   * successful read that omits the chat (or marks it closed) is terminal.
+   */
+  isChatClosed?(orcaChatId: string, bot: string): Promise<boolean>
+  /**
+   * Called when a watch ends in `failed` or `chat_closed` with no assistant
+   * reply. The bridge clears recovery metadata and sends the sanitized notice.
+   */
+  onTerminal?(watch: AsyncWatch, outcome: AsyncTerminalFailure, summary: string): Promise<void> | void
+  /** Called when a watch expires by its TTL so recovery metadata can be cleared. */
+  onExpired?(watch: AsyncWatch): void
   pollIntervalMs?: number
   ttlMs?: number
   maxWatches?: number
@@ -93,6 +155,35 @@ export interface AsyncWatchDeps {
 
 function settledState(state: string | null | undefined): boolean {
   return state !== 'working' && state !== 'running'
+}
+
+function watchAnchor(watch: Pick<AsyncWatch, 'handoffRef' | 'body'>): string {
+  if (typeof watch.handoffRef === 'string' && watch.handoffRef.trim()) return watch.handoffRef
+  return typeof watch.body === 'string' ? watch.body : ''
+}
+
+function watchReplyText(
+  watch: Pick<AsyncWatch, 'handoffRef' | 'body'>,
+  entries: readonly TranscriptEntry[]
+): string | null {
+  const ref =
+    typeof watch.handoffRef === 'string' && watch.handoffRef.trim()
+      ? watch.handoffRef
+      : watch.body
+        ? handoffRef(watch.body)
+        : null
+  if (ref) return handoffReplyTextByRef(entries, ref)
+  return watch.body ? handoffReplyText(entries, watch.body) : null
+}
+
+function watchChanged(
+  watch: Pick<AsyncWatch, 'baseline' | 'baselineEntryHash'>,
+  entries: readonly TranscriptEntry[]
+): boolean {
+  if (typeof watch.baselineEntryHash === 'string' && watch.baselineEntryHash) {
+    return hashTranscriptAnchor(transcriptSnapshot(entries)) !== watch.baselineEntryHash
+  }
+  return transcriptChanged(watch.baseline ?? emptyTranscriptSnapshot(), entries)
 }
 
 /**
@@ -111,7 +202,7 @@ export class AsyncWatchRegistry {
   private readonly delivering = new Map<string, number>()
   private readonly deps: AsyncWatchDeps
   private readonly pollIntervalMs: number
-  private readonly ttlMs: number
+  private readonly ttlWindowMs: number
   private readonly maxWatches: number
   private readonly autoStart: boolean
   private readonly timer: NonNullable<AsyncWatchDeps['timer']>
@@ -123,11 +214,16 @@ export class AsyncWatchRegistry {
     this.deps = deps
     this.pollIntervalMs =
       deps.pollIntervalMs && deps.pollIntervalMs > 0 ? deps.pollIntervalMs : ASYNC_POLL_INTERVAL_MS
-    this.ttlMs = deps.ttlMs && deps.ttlMs > 0 ? deps.ttlMs : ASYNC_WATCH_TTL_MS
+    this.ttlWindowMs = deps.ttlMs && deps.ttlMs > 0 ? deps.ttlMs : ASYNC_WATCH_TTL_MS
     this.maxWatches =
       deps.maxWatches && deps.maxWatches > 0 ? deps.maxWatches : MAX_ASYNC_WATCHES
     this.autoStart = deps.autoStart !== false
     this.timer = deps.timer ?? { setInterval, clearInterval }
+  }
+
+  /** The default TTL applied to watches without a per-watch override. */
+  get ttlMs(): number {
+    return this.ttlWindowMs
   }
 
   get size(): number {
@@ -156,9 +252,20 @@ export class AsyncWatchRegistry {
       if (oldest.done) break
       this.watches.delete(oldest.value)
     }
+    const startedAt =
+      typeof registration.startedAt === 'number' && Number.isFinite(registration.startedAt)
+        ? registration.startedAt
+        : this.deps.now()
+    const ttlMs =
+      typeof registration.ttlMs === 'number' &&
+      Number.isFinite(registration.ttlMs) &&
+      registration.ttlMs > 0
+        ? registration.ttlMs
+        : this.ttlWindowMs
     this.watches.set(registration.key, {
       ...registration,
-      startedAt: this.deps.now(),
+      startedAt,
+      ttlMs,
       lastSignature: null
     })
     this.ensureTimer()
@@ -216,48 +323,104 @@ export class AsyncWatchRegistry {
         // same key must make this snapshot stale.
         if (this.stopped || this.watches.get(watch.key) !== watch) continue
         const now = this.deps.now()
-        if (now - watch.startedAt >= this.ttlMs) {
+        if (now - watch.startedAt >= watch.ttlMs) {
           this.watches.delete(watch.key)
           this.deps.log(
-            `异步回推已停止：超过 ${Math.round(this.ttlMs / 60_000)} 分钟未见回复。`,
+            `异步回推已停止：超过 ${Math.round(watch.ttlMs / 60_000)} 分钟未见回复。`,
             'warn'
           )
+          try {
+            this.deps.onExpired?.(watch)
+          } catch {
+            // Cleanup observers must never disrupt the watch path.
+          }
           this.notifyChange()
           continue
         }
-        let reply: AsyncTranscript
+        let chatClosed = false
+        if (this.deps.isChatClosed) {
+          try {
+            chatClosed = await this.deps.isChatClosed(watch.orcaChatId, watch.bot)
+          } catch {
+            // Unknown is not closed.
+            chatClosed = false
+          }
+          if (this.stopped || this.watches.get(watch.key) !== watch) continue
+        }
+        let reply: AsyncTranscript | null = null
         try {
           reply = await this.deps.readReply(watch.orcaChatId)
         } catch {
-          continue
+          reply = null
         }
         // While `readReply` waited, this watch may have been cancelled,
         // replaced by a new watch for the same key, or the registry stopped.
         // Re-check identity before touching the table or delivering a reply.
         if (this.stopped || this.watches.get(watch.key) !== watch) continue
-        if (!reply || !Array.isArray(reply.entries)) continue
 
-        const signature = JSON.stringify(transcriptSnapshot(reply.entries))
-        const stable = watch.lastSignature === signature
-        watch.lastSignature = signature
-        if (!transcriptChanged(watch.baseline, reply.entries)) continue
-        const text = handoffReplyText(reply.entries, watch.body)
-        if (typeof text !== 'string' || !text.trim()) continue
-        if (!settledState(reply.state) && !stable) continue
-        if (this.stopped || this.watches.get(watch.key) !== watch) continue
+        if (reply && Array.isArray(reply.entries)) {
+          const signature = JSON.stringify(transcriptSnapshot(reply.entries))
+          const stable = watch.lastSignature === signature
+          watch.lastSignature = signature
+          if (watchChanged(watch, reply.entries)) {
+            const anchor = watchAnchor(watch)
+            const outcome = resolveTerminalOutcome({
+              entries: reply.entries,
+              state: reply.state,
+              anchor,
+              chatClosed
+            })
+            if (outcome === 'failed') {
+              const summary =
+                extractTurnFailureSummary(reply.entries, anchor) || reply.state || ''
+              this.watches.delete(watch.key)
+              this.notifyChange()
+              try {
+                await this.deps.onTerminal?.(watch, 'failed', summary)
+              } catch (error) {
+                this.deps.log(
+                  `异步失败提示发送失败：${error instanceof Error ? error.message : String(error)}`,
+                  'error'
+                )
+              }
+              continue
+            }
+            if (outcome === 'completed') {
+              const text = watchReplyText(watch, reply.entries)
+              if (typeof text === 'string' && text.trim()) {
+                if (!settledState(reply.state) && !stable) continue
+                if (this.stopped || this.watches.get(watch.key) !== watch) continue
+                this.watches.delete(watch.key)
+                this.notifyChange()
+                this.markDelivering(watch.key, 1)
+                try {
+                  await this.deps.onReply(watch, text)
+                } catch (error) {
+                  this.deps.log(
+                    `异步回推失败：${error instanceof Error ? error.message : String(error)}`,
+                    'error'
+                  )
+                } finally {
+                  this.markDelivering(watch.key, -1)
+                }
+                continue
+              }
+            }
+          }
+        }
 
-        this.watches.delete(watch.key)
-        this.notifyChange()
-        this.markDelivering(watch.key, 1)
-        try {
-          await this.deps.onReply(watch, text)
-        } catch (error) {
-          this.deps.log(
-            `异步回推失败：${error instanceof Error ? error.message : String(error)}`,
-            'error'
-          )
-        } finally {
-          this.markDelivering(watch.key, -1)
+        if (chatClosed) {
+          if (this.stopped || this.watches.get(watch.key) !== watch) continue
+          this.watches.delete(watch.key)
+          this.notifyChange()
+          try {
+            await this.deps.onTerminal?.(watch, 'chat_closed', '')
+          } catch (error) {
+            this.deps.log(
+              `异步失败提示发送失败：${error instanceof Error ? error.message : String(error)}`,
+              'error'
+            )
+          }
         }
       }
     } finally {

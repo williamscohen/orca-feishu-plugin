@@ -23900,7 +23900,7 @@ var require_websocket = __commonJS({
     var net3 = __require("net");
     var querystring = __require("querystring");
     var tls3 = __require("tls");
-    var { randomBytes, createHash: createHash2 } = __require("crypto");
+    var { randomBytes, createHash: createHash3 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL3 } = __require("url");
     var PerMessageDeflate = require_permessage_deflate();
@@ -24597,7 +24597,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash2("sha1").update(key + GUID).digest("base64");
+        const digest = createHash3("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -24982,7 +24982,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter = __require("events");
     var http3 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash2 } = __require("crypto");
+    var { createHash: createHash3 } = __require("crypto");
     var extension = require_extension();
     var PerMessageDeflate = require_permessage_deflate();
     var subprotocol = require_subprotocol();
@@ -25292,7 +25292,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash2("sha1").update(key + GUID).digest("base64");
+        const digest = createHash3("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -138923,7 +138923,14 @@ var STORAGE_KEYS = {
    */
   decisionCards: "decisionCards",
   /** Last fetched bot avatar (`data:image/...;base64,...`); never part of a backup. */
-  avatar: "avatar"
+  avatar: "avatar",
+  /**
+   * Recovery metadata for handoffs sent but not yet answered (no message
+   * text, names, paths or secrets). Never part of a backup.
+   */
+  openRuns: "openRuns",
+  /** Bounded `messageId`/ref ring of delivered replies; never part of a backup. */
+  deliveredRefs: "deliveredRefs"
 };
 var SECRET_KEY = "appSecret";
 var DEFAULT_PROFILE_ID = "default";
@@ -139214,6 +139221,12 @@ function decisionCardsKeyForProfile(profileId) {
 function avatarKeyForProfile(profileId) {
   return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.avatar : `${STORAGE_KEYS.avatar}.${profileId}`;
 }
+function openRunsKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.openRuns : `${STORAGE_KEYS.openRuns}.${profileId}`;
+}
+function deliveredRefsKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.deliveredRefs : `${STORAGE_KEYS.deliveredRefs}.${profileId}`;
+}
 function profileDisplayName(app) {
   return sanitizeAppName(app.name) || sanitizeAppName(app.botName) || DEFAULT_APP_NAME;
 }
@@ -139268,7 +139281,11 @@ var FORBIDDEN_FIELDS = [
   // A pairing code lives only in worker memory; it must never round-trip
   // through a backup file.
   "pairing",
-  "pairingCode"
+  "pairingCode",
+  // Restart-recovery metadata and the delivered-reply dedupe ring are local
+  // runtime state, never portable settings.
+  "openRuns",
+  "deliveredRefs"
 ];
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -141183,6 +141200,9 @@ function isStale2(createTime, now, staleMs) {
   return now - at > staleMs;
 }
 
+// src/replies.ts
+import { createHash as createHash2 } from "node:crypto";
+
 // src/cli.ts
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -141729,6 +141749,67 @@ function handoffReplyText(entries, body) {
   if (start < 0) return null;
   return latestAssistantAfter(entries, start);
 }
+function handoffEntryIndexByRef(entries, ref) {
+  if (!Array.isArray(entries)) return -1;
+  const normalized = typeof ref === "string" ? ref.trim() : "";
+  if (!normalized) return -1;
+  const marker = `[ref: ${normalized}]`;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry || entry.kind !== "message" || entry.role !== "user") continue;
+    if (typeof entry.text !== "string" || !entry.text.includes(marker)) continue;
+    return index;
+  }
+  return -1;
+}
+function handoffReplyTextByRef(entries, ref) {
+  if (!Array.isArray(entries)) return null;
+  const start = handoffEntryIndexByRef(entries, ref);
+  if (start < 0) return null;
+  return latestAssistantAfter(entries, start);
+}
+function hashTranscriptAnchor(snapshot) {
+  const hash = createHash2("sha256");
+  hash.update(
+    JSON.stringify([snapshot.count, snapshot.newestAssistant ?? null, snapshot.newestEntry])
+  );
+  return hash.digest("hex");
+}
+function handoffIndexForRefOrBody(entries, refOrBody) {
+  if (typeof refOrBody !== "string" || !refOrBody.trim()) return -1;
+  const ref = handoffRef(refOrBody);
+  if (ref !== null) return handoffEntryIndexByRef(entries, ref);
+  const byRef = handoffEntryIndexByRef(entries, refOrBody);
+  if (byRef >= 0) return byRef;
+  return handoffEntryIndex(entries, refOrBody);
+}
+function extractTurnOutcome(entries, state, refOrBody) {
+  if (!Array.isArray(entries)) return "pending";
+  const start = handoffIndexForRefOrBody(entries, refOrBody);
+  if (start < 0) return "pending";
+  const reply = latestAssistantAfter(entries, start);
+  if (typeof reply === "string" && reply.trim()) return "completed";
+  const settled = state !== "working" && state !== "running";
+  if (!settled) return "pending";
+  if (state === "error" || state === "failed") return "failed";
+  for (let index = entries.length - 1; index > start; index -= 1) {
+    if (entries[index]?.kind === "error") return "failed";
+  }
+  return "pending";
+}
+function extractTurnFailureSummary(entries, refOrBody) {
+  if (!Array.isArray(entries)) return "";
+  const start = handoffIndexForRefOrBody(entries, refOrBody);
+  if (start < 0) return "";
+  for (let index = entries.length - 1; index > start; index -= 1) {
+    const entry = entries[index];
+    if (!entry || entry.kind !== "error") continue;
+    if (typeof entry.text === "string" && entry.text.trim()) {
+      return sanitizeCliText(entry.text, 240);
+    }
+  }
+  return "";
+}
 function progressView(entries, maxSteps = 8, detail = true) {
   if (!Array.isArray(entries)) return { steps: [] };
   let start = 0;
@@ -142014,8 +142095,31 @@ ${footer}` : chunk2;
 var MAX_ASYNC_WATCHES = 20;
 var ASYNC_WATCH_TTL_MS = 30 * 6e4;
 var ASYNC_POLL_INTERVAL_MS = 1e4;
+function resolveTerminalOutcome(input) {
+  const turn = extractTurnOutcome(input.entries, input.state, input.anchor);
+  if (turn === "completed") return "completed";
+  if (turn === "failed") return "failed";
+  if (input.chatClosed === true) return "chat_closed";
+  if (input.expired === true) return "expired";
+  return "pending";
+}
 function settledState(state) {
   return state !== "working" && state !== "running";
+}
+function watchAnchor(watch) {
+  if (typeof watch.handoffRef === "string" && watch.handoffRef.trim()) return watch.handoffRef;
+  return typeof watch.body === "string" ? watch.body : "";
+}
+function watchReplyText(watch, entries) {
+  const ref = typeof watch.handoffRef === "string" && watch.handoffRef.trim() ? watch.handoffRef : watch.body ? handoffRef(watch.body) : null;
+  if (ref) return handoffReplyTextByRef(entries, ref);
+  return watch.body ? handoffReplyText(entries, watch.body) : null;
+}
+function watchChanged(watch, entries) {
+  if (typeof watch.baselineEntryHash === "string" && watch.baselineEntryHash) {
+    return hashTranscriptAnchor(transcriptSnapshot(entries)) !== watch.baselineEntryHash;
+  }
+  return transcriptChanged(watch.baseline ?? emptyTranscriptSnapshot(), entries);
 }
 var AsyncWatchRegistry = class {
   watches = /* @__PURE__ */ new Map();
@@ -142028,7 +142132,7 @@ var AsyncWatchRegistry = class {
   delivering = /* @__PURE__ */ new Map();
   deps;
   pollIntervalMs;
-  ttlMs;
+  ttlWindowMs;
   maxWatches;
   autoStart;
   timer;
@@ -142038,10 +142142,14 @@ var AsyncWatchRegistry = class {
   constructor(deps) {
     this.deps = deps;
     this.pollIntervalMs = deps.pollIntervalMs && deps.pollIntervalMs > 0 ? deps.pollIntervalMs : ASYNC_POLL_INTERVAL_MS;
-    this.ttlMs = deps.ttlMs && deps.ttlMs > 0 ? deps.ttlMs : ASYNC_WATCH_TTL_MS;
+    this.ttlWindowMs = deps.ttlMs && deps.ttlMs > 0 ? deps.ttlMs : ASYNC_WATCH_TTL_MS;
     this.maxWatches = deps.maxWatches && deps.maxWatches > 0 ? deps.maxWatches : MAX_ASYNC_WATCHES;
     this.autoStart = deps.autoStart !== false;
     this.timer = deps.timer ?? { setInterval, clearInterval };
+  }
+  /** The default TTL applied to watches without a per-watch override. */
+  get ttlMs() {
+    return this.ttlWindowMs;
   }
   get size() {
     return this.watches.size;
@@ -142066,9 +142174,12 @@ var AsyncWatchRegistry = class {
       if (oldest.done) break;
       this.watches.delete(oldest.value);
     }
+    const startedAt = typeof registration.startedAt === "number" && Number.isFinite(registration.startedAt) ? registration.startedAt : this.deps.now();
+    const ttlMs = typeof registration.ttlMs === "number" && Number.isFinite(registration.ttlMs) && registration.ttlMs > 0 ? registration.ttlMs : this.ttlWindowMs;
     this.watches.set(registration.key, {
       ...registration,
-      startedAt: this.deps.now(),
+      startedAt,
+      ttlMs,
       lastSignature: null
     });
     this.ensureTimer();
@@ -142116,43 +142227,96 @@ var AsyncWatchRegistry = class {
       for (const watch of [...this.watches.values()]) {
         if (this.stopped || this.watches.get(watch.key) !== watch) continue;
         const now = this.deps.now();
-        if (now - watch.startedAt >= this.ttlMs) {
+        if (now - watch.startedAt >= watch.ttlMs) {
           this.watches.delete(watch.key);
           this.deps.log(
-            `\u5F02\u6B65\u56DE\u63A8\u5DF2\u505C\u6B62\uFF1A\u8D85\u8FC7 ${Math.round(this.ttlMs / 6e4)} \u5206\u949F\u672A\u89C1\u56DE\u590D\u3002`,
+            `\u5F02\u6B65\u56DE\u63A8\u5DF2\u505C\u6B62\uFF1A\u8D85\u8FC7 ${Math.round(watch.ttlMs / 6e4)} \u5206\u949F\u672A\u89C1\u56DE\u590D\u3002`,
             "warn"
           );
+          try {
+            this.deps.onExpired?.(watch);
+          } catch {
+          }
           this.notifyChange();
           continue;
         }
-        let reply;
+        let chatClosed = false;
+        if (this.deps.isChatClosed) {
+          try {
+            chatClosed = await this.deps.isChatClosed(watch.orcaChatId, watch.bot);
+          } catch {
+            chatClosed = false;
+          }
+          if (this.stopped || this.watches.get(watch.key) !== watch) continue;
+        }
+        let reply = null;
         try {
           reply = await this.deps.readReply(watch.orcaChatId);
         } catch {
-          continue;
+          reply = null;
         }
         if (this.stopped || this.watches.get(watch.key) !== watch) continue;
-        if (!reply || !Array.isArray(reply.entries)) continue;
-        const signature = JSON.stringify(transcriptSnapshot(reply.entries));
-        const stable = watch.lastSignature === signature;
-        watch.lastSignature = signature;
-        if (!transcriptChanged(watch.baseline, reply.entries)) continue;
-        const text2 = handoffReplyText(reply.entries, watch.body);
-        if (typeof text2 !== "string" || !text2.trim()) continue;
-        if (!settledState(reply.state) && !stable) continue;
-        if (this.stopped || this.watches.get(watch.key) !== watch) continue;
-        this.watches.delete(watch.key);
-        this.notifyChange();
-        this.markDelivering(watch.key, 1);
-        try {
-          await this.deps.onReply(watch, text2);
-        } catch (error) {
-          this.deps.log(
-            `\u5F02\u6B65\u56DE\u63A8\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
-            "error"
-          );
-        } finally {
-          this.markDelivering(watch.key, -1);
+        if (reply && Array.isArray(reply.entries)) {
+          const signature = JSON.stringify(transcriptSnapshot(reply.entries));
+          const stable = watch.lastSignature === signature;
+          watch.lastSignature = signature;
+          if (watchChanged(watch, reply.entries)) {
+            const anchor = watchAnchor(watch);
+            const outcome = resolveTerminalOutcome({
+              entries: reply.entries,
+              state: reply.state,
+              anchor,
+              chatClosed
+            });
+            if (outcome === "failed") {
+              const summary = extractTurnFailureSummary(reply.entries, anchor) || reply.state || "";
+              this.watches.delete(watch.key);
+              this.notifyChange();
+              try {
+                await this.deps.onTerminal?.(watch, "failed", summary);
+              } catch (error) {
+                this.deps.log(
+                  `\u5F02\u6B65\u5931\u8D25\u63D0\u793A\u53D1\u9001\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+                  "error"
+                );
+              }
+              continue;
+            }
+            if (outcome === "completed") {
+              const text2 = watchReplyText(watch, reply.entries);
+              if (typeof text2 === "string" && text2.trim()) {
+                if (!settledState(reply.state) && !stable) continue;
+                if (this.stopped || this.watches.get(watch.key) !== watch) continue;
+                this.watches.delete(watch.key);
+                this.notifyChange();
+                this.markDelivering(watch.key, 1);
+                try {
+                  await this.deps.onReply(watch, text2);
+                } catch (error) {
+                  this.deps.log(
+                    `\u5F02\u6B65\u56DE\u63A8\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+                    "error"
+                  );
+                } finally {
+                  this.markDelivering(watch.key, -1);
+                }
+                continue;
+              }
+            }
+          }
+        }
+        if (chatClosed) {
+          if (this.stopped || this.watches.get(watch.key) !== watch) continue;
+          this.watches.delete(watch.key);
+          this.notifyChange();
+          try {
+            await this.deps.onTerminal?.(watch, "chat_closed", "");
+          } catch (error) {
+            this.deps.log(
+              `\u5F02\u6B65\u5931\u8D25\u63D0\u793A\u53D1\u9001\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+              "error"
+            );
+          }
         }
       }
     } finally {
@@ -142197,6 +142361,456 @@ var AsyncWatchRegistry = class {
 function asyncPushStillAllowed(item, config, now) {
   const decision = evaluatePolicy(item, config, { now, staleMs: Number.POSITIVE_INFINITY });
   return decision.allowed;
+}
+
+// src/open-runs.ts
+var MAX_DELIVERED_REFS = 50;
+var MAX_KEY_LENGTH = 320;
+var MAX_BOT_LENGTH = 200;
+var MAX_ID_LENGTH = 256;
+var MAX_REF_LENGTH = 160;
+var HASH_PATTERN = /^[a-f0-9]{64}$/;
+var MAX_FUTURE_START_SKEW_MS = 6e4;
+var UNSAFE_CONTROL_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+var UNSAFE_SEGMENT_CONTROL_PATTERN = /[\u0001-\u001f\u007f-\u009f\u2028\u2029]/;
+function cleanText(value, maxLength) {
+  if (typeof value !== "string") return "";
+  const trimmed2 = value.trim();
+  if (!trimmed2 || trimmed2.length > maxLength) return "";
+  if (UNSAFE_CONTROL_PATTERN.test(trimmed2)) return "";
+  return trimmed2;
+}
+function cleanSessionKey(value) {
+  if (typeof value !== "string") return "";
+  if (!value || value.length > MAX_KEY_LENGTH) return "";
+  if (value.trim() !== value) return "";
+  if (UNSAFE_SEGMENT_CONTROL_PATTERN.test(value)) return "";
+  const parts = value.split("\0");
+  if (parts.some((part) => part === "" || part !== part.trim())) return "";
+  if (parts.length === 3 && parts[1].startsWith("thread:") && parts[2].startsWith("thread:")) {
+    return "";
+  }
+  const parsed = parseMappingKey(value);
+  if (parsed === null) return "";
+  if (parts.length > 1) {
+    const second = parts[1];
+    if (second.startsWith("thread:")) {
+      if (!parsed.threadKey) return "";
+    } else if (!parsed.botName) {
+      return "";
+    }
+  }
+  if (parts.length > 2 && !parsed.threadKey) return "";
+  return value;
+}
+function resolvedMaxTtlMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return ASYNC_WATCH_TTL_MS;
+  }
+  const truncated = Math.trunc(value);
+  return truncated < 1 ? ASYNC_WATCH_TTL_MS : Math.min(truncated, ASYNC_WATCH_TTL_MS);
+}
+function optionalText(value) {
+  const cleaned = cleanText(value, MAX_ID_LENGTH);
+  return cleaned || void 0;
+}
+function finiteTime(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+function normalizeOpenRun(raw, options = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw;
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
+  const maxTtlMs = resolvedMaxTtlMs(options.maxTtlMs);
+  const key = cleanSessionKey(value.key);
+  const bot = cleanText(value.bot, MAX_BOT_LENGTH);
+  const orcaChatId = cleanText(value.orcaChatId, MAX_ID_LENGTH);
+  const messageId = cleanText(value.messageId, MAX_ID_LENGTH);
+  const handoffRef2 = cleanText(value.handoffRef, MAX_REF_LENGTH);
+  const chatId = cleanText(value.chatId, MAX_ID_LENGTH);
+  const chatType = value.chatType === "group" ? "group" : value.chatType === "p2p" ? "p2p" : null;
+  const senderId = cleanText(value.senderId, MAX_ID_LENGTH);
+  if (!key || !bot || !orcaChatId || !messageId || !handoffRef2 || !chatId || !chatType || !senderId) {
+    return null;
+  }
+  const baselineCount = typeof value.baselineCount === "number" && Number.isFinite(value.baselineCount) && value.baselineCount >= 0 ? Math.trunc(value.baselineCount) : -1;
+  const baselineEntryHash = typeof value.baselineEntryHash === "string" ? value.baselineEntryHash : "";
+  if (baselineCount < 0 || !HASH_PATTERN.test(baselineEntryHash)) return null;
+  const startedAt = finiteTime(value.startedAt);
+  const turnStartedAt = finiteTime(value.turnStartedAt);
+  const rawTtlMs = typeof value.ttlMs === "number" && Number.isFinite(value.ttlMs) && value.ttlMs > 0 && Math.trunc(value.ttlMs) >= 1 ? Math.trunc(value.ttlMs) : null;
+  if (startedAt === null || turnStartedAt === null || rawTtlMs === null) return null;
+  if (startedAt > now + MAX_FUTURE_START_SKEW_MS) return null;
+  const ttlMs = Math.min(rawTtlMs, maxTtlMs);
+  const threadId = optionalText(value.threadId);
+  const rootId = optionalText(value.rootId);
+  return {
+    key,
+    bot,
+    orcaChatId,
+    messageId,
+    handoffRef: handoffRef2,
+    chatId,
+    chatType,
+    senderId,
+    mentioned: value.mentioned === true,
+    ...threadId ? { threadId } : {},
+    ...rootId ? { rootId } : {},
+    baselineCount,
+    baselineEntryHash,
+    startedAt,
+    turnStartedAt,
+    ttlMs
+  };
+}
+function isExpiredOpenRun(run, now) {
+  return now - run.startedAt >= run.ttlMs;
+}
+function normalizeOpenRuns(raw, maxRuns = MAX_ASYNC_WATCHES, options = {}) {
+  if (!Array.isArray(raw)) return [];
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : void 0;
+  const byKey = /* @__PURE__ */ new Map();
+  for (const item of raw) {
+    const record = normalizeOpenRun(item, options);
+    if (!record) continue;
+    if (now !== void 0 && isExpiredOpenRun(record, now)) continue;
+    byKey.delete(record.key);
+    byKey.set(record.key, record);
+  }
+  const limit = typeof maxRuns === "number" && Number.isFinite(maxRuns) && maxRuns >= 0 ? Math.trunc(maxRuns) : MAX_ASYNC_WATCHES;
+  const list = [...byKey.values()];
+  return limit === 0 ? [] : list.slice(-limit);
+}
+function cloneRun(run) {
+  return {
+    key: run.key,
+    bot: run.bot,
+    orcaChatId: run.orcaChatId,
+    messageId: run.messageId,
+    handoffRef: run.handoffRef,
+    chatId: run.chatId,
+    chatType: run.chatType,
+    senderId: run.senderId,
+    mentioned: run.mentioned,
+    ...run.threadId ? { threadId: run.threadId } : {},
+    ...run.rootId ? { rootId: run.rootId } : {},
+    baselineCount: run.baselineCount,
+    baselineEntryHash: run.baselineEntryHash,
+    startedAt: run.startedAt,
+    turnStartedAt: run.turnStartedAt,
+    ttlMs: run.ttlMs
+  };
+}
+var OpenRunStore = class {
+  storage;
+  profileId;
+  now;
+  maxRuns;
+  defaultTtlMs;
+  maxTtlMs;
+  runs = [];
+  loaded = false;
+  loading = null;
+  writeChain = Promise.resolve();
+  retired = false;
+  constructor(storage, profileIdOrOptions = DEFAULT_PROFILE_ID, maybeOptions = {}) {
+    this.storage = storage;
+    const options = typeof profileIdOrOptions === "string" ? maybeOptions : profileIdOrOptions;
+    this.profileId = typeof profileIdOrOptions === "string" ? profileIdOrOptions : DEFAULT_PROFILE_ID;
+    this.now = options.now ?? Date.now;
+    this.maxRuns = typeof options.maxRuns === "number" && Number.isFinite(options.maxRuns) && options.maxRuns >= 0 ? Math.trunc(options.maxRuns) : MAX_ASYNC_WATCHES;
+    this.defaultTtlMs = typeof options.defaultTtlMs === "number" && Number.isFinite(options.defaultTtlMs) && options.defaultTtlMs > 0 ? Math.trunc(options.defaultTtlMs) : ASYNC_WATCH_TTL_MS;
+    this.maxTtlMs = resolvedMaxTtlMs(options.maxTtlMs);
+  }
+  get key() {
+    return openRunsKeyForProfile(this.profileId);
+  }
+  /** The default TTL for records built without an explicit `ttlMs`. */
+  get ttlMs() {
+    return this.defaultTtlMs;
+  }
+  get size() {
+    return this.runs.length;
+  }
+  /** Permanently disables this store; used when its profile is deleted. */
+  retire() {
+    this.retired = true;
+    this.runs = [];
+  }
+  load() {
+    return this.ensureLoaded();
+  }
+  entries() {
+    return this.runs.map(cloneRun);
+  }
+  async ensureLoaded() {
+    if (this.loaded) return;
+    if (!this.loading) {
+      const pending = (async () => {
+        try {
+          const raw = await Promise.resolve().then(() => this.storage.get(this.key));
+          if (this.retired) {
+            this.runs = [];
+            this.loaded = true;
+            return;
+          }
+          const now = this.now();
+          const normalized = normalizeOpenRuns(raw, this.maxRuns, {
+            now,
+            maxTtlMs: this.maxTtlMs
+          });
+          this.runs = normalized;
+          this.loaded = true;
+          const hadRaw = raw !== null && raw !== void 0;
+          const needsCleanup = hadRaw && (!Array.isArray(raw) || normalized.length !== raw.length);
+          if (needsCleanup && !this.retired) {
+            try {
+              await this.storage.set(this.key, normalized.map(cloneRun));
+            } catch {
+            }
+          }
+        } finally {
+          this.loading = null;
+        }
+      })();
+      this.loading = pending;
+    }
+    await this.loading;
+  }
+  enqueue(run) {
+    const execute = async () => {
+      await this.ensureLoaded();
+      return run();
+    };
+    const next = this.writeChain.then(execute, execute);
+    this.writeChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  /** Stores (or replaces) one open run; drops unknown input fields. */
+  put(input) {
+    return this.enqueue(async () => {
+      if (this.retired) return;
+      const now = this.now();
+      const normalized = normalizeOpenRun(input, { now, maxTtlMs: this.maxTtlMs });
+      if (!normalized) throw new Error("\u65E0\u6548\u7684\u5F85\u6062\u590D\u4EFB\u52A1\u8BB0\u5F55\u3002");
+      const record = {
+        ...normalized,
+        ttlMs: normalized.ttlMs
+      };
+      const previous = this.runs;
+      let next = previous.filter((existing) => existing.key !== record.key);
+      next.push(record);
+      if (next.length > this.maxRuns) {
+        next = next.filter((run) => !isExpiredOpenRun(run, now));
+        while (next.length > this.maxRuns) next.shift();
+      }
+      this.runs = next;
+      if (this.retired) {
+        this.runs = [];
+        return;
+      }
+      try {
+        await this.storage.set(this.key, next.map(cloneRun));
+      } catch (error) {
+        this.runs = this.retired ? [] : previous;
+        throw error;
+      }
+    });
+  }
+  removeMatching(match) {
+    return this.enqueue(async () => {
+      if (this.retired) return false;
+      const previous = this.runs;
+      const next = previous.filter((run) => !match(run));
+      if (next.length === previous.length) return false;
+      this.runs = next;
+      if (this.retired) {
+        this.runs = [];
+        return false;
+      }
+      try {
+        await this.storage.set(this.key, next.map(cloneRun));
+      } catch (error) {
+        this.runs = this.retired ? [] : previous;
+        throw error;
+      }
+      return true;
+    });
+  }
+  removeByKey(key) {
+    const normalized = cleanSessionKey(key);
+    if (!normalized) return Promise.resolve(false);
+    return this.removeMatching((run) => run.key === normalized);
+  }
+  removeByMessageId(messageId) {
+    const normalized = cleanText(messageId, MAX_ID_LENGTH);
+    if (!normalized) return Promise.resolve(false);
+    return this.removeMatching((run) => run.messageId === normalized);
+  }
+  removeByRef(ref) {
+    const normalized = cleanText(ref, MAX_REF_LENGTH);
+    if (!normalized) return Promise.resolve(false);
+    return this.removeMatching((run) => run.handoffRef === normalized);
+  }
+  /** Drops every expired run and persists the cleaner list; returns removed count. */
+  pruneExpired(now = this.now()) {
+    return this.enqueue(async () => {
+      if (this.retired) return 0;
+      const previous = this.runs;
+      const next = previous.filter((run) => !isExpiredOpenRun(run, now));
+      const removed = previous.length - next.length;
+      if (removed === 0) return 0;
+      this.runs = next;
+      if (this.retired) {
+        this.runs = [];
+        return 0;
+      }
+      try {
+        await this.storage.set(this.key, next.map(cloneRun));
+      } catch {
+        this.runs = this.retired ? [] : previous;
+        return 0;
+      }
+      return this.retired ? 0 : removed;
+    });
+  }
+};
+function normalizeDeliveredRef(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw;
+  const ref = cleanText(value.ref, MAX_REF_LENGTH);
+  if (!ref) return null;
+  const messageId = cleanText(value.messageId, MAX_ID_LENGTH);
+  return { messageId, ref };
+}
+function normalizeDeliveredRefs(raw, maxEntries = MAX_DELIVERED_REFS) {
+  if (!Array.isArray(raw)) return [];
+  const byRef = /* @__PURE__ */ new Map();
+  for (const item of raw) {
+    const entry = normalizeDeliveredRef(item);
+    if (!entry) continue;
+    byRef.delete(entry.ref);
+    byRef.set(entry.ref, entry);
+  }
+  const limit = typeof maxEntries === "number" && Number.isFinite(maxEntries) && maxEntries >= 0 ? Math.trunc(maxEntries) : MAX_DELIVERED_REFS;
+  const list = [...byRef.values()];
+  return limit === 0 ? [] : list.slice(-limit);
+}
+var DeliveredRefStore = class {
+  storage;
+  profileId;
+  maxEntries;
+  entriesList = [];
+  loaded = false;
+  loading = null;
+  writeChain = Promise.resolve();
+  retired = false;
+  constructor(storage, profileId = DEFAULT_PROFILE_ID, options = {}) {
+    this.storage = storage;
+    this.profileId = profileId;
+    this.maxEntries = typeof options.maxEntries === "number" && Number.isFinite(options.maxEntries) && options.maxEntries >= 0 ? Math.trunc(options.maxEntries) : MAX_DELIVERED_REFS;
+  }
+  get key() {
+    return deliveredRefsKeyForProfile(this.profileId);
+  }
+  get size() {
+    return this.entriesList.length;
+  }
+  retire() {
+    this.retired = true;
+    this.entriesList = [];
+  }
+  load() {
+    return this.ensureLoaded();
+  }
+  async ensureLoaded() {
+    if (this.loaded) return;
+    if (!this.loading) {
+      const pending = (async () => {
+        try {
+          const raw = await Promise.resolve().then(() => this.storage.get(this.key));
+          if (this.retired) {
+            this.entriesList = [];
+            this.loaded = true;
+            return;
+          }
+          this.entriesList = normalizeDeliveredRefs(raw, this.maxEntries);
+          this.loaded = true;
+        } finally {
+          this.loading = null;
+        }
+      })();
+      this.loading = pending;
+    }
+    await this.loading;
+  }
+  entries() {
+    return this.entriesList.map((entry) => ({ ...entry }));
+  }
+  /** True when this handoff ref was already delivered (or its id matched). */
+  has(ref) {
+    const normalized = cleanText(ref, MAX_REF_LENGTH);
+    if (!normalized) return false;
+    return this.entriesList.some(
+      (entry) => entry.ref === normalized || entry.messageId !== "" && entry.messageId === normalized
+    );
+  }
+  enqueue(run) {
+    const execute = async () => {
+      await this.ensureLoaded();
+      return run();
+    };
+    const next = this.writeChain.then(execute, execute);
+    this.writeChain = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+  /** Remembers one delivered ref, keeping only the newest bounded entries. */
+  remember(input, messageId = "") {
+    return this.enqueue(async () => {
+      if (this.retired) return;
+      const rawInput = typeof input === "string" ? { ref: input, messageId } : input;
+      const entry = normalizeDeliveredRef(rawInput);
+      if (!entry) return;
+      const previous = this.entriesList;
+      const next = previous.filter((existing) => existing.ref !== entry.ref);
+      next.push(entry);
+      while (next.length > this.maxEntries) next.shift();
+      this.entriesList = next;
+      if (this.retired) {
+        this.entriesList = [];
+        return;
+      }
+      try {
+        await this.storage.set(
+          this.key,
+          next.map((item) => ({ ...item }))
+        );
+      } catch (error) {
+        this.entriesList = this.retired ? [] : previous;
+        throw error;
+      }
+    });
+  }
+};
+function openRunPolicyMessage(run) {
+  return {
+    chatType: run.chatType,
+    chatId: run.chatId,
+    senderId: run.senderId,
+    mentionedBot: run.mentioned,
+    mentionAll: false,
+    senderType: "user",
+    rawContentType: "text",
+    content: "[recovered]",
+    ...run.threadId ? { threadId: run.threadId } : {},
+    ...run.rootId ? { rootId: run.rootId } : {}
+  };
 }
 
 // src/progress.ts
@@ -146398,6 +147012,8 @@ var NOTIFY = {
   itemsUnavailable: "\u4E8B\u9879\u67E5\u8BE2\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
   answerUsage: "\u8BF7\u4F7F\u7528 /answer <\u7F16\u53F7> <\u5185\u5BB9> \u56DE\u7B54\u5F85\u786E\u8BA4\u4E8B\u9879\u3002",
   forwardFailed: "\u673A\u5668\u4EBA\u56DE\u590D\u8F6C\u53D1\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u5728 Orca \u4E2D\u67E5\u770B\u3002",
+  asyncFailed: "\u4EFB\u52A1\u6267\u884C\u5931\u8D25\uFF0C\u8BF7\u5728 Orca \u4E2D\u67E5\u770B\u8BE6\u60C5\u3002",
+  asyncChatClosed: "\u5BF9\u5E94\u7684 Orca \u4F1A\u8BDD\u5DF2\u5173\u95ED\uFF0C\u65E0\u6CD5\u56DE\u63A8\u7ED3\u679C\uFF0C\u8BF7\u5728 Orca \u4E2D\u67E5\u770B\u3002",
   queueFull: "\u5F53\u524D\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
   senderRateLimited: "\u53D1\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
   bindingSwitching: "\u8BE5\u4F1A\u8BDD\u7684\u7ED1\u5B9A\u6B63\u5728\u5207\u6362\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002",
@@ -146536,6 +147152,9 @@ var Bridge = class {
   /** Every outbound send goes through this one seam. */
   delivery;
   asyncWatches;
+  openRuns;
+  deliveredRefs;
+  recoveryInFlight = null;
   docReader;
   /** Bounded in-memory recalled message ids (idempotency + out-of-order). */
   recalls;
@@ -146606,6 +147225,8 @@ var Bridge = class {
       log: (message, level) => this.logActive(message, level)
     });
     this.journal = deps.journal ?? null;
+    this.openRuns = deps.openRuns ?? null;
+    this.deliveredRefs = deps.deliveredRefs ?? null;
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
       getConfig: this.getConfig,
@@ -146618,6 +147239,14 @@ var Bridge = class {
         }
       },
       onReply: (watch, text2) => this.deliverAsyncReply(watch, text2),
+      isChatClosed: async (orcaChatId, bot) => {
+        const chats = await this.listChats(bot);
+        return !chats.some((chat) => chat.id === orcaChatId && !chat.closed);
+      },
+      onTerminal: (watch, outcome, summary) => this.deliverAsyncTerminal(watch, outcome, summary),
+      onExpired: (watch) => {
+        void this.forgetOpenRunKey(watch.key);
+      },
       pollIntervalMs: deps.options?.asyncPollIntervalMs,
       ttlMs: deps.options?.asyncTtlMs,
       maxWatches: deps.options?.asyncMaxWatches,
@@ -146774,6 +147403,7 @@ var Bridge = class {
     const id = typeof messageId === "string" ? messageId.trim() : "";
     if (!id) return;
     this.recalls.mark(id, typeof chatId === "string" ? chatId.trim() || void 0 : void 0);
+    void this.forgetOpenRunMessage(id);
     let removedQueued = false;
     for (const [queueChatId, queue] of [...this.queues]) {
       const index = queue.items.findIndex((queued) => queued.message.messageId === id);
@@ -146792,6 +147422,7 @@ var Bridge = class {
     if (control) {
       cancelledTurn = !control.cancelled;
       control.cancelled = true;
+      control.recalled = true;
       const progress = control.progress;
       control.progress = null;
       progress?.dispose();
@@ -146821,6 +147452,14 @@ var Bridge = class {
     if (!this.active()) return true;
     if (control?.cancelled) return true;
     return this.recalls.has(item.messageId);
+  }
+  /**
+   * Explicit recall is terminal for recovery metadata, while a bridge stop is
+   * not: stop clears `recalls` and must keep a handoff recoverable after
+   * restart. `control.recalled` preserves the recall marker across that clear.
+   */
+  explicitlyRecalled(item, control) {
+    return control?.recalled === true || this.recalls.has(item.messageId);
   }
   /** Best-effort reaction removal by the exact reaction id (no reads). */
   async endReaction(item, reaction) {
@@ -147233,6 +147872,7 @@ var Bridge = class {
       return;
     }
     this.asyncWatches.cancel(key);
+    void this.forgetOpenRunKey(key);
     const mapping = await this.mappings.get(key);
     if (this.turnCancelled(item, control)) return;
     if (this.switchGate.isSwitching(key)) {
@@ -147377,12 +148017,15 @@ var Bridge = class {
     const imagePlaceholder = imageResourcesOf(item).length > 0;
     const filePlaceholder = fileResourcesOf(item).length > 0;
     const turnRequestText = !requestText.trim() && !attachment ? imagePlaceholder && filePlaceholder ? "[\u56FE\u7247][\u6587\u4EF6]" : imagePlaceholder ? "[\u56FE\u7247]" : filePlaceholder ? "[\u6587\u4EF6]" : requestText : requestText;
+    const ref = handoffRefFor(item);
     const body = appendHandoffRef(
       buildBody(item, turnRequestText, reference, attachment, groupContext, docContext),
-      handoffRefFor(item)
+      ref
     );
     let baseline = emptyTranscriptSnapshot();
     let sentAt;
+    let runTtlMs = this.asyncWatches.ttlMs;
+    let runStartedAt;
     if (!orcaChatId) {
       const beforeIds = new Set(chats.map((chat) => chat.id));
       if (this.turnCancelled(item, control)) return;
@@ -147414,7 +148057,23 @@ var Bridge = class {
       const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
       if (thread) scope.threadKey = thread;
       const written = await this.mappings.set(key, orcaChatId, this.now(), scope);
-      if (written.ok) this.notifyMappingChanged();
+      if (written.ok) {
+        this.notifyMappingChanged();
+        if (!this.explicitlyRecalled(item, control)) {
+          const persisted = await this.persistOpenRun(
+            item,
+            bot,
+            key,
+            orcaChatId,
+            ref,
+            baseline,
+            sentAt
+          );
+          runTtlMs = persisted.ttlMs;
+          runStartedAt = persisted.startedAt;
+          if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref);
+        }
+      }
       if (this.turnCancelled(item, control)) return;
       if (!written.ok) {
         if (written.reason === "conflict") {
@@ -147430,6 +148089,20 @@ var Bridge = class {
       sentAt = this.now();
       mediaState.handoffStarted = true;
       await this.gateway.sendHandoff({ bot, chat: orcaChatId, subject, body });
+      if (!this.explicitlyRecalled(item, control)) {
+        const persisted = await this.persistOpenRun(
+          item,
+          bot,
+          key,
+          orcaChatId,
+          ref,
+          baseline,
+          sentAt
+        );
+        runTtlMs = persisted.ttlMs;
+        runStartedAt = persisted.startedAt;
+        if (this.explicitlyRecalled(item, control)) await this.forgetOpenRunRef(ref);
+      }
     }
     if (this.turnCancelled(item, control)) return;
     commitGroupContextItems();
@@ -147463,9 +148136,9 @@ var Bridge = class {
       log: (message, level) => this.logActive(message, level)
     }) : null;
     control.streaming = streaming;
-    let reply = null;
+    let waitResult = null;
     try {
-      reply = await this.waitForReply(
+      waitResult = await this.waitForReply(
         bot,
         orcaChatId,
         baseline,
@@ -147491,7 +148164,7 @@ var Bridge = class {
         if (streaming) await streaming.cancel();
         return;
       }
-      if (reply) {
+      if (waitResult && waitResult.kind === "reply") {
         const meta = config.replyCardMetaFooter ? {
           enabled: true,
           botName: bot,
@@ -147499,23 +148172,28 @@ var Bridge = class {
         } : void 0;
         const forwarded = await this.forward(
           item,
-          reply.text,
+          waitResult.text,
           config,
           () => this.turnCancelled(item, control),
           streaming,
           meta
         );
         if (control.streaming === streaming) control.streaming = null;
+        if (forwarded) {
+          await this.rememberDelivered(ref, item.messageId);
+          await this.forgetOpenRunRef(ref);
+        }
         if (this.turnCancelled(item, control)) {
           control.progress = null;
           progress?.dispose();
           return;
         }
+        if (!forwarded) await this.forgetOpenRunRef(ref);
         if (progress) {
           const finished = await progress.finish(
             forwarded ? "done" : "failed",
-            reply.basic,
-            reply.detail
+            waitResult.basic,
+            waitResult.detail
           );
           control.progress = null;
           if (!forwarded && !finished) await this.notify(item, NOTIFY.forwardFailed, false);
@@ -147523,6 +148201,39 @@ var Bridge = class {
           await this.notify(item, NOTIFY.forwardFailed, false);
         }
         task.finish(forwarded ? "done" : "error");
+        return;
+      }
+      if (waitResult && waitResult.kind === "failed") {
+        await this.forgetOpenRunRef(ref);
+        if (control.streaming === streaming) control.streaming = null;
+        if (streaming) await streaming.cancel();
+        if (this.turnCancelled(item, control)) {
+          control.progress = null;
+          progress?.dispose();
+          return;
+        }
+        if (progress) {
+          try {
+            await progress.finish("failed", waitResult.basic, waitResult.detail);
+          } finally {
+            control.progress = null;
+          }
+        }
+        if (!this.turnCancelled(item, control) && !await this.hasDeliveredRef(ref)) {
+          await this.notify(
+            item,
+            this.terminalFailureNotice(item, waitResult.outcome, waitResult.summary),
+            false
+          );
+        }
+        task.finish("error");
+        return;
+      }
+      if (!waitResult) {
+        control.progress = null;
+        progress?.dispose();
+        if (control.streaming === streaming) control.streaming = null;
+        if (streaming) await streaming.cancel();
         return;
       }
       if (control.streaming === streaming) control.streaming = null;
@@ -147543,21 +148254,28 @@ var Bridge = class {
     } else if (!this.turnCancelled(item, control)) {
       await this.notify(item, timeoutNotice, true);
     }
-    if (!this.turnCancelled(item, control) && config.asyncPushEnabled) {
-      this.asyncWatches.register({
-        key,
-        bot,
-        orcaChatId,
-        item,
-        body,
-        baseline,
-        turnStartedAt: sentAt,
-        // A timed-out card is updated to "done" when the late reply lands, but
-        // only after `deliverAsyncReply` re-checks stopped/switch/policy.
-        completeProgress: progress ? async () => {
-          await progress.complete(lastBasic, lastDetail);
-        } : void 0
-      });
+    if (!this.turnCancelled(item, control)) {
+      if (config.asyncPushEnabled) {
+        this.asyncWatches.register({
+          key,
+          bot,
+          orcaChatId,
+          item,
+          body,
+          handoffRef: ref,
+          baseline,
+          turnStartedAt: sentAt,
+          startedAt: runStartedAt,
+          ttlMs: runTtlMs,
+          // A timed-out card is updated to "done" when the late reply lands,
+          // but only after `deliverAsyncReply` re-checks stopped/switch/policy.
+          completeProgress: progress ? async () => {
+            await progress.complete(lastBasic, lastDetail);
+          } : void 0
+        });
+      } else {
+        await this.forgetOpenRunRef(ref);
+      }
     }
     task.finish("timeout");
   }
@@ -147574,26 +148292,269 @@ var Bridge = class {
   cancelAsyncWatch(item, bot, primaryBot, config) {
     this.asyncWatches.cancel(this.sessionKey(item, bot, primaryBot, config));
   }
-  /** Pushes a late reply after re-checking the *current* access policy. */
-  async deliverAsyncReply(watch, reply) {
+  /**
+   * Persists the minimal recovery metadata for a handoff that just became
+   * visible to Orca. Never stores body text, sender/chat names, previews or
+   * attachment paths; only ids, the ref marker and a transcript hash anchor.
+   */
+  async persistOpenRun(item, bot, key, orcaChatId, ref, baseline, sentAt) {
+    const startedAt = this.now();
+    const ttlMs = this.asyncWatches.ttlMs;
+    if (!this.openRuns) return { startedAt, ttlMs };
+    const record = {
+      key,
+      bot,
+      orcaChatId,
+      messageId: item.messageId,
+      handoffRef: ref,
+      chatId: item.chatId,
+      chatType: item.chatType,
+      senderId: item.senderId,
+      mentioned: item.mentionedBot === true,
+      ...item.threadId ? { threadId: item.threadId } : {},
+      ...item.rootId ? { rootId: item.rootId } : {},
+      baselineCount: baseline.count,
+      baselineEntryHash: hashTranscriptAnchor(baseline),
+      startedAt,
+      turnStartedAt: sentAt,
+      ttlMs
+    };
+    try {
+      await this.openRuns.put(record);
+    } catch (error) {
+      this.logActive(`\u4FDD\u5B58\u5F85\u6062\u590D\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
+    }
+    return { startedAt, ttlMs };
+  }
+  async forgetOpenRunRef(ref) {
+    if (!this.openRuns || !ref) return;
+    try {
+      await this.openRuns.removeByRef(ref);
+    } catch {
+    }
+  }
+  async forgetOpenRunKey(key) {
+    if (!this.openRuns || !key) return;
+    try {
+      await this.openRuns.removeByKey(key);
+    } catch {
+    }
+  }
+  async forgetOpenRunMessage(messageId) {
+    if (!this.openRuns || !messageId) return;
+    try {
+      await this.openRuns.removeByMessageId(messageId);
+    } catch {
+    }
+  }
+  async forgetOpenRunForWatch(watch) {
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null);
+    if (ref) await this.forgetOpenRunRef(ref);
+    else await this.forgetOpenRunKey(watch.key);
+  }
+  async hasDeliveredRef(ref) {
+    if (!ref || !this.deliveredRefs) return false;
+    try {
+      await this.deliveredRefs.load();
+    } catch (error) {
+      this.logActive(`\u8BFB\u53D6\u5DF2\u63A8\u9001\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
+      return true;
+    }
+    return this.deliveredRefs.has(ref);
+  }
+  async rememberDelivered(ref, messageId) {
+    if (!this.deliveredRefs || !ref) return;
+    try {
+      await this.deliveredRefs.remember({ ref, messageId });
+    } catch (error) {
+      this.logActive(`\u8BB0\u5F55\u5DF2\u63A8\u9001\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`, "warn");
+    }
+  }
+  /**
+   * Sanitized failure notice: a group always gets the generic line only. A
+   * private chat may append a credential-redacted, CLI-sanitized summary.
+   */
+  terminalFailureNotice(item, outcome, summary) {
+    const notice = outcome === "chat_closed" ? NOTIFY.asyncChatClosed : NOTIFY.asyncFailed;
+    if (item.chatType !== "p2p") return notice;
+    const detail = sanitizeCliText(redactSecrets(summary ?? ""), 200).trim();
+    return detail ? `${notice}
+${detail}` : notice;
+  }
+  /**
+   * Re-registers persisted unexpired open runs after a connect or reconnect.
+   * Four gates, in order: TTL, async push switch, current access policy, and
+   * delivered/recalled idempotency. A run failing any gate is dropped from
+   * persistence instead of being watched.
+   */
+  async recoverOpenRuns() {
+    if (!this.openRuns || !this.active()) return 0;
+    if (this.recoveryInFlight) return this.recoveryInFlight;
+    const recovery = this.doRecoverOpenRuns().finally(() => {
+      if (this.recoveryInFlight === recovery) this.recoveryInFlight = null;
+    });
+    this.recoveryInFlight = recovery;
+    return recovery;
+  }
+  async doRecoverOpenRuns() {
+    if (!this.openRuns || !this.active()) return 0;
+    let openRunsLoaded = true;
+    try {
+      await this.openRuns.load();
+    } catch {
+      openRunsLoaded = false;
+    }
+    try {
+      await this.deliveredRefs?.load();
+    } catch {
+      return 0;
+    }
+    if (!openRunsLoaded) return 0;
+    if (!this.active()) return 0;
+    const now = this.now();
+    const foregroundBusy = (key) => this.activeKeys.has(key) || (this.pendingKeys.get(key) ?? 0) > 0 || this.switchGate.isSwitching(key);
+    let recovered = 0;
+    for (const run of this.openRuns.entries()) {
+      if (!this.active()) break;
+      if (foregroundBusy(run.key)) continue;
+      if (isExpiredOpenRun(run, now)) {
+        await this.forgetOpenRunRef(run.handoffRef);
+        continue;
+      }
+      let mapping;
+      try {
+        mapping = await this.mappings.get(run.key);
+      } catch {
+        continue;
+      }
+      if (!mapping || mapping.orcaChatId !== run.orcaChatId) {
+        await this.forgetOpenRunRef(run.handoffRef);
+        continue;
+      }
+      if (!this.active()) break;
+      if (foregroundBusy(run.key)) continue;
+      const config = this.getConfig();
+      if (!config.asyncPushEnabled) {
+        await this.forgetOpenRunRef(run.handoffRef);
+        continue;
+      }
+      const policyMessage = openRunPolicyMessage(run);
+      if (!asyncPushStillAllowed(policyMessage, config, now)) {
+        await this.forgetOpenRunRef(run.handoffRef);
+        continue;
+      }
+      if ((this.deliveredRefs?.has(run.handoffRef) ?? false) || this.recalls.has(run.messageId)) {
+        await this.forgetOpenRunRef(run.handoffRef);
+        continue;
+      }
+      if (!this.active()) break;
+      if (foregroundBusy(run.key)) continue;
+      if (this.asyncWatches.has(run.key)) continue;
+      const item = {
+        ...policyMessage,
+        messageId: run.messageId
+      };
+      this.asyncWatches.register({
+        key: run.key,
+        bot: run.bot,
+        orcaChatId: run.orcaChatId,
+        item,
+        handoffRef: run.handoffRef,
+        baselineCount: run.baselineCount,
+        baselineEntryHash: run.baselineEntryHash,
+        turnStartedAt: run.turnStartedAt,
+        startedAt: run.startedAt,
+        ttlMs: run.ttlMs
+      });
+      recovered += 1;
+    }
+    return recovered;
+  }
+  /**
+   * Sends a sanitized terminal notice for a watch that failed or whose Orca
+   * chat closed, then clears its recovery metadata. Group chats never receive
+   * any error detail, path, command or stack trace.
+   */
+  async deliverAsyncTerminal(watch, outcome, summary) {
+    await this.forgetOpenRunForWatch(watch);
     const config = this.getConfig();
-    const blocked = () => !this.active() || this.recalls.has(watch.item.messageId);
-    if (blocked() || !config.asyncPushEnabled) return;
+    if (!this.active() || !config.asyncPushEnabled) return;
+    if (this.recalls.has(watch.item.messageId)) return;
     if (!asyncPushStillAllowed(watch.item, config, this.now())) {
-      this.logActive("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
+      this.logActive("\u5F02\u6B65\u5931\u8D25\u63D0\u793A\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
       return;
     }
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
+    if (await this.hasDeliveredRef(ref)) return;
     const target = this.replyTarget(watch.item, config);
     if (!target.chatId) {
       this.logActive(NOTIFY.privateUnavailable, "warn");
       return;
     }
+    const text2 = this.terminalFailureNotice(watch.item, outcome, summary);
+    const body = target.appendLink ? `${text2}
+
+\u56DE\u5230\u539F\u7FA4\uFF1A${target.appendLink}` : text2;
+    const result = await this.delivery.send(
+      target.chatId,
+      { text: body },
+      { replyTo: target.replyTo, replyInThread: target.replyInThread }
+    );
+    if (!result.delivered && this.active()) {
+      this.logActive("\u5F02\u6B65\u5931\u8D25\u63D0\u793A\u53D1\u9001\u5931\u8D25\u3002", "error");
+    }
+  }
+  /** Pushes a late reply after re-checking the *current* access policy. */
+  async deliverAsyncReply(watch, reply) {
+    const config = this.getConfig();
+    const blocked = () => !this.active() || this.recalls.has(watch.item.messageId);
+    const settleDone = () => this.forgetOpenRunForWatch(watch);
+    const ref = watch.handoffRef ?? (watch.body ? handoffRef(watch.body) : null) ?? watch.item.messageId;
+    const settleDelivered = async () => {
+      await this.rememberDelivered(ref, watch.item.messageId);
+      await settleDone();
+    };
+    const bail = async () => {
+      if (!this.active()) return true;
+      if (this.recalls.has(watch.item.messageId)) {
+        await settleDone();
+        return true;
+      }
+      return false;
+    };
+    if (await bail()) return;
+    if (await this.hasDeliveredRef(ref)) {
+      await settleDone();
+      return;
+    }
+    if (!config.asyncPushEnabled) {
+      await settleDone();
+      return;
+    }
+    if (!asyncPushStillAllowed(watch.item, config, this.now())) {
+      this.logActive("\u5F02\u6B65\u56DE\u63A8\u5DF2\u53D6\u6D88\uFF1A\u8BBF\u95EE\u7B56\u7565\u5DF2\u53D8\u66F4\u3002", "warn");
+      await settleDone();
+      return;
+    }
+    const target = this.replyTarget(watch.item, config);
+    if (!target.chatId) {
+      this.logActive(NOTIFY.privateUnavailable, "warn");
+      await settleDone();
+      return;
+    }
     const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
-    if (blocked()) return;
+    if (await bail()) return;
     const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
-    if (blocked()) return;
+    if (await bail()) return;
+    if (await this.hasDeliveredRef(ref)) {
+      await settleDone();
+      return;
+    }
     const hasText = withFiles.text.trim() !== "";
-    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) return;
+    if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
+      await settleDone();
+      return;
+    }
     const mode = normalizeReplyCardMode(config.replyCardMode);
     const header = resolveAsyncReplyHeader(config, watch.bot);
     const meta = config.replyCardMetaFooter ? {
@@ -147608,20 +148569,24 @@ var Bridge = class {
 ${cleanBody}` : cleanBody;
       if (!await this.sendReplyText(target, text2, mode, blocked, meta)) {
         if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        if (this.active()) await settleDone();
         return;
       }
-      if (blocked()) return;
+      await settleDelivered();
+      if (await bail()) return;
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
-      if (blocked()) return;
+      if (await bail()) return;
       await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
     } else if (header !== "") {
       if (!await this.sendReplyText(target, header, mode, blocked, meta)) {
         if (!blocked()) this.logActive("\u5F02\u6B65\u56DE\u63A8\u53D1\u9001\u5931\u8D25\u3002", "error");
+        if (this.active()) await settleDone();
         return;
       }
-      if (blocked()) return;
+      await settleDelivered();
+      if (await bail()) return;
       await this.sendImages(target, prepared.images, `async:${watch.item.messageId}`, blocked);
-      if (blocked()) return;
+      if (await bail()) return;
       await this.sendFiles(target, withFiles.files, `async:${watch.item.messageId}`, blocked);
     } else {
       const imagesOk = await this.sendImages(
@@ -147630,14 +148595,14 @@ ${cleanBody}` : cleanBody;
         `async:${watch.item.messageId}`,
         blocked
       );
-      if (blocked()) return;
+      if (await bail()) return;
       const filesOk = await this.sendFiles(
         target,
         withFiles.files,
         `async:${watch.item.messageId}`,
         blocked
       );
-      if (blocked()) return;
+      if (await bail()) return;
       let linkOk = true;
       if (target.appendLink) {
         linkOk = await this.sendWithFallback(
@@ -147647,7 +148612,7 @@ ${cleanBody}` : cleanBody;
           target.replyInThread
         );
       }
-      if (blocked()) return;
+      if (await bail()) return;
       if (!imagesOk || !filesOk || !linkOk) {
         if (!blocked()) {
           this.logActive(
@@ -147655,9 +148620,11 @@ ${cleanBody}` : cleanBody;
             "error"
           );
         }
+        if (this.active()) await settleDone();
         return;
       }
     }
+    await settleDelivered();
     if (blocked()) return;
     if (watch.completeProgress) {
       try {
@@ -147673,6 +148640,7 @@ ${cleanBody}` : cleanBody;
    */
   async resetMappingByKey(item, key, bot) {
     this.asyncWatches.cancel(key);
+    void this.forgetOpenRunKey(key);
     if (!this.active()) return;
     this.groupContextCursors.clear(item.chatId, bot);
     try {
@@ -148013,10 +148981,14 @@ ${cleanBody}` : cleanBody;
     if (this.replyTimeoutOverrideMs !== void 0) return this.replyTimeoutOverrideMs;
     return normalizeReplyTimeoutMinutes(this.getConfig().replyTimeoutMinutes) * 6e4;
   }
-  async waitForReply(bot, orcaChatId, baseline, sentAt, body, onProgress, wantDetail = false, isCancelled, onPartialReply) {
+  async waitForReply(bot, orcaChatId, baseline, _sentAt, body, onProgress, wantDetail = false, isCancelled, onPartialReply) {
     const stopped = () => !this.active() || isCancelled?.() === true;
     const deadline = this.now() + this.resolveReplyTimeoutMs();
+    const ref = handoffRef(body) ?? "";
+    const anchor = ref || body;
     let warned = false;
+    let lastBasic = { steps: [] };
+    let lastDetail = null;
     while (!stopped() && this.now() < deadline) {
       let chatClosed = false;
       try {
@@ -148037,29 +149009,44 @@ ${cleanBody}` : cleanBody;
       }
       if (stopped()) return null;
       if (reply) {
-        let basic = { steps: [] };
-        let detail = null;
-        if (onProgress) {
-          basic = progressView(reply.entries, 8, false);
-          if (wantDetail) detail = this.progressFor(orcaChatId, reply.entries);
-          onProgress(basic, detail, reply.state);
-        }
+        const basic = progressView(reply.entries, 8, false);
+        const detail = wantDetail && onProgress ? this.progressFor(orcaChatId, reply.entries) : null;
+        lastBasic = basic;
+        lastDetail = detail;
+        if (onProgress) onProgress(basic, detail, reply.state);
         if (!chatClosed && reply.state === "working" && onPartialReply && transcriptChanged(baseline, reply.entries)) {
-          const partial = handoffReplyText(reply.entries, body);
+          const partial = ref ? handoffReplyTextByRef(reply.entries, ref) : handoffReplyText(reply.entries, body);
           if (typeof partial === "string" && partial.trim() && !stopped()) {
             await onPartialReply(partial);
             if (stopped()) return null;
           }
         }
-        if (!chatClosed && reply.state !== "working" && transcriptChanged(baseline, reply.entries)) {
-          const text2 = handoffReplyText(reply.entries, body);
-          if (typeof text2 === "string" && text2.trim()) return { text: text2, basic, detail };
+        const outcome = resolveTerminalOutcome({
+          entries: reply.entries,
+          state: reply.state,
+          anchor,
+          chatClosed
+        });
+        if (outcome === "failed" && transcriptChanged(baseline, reply.entries)) {
+          const summary = extractTurnFailureSummary(reply.entries, anchor) || (reply.state === "error" || reply.state === "failed" ? reply.state : "");
+          return { kind: "failed", outcome: "failed", summary, basic, detail };
         }
+        if (outcome === "completed" && reply.state !== "working" && reply.state !== "running" && transcriptChanged(baseline, reply.entries)) {
+          const text2 = ref ? handoffReplyTextByRef(reply.entries, ref) : handoffReplyText(reply.entries, body);
+          if (typeof text2 === "string" && text2.trim()) {
+            return { kind: "reply", text: text2, basic, detail };
+          }
+        }
+        if (chatClosed) {
+          return { kind: "failed", outcome: "chat_closed", summary: "", basic, detail };
+        }
+      } else if (chatClosed) {
+        return { kind: "failed", outcome: "chat_closed", summary: "", basic: lastBasic, detail: lastDetail };
       }
       await this.sleep(this.pollIntervalMs);
       if (stopped()) return null;
     }
-    return null;
+    return { kind: "expired", basic: lastBasic, detail: lastDetail };
   }
   /**
    * Reads the chat list and treats a malformed response as a failed read, so a
@@ -148120,9 +149107,15 @@ ${cleanBody}` : cleanBody;
   /** Forwards the reply in chunks to the turn's reply target. */
   async forward(item, reply, config, isCancelled, streaming = null, meta) {
     const blocked = () => !this.active() || isCancelled?.() === true;
+    const ref = handoffRefFor(item);
+    const alreadyDelivered = async () => this.hasDeliveredRef(ref);
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return false;
+    }
+    if (await alreadyDelivered()) {
+      if (streaming) await streaming.cancel();
+      return true;
     }
     const target = this.replyTarget(item, config);
     if (!target.chatId) {
@@ -148139,6 +149132,10 @@ ${cleanBody}` : cleanBody;
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return false;
+    }
+    if (await alreadyDelivered()) {
+      if (streaming) await streaming.cancel();
+      return true;
     }
     const hasText = withFiles.text.trim() !== "";
     if (!hasText && prepared.images.length === 0 && withFiles.files.length === 0) {
@@ -150099,6 +151096,12 @@ var FeishuBridgeRuntime = class {
     }
     const decisionCards = new DecisionCardRegistry(this.profileStorage, profile.id);
     await decisionCards.load();
+    const openRuns = new OpenRunStore(
+      this.profileStorage,
+      profile.id,
+      runtimeOverrides.now ? { now: runtimeOverrides.now } : void 0
+    );
+    const deliveredRefs = new DeliveredRefStore(this.profileStorage, profile.id);
     let instance;
     const media = new MediaStore({
       profileId: profile.id,
@@ -150185,6 +151188,8 @@ var FeishuBridgeRuntime = class {
         log: (message, level = "info") => this.logEvent(level, "items", message, instance.profile.id)
       }),
       pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
+      openRuns,
+      deliveredRefs,
       ownMessages: new OwnMessageIds(),
       itemSnapshots: /* @__PURE__ */ new Map(),
       observability: new ProfileObservability(),
@@ -150256,11 +151261,16 @@ var FeishuBridgeRuntime = class {
         ...instance?.botDisplayName ? { botDisplayName: instance.botDisplayName } : {},
         metrics: snapshot.metrics,
         recentTasks: snapshot.recentTasks,
-        ...instance?.pendingItemsCount !== void 0 ? { pendingItemsCount: instance.pendingItemsCount } : {}
+        ...instance?.pendingItemsCount !== void 0 ? { pendingItemsCount: instance.pendingItemsCount } : {},
+        ...instance?.recoveredRuns !== void 0 && instance.recoveredRuns > 0 ? { recoveredRuns: instance.recoveredRuns } : {}
       };
     });
     const primary = profiles[0];
     const newest = primary?.refusedHistory[0];
+    const recoveredRuns = profiles.reduce(
+      (sum, profile) => sum + (profile.recoveredRuns ?? 0),
+      0
+    );
     return {
       state: aggregateState(profiles.map((profile) => profile.state)),
       error: profiles.find((profile) => profile.error)?.error ?? null,
@@ -150271,6 +151281,7 @@ var FeishuBridgeRuntime = class {
       profiles,
       connectedCount: profiles.filter((profile) => profile.state === "connected").length,
       totalCount: profiles.length,
+      ...recoveredRuns > 0 ? { recoveredRuns } : {},
       ...systemCaStatus ? { systemCa: { ...systemCaStatus } } : {}
     };
   }
@@ -151042,6 +152053,8 @@ var FeishuBridgeRuntime = class {
         instance.mappings.retire();
         instance.refusedRecorder.retire();
         instance.pushedItems.retire();
+        instance.openRuns.retire();
+        instance.deliveredRefs.retire();
         instance.decisionCards.retire();
         instance.chatAvatars.clear();
         instance.panelSendDedup.clear();
@@ -151068,6 +152081,8 @@ var FeishuBridgeRuntime = class {
           await this.profileStorage.delete(mappingKeyForProfile(target.id));
           await this.profileStorage.delete(refusedHistoryKeyForProfile(target.id));
           await this.profileStorage.delete(pushedItemsKeyForProfile(target.id));
+          await this.profileStorage.delete(openRunsKeyForProfile(target.id));
+          await this.profileStorage.delete(deliveredRefsKeyForProfile(target.id));
           await this.profileStorage.delete(decisionCardsKeyForProfile(target.id));
           await this.profileStorage.delete(avatarKeyForProfile(target.id));
           if (target.id === DEFAULT_PROFILE_ID) {
@@ -151550,6 +152565,10 @@ var FeishuBridgeRuntime = class {
       });
       if (!written.ok) return { ok: false, error: written.error };
       updatedMapping = written.mapping ?? null;
+      if (this.isCurrentInstance(instance) && updatedMapping) {
+        await this.clearOpenRunsForKey(instance, mappingKey2);
+        instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot);
+      }
     } catch (error) {
       this.logEvent("error", "mapping", `\u6539\u7ED1\u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
       return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
@@ -151560,7 +152579,6 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
     }
     if (!updatedMapping) return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
-    instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot);
     void this.syncActiveBindings(instance);
     return {
       ok: true,
@@ -151599,6 +152617,7 @@ var FeishuBridgeRuntime = class {
       if (!this.isCurrentInstance(instance)) {
         return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
       }
+      await this.clearOpenRunsForKey(instance, mappingKey2);
       if (bot) instance.bridge?.resetGroupContextCursor(parsed.chatId, bot);
       else instance.bridge?.resetGroupContextCursor(parsed.chatId);
       void this.syncActiveBindings(instance);
@@ -151608,6 +152627,23 @@ var FeishuBridgeRuntime = class {
       return { ok: false, error: "\u4FDD\u5B58\u4F1A\u8BDD\u7ED1\u5B9A\u5931\u8D25\uFF0C\u65E7\u7ED1\u5B9A\u5DF2\u4FDD\u7559\u3002" };
     } finally {
       lease.release();
+    }
+  }
+  /**
+   * Removes pending recovery rows for a binding that was reset or rebound,
+   * including while no channel is connected. Cleanup is best effort so a
+   * failed storage write never reports a successful mapping mutation as failed.
+   */
+  async clearOpenRunsForKey(instance, key) {
+    try {
+      await instance.openRuns.removeByKey(key);
+    } catch (error) {
+      this.logEvent(
+        "warn",
+        "mapping",
+        `\u6E05\u7406\u4F1A\u8BDD\u5F85\u6062\u590D\u4EFB\u52A1\u5931\u8D25\uFF1A${describeError3(error)}`,
+        instance.profile.id
+      );
     }
   }
   prunePanelSendDedup(instance, now) {
@@ -151905,6 +152941,7 @@ var FeishuBridgeRuntime = class {
       }
       if (this.disposed) return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
       this.setInstanceState(instance, "connecting");
+      instance.recoveredRuns = void 0;
       instance.bridge?.stop();
       instance.bridge = null;
       instance.chatNames.clear();
@@ -152132,9 +153169,16 @@ var FeishuBridgeRuntime = class {
         media: instance.media,
         outboundImages: this.outboundImages,
         outboundFiles: this.outboundFiles,
-        onPair: (message) => this.attemptPair(instance, message)
+        onPair: (message) => this.attemptPair(instance, message),
+        openRuns: instance.openRuns,
+        deliveredRefs: instance.deliveredRefs,
+        ...runtimeOverrides.now ? { now: runtimeOverrides.now } : {}
       });
       this.setInstanceState(instance, "connected");
+      await this.recoverOpenRuns(instance, channel);
+      if (this.disposed || !this.isCurrentInstance(instance) || instance.channel !== channel || instance.bridge === null) {
+        return { ok: false, error: "\u8FDE\u63A5\u5DF2\u53D6\u6D88\u3002" };
+      }
       void this.syncActiveBindings(instance);
       this.triggerAvatarRefresh(instance);
       return { ok: true };
@@ -152142,6 +153186,39 @@ var FeishuBridgeRuntime = class {
     const next = instance.connectChain.then(run, run);
     instance.connectChain = next.catch(() => ({ ok: false, error: "\u8FDE\u63A5\u5931\u8D25\u3002" }));
     return next;
+  }
+  /**
+   * Re-registers unexpired pending runs after startup connect or an SDK
+   * reconnect. Gated on plugin disposal, exact instance/channel identity and
+   * the bridge still belonging to this instance so a late recovery can never
+   * install a watch on a retired or replaced connection.
+   */
+  async recoverOpenRuns(instance, expectedChannel, accumulate = false) {
+    if (this.disposed || instance.retired || !this.isCurrentInstance(instance)) return 0;
+    const bridge = instance.bridge;
+    if (!bridge) return 0;
+    if (expectedChannel && (!this.isCurrentChannel(instance, expectedChannel) || instance.channel !== expectedChannel)) {
+      return 0;
+    }
+    if (!instance.profile.enabled) return 0;
+    let recovered = 0;
+    try {
+      recovered = await bridge.recoverOpenRuns();
+    } catch {
+      recovered = 0;
+    }
+    if (this.disposed || instance.retired || !this.isCurrentInstance(instance) || instance.bridge !== bridge) {
+      return 0;
+    }
+    if (expectedChannel && instance.channel !== expectedChannel) return 0;
+    const nextRecovered = accumulate ? recovered > 0 ? (instance.recoveredRuns ?? 0) + recovered : instance.recoveredRuns : recovered;
+    const changed = instance.recoveredRuns !== nextRecovered;
+    instance.recoveredRuns = nextRecovered;
+    if (recovered > 0) {
+      this.logEvent("info", "bridge", `\u5DF2\u6062\u590D ${recovered} \u4E2A\u5F85\u56DE\u63A8\u4EFB\u52A1\u3002`, instance.profile.id);
+    }
+    if (changed) this.postStatus();
+    return recovered;
   }
   async disconnect(profileId) {
     if (profileId) {
@@ -152169,6 +153246,7 @@ var FeishuBridgeRuntime = class {
       instance.chatAvatars.clear();
       instance.panelSendDedup.clear();
       instance.pendingItemsCount = void 0;
+      instance.recoveredRuns = void 0;
       const closeError = await this.closeChannel(instance);
       if (closeError) failure ??= closeError;
       const replacement = this.instances.get(instance.profile.id);
@@ -152240,6 +153318,8 @@ var FeishuBridgeRuntime = class {
       if (this.disposed || !this.isCurrentInstance(instance)) return;
       this.setInstanceState(instance, "connected");
       this.triggerAvatarRefresh(instance);
+      void this.recoverOpenRuns(instance, channel, true).catch(() => {
+      });
     });
     if (typeof channel.onRawEvent === "function") {
       channel.onRawEvent("im.message.recalled_v1", (payload) => {

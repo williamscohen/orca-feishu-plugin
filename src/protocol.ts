@@ -326,6 +326,11 @@ export interface ProfileStatusView {
   recentTasks?: RecentTaskView[]
   /** The profile's `needs-you` items counted by its most recent item scan; absent before one runs. */
   pendingItemsCount?: number
+  /**
+   * Pending background runs re-registered from persisted metadata on the most
+   * recent connect/reconnect recovery; absent when none were recovered.
+   */
+  recoveredRuns?: number
 }
 
 export interface StatusView {
@@ -343,6 +348,11 @@ export interface StatusView {
   totalCount: number
   /** System root CA merge result from activation; counts only, never certificates. */
   systemCa?: { installed: boolean; system: number; total: number }
+  /**
+   * Total pending background runs re-registered across profiles on the most
+   * recent recovery; absent when zero.
+   */
+  recoveredRuns?: number
 }
 
 /**

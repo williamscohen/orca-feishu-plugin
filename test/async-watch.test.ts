@@ -6,6 +6,7 @@ import {
   AsyncWatchRegistry,
   MAX_ASYNC_WATCHES,
   asyncPushStillAllowed,
+  resolveTerminalOutcome,
   type AsyncWatchRegistration
 } from '../src/async-watch'
 import { Bridge, HANDOFF_STATIC_PREFIX, type BridgeGateway, type ChannelPort } from '../src/bridge'
@@ -13,7 +14,11 @@ import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { MappingStore } from '../src/mapping'
 import type { BridgeObserver } from '../src/panel-metrics'
 import type { LogLevel } from '../src/protocol'
-import type { TranscriptEntry } from '../src/replies'
+import {
+  hashTranscriptAnchor,
+  transcriptSnapshot,
+  type TranscriptEntry
+} from '../src/replies'
 import { memoryStorage } from './helpers'
 
 function body(sender = 'user-1', text = 'hello', ref = 'm1'): string {
@@ -783,4 +788,239 @@ test('cancelMessage notifies onChange when it removes watches and ignores unknow
   assert.equal(registry.cancelMessage('m1'), true)
   assert.equal(changes, 5)
   assert.equal(registry.size, 0)
+})
+
+test('ttlMs exposes the default window and per-watch startedAt/ttlMs overrides are honored', async () => {
+  let now = 10_000
+  const expired: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'working', entries: [] }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => now,
+    log: () => {},
+    onReply: async () => {},
+    onExpired: (watch) => {
+      expired.push(watch.key)
+    },
+    ttlMs: 60_000,
+    autoStart: false
+  })
+  assert.equal(registry.ttlMs, 60_000)
+  const registration = watchRegistration('k-recovered')
+  registry.register({
+    ...registration,
+    body: undefined,
+    handoffRef: 'm1',
+    startedAt: 5_000,
+    ttlMs: 10_000
+  })
+  // TTL is measured from the persisted startedAt, not registration time.
+  now = 14_999
+  await registry.pollOnce()
+  assert.equal(registry.size, 1)
+  assert.deepEqual(expired, [])
+  now = 15_000
+  await registry.pollOnce()
+  assert.equal(registry.size, 0)
+  assert.deepEqual(expired, ['k-recovered'])
+})
+
+test('a recovered ref-only watch detects a changed transcript hash and delivers', async () => {
+  const baselineEntries: TranscriptEntry[] = [
+    { kind: 'message', role: 'user', text: 'old' },
+    { kind: 'message', role: 'assistant', text: 'old answer' }
+  ]
+  const entries: TranscriptEntry[] = [
+    ...baselineEntries,
+    handoffEntry('user-1', 'hello', 'recovered-ref'),
+    { kind: 'message', role: 'assistant', text: 'recovered reply' }
+  ]
+  const delivered: Array<[string, string]> = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000,
+    log: () => {},
+    onReply: async (watch, text) => {
+      delivered.push([watch.key, text])
+    },
+    autoStart: false
+  })
+  registry.register({
+    ...watchRegistration('k-ref'),
+    body: undefined,
+    handoffRef: 'recovered-ref',
+    baseline: undefined,
+    baselineCount: baselineEntries.length,
+    baselineEntryHash: hashTranscriptAnchor(transcriptSnapshot(baselineEntries))
+  })
+  await registry.pollOnce()
+  assert.deepEqual(delivered, [['k-ref', 'recovered reply']])
+
+  // A hash matching the polled transcript suppresses delivery (no change yet).
+  const unchanged: string[] = []
+  const registry2 = new AsyncWatchRegistry({
+    readReply: async () => ({ state: 'done', entries }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      unchanged.push(text)
+    },
+    autoStart: false
+  })
+  registry2.register({
+    ...watchRegistration('k-same'),
+    body: undefined,
+    handoffRef: 'recovered-ref',
+    baseline: undefined,
+    baselineEntryHash: hashTranscriptAnchor(transcriptSnapshot(entries))
+  })
+  await registry2.pollOnce()
+  assert.deepEqual(unchanged, [])
+  assert.equal(registry2.size, 1)
+})
+
+test('a closed Orca chat ends the watch with a chat_closed terminal notice and never delivers', async () => {
+  const delivered: string[] = []
+  const terminals: Array<[string, string, string]> = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({
+      state: 'working',
+      entries: [handoffEntry()]
+    }),
+    isChatClosed: async () => true,
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    onTerminal: async (watch, outcome, summary) => {
+      terminals.push([watch.key, outcome, summary])
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-closed'))
+  await registry.pollOnce()
+  assert.deepEqual(delivered, [])
+  assert.deepEqual(terminals, [['k-closed', 'chat_closed', '']])
+  assert.equal(registry.size, 0)
+})
+
+test('a completed reply still wins over a chat that just closed', async () => {
+  const delivered: string[] = []
+  const terminals: string[] = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({
+      state: 'done',
+      entries: [
+        handoffEntry(),
+        { kind: 'message', role: 'assistant', text: 'answer before close' }
+      ]
+    }),
+    isChatClosed: async () => true,
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    onTerminal: async (_watch, outcome) => {
+      terminals.push(outcome)
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-closed-complete'))
+  await registry.pollOnce()
+  assert.deepEqual(delivered, ['answer before close'])
+  assert.deepEqual(terminals, [])
+  assert.equal(registry.size, 0)
+})
+
+test('a failed turn ends the watch early and reports a sanitized summary', async () => {
+  const delivered: string[] = []
+  const terminals: Array<[string, string, string]> = []
+  const registry = new AsyncWatchRegistry({
+    readReply: async () => ({
+      state: 'error',
+      entries: [
+        handoffEntry(),
+        { kind: 'error', text: 'command failed\n\x1b[31mboom\x1b[0m' }
+      ]
+    }),
+    getConfig: () => DEFAULT_CONFIG,
+    now: () => 1_000,
+    log: () => {},
+    onReply: async (_watch, text) => {
+      delivered.push(text)
+    },
+    onTerminal: async (watch, outcome, summary) => {
+      terminals.push([watch.key, outcome, summary])
+    },
+    autoStart: false
+  })
+  registry.register(watchRegistration('k-failed'))
+  await registry.pollOnce()
+  assert.deepEqual(delivered, [])
+  assert.equal(terminals.length, 1)
+  assert.equal(terminals[0]![0], 'k-failed')
+  assert.equal(terminals[0]![1], 'failed')
+  assert.match(terminals[0]![2], /boom/)
+  assert.equal(terminals[0]![2].includes('\u001b'), false)
+  assert.equal(registry.size, 0)
+})
+
+test('resolveTerminalOutcome orders completed over failed over chat_closed over expired', () => {
+  const entries: TranscriptEntry[] = [
+    handoffEntry(),
+    { kind: 'message', role: 'assistant', text: 'done' }
+  ]
+  assert.equal(
+    resolveTerminalOutcome({
+      entries,
+      state: 'error',
+      anchor: 'm1',
+      chatClosed: true,
+      expired: true
+    }),
+    'completed'
+  )
+  assert.equal(
+    resolveTerminalOutcome({
+      entries: [handoffEntry()],
+      state: 'error',
+      anchor: 'm1',
+      chatClosed: true,
+      expired: true
+    }),
+    'failed'
+  )
+  assert.equal(
+    resolveTerminalOutcome({
+      entries: [handoffEntry()],
+      state: 'done',
+      anchor: 'm1',
+      chatClosed: true,
+      expired: true
+    }),
+    'chat_closed'
+  )
+  assert.equal(
+    resolveTerminalOutcome({
+      entries: [handoffEntry()],
+      state: 'done',
+      anchor: 'm1',
+      expired: true
+    }),
+    'expired'
+  )
+  assert.equal(
+    resolveTerminalOutcome({
+      entries: [handoffEntry()],
+      state: 'working',
+      anchor: 'm1'
+    }),
+    'pending'
+  )
 })
