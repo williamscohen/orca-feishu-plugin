@@ -5912,6 +5912,61 @@ test('recall cancels an in-flight turn, removes reaction, freezes progress and p
   }
 })
 
+test('recall of a stoppable progress card ends gently with 💬 回复, not ⏹ 已停止', async () => {
+  const readStarted = deferred()
+  const releaseRead = deferred()
+  let handoffSent = false
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff() {
+      handoffSent = true
+    },
+    async readReply() {
+      if (!handoffSent) return { text: null, state: 'idle', entries: [], limited: false }
+      readStarted.resolve()
+      await releaseRead.promise
+      return { text: null, state: 'working', entries: [], limited: false }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } },
+      progress: true,
+      profileId: 'default'
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_recall_progress', 'hello')), {
+      allowed: true,
+      accessLevel: 'full'
+    })
+    await readStarted.promise
+    await ctx.bridge.handleRecall('m_recall_progress', 'oc_dm_1')
+    releaseRead.resolve()
+    await settle(ctx.bridge)
+    const firstCard = (ctx.sent[0]!.input as { card: object }).card
+    assert.equal(cardHeader(firstCard).title.content, 'Orca Bot 处理中…')
+    assert.match(JSON.stringify(firstCard), /停止等待/)
+    const terminal = ctx.updates.at(-1)
+    assert.ok(terminal, 'a recall updates the sent progress card once')
+    assert.equal(cardHeader(terminal!.card).template, 'grey')
+    assert.equal(cardHeader(terminal!.card).title.content, '💬 回复')
+    const rendered = JSON.stringify(terminal!.card)
+    assert.match(rendered, /已取消/)
+    assert.doesNotMatch(rendered, /已停止/)
+    assert.doesNotMatch(rendered, /停止等待|orca_turn_stop/)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, [], 'no reply or timeout notice may be sent')
+  } finally {
+    releaseRead.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('recall cancels an in-flight async watch so a late reply is never pushed', async () => {
   let handoffBody = ''
   let released = false

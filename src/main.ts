@@ -1663,6 +1663,7 @@ class FeishuBridgeRuntime {
     seenHoldKeys: ReadonlySet<string>
   ): Promise<void> {
     const unseen = instance.presenceHolds.drain().filter((hold) => !seenHoldKeys.has(hold.key))
+    const bots = configuredBots(instance.profile)
     for (const hold of unseen) {
       if (!this.isCurrentChannel(instance, channel)) return
       let detail
@@ -1677,7 +1678,8 @@ class FeishuBridgeRuntime {
         !isNeedsYou(detail.item) ||
         !detail.ask ||
         detail.item.number !== hold.itemNumber ||
-        detail.ask.askEventId !== hold.askEventId
+        detail.ask.askEventId !== hold.askEventId ||
+        !owningConfiguredBot(detail.item, bots)
       ) {
         instance.presenceHolds.release(hold.key)
       }

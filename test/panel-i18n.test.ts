@@ -167,9 +167,9 @@ test('text draft save copy covers every text draft, not just allowlists', () => 
   assert.ok(I18N.en.routingFootnote.toLowerCase().includes('async'))
 })
 
-test('v0.9.0 console copy covers version label, recovered runs and group context mode', () => {
-  assert.equal(I18N.zh.brandSub, 'v0.9.0 控制台')
-  assert.equal(I18N.en.brandSub, 'v0.9.0 Console')
+test('v1.0.0 console copy covers version label, recovered runs and group context mode', () => {
+  assert.equal(I18N.zh.brandSub, 'v1.0.0 控制台')
+  assert.equal(I18N.en.brandSub, 'v1.0.0 Console')
   for (const lang of LANGS) {
     assert.ok(I18N[lang].permDesc.includes('cardkit:card:write'), `${lang}.permDesc cardkit`)
     for (const key of [
@@ -212,4 +212,159 @@ test('v0.9.0 console copy covers version label, recovered runs and group context
   assert.ok(I18N.zh.capItemCardsHint.includes('对所有卡片始终有效'))
   assert.ok(I18N.en.capItemCardsHint.includes('only for v0.9+ cards tracked locally by the current worker'))
   assert.ok(I18N.en.capItemCardsHint.includes('always valid for all cards'))
+})
+
+test('v1.0.0 copy covers needs-you rules, task controls and console tools in both locales', () => {
+  const keys = [
+    'needsYouRulesTitle',
+    'needsYouRulesDesc',
+    'needsYouHoldLabel',
+    'needsYouHoldHint',
+    'needsYouIdleLabel',
+    'needsYouIdleHint',
+    'needsYouHoldMaxLabel',
+    'needsYouHoldMaxHint',
+    'needsYouHoldDisabledHint',
+    'needsYouUrgentModeLabel',
+    'needsYouUrgentOff',
+    'needsYouUrgentOffDesc',
+    'needsYouUrgentOnTimeout',
+    'needsYouUrgentOnTimeoutDesc',
+    'needsYouUrgentAlways',
+    'needsYouUrgentAlwaysDesc',
+    'needsYouUrgentModeHint',
+    'needsYouUrgentAfterLabel',
+    'needsYouUrgentAfterHint',
+    'needsYouUrgentAfterDisabledHint',
+    'needsYouUrgentScopeNote',
+    'taskControlTitle',
+    'taskStopHint',
+    'taskUsageHint',
+    'groupReadOnlyLabel',
+    'groupReadOnlyCount',
+    'groupReadOnlyHint',
+    'groupReadOnlyBoundaryNote',
+    'groupThreadStickyLabel',
+    'groupThreadStickyHint',
+    'groupThreadStickyDisabledHint',
+    'appUpgradeTitle',
+    'appUpgradeDesc',
+    'upgradePresetLabel',
+    'upgradePresetStandard',
+    'upgradePresetStandardDesc',
+    'upgradePresetGroupHistory',
+    'upgradePresetGroupHistoryDesc',
+    'upgradePresetUrgent',
+    'upgradePresetUrgentDesc',
+    'appUpgradeGenerate',
+    'appUpgradeGenerating',
+    'appUpgradeFailed',
+    'appUpgradeNeedAppId',
+    'appUpgradeResultTitle',
+    'appUpgradeResultBadge',
+    'upgradeDomainFeishu',
+    'upgradeDomainLark',
+    'appUpgradeCopy',
+    'appUpgradeCopied',
+    'appUpgradeCopyFailed',
+    'appUpgradeOpen',
+    'appUpgradeOpenHint',
+    'appUpgradeEmptyHint',
+    'appUpgradeGeneratingHint',
+    'appUpgradeInvalidUrl',
+    'appUpgradeNewInstallNote',
+    'selfCheckTitle',
+    'selfCheckDesc',
+    'selfCheckSend',
+    'selfCheckSending',
+    'selfCheckSentToast',
+    'selfCheckSendFailed',
+    'selfCheckDisabledOffline',
+    'selfCheckDisabledNoDm',
+    'selfCheckTargetHint',
+    'selfCheckBadgeIdle',
+    'selfCheckBadgePending',
+    'selfCheckBadgePassed',
+    'selfCheckBadgeFailed',
+    'selfCheckIdleHint',
+    'selfCheckPendingHint',
+    'selfCheckPassedHint',
+    'selfCheckFailedHint',
+    'selfCheckSentAtLabel',
+    'selfCheckConfirmedAtLabel',
+    'selfCheckLatencyLabel',
+    'selfCheckErrorLine',
+    'selfCheckConfirmNote',
+    'discoveredGroupsTitle',
+    'discoveredGroupsDesc',
+    'discoveredGroupsCount',
+    'discoveredGroupsEmptyTitle',
+    'discoveredGroupsEmptyHint',
+    'discoveredGroupsEmptyTitle',
+    'discoveredUnknownName',
+    'discoveredTimes',
+    'discoveredAddAllowlist',
+    'discoveredAlreadyAllowed',
+    'discoveredInDraft',
+    'discoveredDismiss',
+    'discoveredDismissing',
+    'discoveredDismissedToast',
+    'discoveredDismissFailed',
+    'discoveredAddedDraftToast',
+    'discoveredAddHint',
+    'overviewV1Title',
+    'overviewV1Desc',
+    'overviewV1NeedsYou',
+    'overviewV1StopUsage',
+    'overviewV1ReadOnly',
+    'overviewV1Tools'
+  ]
+  for (const lang of LANGS) {
+    for (const key of keys) {
+      assert.ok(I18N[lang][key]?.trim().length > 0, `${lang}.${key}`)
+    }
+  }
+  assert.ok(I18N.zh.needsYouHoldHint.includes('15 秒'))
+  assert.ok(I18N.en.needsYouHoldHint.includes('15 seconds'))
+  assert.ok(I18N.zh.taskStopHint.includes('/stop'))
+  assert.ok(I18N.zh.taskUsageHint.includes('/usage'))
+  assert.ok(I18N.en.taskStopHint.includes('/stop'))
+  assert.ok(I18N.en.taskUsageHint.includes('/usage'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('多选'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('2.2'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('orca bot item show'))
+  assert.ok(I18N.zh.capItemCardsHint.includes('空选择'))
+  assert.ok(I18N.en.capItemCardsHint.includes('multi-select'))
+  assert.ok(I18N.en.capItemCardsHint.includes('2.2'))
+  assert.ok(I18N.en.capItemCardsHint.includes('orca bot item show'))
+  assert.ok(I18N.en.capItemCardsHint.includes('empty'))
+})
+
+test('read-only group boundary note is explicit in both zh and en, not just comments', () => {
+  const zh = I18N.zh.groupReadOnlyBoundaryNote
+  const en = I18N.en.groupReadOnlyBoundaryNote
+  assert.ok(zh.includes('[FEISHU_READ_ONLY_GROUP_MEMBER]'))
+  assert.ok(zh.includes('不是 Orca Agent 工具沙箱'))
+  assert.ok(zh.includes('全权发送者'))
+  assert.ok(zh.includes('纯文本问答'))
+  assert.ok(zh.includes('/help'))
+  assert.ok(zh.includes('控制指令'))
+  assert.ok(zh.includes('云文档'))
+  assert.ok(zh.includes('本地文件/图片回传'))
+  assert.ok(zh.includes('决策卡'))
+  assert.ok(zh.includes('硬隔离'))
+  assert.ok(zh.includes('声明'))
+  assert.ok(en.includes('[FEISHU_READ_ONLY_GROUP_MEMBER]'))
+  assert.ok(en.includes('not an Orca Agent tool sandbox'))
+  assert.ok(en.includes('full-trust'))
+  assert.ok(en.includes('pure-text Q&A'))
+  assert.ok(en.includes('/help'))
+  assert.ok(en.includes('control commands'))
+  assert.ok(en.includes('cloud doc'))
+  assert.ok(en.includes('local file'))
+  assert.ok(en.includes('decision cards'))
+  assert.ok(en.includes('bridge-layer hard isolation'))
+  assert.ok(en.includes('declaration'))
+  assert.ok(I18N.zh.overviewV1ReadOnly.includes('[FEISHU_READ_ONLY_GROUP_MEMBER]'))
+  assert.ok(I18N.en.overviewV1ReadOnly.includes('[FEISHU_READ_ONLY_GROUP_MEMBER]'))
 })

@@ -1150,7 +1150,7 @@ export class Bridge {
       control.progress = null
       if (progress) {
         if (this.stopIdentityFor(id)) {
-          stopProgress = progress.stop(control.lastBasic, control.lastDetail)
+          stopProgress = progress.cancel(control.lastBasic, control.lastDetail)
         } else {
           progress.dispose()
         }

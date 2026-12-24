@@ -264,9 +264,9 @@ export function normalizeNeedsYouUrgentMode(value: unknown): NeedsYouUrgentMode 
   return value === 'on-timeout' || value === 'always' ? value : 'off'
 }
 
-const NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 }
-const NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 }
-const NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 }
+export const NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 } as const
+export const NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 } as const
+export const NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 } as const
 
 function normalizeBoundedMinutes(value: unknown, spec: { default: number; min: number; max: number }): number {
   let parsed: number

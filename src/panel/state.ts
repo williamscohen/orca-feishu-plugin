@@ -17,9 +17,15 @@ import {
   normalizeAsyncReplyTitleCustom,
   normalizeAsyncReplyTitleMode,
   normalizeAsyncWaitNotice,
+  normalizeGroupReadOnlyAllowlist,
   normalizeGroupRecentContextOverrides,
+  normalizeNeedsYouHoldMaxMinutes,
+  normalizeNeedsYouIdleMinutes,
+  normalizeNeedsYouUrgentAfterMinutes,
+  normalizeNeedsYouUrgentMode,
   type AsyncReplyTitleMode,
-  type GroupContextMode
+  type GroupContextMode,
+  type NeedsYouUrgentMode
 } from '../config'
 
 export type PanelView = 'setup' | 'settings'
@@ -28,7 +34,7 @@ export type PanelView = 'setup' | 'settings'
  * Installed plugin version displayed by the panel before an on-demand update
  * check completes. Tested against `orca-plugin.json` in `test/update-checker.test.ts`.
  */
-export const INSTALLED_PLUGIN_VERSION = '0.9.0'
+export const INSTALLED_PLUGIN_VERSION = '1.0.0'
 
 /** Setup is the first-run view until an app id and a stored secret both exist. */
 export function decideView(config: Pick<AppProfileView, 'appId' | 'hasSecret'>): PanelView {
@@ -142,6 +148,20 @@ export interface DraftConfig {
   groupRecentContextOverrides: string
   /** Incremental cursor mode or the fixed window from v0.8. */
   groupContextMode: GroupContextMode
+  /** Read-only group member allowlist, one canonical `oc_xxx=ou_xxx` line each. */
+  groupReadOnlyAllowlist: string
+  /** Hold decision cards while the desktop is actively used. */
+  needsYouHoldWhenActive: boolean
+  /** Desktop idle threshold before a held card may be sent (minutes). */
+  needsYouIdleMinutes: number
+  /** Maximum hold time while the desktop stays active (minutes). */
+  needsYouHoldMaxMinutes: number
+  /** Optional in-app urgent reminder mode for sent decision cards. */
+  needsYouUrgentMode: NeedsYouUrgentMode
+  /** Elapsed minutes before an `on-timeout` reminder fires. */
+  needsYouUrgentAfterMinutes: number
+  /** Full-trust senders may continue an already bound topic without @-mention. */
+  groupThreadSticky: boolean
 }
 
 /** Multi-line allowlist fields: edited as text, saved explicitly. */
@@ -150,6 +170,7 @@ export type ListTextDraftKey =
   | 'groupAllowlist'
   | 'groupSenderAllowlist'
   | 'groupRecentContextOverrides'
+  | 'groupReadOnlyAllowlist'
 /** Single/multi-line custom copy text fields: edited as text, saved explicitly. */
 export type StringTextDraftKey = 'asyncWaitNoticeDm' | 'asyncWaitNoticeGroup' | 'asyncReplyTitleCustom'
 export type TextDraftKey = ListTextDraftKey | StringTextDraftKey
@@ -180,12 +201,19 @@ export type DiscreteDraftKey =
   | 'replyCardMetaFooter'
   | 'groupRecentContextMessages'
   | 'groupContextMode'
+  | 'needsYouHoldWhenActive'
+  | 'needsYouIdleMinutes'
+  | 'needsYouHoldMaxMinutes'
+  | 'needsYouUrgentMode'
+  | 'needsYouUrgentAfterMinutes'
+  | 'groupThreadSticky'
 
 export const TEXT_DRAFT_KEYS: readonly TextDraftKey[] = [
   'dmAllowlist',
   'groupAllowlist',
   'groupSenderAllowlist',
   'groupRecentContextOverrides',
+  'groupReadOnlyAllowlist',
   'asyncWaitNoticeDm',
   'asyncWaitNoticeGroup',
   'asyncReplyTitleCustom'
@@ -212,7 +240,13 @@ export const DISCRETE_DRAFT_KEYS: readonly DiscreteDraftKey[] = [
   'streamingReplyEnabled',
   'replyCardMetaFooter',
   'groupRecentContextMessages',
-  'groupContextMode'
+  'groupContextMode',
+  'needsYouHoldWhenActive',
+  'needsYouIdleMinutes',
+  'needsYouHoldMaxMinutes',
+  'needsYouUrgentMode',
+  'needsYouUrgentAfterMinutes',
+  'groupThreadSticky'
 ]
 
 export function isDiscreteDraftKey(key: string): key is DiscreteDraftKey {
@@ -250,7 +284,16 @@ export function draftFromConfig(config: AppProfileView): DraftConfig {
     replyCardMetaFooter: config.replyCardMetaFooter,
     groupRecentContextMessages: config.groupRecentContextMessages,
     groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides),
-    groupContextMode: config.groupContextMode
+    groupContextMode: config.groupContextMode,
+    groupReadOnlyAllowlist: idsToText(config.groupReadOnlyAllowlist ?? []),
+    needsYouHoldWhenActive: config.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(config.needsYouIdleMinutes),
+    needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(config.needsYouHoldMaxMinutes),
+    needsYouUrgentMode: normalizeNeedsYouUrgentMode(config.needsYouUrgentMode),
+    needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+      config.needsYouUrgentAfterMinutes
+    ),
+    groupThreadSticky: config.groupThreadSticky === true
   }
 }
 
@@ -277,6 +320,23 @@ export function parseGroupRecentContextOverrideText(text: string): string[] {
   return normalizeGroupRecentContextOverrides([text])
 }
 
+/** Canonicalizes a `groupReadOnlyAllowlist` textarea draft. */
+export function parseGroupReadOnlyAllowlistText(text: string): string[] {
+  return normalizeGroupReadOnlyAllowlist([text])
+}
+
+/** Explicit `ou_` DM targets in an editable textarea, in first-seen order. */
+export function explicitDmTargetsInText(text: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const id of parseIdLines(text)) {
+    if (!id.startsWith('ou_') || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
 export function isStringTextDraftKey(key: TextDraftKey): key is StringTextDraftKey {
   return key === 'asyncWaitNoticeDm' || key === 'asyncWaitNoticeGroup' || key === 'asyncReplyTitleCustom'
 }
@@ -297,7 +357,9 @@ function parsedTextKey(
 ): string[] {
   return key === 'groupRecentContextOverrides'
     ? parseGroupRecentContextOverrideText(draft[key])
-    : parseIdLines(draft[key])
+    : key === 'groupReadOnlyAllowlist'
+      ? parseGroupReadOnlyAllowlistText(draft[key])
+      : parseIdLines(draft[key])
 }
 
 /**
@@ -428,7 +490,16 @@ export function draftToInput(draft: DraftConfig): ConfigInput {
     groupRecentContextOverrides: parseGroupRecentContextOverrideText(
       draft.groupRecentContextOverrides
     ),
-    groupContextMode: draft.groupContextMode
+    groupContextMode: draft.groupContextMode,
+    groupReadOnlyAllowlist: parseGroupReadOnlyAllowlistText(draft.groupReadOnlyAllowlist),
+    needsYouHoldWhenActive: draft.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes),
+    needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes),
+    needsYouUrgentMode: normalizeNeedsYouUrgentMode(draft.needsYouUrgentMode),
+    needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+      draft.needsYouUrgentAfterMinutes
+    ),
+    groupThreadSticky: draft.groupThreadSticky === true
   }
 }
 
@@ -467,7 +538,21 @@ export function isConfigDirty(draft: DraftConfig, saved: AppProfileView): boolea
     !sameList(
       parseGroupRecentContextOverrideText(draft.groupRecentContextOverrides),
       saved.groupRecentContextOverrides
-    )
+    ) ||
+    !sameList(
+      parseGroupReadOnlyAllowlistText(draft.groupReadOnlyAllowlist),
+      saved.groupReadOnlyAllowlist ?? []
+    ) ||
+    draft.needsYouHoldWhenActive !== (saved.needsYouHoldWhenActive === true) ||
+    normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes) !==
+      normalizeNeedsYouIdleMinutes(saved.needsYouIdleMinutes) ||
+    normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes) !==
+      normalizeNeedsYouHoldMaxMinutes(saved.needsYouHoldMaxMinutes) ||
+    normalizeNeedsYouUrgentMode(draft.needsYouUrgentMode) !==
+      normalizeNeedsYouUrgentMode(saved.needsYouUrgentMode) ||
+    normalizeNeedsYouUrgentAfterMinutes(draft.needsYouUrgentAfterMinutes) !==
+      normalizeNeedsYouUrgentAfterMinutes(saved.needsYouUrgentAfterMinutes) ||
+    draft.groupThreadSticky !== (saved.groupThreadSticky === true)
   )
 }
 
@@ -481,7 +566,7 @@ export function dirtyTextKeys(draft: DraftConfig, saved: AppProfileView): TextDr
     if (isStringTextDraftKey(key)) {
       return normalizeStringTextDraft(key, draft[key]) !== saved[key]
     }
-    return !sameList(parsedTextKey(draft, key), saved[key])
+    return !sameList(parsedTextKey(draft, key), saved[key] ?? [])
   })
 }
 
@@ -513,6 +598,8 @@ export function withTextDraft(draft: DraftConfig, key: TextDraftKey, text: strin
       return { ...draft, groupSenderAllowlist: text }
     case 'groupRecentContextOverrides':
       return { ...draft, groupRecentContextOverrides: text }
+    case 'groupReadOnlyAllowlist':
+      return { ...draft, groupReadOnlyAllowlist: text }
     case 'asyncWaitNoticeDm':
       return { ...draft, asyncWaitNoticeDm: text }
     case 'asyncWaitNoticeGroup':
@@ -572,6 +659,24 @@ export function buildDiscreteSaveInput(
   if (patch.groupContextMode !== undefined) {
     merged.groupContextMode = patch.groupContextMode
   }
+  if (patch.needsYouHoldWhenActive !== undefined) {
+    merged.needsYouHoldWhenActive = patch.needsYouHoldWhenActive
+  }
+  if (patch.needsYouIdleMinutes !== undefined) {
+    merged.needsYouIdleMinutes = patch.needsYouIdleMinutes
+  }
+  if (patch.needsYouHoldMaxMinutes !== undefined) {
+    merged.needsYouHoldMaxMinutes = patch.needsYouHoldMaxMinutes
+  }
+  if (patch.needsYouUrgentMode !== undefined) {
+    merged.needsYouUrgentMode = patch.needsYouUrgentMode
+  }
+  if (patch.needsYouUrgentAfterMinutes !== undefined) {
+    merged.needsYouUrgentAfterMinutes = patch.needsYouUrgentAfterMinutes
+  }
+  if (patch.groupThreadSticky !== undefined) {
+    merged.groupThreadSticky = patch.groupThreadSticky
+  }
   return draftToInput(merged)
 }
 
@@ -624,6 +729,7 @@ export function revertTextDraft(draft: DraftConfig, saved: AppProfileView): Draf
     groupAllowlist: idsToText(saved.groupAllowlist),
     groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
     groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides),
+    groupReadOnlyAllowlist: idsToText(saved.groupReadOnlyAllowlist ?? []),
     asyncWaitNoticeDm: saved.asyncWaitNoticeDm,
     asyncWaitNoticeGroup: saved.asyncWaitNoticeGroup,
     asyncReplyTitleCustom: saved.asyncReplyTitleCustom
@@ -654,15 +760,21 @@ export function mergeConfigIntoDraft(
       continue
     }
     const draftList = parsedTextKey(draft, key)
+    const nextList = next[key] ?? []
+    const previousList = previous[key] ?? []
     if (key === 'groupRecentContextOverrides') {
       // A saved noncanonical textarea (duplicate keys, stray spacing, invalid
       // lines, over-limit entries) now means exactly the canonical server
       // value: adopt the server text so the draft is not stuck dirty.
-      if (sameList(draftList, next[key])) continue
-      if (!sameList(draftList, previous[key])) merged[key] = draft[key]
+      if (sameList(draftList, nextList)) continue
+      if (!sameList(draftList, previousList)) merged[key] = draft[key]
       continue
     }
-    if (!sameList(draftList, previous[key])) merged[key] = draft[key]
+    if (key === 'groupReadOnlyAllowlist' && sameList(draftList, nextList)) {
+      // Canonicalized read-only pairs adopt the server text once they match.
+      continue
+    }
+    if (!sameList(draftList, previousList)) merged[key] = draft[key]
   }
   // App identity is typed in the setup view and only saved by "保存并进入设置"
   // (or an auto-save). A `hasSecret: true` push or `config.changed` arriving
@@ -712,6 +824,24 @@ export function mergeConfigIntoDraft(
   }
   if (pendingDiscreteKeys.has('groupContextMode')) {
     merged.groupContextMode = draft.groupContextMode
+  }
+  if (pendingDiscreteKeys.has('needsYouHoldWhenActive')) {
+    merged.needsYouHoldWhenActive = draft.needsYouHoldWhenActive
+  }
+  if (pendingDiscreteKeys.has('needsYouIdleMinutes')) {
+    merged.needsYouIdleMinutes = draft.needsYouIdleMinutes
+  }
+  if (pendingDiscreteKeys.has('needsYouHoldMaxMinutes')) {
+    merged.needsYouHoldMaxMinutes = draft.needsYouHoldMaxMinutes
+  }
+  if (pendingDiscreteKeys.has('needsYouUrgentMode')) {
+    merged.needsYouUrgentMode = draft.needsYouUrgentMode
+  }
+  if (pendingDiscreteKeys.has('needsYouUrgentAfterMinutes')) {
+    merged.needsYouUrgentAfterMinutes = draft.needsYouUrgentAfterMinutes
+  }
+  if (pendingDiscreteKeys.has('groupThreadSticky')) {
+    merged.groupThreadSticky = draft.groupThreadSticky
   }
   return merged
 }
@@ -764,6 +894,18 @@ function discreteValueMatches(
       return draft.groupRecentContextMessages === values.groupRecentContextMessages
     case 'groupContextMode':
       return draft.groupContextMode === values.groupContextMode
+    case 'needsYouHoldWhenActive':
+      return draft.needsYouHoldWhenActive === values.needsYouHoldWhenActive
+    case 'needsYouIdleMinutes':
+      return draft.needsYouIdleMinutes === values.needsYouIdleMinutes
+    case 'needsYouHoldMaxMinutes':
+      return draft.needsYouHoldMaxMinutes === values.needsYouHoldMaxMinutes
+    case 'needsYouUrgentMode':
+      return draft.needsYouUrgentMode === values.needsYouUrgentMode
+    case 'needsYouUrgentAfterMinutes':
+      return draft.needsYouUrgentAfterMinutes === values.needsYouUrgentAfterMinutes
+    case 'groupThreadSticky':
+      return draft.groupThreadSticky === values.groupThreadSticky
   }
 }
 
@@ -843,6 +985,32 @@ export function rollbackDiscreteDraft(
         break
       case 'groupContextMode':
         next = { ...next, groupContextMode: saved.groupContextMode }
+        break
+      case 'needsYouHoldWhenActive':
+        next = { ...next, needsYouHoldWhenActive: saved.needsYouHoldWhenActive === true }
+        break
+      case 'needsYouIdleMinutes':
+        next = { ...next, needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(saved.needsYouIdleMinutes) }
+        break
+      case 'needsYouHoldMaxMinutes':
+        next = {
+          ...next,
+          needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(saved.needsYouHoldMaxMinutes)
+        }
+        break
+      case 'needsYouUrgentMode':
+        next = { ...next, needsYouUrgentMode: normalizeNeedsYouUrgentMode(saved.needsYouUrgentMode) }
+        break
+      case 'needsYouUrgentAfterMinutes':
+        next = {
+          ...next,
+          needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+            saved.needsYouUrgentAfterMinutes
+          )
+        }
+        break
+      case 'groupThreadSticky':
+        next = { ...next, groupThreadSticky: saved.groupThreadSticky === true }
         break
     }
   }
@@ -1097,6 +1265,45 @@ export function isSafeExternalUrl(url: unknown): boolean {
     const parsed = new URL(url.trim())
     if (parsed.protocol !== 'https:') return false
     return OFFICIAL_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+/** Hosts allowed for B3 existing-app permission upgrade launcher links. */
+export const SAFE_UPGRADE_HOSTS: readonly string[] = ['open.feishu.cn', 'open.larksuite.com']
+const UPGRADE_CLIENT_ID_RE = /^cli_[a-zA-Z0-9_-]{4,64}$/
+const UPGRADE_ADDONS_RE = /^[A-Za-z0-9_-]{1,4096}$/
+
+/**
+ * B3 upgrade links are opened only through the frame's `shell.openExternal`.
+ * Unlike the broader auth allowlist, this validator accepts strictly an
+ * `open.feishu.cn` / `open.larksuite.com` launcher URL with `clientID` and
+ * `addons` as its only query parameters, no credentials, port, fragment or
+ * control characters. Any other HTTPS URL is refused.
+ */
+export function isSafeUpgradeUrl(url: unknown): boolean {
+  if (typeof url !== 'string') return false
+  if (/[\u0000-\u001f\u007f]/.test(url)) return false
+  const trimmed = url.trim()
+  if (!trimmed || /\s/.test(trimmed) || trimmed.includes('#')) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.port !== '') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.hash !== '') return false
+    if (!SAFE_UPGRADE_HOSTS.includes(parsed.hostname.toLowerCase())) return false
+    if (parsed.pathname !== '/page/launcher') return false
+    const keys = [...parsed.searchParams.keys()]
+    if (keys.length !== 2 || keys[0] !== 'clientID' || keys[1] !== 'addons') return false
+    const clientIds = parsed.searchParams.getAll('clientID')
+    const addons = parsed.searchParams.getAll('addons')
+    if (clientIds.length !== 1 || addons.length !== 1) return false
+    if (!UPGRADE_CLIENT_ID_RE.test(clientIds[0]) || !UPGRADE_ADDONS_RE.test(addons[0])) {
+      return false
+    }
+    return true
   } catch {
     return false
   }

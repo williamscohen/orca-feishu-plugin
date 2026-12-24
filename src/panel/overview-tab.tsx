@@ -185,7 +185,7 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
 
   const commandChips = (
     <div class="cmd-chips">
-      {['/help', '/bots', '/items', '/answer', '/new', '/status', '/pair'].map((command) => (
+      {['/help', '/bots', '/items', '/answer', '/new', '/status', '/pair', '/stop', '/usage'].map((command) => (
         <button
           key={command}
           type="button"
@@ -268,6 +268,22 @@ export function OverviewTab(props: ConsoleProps): JSX.Element {
           </button>
         </div>
       ) : null}
+
+      <section class="fb-card">
+        <div class="fb-card-head">
+          <div>
+            <h3 class="fb-card-title">{tr('overviewV1Title')}</h3>
+            <p class="fb-card-desc">{tr('overviewV1Desc')}</p>
+          </div>
+          <span class="badge badge-primary mono">v1.0</span>
+        </div>
+        <ul class="v1-list">
+          <li>{tr('overviewV1NeedsYou')}</li>
+          <li>{tr('overviewV1StopUsage')}</li>
+          <li>{tr('overviewV1ReadOnly')}</li>
+          <li>{tr('overviewV1Tools')}</li>
+        </ul>
+      </section>
 
       <section class="fb-card update-card">
         <div class="update-row">

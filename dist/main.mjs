@@ -144583,7 +144583,8 @@ var STATUS = {
   done: { title: "\u2705 \u5DF2\u5B8C\u6210", template: "green", label: "\u5B8C\u6210" },
   timeout: { title: "\u23F1 \u7B49\u5F85\u8D85\u65F6", template: "orange", label: "\u8D85\u65F6" },
   failed: { title: "\u274C \u56DE\u590D\u8F6C\u53D1\u5931\u8D25", template: "red", label: "\u5931\u8D25" },
-  stopped: { title: "\u23F9 \u5DF2\u505C\u6B62", template: "grey", label: "\u5DF2\u505C\u6B62" }
+  stopped: { title: "\u23F9 \u5DF2\u505C\u6B62", template: "grey", label: "\u5DF2\u505C\u6B62" },
+  cancelled: { title: "\u{1F4AC} \u56DE\u590D", template: "grey", label: "\u5DF2\u53D6\u6D88" }
 };
 var DEFAULTS2 = {
   maxSteps: 8,
@@ -144811,6 +144812,17 @@ var ProgressCard = class {
     this.stopped = true;
     return written;
   }
+  /**
+   * Gentle non-user cancellation (for example the sender recalled the source
+   * message): mirrors the streaming card's `💬 回复` ending, keeps the content
+   * and removes the stop button without ever claiming `⏹ 已停止`.
+   */
+  async markCancelled(view) {
+    if (this.stopped || this.recalled) return false;
+    const written = await this.enqueue("cancelled", view, this.summary("cancelled", view), false, true);
+    this.stopped = true;
+    return written;
+  }
   dispose() {
     this.stopped = true;
   }
@@ -144940,6 +144952,17 @@ var ProgressCards = class {
       this.bindings.map(async (binding) => ({
         primary: binding.primary === true,
         written: await binding.card.markStopped(this.viewFor(binding, basic, detail))
+      }))
+    );
+    const primary = results.find((result) => result.primary);
+    return primary ? primary.written : false;
+  }
+  /** Gentle non-user cancellation (`💬 回复`, never `⏹ 已停止`); returns primary written. */
+  async cancel(basic, detail) {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.markCancelled(this.viewFor(binding, basic, detail))
       }))
     );
     const primary = results.find((result) => result.primary);
@@ -148128,7 +148151,7 @@ var Bridge = class {
       control.progress = null;
       if (progress) {
         if (this.stopIdentityFor(id)) {
-          stopProgress = progress.stop(control.lastBasic, control.lastDetail);
+          stopProgress = progress.cancel(control.lastBasic, control.lastDetail);
         } else {
           progress.dispose();
         }
@@ -153580,6 +153603,7 @@ var FeishuBridgeRuntime = class {
    */
   async pruneUnseenPresenceHolds(instance, channel, seenHoldKeys) {
     const unseen = instance.presenceHolds.drain().filter((hold) => !seenHoldKeys.has(hold.key));
+    const bots = configuredBots(instance.profile);
     for (const hold of unseen) {
       if (!this.isCurrentChannel(instance, channel)) return;
       let detail;
@@ -153589,7 +153613,7 @@ var FeishuBridgeRuntime = class {
         continue;
       }
       if (!this.isCurrentChannel(instance, channel)) return;
-      if (!detail || !isNeedsYou(detail.item) || !detail.ask || detail.item.number !== hold.itemNumber || detail.ask.askEventId !== hold.askEventId) {
+      if (!detail || !isNeedsYou(detail.item) || !detail.ask || detail.item.number !== hold.itemNumber || detail.ask.askEventId !== hold.askEventId || !owningConfiguredBot(detail.item, bots)) {
         instance.presenceHolds.release(hold.key);
       }
     }
