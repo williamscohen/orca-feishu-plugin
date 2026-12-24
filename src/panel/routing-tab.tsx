@@ -5,8 +5,17 @@ import {
   GROUP_RECENT_CONTEXT_MAX,
   MAX_ASYNC_REPLY_TITLE_LENGTH,
   MAX_ASYNC_WAIT_NOTICE_LENGTH,
+  NEEDS_YOU_HOLD_MAX_MINUTES,
+  NEEDS_YOU_IDLE_MINUTES,
+  NEEDS_YOU_URGENT_AFTER_MINUTES,
+  NEEDS_YOU_URGENT_MODES,
   REPLY_TIMEOUT_MINUTES,
-  type AsyncReplyTitleMode
+  normalizeNeedsYouHoldMaxMinutes,
+  normalizeNeedsYouIdleMinutes,
+  normalizeNeedsYouUrgentAfterMinutes,
+  normalizeNeedsYouUrgentMode,
+  type AsyncReplyTitleMode,
+  type NeedsYouUrgentMode
 } from '../config'
 import { normalizeReplyCardMode, REPLY_CARD_MODES } from '../reply-card'
 import type { BotView } from '../protocol'
@@ -26,6 +35,12 @@ const TITLE_MODE_KEYS: Record<AsyncReplyTitleMode, string> = {
   default: 'asyncReplyTitleModeDefault',
   custom: 'asyncReplyTitleModeCustom',
   hidden: 'asyncReplyTitleModeHidden'
+}
+
+const URGENT_MODE_KEYS: Record<NeedsYouUrgentMode, { title: string; desc: string }> = {
+  off: { title: 'needsYouUrgentOff', desc: 'needsYouUrgentOffDesc' },
+  'on-timeout': { title: 'needsYouUrgentOnTimeout', desc: 'needsYouUrgentOnTimeoutDesc' },
+  always: { title: 'needsYouUrgentAlways', desc: 'needsYouUrgentAlwaysDesc' }
 }
 
 function botOptions(
@@ -382,6 +397,177 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
       <section class="fb-card">
         <div class="fb-card-head">
           <div>
+            <h3 class="fb-card-title">{tr('needsYouRulesTitle')}</h3>
+            <p class="fb-card-desc">{tr('needsYouRulesDesc')}</p>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <Switch
+            checked={draft.needsYouHoldWhenActive}
+            onChange={(checked) => props.onAutoSave({ needsYouHoldWhenActive: checked })}
+            disabled={busy}
+            label={tr('needsYouHoldLabel')}
+            hint={tr('needsYouHoldHint')}
+          />
+        </div>
+
+        <div class={`needs-you-hold${draft.needsYouHoldWhenActive ? '' : ' is-disabled'}`}>
+          <div>
+            <div class="fb-card-head range-head">
+              <span class="setting-label">{tr('needsYouIdleLabel')}</span>
+              <span class="badge badge-primary">
+                {tr('minutes', { n: normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes) })}
+              </span>
+            </div>
+            <div class="range-row">
+              <span class="setting-hint">{NEEDS_YOU_IDLE_MINUTES.min}</span>
+              <input
+                class="range fb-range"
+                type="range"
+                min={NEEDS_YOU_IDLE_MINUTES.min}
+                max={NEEDS_YOU_IDLE_MINUTES.max}
+                step={1}
+                value={normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes)}
+                disabled={busy || !draft.needsYouHoldWhenActive}
+                aria-label={tr('needsYouIdleLabel')}
+                onInput={(event) =>
+                  props.onDraftChange({ needsYouIdleMinutes: Number(event.currentTarget.value) })
+                }
+                onChange={(event) =>
+                  props.onAutoSave({
+                    needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(
+                      Number(event.currentTarget.value)
+                    )
+                  })
+                }
+              />
+              <span class="setting-hint">{NEEDS_YOU_IDLE_MINUTES.max}</span>
+            </div>
+            <p class="field-hint">{tr('needsYouIdleHint')}</p>
+          </div>
+
+          <div>
+            <div class="fb-card-head range-head">
+              <span class="setting-label">{tr('needsYouHoldMaxLabel')}</span>
+              <span class="badge badge-primary">
+                {tr('minutes', {
+                  n: normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes)
+                })}
+              </span>
+            </div>
+            <div class="range-row">
+              <span class="setting-hint">{NEEDS_YOU_HOLD_MAX_MINUTES.min}</span>
+              <input
+                class="range fb-range"
+                type="range"
+                min={NEEDS_YOU_HOLD_MAX_MINUTES.min}
+                max={NEEDS_YOU_HOLD_MAX_MINUTES.max}
+                step={1}
+                value={normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes)}
+                disabled={busy || !draft.needsYouHoldWhenActive}
+                aria-label={tr('needsYouHoldMaxLabel')}
+                onInput={(event) =>
+                  props.onDraftChange({
+                    needsYouHoldMaxMinutes: Number(event.currentTarget.value)
+                  })
+                }
+                onChange={(event) =>
+                  props.onAutoSave({
+                    needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(
+                      Number(event.currentTarget.value)
+                    )
+                  })
+                }
+              />
+              <span class="setting-hint">{NEEDS_YOU_HOLD_MAX_MINUTES.max}</span>
+            </div>
+            <p class="field-hint">{tr('needsYouHoldMaxHint')}</p>
+          </div>
+
+          {!draft.needsYouHoldWhenActive ? (
+            <p class="field-hint">{tr('needsYouHoldDisabledHint')}</p>
+          ) : null}
+        </div>
+
+        <div>
+          <div class="setting-label field-label">{tr('needsYouUrgentModeLabel')}</div>
+          <div class="choice-3col" role="group" aria-label={tr('needsYouUrgentModeLabel')}>
+            {NEEDS_YOU_URGENT_MODES.map((mode) => {
+              const meta = URGENT_MODE_KEYS[mode]
+              const selected = draft.needsYouUrgentMode === mode
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  class={`choice-card${selected ? ' is-selected' : ''}`}
+                  aria-pressed={selected ? 'true' : 'false'}
+                  disabled={busy}
+                  onClick={() =>
+                    props.onAutoSave({ needsYouUrgentMode: normalizeNeedsYouUrgentMode(mode) })
+                  }
+                >
+                  <strong class="choice-title">{tr(meta.title)}</strong>
+                  <span class="setting-hint">{tr(meta.desc)}</span>
+                </button>
+              )
+            })}
+          </div>
+          <p class="field-hint">{tr('needsYouUrgentModeHint')}</p>
+        </div>
+
+        <div class={`needs-you-urgent-after${draft.needsYouUrgentMode === 'on-timeout' ? '' : ' is-disabled'}`}>
+          <div class="fb-card-head range-head">
+            <span class="setting-label">{tr('needsYouUrgentAfterLabel')}</span>
+            <span class="badge badge-primary">
+              {tr('minutes', {
+                n: normalizeNeedsYouUrgentAfterMinutes(draft.needsYouUrgentAfterMinutes)
+              })}
+            </span>
+          </div>
+          <div class="range-row">
+            <span class="setting-hint">{NEEDS_YOU_URGENT_AFTER_MINUTES.min}</span>
+            <input
+              class="range fb-range"
+              type="range"
+              min={NEEDS_YOU_URGENT_AFTER_MINUTES.min}
+              max={NEEDS_YOU_URGENT_AFTER_MINUTES.max}
+              step={1}
+              value={normalizeNeedsYouUrgentAfterMinutes(draft.needsYouUrgentAfterMinutes)}
+              disabled={busy || draft.needsYouUrgentMode !== 'on-timeout'}
+              aria-label={tr('needsYouUrgentAfterLabel')}
+              onInput={(event) =>
+                props.onDraftChange({
+                  needsYouUrgentAfterMinutes: Number(event.currentTarget.value)
+                })
+              }
+              onChange={(event) =>
+                props.onAutoSave({
+                  needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+                    Number(event.currentTarget.value)
+                  )
+                })
+              }
+            />
+            <span class="setting-hint">{NEEDS_YOU_URGENT_AFTER_MINUTES.max}</span>
+          </div>
+          <p class="field-hint">{tr('needsYouUrgentAfterHint')}</p>
+          {draft.needsYouUrgentMode !== 'on-timeout' ? (
+            <p class="field-hint">{tr('needsYouUrgentAfterDisabledHint')}</p>
+          ) : null}
+        </div>
+
+        <Alert tone="info">{tr('needsYouUrgentScopeNote')}</Alert>
+        <div class="task-control-note">
+          <div class="setting-label">{tr('taskControlTitle')}</div>
+          <p class="field-hint">{tr('taskStopHint')}</p>
+          <p class="field-hint">{tr('taskUsageHint')}</p>
+        </div>
+      </section>
+
+      <section class="fb-card">
+        <div class="fb-card-head">
+          <div>
             <h3 class="fb-card-title">{tr('groupTitle')}</h3>
             <p class="fb-card-desc">{tr('groupNote')}</p>
           </div>
@@ -446,6 +632,16 @@ export function RoutingTab(props: ConsoleProps): JSX.Element {
             label={tr('groupThreadLabel')}
             hint={tr('groupThreadHint')}
           />
+          <Switch
+            checked={draft.groupThreadSticky}
+            onChange={(checked) => props.onAutoSave({ groupThreadSticky: checked })}
+            disabled={!draft.groupsEnabled || !draft.groupThreadMode || busy}
+            label={tr('groupThreadStickyLabel')}
+            hint={tr('groupThreadStickyHint')}
+          />
+          {!draft.groupsEnabled || !draft.groupThreadMode ? (
+            <p class="field-hint">{tr('groupThreadStickyDisabledHint')}</p>
+          ) : null}
         </div>
 
         <div>

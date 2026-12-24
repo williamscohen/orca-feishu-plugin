@@ -264,9 +264,9 @@ export function normalizeNeedsYouUrgentMode(value: unknown): NeedsYouUrgentMode 
   return value === 'on-timeout' || value === 'always' ? value : 'off'
 }
 
-const NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 }
-const NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 }
-const NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 }
+export const NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 } as const
+export const NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 } as const
+export const NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 } as const
 
 function normalizeBoundedMinutes(value: unknown, spec: { default: number; min: number; max: number }): number {
   let parsed: number
@@ -479,8 +479,13 @@ export const MAX_ROUTABLE_BOTS = 20
 /** Bounded read-only group member entries; defeats an unbounded pasted list. */
 export const MAX_GROUP_READ_ONLY_ALLOWLIST = 500
 
-/** One group read-only entry must name both a group chat and a member. */
-const GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=]{1,200})=(ou_[^\s=]{1,200})$/
+/**
+ * One group read-only entry must name both a group chat and a member. Entries
+ * are strictly one `oc_…=ou_…` pair per line: commas are not separators and
+ * may not appear inside either id, so a joined `oc_a=ou_1,oc_b` line is
+ * rejected instead of accidentally matching a prefix as one pair.
+ */
+const GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=,]{1,200})=(ou_[^\s=,]{1,200})$/
 
 /**
  * Normalizes the group read-only allowlist. Entries are canonicalized to

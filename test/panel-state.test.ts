@@ -16,6 +16,7 @@ import {
   DISCRETE_DRAFT_KEYS,
   draftFromConfig,
   draftToInput,
+  explicitDmTargetsInText,
   idsToText,
   INITIAL_QR_STATE,
   isBlankProfile,
@@ -24,11 +25,13 @@ import {
   isListTextDraftKey,
   isSafeExternalUrl,
   isSafeReleaseUrl,
+  isSafeUpgradeUrl,
   isStringTextDraftKey,
   isTextDraftDirty,
   isUnconfiguredProfile,
   mergeConfigIntoDraft,
   mergeGroupIds,
+  parseGroupReadOnlyAllowlistText,
   parseGroupRecentContextOverrideText,
   parseIdLines,
   PendingDiscreteTracker,
@@ -181,7 +184,14 @@ test('draftFromConfig and draftToInput round-trip normalized values', () => {
     replyCardMetaFooter: false,
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: [],
-    groupContextMode: 'incremental'
+    groupContextMode: 'incremental',
+    groupReadOnlyAllowlist: [],
+    needsYouHoldWhenActive: false,
+    needsYouIdleMinutes: 5,
+    needsYouHoldMaxMinutes: 10,
+    needsYouUrgentMode: 'off',
+    needsYouUrgentAfterMinutes: 10,
+    groupThreadSticky: false
   })
 })
 
@@ -1262,14 +1272,14 @@ test('the async notice and reply title keys are classified as text or discrete',
     assert.equal(isStringTextDraftKey(key), true)
     assert.equal(isListTextDraftKey(key), false)
   }
-  for (const key of ['dmAllowlist', 'groupAllowlist', 'groupSenderAllowlist', 'groupRecentContextOverrides'] as const) {
+  for (const key of ['dmAllowlist', 'groupAllowlist', 'groupSenderAllowlist', 'groupRecentContextOverrides', 'groupReadOnlyAllowlist'] as const) {
     assert.equal(isStringTextDraftKey(key), false)
     assert.equal(isListTextDraftKey(key), true)
   }
   assert.equal((DISCRETE_DRAFT_KEYS as readonly string[]).includes('asyncReplyTitleMode'), true)
   assert.equal(isDiscreteDraftKey('asyncReplyTitleMode'), true)
-  assert.equal(TEXT_DRAFT_KEYS.length, 7)
-  assert.deepEqual(TEXT_DRAFT_KEYS.slice(4), [
+  assert.equal(TEXT_DRAFT_KEYS.length, 8)
+  assert.deepEqual(TEXT_DRAFT_KEYS.slice(5), [
     'asyncWaitNoticeDm',
     'asyncWaitNoticeGroup',
     'asyncReplyTitleCustom'
@@ -1574,4 +1584,229 @@ test('rollbackDiscreteDraft restores the async title mode only if it still match
     'asyncReplyTitleMode'
   ])
   assert.equal(kept.asyncReplyTitleMode, 'hidden')
+})
+
+test('v1.0 optional fields default safely for legacy worker profiles', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(draft.groupReadOnlyAllowlist, '')
+  assert.equal(draft.needsYouHoldWhenActive, false)
+  assert.equal(draft.needsYouIdleMinutes, 5)
+  assert.equal(draft.needsYouHoldMaxMinutes, 10)
+  assert.equal(draft.needsYouUrgentMode, 'off')
+  assert.equal(draft.needsYouUrgentAfterMinutes, 10)
+  assert.equal(draft.groupThreadSticky, false)
+  assert.equal(isConfigDirty(draft, CONFIG), false)
+  assert.deepEqual(dirtyTextKeys(draft, CONFIG), [])
+
+  // Out-of-range or damaged values normalize like the worker.
+  const raw = draftFromConfig({
+    ...CONFIG,
+    needsYouIdleMinutes: 999,
+    needsYouHoldMaxMinutes: 0,
+    needsYouUrgentMode: 'bogus' as never,
+    needsYouUrgentAfterMinutes: 'bogus' as never
+  })
+  assert.equal(raw.needsYouIdleMinutes, 60)
+  assert.equal(raw.needsYouHoldMaxMinutes, 1)
+  assert.equal(raw.needsYouUrgentMode, 'off')
+  assert.equal(raw.needsYouUrgentAfterMinutes, 10)
+})
+
+test('v1.0 optional fields are dirty, auto-saved and deserialized independently', () => {
+  const draft = draftFromConfig(CONFIG)
+  assert.equal(isConfigDirty({ ...draft, groupReadOnlyAllowlist: 'oc_g=ou_r' }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, needsYouHoldWhenActive: true }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, needsYouIdleMinutes: 7 }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, needsYouHoldMaxMinutes: 20 }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, needsYouUrgentMode: 'on-timeout' }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, needsYouUrgentAfterMinutes: 15 }, CONFIG), true)
+  assert.equal(isConfigDirty({ ...draft, groupThreadSticky: true }, CONFIG), true)
+
+  const discrete = buildDiscreteSaveInput(CONFIG, {
+    needsYouHoldWhenActive: true,
+    needsYouIdleMinutes: 7,
+    needsYouHoldMaxMinutes: 20,
+    needsYouUrgentMode: 'on-timeout',
+    needsYouUrgentAfterMinutes: 15,
+    groupThreadSticky: true,
+    groupReadOnlyAllowlist: 'oc_g=ou_r'
+  })
+  assert.equal(discrete.needsYouHoldWhenActive, true)
+  assert.equal(discrete.needsYouIdleMinutes, 7)
+  assert.equal(discrete.needsYouHoldMaxMinutes, 20)
+  assert.equal(discrete.needsYouUrgentMode, 'on-timeout')
+  assert.equal(discrete.needsYouUrgentAfterMinutes, 15)
+  assert.equal(discrete.groupThreadSticky, true)
+  // Textarea text never rides a discrete auto-save.
+  assert.deepEqual(discrete.groupReadOnlyAllowlist, [])
+
+  const textDraft = withTextDraft(draft, 'groupReadOnlyAllowlist', 'oc_g=ou_r\n# note')
+  assert.deepEqual(dirtyTextKeys(textDraft, CONFIG), ['groupReadOnlyAllowlist'])
+  assert.deepEqual(buildTextSaveInput(CONFIG, textDraft).groupReadOnlyAllowlist, ['oc_g=ou_r'])
+  assert.equal(
+    revertTextDraft(textDraft, { ...CONFIG, groupReadOnlyAllowlist: ['oc_g=ou_s'] })
+      .groupReadOnlyAllowlist,
+    'oc_g=ou_s'
+  )
+
+  // Pending optimistic values survive a server push; settled values adopt server.
+  const next: AppProfileView = {
+    ...CONFIG,
+    needsYouHoldWhenActive: false,
+    needsYouIdleMinutes: 5,
+    needsYouHoldMaxMinutes: 10,
+    needsYouUrgentMode: 'off',
+    needsYouUrgentAfterMinutes: 10,
+    groupThreadSticky: false
+  }
+  const optimistic = {
+    ...draft,
+    needsYouHoldWhenActive: true,
+    needsYouUrgentMode: 'scratch' as never
+  }
+  const pendingKeys = new Set<DiscreteDraftKey>([
+    'needsYouHoldWhenActive',
+    'needsYouIdleMinutes',
+    'needsYouHoldMaxMinutes',
+    'needsYouUrgentMode',
+    'needsYouUrgentAfterMinutes',
+    'groupThreadSticky'
+  ])
+  const kept = mergeConfigIntoDraft(next, { ...draft, needsYouHoldWhenActive: true }, CONFIG, pendingKeys)
+  assert.equal(kept.needsYouHoldWhenActive, true)
+  const settled = mergeConfigIntoDraft(next, optimistic, CONFIG, new Set())
+  assert.equal(settled.needsYouHoldWhenActive, false)
+  assert.equal(settled.needsYouUrgentMode, 'off')
+
+  const rolledBack = rollbackDiscreteDraft(
+    {
+      ...draft,
+      needsYouHoldWhenActive: true,
+      needsYouIdleMinutes: 8,
+      needsYouHoldMaxMinutes: 20,
+      needsYouUrgentMode: 'always',
+      needsYouUrgentAfterMinutes: 15,
+      groupThreadSticky: true
+    },
+    {
+      needsYouHoldWhenActive: true,
+      needsYouIdleMinutes: 8,
+      needsYouHoldMaxMinutes: 20,
+      needsYouUrgentMode: 'always',
+      needsYouUrgentAfterMinutes: 15,
+      groupThreadSticky: true
+    },
+    CONFIG,
+    [
+      'needsYouHoldWhenActive',
+      'needsYouIdleMinutes',
+      'needsYouHoldMaxMinutes',
+      'needsYouUrgentMode',
+      'needsYouUrgentAfterMinutes',
+      'groupThreadSticky'
+    ]
+  )
+  assert.equal(rolledBack.needsYouHoldWhenActive, false)
+  assert.equal(rolledBack.needsYouIdleMinutes, 5)
+  assert.equal(rolledBack.needsYouHoldMaxMinutes, 10)
+  assert.equal(rolledBack.needsYouUrgentMode, 'off')
+  assert.equal(rolledBack.needsYouUrgentAfterMinutes, 10)
+  assert.equal(rolledBack.groupThreadSticky, false)
+
+  // A newer edit to one of these fields is never undone by an older failure.
+  const newer = {
+    ...draft,
+    needsYouIdleMinutes: 9,
+    needsYouHoldMaxMinutes: 21,
+    needsYouUrgentAfterMinutes: 16
+  }
+  const newerRolledBack = rollbackDiscreteDraft(
+    newer,
+    { needsYouIdleMinutes: 8, needsYouHoldMaxMinutes: 20, needsYouUrgentAfterMinutes: 15 },
+    CONFIG,
+    ['needsYouIdleMinutes', 'needsYouHoldMaxMinutes', 'needsYouUrgentAfterMinutes']
+  )
+  assert.equal(newerRolledBack.needsYouIdleMinutes, 9)
+  assert.equal(newerRolledBack.needsYouHoldMaxMinutes, 21)
+  assert.equal(newerRolledBack.needsYouUrgentAfterMinutes, 16)
+})
+
+test('group read-only draft keeps noncanonical text on same-value refresh and adopts changed server text', () => {
+  const previous: AppProfileView = { ...CONFIG, groupReadOnlyAllowlist: ['oc_a=ou_1'] }
+  const noncanonical = {
+    ...draftFromConfig(previous),
+    groupReadOnlyAllowlist: 'oc_a=ou_1\n# note\noc_broken,line'
+  }
+  // Same server value (a read-only push triggered by an unrelated auto-save)
+  // must not overwrite the half-typed/comment-preserving draft text.
+  const kept = mergeConfigIntoDraft(previous, noncanonical, previous, new Set())
+  assert.equal(kept.groupReadOnlyAllowlist, noncanonical.groupReadOnlyAllowlist)
+  assert.equal(isConfigDirty(kept, previous), false)
+
+  // A canonical draft stays canonical and never sticks dirty.
+  const canonical = { ...draftFromConfig(previous), groupReadOnlyAllowlist: 'oc_a=ou_1' }
+  const stable = mergeConfigIntoDraft(previous, canonical, previous, new Set())
+  assert.equal(stable.groupReadOnlyAllowlist, 'oc_a=ou_1')
+  assert.equal(isConfigDirty(stable, previous), false)
+
+  // When the server list really changes, its canonical text wins.
+  const next: AppProfileView = { ...CONFIG, groupReadOnlyAllowlist: ['oc_b=ou_2'] }
+  const adopted = mergeConfigIntoDraft(next, noncanonical, previous, new Set())
+  assert.equal(adopted.groupReadOnlyAllowlist, 'oc_b=ou_2')
+  assert.equal(isConfigDirty(adopted, next), false)
+})
+
+test('group read-only parsing canonicalizes, dedupes and enforces the 500 cap', () => {
+  assert.deepEqual(
+    parseGroupReadOnlyAllowlistText(
+      ' # note\noc_a=ou_x\n  oc_b = ou_y  \noc_a=ou_x\nbad\noc_c=ou_z=extra\n*'
+    ),
+    ['oc_a=ou_x']
+  )
+  assert.equal(
+    parseGroupReadOnlyAllowlistText('oc_b=ou_y\r\noc_a=ou_x\noc_b=ou_y').length,
+    2
+  )
+  for (const bad of ['oc_a=ou_1,oc_b', 'oc_a,oc_b=ou_1', 'oc_a=ou_1,oc_b=ou_2']) {
+    assert.deepEqual(parseGroupReadOnlyAllowlistText(bad), [], bad)
+  }
+  const many = Array.from({ length: 520 }, (_, index) => `oc_g${index}=ou_u${index}`)
+  assert.equal(parseGroupReadOnlyAllowlistText(many.join('\n')).length, 500)
+
+  assert.deepEqual(explicitDmTargetsInText('ou_b\nou_a\nou_b\n# c\nfoo\n'), ['ou_b', 'ou_a'])
+})
+
+test('upgrade links accept only official launcher URLs with clientID and addons', () => {
+  const okFeishu =
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=AbC_123-xyz'
+  const okLark =
+    'https://open.larksuite.com/page/launcher?clientID=cli_abcd&addons=Zz9_-'
+  assert.equal(isSafeUpgradeUrl(okFeishu), true)
+  assert.equal(isSafeUpgradeUrl(okLark), true)
+  assert.equal(isSafeUpgradeUrl(`  ${okFeishu}  `), true)
+  for (const bad of [
+    '',
+    'http://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://evil.example/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn/other?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc&extra=1',
+    'https://open.feishu.cn/page/launcher?addons=abc',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh',
+    'https://open.feishu.cn/page/launcher?clientID=bad&addons=abc',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc#frag',
+    'https://user:pass@open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn:8443/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn:443/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://OPEN.FEISHU.CN/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn\\page\\launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn/x/../page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc%5Fdef',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc%2Fdef',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abc%5Fdef&addons=abc',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=a%20b',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc\n'
+  ]) {
+    assert.equal(isSafeUpgradeUrl(bad), false, bad)
+  }
 })

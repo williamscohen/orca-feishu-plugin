@@ -6,7 +6,7 @@ import { sanitizeCliText } from './cli'
 import type { ProgressView } from './replies'
 import type { LogLevel } from './protocol'
 
-export type ProgressStatus = 'working' | 'done' | 'timeout' | 'failed' | 'stopped'
+export type ProgressStatus = 'working' | 'done' | 'timeout' | 'failed' | 'stopped' | 'cancelled'
 
 export interface ProgressCardInput {
   status: ProgressStatus
@@ -34,7 +34,8 @@ const STATUS: Record<ProgressStatus, StatusMeta> = {
   done: { title: '✅ 已完成', template: 'green', label: '完成' },
   timeout: { title: '⏱ 等待超时', template: 'orange', label: '超时' },
   failed: { title: '❌ 回复转发失败', template: 'red', label: '失败' },
-  stopped: { title: '⏹ 已停止', template: 'grey', label: '已停止' }
+  stopped: { title: '⏹ 已停止', template: 'grey', label: '已停止' },
+  cancelled: { title: '💬 回复', template: 'grey', label: '已取消' }
 }
 
 const DEFAULTS = {
@@ -356,6 +357,18 @@ export class ProgressCard {
     return written
   }
 
+  /**
+   * Gentle non-user cancellation (for example the sender recalled the source
+   * message): mirrors the streaming card's `💬 回复` ending, keeps the content
+   * and removes the stop button without ever claiming `⏹ 已停止`.
+   */
+  async markCancelled(view: ProgressView): Promise<boolean> {
+    if (this.stopped || this.recalled) return false
+    const written = await this.enqueue('cancelled', view, this.summary('cancelled', view), false, true)
+    this.stopped = true
+    return written
+  }
+
   dispose(): void {
     this.stopped = true
   }
@@ -534,6 +547,18 @@ export class ProgressCards {
       this.bindings.map(async (binding) => ({
         primary: binding.primary === true,
         written: await binding.card.markStopped(this.viewFor(binding, basic, detail))
+      }))
+    )
+    const primary = results.find((result) => result.primary)
+    return primary ? primary.written : false
+  }
+
+  /** Gentle non-user cancellation (`💬 回复`, never `⏹ 已停止`); returns primary written. */
+  async cancel(basic: ProgressView, detail: ProgressView | null): Promise<boolean> {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.markCancelled(this.viewFor(binding, basic, detail))
       }))
     )
     const primary = results.find((result) => result.primary)

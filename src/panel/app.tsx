@@ -98,6 +98,13 @@ const EMPTY_PROFILE: AppProfileView = {
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
   groupContextMode: 'incremental',
+  groupReadOnlyAllowlist: [],
+  needsYouHoldWhenActive: false,
+  needsYouIdleMinutes: 5,
+  needsYouHoldMaxMinutes: 10,
+  needsYouUrgentMode: 'off',
+  needsYouUrgentAfterMinutes: 10,
+  groupThreadSticky: false,
   hasSecret: false,
   revision: 0
 }
@@ -618,6 +625,7 @@ export function App(): JSX.Element {
       groupAllowlist: draftRef.current.groupAllowlist,
       groupSenderAllowlist: draftRef.current.groupSenderAllowlist,
       groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides,
+      groupReadOnlyAllowlist: draftRef.current.groupReadOnlyAllowlist,
       asyncWaitNoticeDm: draftRef.current.asyncWaitNoticeDm,
       asyncWaitNoticeGroup: draftRef.current.asyncWaitNoticeGroup,
       asyncReplyTitleCustom: draftRef.current.asyncReplyTitleCustom
@@ -631,6 +639,7 @@ export function App(): JSX.Element {
           'groupAllowlist',
           'groupSenderAllowlist',
           'groupRecentContextOverrides',
+          'groupReadOnlyAllowlist',
           'asyncWaitNoticeDm',
           'asyncWaitNoticeGroup',
           'asyncReplyTitleCustom'

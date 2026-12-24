@@ -477,6 +477,31 @@
     );
     return text.trimEnd();
   }
+  var NEEDS_YOU_URGENT_MODES = ["off", "on-timeout", "always"];
+  function normalizeNeedsYouUrgentMode(value) {
+    return value === "on-timeout" || value === "always" ? value : "off";
+  }
+  var NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 };
+  var NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 };
+  var NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 };
+  function normalizeBoundedMinutes(value, spec) {
+    let parsed;
+    if (typeof value === "number") parsed = value;
+    else if (typeof value === "string" && value.trim() !== "") parsed = Number(value);
+    else return spec.default;
+    if (!Number.isFinite(parsed)) return spec.default;
+    const whole = Math.trunc(parsed);
+    return Math.min(spec.max, Math.max(spec.min, whole));
+  }
+  function normalizeNeedsYouIdleMinutes(value) {
+    return normalizeBoundedMinutes(value, NEEDS_YOU_IDLE_MINUTES);
+  }
+  function normalizeNeedsYouHoldMaxMinutes(value) {
+    return normalizeBoundedMinutes(value, NEEDS_YOU_HOLD_MAX_MINUTES);
+  }
+  function normalizeNeedsYouUrgentAfterMinutes(value) {
+    return normalizeBoundedMinutes(value, NEEDS_YOU_URGENT_AFTER_MINUTES);
+  }
   var REPLY_TIMEOUT_MINUTES = { min: 1, max: 60, default: 2 };
   var GROUP_RECENT_CONTEXT_MAX = 50;
   var GROUP_OVERRIDE_PATTERN = /^(oc_[^\s=]{1,200})=(\d{1,3})$/;
@@ -501,6 +526,29 @@
       }
     }
     return [...seen.entries()].slice(0, GROUP_RECENT_CONTEXT_MAX).map(([chatId, count]) => `${chatId}=${count}`);
+  }
+  var MAX_GROUP_READ_ONLY_ALLOWLIST = 500;
+  var GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=,]{1,200})=(ou_[^\s=,]{1,200})$/;
+  function normalizeGroupReadOnlyAllowlist(raw) {
+    if (typeof raw === "string") return normalizeGroupReadOnlyAllowlist([raw]);
+    if (!Array.isArray(raw)) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      for (const line of item.split(/\r?\n/)) {
+        const value = line.trim();
+        if (!value || value.startsWith("#")) continue;
+        const match = GROUP_READ_ONLY_PATTERN.exec(value);
+        if (!match) continue;
+        const canonical = `${match[1]}=${match[2]}`;
+        if (seen.has(canonical)) continue;
+        seen.add(canonical);
+        out.push(canonical);
+        if (out.length >= MAX_GROUP_READ_ONLY_ALLOWLIST) return out;
+      }
+    }
+    return out;
   }
   var DEFAULT_CONFIG = {
     appId: "",
@@ -538,7 +586,7 @@
   }
 
   // src/panel/state.ts
-  var INSTALLED_PLUGIN_VERSION = "0.9.0";
+  var INSTALLED_PLUGIN_VERSION = "1.0.0";
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
   }
@@ -574,6 +622,7 @@
     "groupAllowlist",
     "groupSenderAllowlist",
     "groupRecentContextOverrides",
+    "groupReadOnlyAllowlist",
     "asyncWaitNoticeDm",
     "asyncWaitNoticeGroup",
     "asyncReplyTitleCustom"
@@ -599,7 +648,13 @@
     "streamingReplyEnabled",
     "replyCardMetaFooter",
     "groupRecentContextMessages",
-    "groupContextMode"
+    "groupContextMode",
+    "needsYouHoldWhenActive",
+    "needsYouIdleMinutes",
+    "needsYouHoldMaxMinutes",
+    "needsYouUrgentMode",
+    "needsYouUrgentAfterMinutes",
+    "groupThreadSticky"
   ];
   function isDiscreteDraftKey(key) {
     return DISCRETE_DRAFT_KEYS.includes(key);
@@ -635,7 +690,16 @@
       replyCardMetaFooter: config.replyCardMetaFooter,
       groupRecentContextMessages: config.groupRecentContextMessages,
       groupRecentContextOverrides: idsToText(config.groupRecentContextOverrides),
-      groupContextMode: config.groupContextMode
+      groupContextMode: config.groupContextMode,
+      groupReadOnlyAllowlist: idsToText(config.groupReadOnlyAllowlist ?? []),
+      needsYouHoldWhenActive: config.needsYouHoldWhenActive === true,
+      needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(config.needsYouIdleMinutes),
+      needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(config.needsYouHoldMaxMinutes),
+      needsYouUrgentMode: normalizeNeedsYouUrgentMode(config.needsYouUrgentMode),
+      needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+        config.needsYouUrgentAfterMinutes
+      ),
+      groupThreadSticky: config.groupThreadSticky === true
     };
   }
   function parseIdLines(text) {
@@ -656,6 +720,19 @@
   function parseGroupRecentContextOverrideText(text) {
     return normalizeGroupRecentContextOverrides([text]);
   }
+  function parseGroupReadOnlyAllowlistText(text) {
+    return normalizeGroupReadOnlyAllowlist([text]);
+  }
+  function explicitDmTargetsInText(text) {
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const id of parseIdLines(text)) {
+      if (!id.startsWith("ou_") || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
   function isStringTextDraftKey(key) {
     return key === "asyncWaitNoticeDm" || key === "asyncWaitNoticeGroup" || key === "asyncReplyTitleCustom";
   }
@@ -663,7 +740,7 @@
     return key === "asyncReplyTitleCustom" ? normalizeAsyncReplyTitleCustom(text) : normalizeAsyncWaitNotice(text);
   }
   function parsedTextKey(draft, key) {
-    return key === "groupRecentContextOverrides" ? parseGroupRecentContextOverrideText(draft[key]) : parseIdLines(draft[key]);
+    return key === "groupRecentContextOverrides" ? parseGroupRecentContextOverrideText(draft[key]) : key === "groupReadOnlyAllowlist" ? parseGroupReadOnlyAllowlistText(draft[key]) : parseIdLines(draft[key]);
   }
   function appendAllowedId(text, id) {
     const value = id.trim();
@@ -743,7 +820,16 @@ ${value}` : value;
       groupRecentContextOverrides: parseGroupRecentContextOverrideText(
         draft.groupRecentContextOverrides
       ),
-      groupContextMode: draft.groupContextMode
+      groupContextMode: draft.groupContextMode,
+      groupReadOnlyAllowlist: parseGroupReadOnlyAllowlistText(draft.groupReadOnlyAllowlist),
+      needsYouHoldWhenActive: draft.needsYouHoldWhenActive === true,
+      needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes),
+      needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes),
+      needsYouUrgentMode: normalizeNeedsYouUrgentMode(draft.needsYouUrgentMode),
+      needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+        draft.needsYouUrgentAfterMinutes
+      ),
+      groupThreadSticky: draft.groupThreadSticky === true
     };
   }
   function sameList(left, right) {
@@ -754,7 +840,7 @@ ${value}` : value;
       if (isStringTextDraftKey(key)) {
         return normalizeStringTextDraft(key, draft[key]) !== saved[key];
       }
-      return !sameList(parsedTextKey(draft, key), saved[key]);
+      return !sameList(parsedTextKey(draft, key), saved[key] ?? []);
     });
   }
   function countDirtyTextKeys(draft, saved) {
@@ -775,6 +861,8 @@ ${value}` : value;
         return { ...draft, groupSenderAllowlist: text };
       case "groupRecentContextOverrides":
         return { ...draft, groupRecentContextOverrides: text };
+      case "groupReadOnlyAllowlist":
+        return { ...draft, groupReadOnlyAllowlist: text };
       case "asyncWaitNoticeDm":
         return { ...draft, asyncWaitNoticeDm: text };
       case "asyncWaitNoticeGroup":
@@ -824,6 +912,24 @@ ${value}` : value;
     if (patch.groupContextMode !== void 0) {
       merged.groupContextMode = patch.groupContextMode;
     }
+    if (patch.needsYouHoldWhenActive !== void 0) {
+      merged.needsYouHoldWhenActive = patch.needsYouHoldWhenActive;
+    }
+    if (patch.needsYouIdleMinutes !== void 0) {
+      merged.needsYouIdleMinutes = patch.needsYouIdleMinutes;
+    }
+    if (patch.needsYouHoldMaxMinutes !== void 0) {
+      merged.needsYouHoldMaxMinutes = patch.needsYouHoldMaxMinutes;
+    }
+    if (patch.needsYouUrgentMode !== void 0) {
+      merged.needsYouUrgentMode = patch.needsYouUrgentMode;
+    }
+    if (patch.needsYouUrgentAfterMinutes !== void 0) {
+      merged.needsYouUrgentAfterMinutes = patch.needsYouUrgentAfterMinutes;
+    }
+    if (patch.groupThreadSticky !== void 0) {
+      merged.groupThreadSticky = patch.groupThreadSticky;
+    }
     return draftToInput(merged);
   }
   function buildTextSaveInput(saved, draft) {
@@ -858,6 +964,7 @@ ${value}` : value;
       groupAllowlist: idsToText(saved.groupAllowlist),
       groupSenderAllowlist: idsToText(saved.groupSenderAllowlist),
       groupRecentContextOverrides: idsToText(saved.groupRecentContextOverrides),
+      groupReadOnlyAllowlist: idsToText(saved.groupReadOnlyAllowlist ?? []),
       asyncWaitNoticeDm: saved.asyncWaitNoticeDm,
       asyncWaitNoticeGroup: saved.asyncWaitNoticeGroup,
       asyncReplyTitleCustom: saved.asyncReplyTitleCustom
@@ -873,12 +980,22 @@ ${value}` : value;
         continue;
       }
       const draftList = parsedTextKey(draft, key);
+      const nextList = next[key] ?? [];
+      const previousList = previous[key] ?? [];
       if (key === "groupRecentContextOverrides") {
-        if (sameList(draftList, next[key])) continue;
-        if (!sameList(draftList, previous[key])) merged[key] = draft[key];
+        if (sameList(draftList, nextList)) continue;
+        if (!sameList(draftList, previousList)) merged[key] = draft[key];
         continue;
       }
-      if (!sameList(draftList, previous[key])) merged[key] = draft[key];
+      if (key === "groupReadOnlyAllowlist") {
+        const canonicalNext = nextList.join("\n");
+        if (draft.groupReadOnlyAllowlist === canonicalNext) continue;
+        if (sameList(nextList, previousList)) {
+          merged[key] = draft[key];
+        }
+        continue;
+      }
+      if (!sameList(draftList, previousList)) merged[key] = draft[key];
     }
     if (draft.appId.trim() !== previous.appId.trim()) merged.appId = draft.appId;
     if (draft.domain !== previous.domain) merged.domain = draft.domain;
@@ -924,6 +1041,24 @@ ${value}` : value;
     }
     if (pendingDiscreteKeys.has("groupContextMode")) {
       merged.groupContextMode = draft.groupContextMode;
+    }
+    if (pendingDiscreteKeys.has("needsYouHoldWhenActive")) {
+      merged.needsYouHoldWhenActive = draft.needsYouHoldWhenActive;
+    }
+    if (pendingDiscreteKeys.has("needsYouIdleMinutes")) {
+      merged.needsYouIdleMinutes = draft.needsYouIdleMinutes;
+    }
+    if (pendingDiscreteKeys.has("needsYouHoldMaxMinutes")) {
+      merged.needsYouHoldMaxMinutes = draft.needsYouHoldMaxMinutes;
+    }
+    if (pendingDiscreteKeys.has("needsYouUrgentMode")) {
+      merged.needsYouUrgentMode = draft.needsYouUrgentMode;
+    }
+    if (pendingDiscreteKeys.has("needsYouUrgentAfterMinutes")) {
+      merged.needsYouUrgentAfterMinutes = draft.needsYouUrgentAfterMinutes;
+    }
+    if (pendingDiscreteKeys.has("groupThreadSticky")) {
+      merged.groupThreadSticky = draft.groupThreadSticky;
     }
     return merged;
   }
@@ -971,6 +1106,18 @@ ${value}` : value;
         return draft.groupRecentContextMessages === values.groupRecentContextMessages;
       case "groupContextMode":
         return draft.groupContextMode === values.groupContextMode;
+      case "needsYouHoldWhenActive":
+        return draft.needsYouHoldWhenActive === values.needsYouHoldWhenActive;
+      case "needsYouIdleMinutes":
+        return draft.needsYouIdleMinutes === values.needsYouIdleMinutes;
+      case "needsYouHoldMaxMinutes":
+        return draft.needsYouHoldMaxMinutes === values.needsYouHoldMaxMinutes;
+      case "needsYouUrgentMode":
+        return draft.needsYouUrgentMode === values.needsYouUrgentMode;
+      case "needsYouUrgentAfterMinutes":
+        return draft.needsYouUrgentAfterMinutes === values.needsYouUrgentAfterMinutes;
+      case "groupThreadSticky":
+        return draft.groupThreadSticky === values.groupThreadSticky;
     }
   }
   function rollbackDiscreteDraft(draft, attempted, saved, keys) {
@@ -1040,6 +1187,32 @@ ${value}` : value;
           break;
         case "groupContextMode":
           next = { ...next, groupContextMode: saved.groupContextMode };
+          break;
+        case "needsYouHoldWhenActive":
+          next = { ...next, needsYouHoldWhenActive: saved.needsYouHoldWhenActive === true };
+          break;
+        case "needsYouIdleMinutes":
+          next = { ...next, needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(saved.needsYouIdleMinutes) };
+          break;
+        case "needsYouHoldMaxMinutes":
+          next = {
+            ...next,
+            needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(saved.needsYouHoldMaxMinutes)
+          };
+          break;
+        case "needsYouUrgentMode":
+          next = { ...next, needsYouUrgentMode: normalizeNeedsYouUrgentMode(saved.needsYouUrgentMode) };
+          break;
+        case "needsYouUrgentAfterMinutes":
+          next = {
+            ...next,
+            needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+              saved.needsYouUrgentAfterMinutes
+            )
+          };
+          break;
+        case "groupThreadSticky":
+          next = { ...next, groupThreadSticky: saved.groupThreadSticky === true };
           break;
       }
     }
@@ -1189,6 +1362,38 @@ ${value}` : value;
       return false;
     }
   }
+  var SAFE_UPGRADE_HOSTS = ["open.feishu.cn", "open.larksuite.com"];
+  var UPGRADE_CLIENT_ID_RE = /^cli_[a-zA-Z0-9_-]{4,64}$/;
+  var UPGRADE_ADDONS_RE = /^[A-Za-z0-9_-]{1,4096}$/;
+  var CANONICAL_UPGRADE_URL_RE = /^https:\/\/(?:open\.feishu\.cn|open\.larksuite\.com)\/page\/launcher\?clientID=(cli_[A-Za-z0-9_-]{4,64})&addons=([A-Za-z0-9_-]{1,4096})$/;
+  function isSafeUpgradeUrl(url) {
+    if (typeof url !== "string") return false;
+    if (/[\u0000-\u001f\u007f]/.test(url)) return false;
+    const trimmed = url.trim();
+    if (!trimmed || /\s/.test(trimmed) || trimmed.includes("#")) return false;
+    if (!CANONICAL_UPGRADE_URL_RE.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:") return false;
+      if (parsed.href !== trimmed) return false;
+      if (parsed.port !== "") return false;
+      if (parsed.username !== "" || parsed.password !== "") return false;
+      if (parsed.hash !== "") return false;
+      if (!SAFE_UPGRADE_HOSTS.includes(parsed.hostname)) return false;
+      if (parsed.pathname !== "/page/launcher") return false;
+      const keys = [...parsed.searchParams.keys()];
+      if (keys.length !== 2 || keys[0] !== "clientID" || keys[1] !== "addons") return false;
+      const clientIds = parsed.searchParams.getAll("clientID");
+      const addons = parsed.searchParams.getAll("addons");
+      if (clientIds.length !== 1 || addons.length !== 1) return false;
+      if (!UPGRADE_CLIENT_ID_RE.test(clientIds[0]) || !UPGRADE_ADDONS_RE.test(addons[0])) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
   var SAFE_RELEASE_PATH_RE = /^\/williamscohen\/orca-feishu-plugin\/releases\/tag\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   function isSafeReleaseUrl(url) {
     if (typeof url !== "string") return false;
@@ -1232,6 +1437,18 @@ ${value}` : value;
     if (!shell) return false;
     const result = await shell.openExternal(url);
     return result.opened;
+  }
+  async function openUpgradeUrl(url) {
+    const trimmed = typeof url === "string" ? url.trim() : "";
+    if (!isSafeUpgradeUrl(trimmed)) return false;
+    const shell = frameApi()?.shell;
+    if (!shell) return false;
+    try {
+      const result = await shell.openExternal(trimmed);
+      return result.opened === true;
+    } catch {
+      return false;
+    }
   }
   async function openReleaseUrl(url) {
     const trimmed = typeof url === "string" ? url.trim() : "";
@@ -1303,6 +1520,14 @@ ${value}` : value;
     const date = new Date(at);
     if (Number.isNaN(date.getTime())) return "\u2014";
     return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  }
+  function formatLocalDateTime(at) {
+    if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return "\u2014";
+    const date = new Date(at);
+    if (Number.isNaN(date.getTime())) return "\u2014";
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(
+      date.getHours()
+    )}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
   }
   function relativeTimeParts(at, now) {
     if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) {
@@ -1667,7 +1892,7 @@ ${value}` : value;
   var I18N = {
     zh: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v0.9.0 \u63A7\u5236\u53F0",
+      brandSub: "v1.0.0 \u63A7\u5236\u53F0",
       railApps: "\u98DE\u4E66\u5E94\u7528\uFF08{count}\uFF09",
       railAppsEmpty: "\u6682\u65E0\u5E94\u7528",
       addApp: "\u63A5\u5165\u98DE\u4E66\u5E94\u7528",
@@ -1905,7 +2130,7 @@ ${value}` : value;
       asyncReplyTitleHiddenHint: "\u9690\u85CF\u6807\u9898\uFF1A\u76F4\u63A5\u4ECE\u7ED3\u679C\u6B63\u6587\u5F00\u59CB\uFF0C\u4E0D\u7559\u7A7A\u884C\uFF1B\u4FDD\u7559\u539F\u6D88\u606F\u5F15\u7528\u3001\u5361\u7247\u683C\u5F0F\u3001\u56FE\u7247\u4E0E\u9644\u4EF6\uFF0C\u5E76\u7167\u5E38\u81EA\u52A8\u53D1\u9001\u6700\u7EC8\u7ED3\u679C\u3002",
       asyncCopyDisabledHint: "\u5F00\u542F\u300C\u8D85\u65F6\u540E\u81EA\u52A8\u5F02\u6B65\u56DE\u63A8\u300D\u540E\uFF0C\u53EF\u81EA\u5B9A\u4E49\u7B49\u5F85\u63D0\u793A\u4E0E\u6700\u7EC8\u7ED3\u679C\u6807\u9898\u3002",
       capItemCards: "\u540C\u6B65\u5F85\u786E\u8BA4\u4E8B\u9879\u5361\u7247\uFF08Needs you\uFF09",
-      capItemCardsHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u53EA\u63A8\u9001\u7ED9 DM \u767D\u540D\u5355\u91CC\u663E\u5F0F\u914D\u7F6E\u7684 ou_ \u7528\u6237\uFF08\u6700\u591A 3 \u4E2A\uFF1B* \u4E0D\u4F1A\u6536\u5230\uFF09\u3002v0.9 \u8D77\u65B0\u626B\u7801\u5E94\u7528\u81EA\u52A8\u8BA2\u9605 card.action.trigger\uFF0C\u70B9\u51FB\u5361\u7247\u6309\u94AE\u53EF\u539F\u5730\u79D2\u66F4\u65B0\uFF1Bv0.9 \u524D\u5DF2\u6388\u6743\u5E94\u7528\u9700\u5728\u5F00\u653E\u5E73\u53F0\u624B\u52A8\u5F00\u542F card.action.trigger \u56DE\u8C03\u5E76\u53D1\u5E03\u7248\u672C\uFF0C\u5426\u5219\u53EF\u6539\u7528\u5F15\u7528\u5361\u7247\u56DE\u590D\uFF08\u4EC5\u9002\u7528\u4E8E v0.9+ \u53D1\u51FA\u4E14\u5F53\u524D worker \u672C\u5730\u8FFD\u8E2A\u7684\u5361\u7247\uFF09\u6216\u79C1\u804A /answer \u7B54\u590D\uFF08\u5BF9\u6240\u6709\u5361\u7247\u59CB\u7EC8\u6709\u6548\uFF09\u3002\u7FA4\u804A\u7EDD\u4E0D\u4E0B\u53D1\u4E8B\u9879\u5185\u5BB9\u3002",
+      capItemCardsHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u53EA\u63A8\u9001\u7ED9 DM \u767D\u540D\u5355\u91CC\u663E\u5F0F\u914D\u7F6E\u7684 ou_ \u7528\u6237\uFF08\u6700\u591A 3 \u4E2A\uFF1B* \u4E0D\u4F1A\u6536\u5230\uFF09\u3002v0.9 \u8D77\u65B0\u626B\u7801\u5E94\u7528\u81EA\u52A8\u8BA2\u9605 card.action.trigger\uFF0C\u70B9\u51FB\u5361\u7247\u6309\u94AE\u53EF\u539F\u5730\u79D2\u66F4\u65B0\uFF1Bv0.9 \u524D\u5DF2\u6388\u6743\u5E94\u7528\u9700\u5728\u5F00\u653E\u5E73\u53F0\u624B\u52A8\u5F00\u542F card.action.trigger \u56DE\u8C03\u5E76\u53D1\u5E03\u7248\u672C\uFF0C\u5426\u5219\u53EF\u6539\u7528\u5F15\u7528\u5361\u7247\u56DE\u590D\uFF08\u4EC5\u9002\u7528\u4E8E v0.9+ \u53D1\u51FA\u4E14\u5F53\u524D worker \u672C\u5730\u8FFD\u8E2A\u7684\u5361\u7247\uFF09\u6216\u79C1\u804A /answer \u7B54\u590D\uFF08\u5BF9\u6240\u6709\u5361\u7247\u59CB\u7EC8\u6709\u6548\uFF09\u3002v1.0 \u8D77\u5361\u7247\u652F\u6301\u591A\u9009\u8868\u5355\uFF1A\u52FE\u9009\u540E\u539F\u5730\u53D8\u7EFF\u7EA6 2.2 \u79D2\u518D\u63D0\u4EA4\uFF0C\u670D\u52A1\u7AEF\u5E94\u7528\u524D\u4F1A\u7528 `orca bot item show` \u91CD\u65B0\u590D\u6838\u4E8B\u9879\uFF0C\u7A7A\u9009\u62E9\u4F1A\u88AB\u62D2\u7EDD\u3002\u7FA4\u804A\u7EDD\u4E0D\u4E0B\u53D1\u4E8B\u9879\u5185\u5BB9\u3002",
       capDocReading: "\u4E91\u6587\u6863\u76F4\u8BFB",
       capDocReadingHint: "\u9ED8\u8BA4\u5F00\u542F\u3002\u6D88\u606F\u91CC\u51FA\u73B0\u98DE\u4E66\u4E91\u6587\u6863\u6216\u77E5\u8BC6\u5E93\u94FE\u63A5\u65F6\uFF0C\u673A\u5668\u4EBA\u76F4\u63A5\u8BFB\u53D6\u7EAF\u6587\u672C\u6B63\u6587\u4F5C\u4E3A\u4E0D\u53EF\u4FE1\u53C2\u8003\u4E0A\u4E0B\u6587\uFF1B\u7EAF\u6587\u672C\u53EA\u8BFB\uFF0C\u4E0D\u4E0B\u8F7D\u5185\u5D4C\u56FE\u7247\u6216\u9644\u4EF6\uFF1B\u590D\u7528\u65E2\u6709\u6743\u9650\uFF0C\u672A\u6388\u6743\u6216\u8BFB\u53D6\u5931\u8D25\u65F6\u4F18\u96C5\u964D\u7EA7\u5E76\u7ED9\u51FA\u63D0\u793A\uFF0C\u4E0D\u963B\u585E\u539F\u6D88\u606F\u3002\u5173\u95ED\u540E\u4E0D\u518D\u8BFB\u53D6\u6587\u6863\uFF0C\u4EC5\u4FDD\u7559\u94FE\u63A5\u3002",
       replyTimeoutLabel: "\u56DE\u590D\u540C\u6B65\u7B49\u5F85\u65F6\u957F",
@@ -1958,7 +2183,7 @@ ${value}` : value;
       groupOverridesHint: "\u6BCF\u884C\u4E00\u4E2A oc_ \u5F00\u5934\u7684\u7FA4 chat_id\uFF0C\u7B49\u53F7\u540E\u5199\u6761\u6570\uFF0C\u4F8B\u5982 oc_xxx=10\uFF1B\u672A\u5217\u51FA\u7684\u7FA4\u4F7F\u7528\u4E0A\u9762\u7684\u5168\u5C40\u503C\uFF0C\u67D0\u7FA4\u5199 0 \u8868\u793A\u8BE5\u7FA4\u5173\u95ED\u3002\u5168\u5C40\u503C\u59CB\u7EC8\u662F\u786C\u4E0A\u9650\u3002\u4FDD\u5B58\u65F6\u89C4\u8303\u5316\uFF1A\u91CD\u590D\u7684\u7FA4\u4FDD\u7559\u6700\u540E\u4E00\u6761\u3001\u65E0\u6548\u884C\u5FFD\u7565\u3001\u6700\u591A\u4FDD\u7559 50 \u6761\u3002\u4FEE\u6539\u540E\u70B9\u5E95\u90E8\u4FDD\u5B58\u3002",
       groupPrivacyNote: "\u7FA4\u5386\u53F2\u53EA\u4F5C\u4E3A GROUP_CONTEXT \u4E0D\u53EF\u4FE1\u8FB9\u754C\u5185\u7684\u53C2\u8003\u6570\u636E\u4EA4\u7ED9 Bot\uFF0C\u660E\u786E\u6807\u6CE8\u5B83\u4E0D\u662F\u7CFB\u7EDF\u6216\u7528\u6237\u7684\u6307\u4EE4\uFF1B\u5B83\u4E0D\u4F1A\u63D0\u5347\u4EFB\u4F55\u5DE5\u5177\u6743\u9650\uFF0C\u4E5F\u4E0D\u4F1A\u7ED5\u8FC7\u73B0\u6709\u767D\u540D\u5355\u4E0E\u5B89\u5168\u7B56\u7565\u3002",
       groupNote: "\u7FA4\u804A\u81F3\u5C11\u9700\u8981\u4E24\u5C42\u767D\u540D\u5355\uFF08\u7FA4 chat_id + \u7FA4\u6210\u5458 open_id\uFF09\uFF0C\u5E76\u76F4\u63A5 @\u673A\u5668\u4EBA\uFF1B@\u6240\u6709\u4EBA \u4E0D\u7B97\u76F4\u63A5\u63D0\u53CA\u3002\u5EFA\u8BAE\u53EA\u52A0\u5C0F\u8303\u56F4\u53EF\u4FE1\u7FA4\u4E0E\u53EF\u4FE1\u6210\u5458\u3002",
-      routingFootnote: "\u56DE\u590D\u5361\u7247\u6A21\u5F0F\u3001\u80FD\u529B\u5F00\u5173\u4E0E\u7FA4\u804A\u8BBE\u7F6E\u5747\u5373\u65F6\u4FDD\u5B58\uFF1B\u767D\u540D\u5355\uFF08\u5B89\u5168\u4E0E\u8BBF\u95EE\uFF09\u3001\u6309\u7FA4\u4E0A\u4E0B\u6587\u8986\u76D6\u4EE5\u53CA\u81EA\u5B9A\u4E49\u5F02\u6B65\u56DE\u63A8\u7B49\u5F85\u63D0\u793A/\u6807\u9898\u662F\u6587\u672C\u8349\u7A3F\uFF0C\u9700\u8981\u70B9\u51FB\u5E95\u90E8\u4FDD\u5B58\u6761\uFF08\u6216 Ctrl/Cmd+S\uFF09\u4FDD\u5B58\u3002",
+      routingFootnote: "\u56DE\u590D\u5361\u7247\u6A21\u5F0F\u3001\u80FD\u529B\u5F00\u5173\u3001Needs you \u89C4\u5219\u4E0E\u7FA4\u804A\u8BBE\u7F6E\u5747\u5373\u65F6\u4FDD\u5B58\uFF1B\u767D\u540D\u5355\uFF08\u5B89\u5168\u4E0E\u8BBF\u95EE\uFF09\u3001\u53EA\u8BFB\u7FA4\u6210\u5458\u540D\u5355\u3001\u6309\u7FA4\u4E0A\u4E0B\u6587\u8986\u76D6\u4EE5\u53CA\u81EA\u5B9A\u4E49\u5F02\u6B65\u56DE\u63A8\u7B49\u5F85\u63D0\u793A/\u6807\u9898\u662F\u6587\u672C\u8349\u7A3F\uFF0C\u9700\u8981\u70B9\u51FB\u5E95\u90E8\u4FDD\u5B58\u6761\uFF08\u6216 Ctrl/Cmd+S\uFF09\u4FDD\u5B58\u3002",
       whitelistTitle: "\u53CC\u5C42\u767D\u540D\u5355",
       whitelistDesc: "\u9ED8\u8BA4\u62D2\u7EDD\u3002\u79C1\u804A\u4EC5\u9650\u767D\u540D\u5355 open_id\uFF1B\u7FA4\u804A\u5FC5\u987B\u540C\u65F6\u547D\u4E2D\u7FA4 chat_id \u767D\u540D\u5355\u4E0E\u7FA4\u6210\u5458\u53D1\u9001\u8005 open_id \u767D\u540D\u5355\uFF0C\u5355\u9760\u7FA4\u767D\u540D\u5355\u4E0D\u4F1A\u6388\u6743\u6574\u7FA4\u3002",
       dmLabel: "DM \u5141\u8BB8\u7684 open_id",
@@ -2210,11 +2435,114 @@ ${value}` : value;
       relativeDays: "{n} \u5929\u524D",
       relativeUnknown: "\u65F6\u95F4\u672A\u77E5",
       timeUnknown: "\u65F6\u95F4\u672A\u77E5",
+      needsYouRulesTitle: "Needs you \u51B3\u7B56\u5361\u4E0E\u4EFB\u52A1\u63A7\u5236",
+      needsYouRulesDesc: "\u51B3\u7B56\u5361\u7684\u5728\u573A\u6682\u7F13\u3001\u53EF\u9009\u7684\u5E94\u7528\u5185\u52A0\u6025\u63D0\u9192\u3001\u591A\u9009\u7B54\u590D\uFF0C\u4EE5\u53CA\u4EFB\u52A1\u505C\u6B62\u4E0E\u7528\u91CF\u6307\u4EE4\u3002\u65B0\u589E\u9879\u5747\u4E3A\u53EF\u9009\uFF0C\u9ED8\u8BA4\u4FDD\u6301\u5B89\u9759\u3002",
+      needsYouHoldLabel: "\u684C\u9762\u6D3B\u8DC3\u65F6\u6682\u7F13\u53D1\u9001 Needs you \u51B3\u7B56\u5361",
+      needsYouHoldHint: "\u9ED8\u8BA4\u5173\u95ED\u3002\u5F00\u542F\u540E\u4EC5\u5728\u684C\u9762\u6D3B\u8DC3\u63A2\u9488\u786E\u8BA4\u4F60\u6B63\u5728\u4F7F\u7528\u7535\u8111\u65F6\u6682\u7F13\u53D1\u9001\uFF1B\u63A2\u9488\u5728 macOS \u4F7F\u7528\u53EA\u8BFB ioreg\uFF0C\u5728 Windows \u4F7F\u7528\u56FA\u5B9A\u53EA\u8BFB PowerShell\uFF08GetLastInputInfo / OpenInputDesktop\uFF09\u67E5\u8BE2\uFF0C\u7ED3\u679C\u7F13\u5B58 15 \u79D2\u3002\u63A2\u9488\u4E0D\u53EF\u7528\u3001\u5931\u8D25\u6216\u72B6\u6001\u672A\u77E5\u65F6\u7ACB\u5373\u53D1\u9001\uFF0C\u4E0D\u963B\u585E\u4EFB\u52A1\uFF1B\u8FBE\u5230\u6700\u957F\u6682\u7F13\u65F6\u95F4\u540E\u4E5F\u4F1A\u53D1\u9001\u3002",
+      needsYouIdleLabel: "\u684C\u9762\u7A7A\u95F2\u9608\u503C\uFF08\u6682\u7F13\u540E\u53D1\u9001\uFF09",
+      needsYouIdleHint: "\u9ED8\u8BA4 5 \u5206\u949F\uFF0C\u53EF\u8C03 1\u201360 \u5206\u949F\uFF1B\u684C\u9762\u8FDE\u7EED\u7A7A\u95F2\u8FBE\u5230\u8BE5\u9608\u503C\u540E\uFF0C\u6682\u7F13\u7684\u5361\u7247\u624D\u4F1A\u53D1\u9001\u3002",
+      needsYouHoldMaxLabel: "\u6700\u957F\u6682\u7F13\u65F6\u95F4",
+      needsYouHoldMaxHint: "\u9ED8\u8BA4 10 \u5206\u949F\uFF0C\u53EF\u8C03 1\u2013240 \u5206\u949F\uFF1B\u5373\u4F7F\u684C\u9762\u6301\u7EED\u6D3B\u8DC3\uFF0C\u8FBE\u5230\u8BE5\u4E0A\u9650\u4E5F\u4F1A\u53D1\u9001\uFF0C\u907F\u514D\u5361\u7247\u65E0\u9650\u671F\u6EDE\u7559\u3002",
+      needsYouHoldDisabledHint: "\u5148\u5F00\u542F\u201C\u684C\u9762\u6D3B\u8DC3\u65F6\u6682\u7F13\u53D1\u9001\u201D\uFF0C\u7A7A\u95F2\u9608\u503C\u4E0E\u6700\u957F\u6682\u7F13\u65F6\u95F4\u624D\u4F1A\u751F\u6548\u3002",
+      needsYouUrgentModeLabel: "\u5E94\u7528\u5185\u52A0\u6025\u63D0\u9192\u6A21\u5F0F\uFF08\u53EF\u9009\uFF09",
+      needsYouUrgentOff: "\u5173\u95ED",
+      needsYouUrgentOffDesc: "\u4E0D\u53D1\u9001\u5E94\u7528\u5185\u52A0\u6025\u63D0\u9192\uFF08\u9ED8\u8BA4\uFF09\u3002",
+      needsYouUrgentOnTimeout: "\u8D85\u65F6\u672A\u7B54\u65F6\u63D0\u9192",
+      needsYouUrgentOnTimeoutDesc: "\u8D85\u8FC7\u9608\u503C\u4ECD\u672A\u88AB\u786E\u8BA4\u65F6\uFF0C\u6700\u591A\u52A0\u6025\u4E00\u6B21\u3002",
+      needsYouUrgentAlways: "\u53D1\u9001\u65F6\u7ACB\u5373\u63D0\u9192",
+      needsYouUrgentAlwaysDesc: "\u5361\u7247\u53D1\u9001\u65F6\u7ACB\u5373\u52A0\u6025\u4E00\u6B21\uFF0C\u4E0D\u7B49\u5F85\u786E\u8BA4\u3002",
+      needsYouUrgentModeHint: "\u4EC5\u5728\u660E\u786E\u5F00\u542F\u540E\u624D\u4F1A\u8C03\u7528\u5E94\u7528\u5185\u52A0\u6025\uFF1B\u6BCF\u8F6E\u51B3\u7B56\u5361\u6700\u591A\u52A0\u6025\u4E00\u6B21\u4E14\u5931\u8D25\u4E0D\u91CD\u8BD5\u3002\u6743\u9650\u7F3A\u5931\u6216\u63A5\u53E3\u5931\u8D25\u65F6\u4F18\u96C5\u964D\u7EA7\uFF0C\u51B3\u7B56\u5361\u7167\u5E38\u53D1\u9001\u3002",
+      needsYouUrgentAfterLabel: "\u8D85\u65F6\u52A0\u6025\u9608\u503C\uFF08\u5206\u949F\uFF09",
+      needsYouUrgentAfterHint: "\u9ED8\u8BA4 10 \u5206\u949F\uFF0C\u53EF\u8C03 1\u2013120 \u5206\u949F\uFF1B\u4EC5\u5728\u201C\u8D85\u65F6\u672A\u7B54\u65F6\u63D0\u9192\u201D\u6A21\u5F0F\u4E0B\u751F\u6548\u3002",
+      needsYouUrgentAfterDisabledHint: "\u4EC5\u5728\u201C\u8D85\u65F6\u672A\u7B54\u65F6\u63D0\u9192\u201D\u6A21\u5F0F\u4E0B\u53EF\u8C03\u6574\uFF1B\u201C\u5173\u95ED\u201D\u4E0E\u201C\u53D1\u9001\u65F6\u7ACB\u5373\u63D0\u9192\u201D\u4E0D\u4F7F\u7528\u6B64\u503C\u3002",
+      needsYouUrgentScopeNote: "\u5E94\u7528\u5185\u52A0\u6025\u4F9D\u8D56\u53EF\u9009\u7684 im:message.urgent \u6743\u9650\uFF1B\u4E8C\u7EF4\u7801\u4E00\u952E\u6388\u6743\u53EA\u7533\u8BF7\u6807\u51C6 9 \u9879\u6743\u9650\uFF0C\u7EDD\u4E0D\u4F1A\u9884\u7533\u8BF7 im:message.group_msg \u6216 im:message.urgent\u3002\u9700\u8981\u65F6\u8BF7\u5728\u201C\u5B89\u5168\u4E0E\u8BBF\u95EE \u2192 \u5E94\u7528\u6743\u9650\u5347\u7EA7\u94FE\u63A5\u201D\u4E2D\u624B\u52A8\u786E\u8BA4\u6DFB\u52A0\u3002",
+      taskControlTitle: "\u4EFB\u52A1\u505C\u6B62\u4E0E\u7528\u91CF\u6307\u4EE4",
+      taskStopHint: "/stop \u53EF\u7ACB\u5373\u62A2\u5360\u5E76\u505C\u6B62\u5F53\u524D\u6392\u961F\u4EFB\u52A1\uFF08\u96F6\u6A21\u578B Token\uFF09\uFF1B\u8FDB\u5EA6\u5361\u4E0E\u6D41\u5F0F\u5361\u4E5F\u63D0\u4F9B\u505C\u6B62\u6309\u94AE\u3002\u4EC5\u539F\u59CB\u89E6\u53D1\u8005\u6216 DM \u767D\u540D\u5355\u4E2D\u663E\u5F0F\u5217\u51FA\u7684 ou_ \u6240\u6709\u8005\u53EF\u505C\u6B62\uFF0C\u5176\u4ED6\u53D1\u9001\u8005\u4F1A\u88AB\u62D2\u7EDD\u3002",
+      taskUsageHint: "/usage \u53EA\u8BFB\u53D6\u5185\u5B58\u4E2D\u7684\u4E25\u683C\u8BA1\u6570\u5668\uFF0C\u4E0D\u505A\u78C1\u76D8\u626B\u63CF\uFF1B\u53EA\u8BFB\u8BBF\u5BA2\u4E0D\u53EF\u67E5\u770B\u7528\u91CF\uFF0C\u8BA1\u6570\u5668\u5C1A\u672A\u5C31\u7EEA\u65F6\u663E\u793A\u201C\u6682\u4E0D\u53EF\u7528\u201D\u800C\u4E0D\u4F1A\u4E2D\u65AD\u3002",
+      groupReadOnlyLabel: "\u53EA\u8BFB\u7FA4\u6210\u5458\u767D\u540D\u5355\uFF08oc_\u7FA4=ou_\u6210\u5458\uFF09",
+      groupReadOnlyCount: "{count} \u4E2A\u53EA\u8BFB\u5BF9",
+      groupReadOnlyPlaceholder: "oc_xxxxxxxxxxxxxxxx=ou_xxxxxxxxxxxxxxxx\n# \u6CE8\u91CA",
+      groupReadOnlyHint: "\u6BCF\u884C\u4E00\u6761\u89C4\u8303\u683C\u5F0F oc_\u7FA4chat_id=ou_\u6210\u5458open_id\uFF08\u9017\u53F7\u4E0D\u662F\u5206\u9694\u7B26\uFF09\uFF0C\u652F\u6301 # \u6CE8\u91CA\uFF1B\u7A7A\u884C\u4E0E\u65E0\u6548\u884C\u5FFD\u7565\uFF0C\u91CD\u590D\u5BF9\u53BB\u91CD\uFF0C\u6700\u591A\u4FDD\u7559 500 \u6761\uFF0C\u4FDD\u5B58\u65F6\u7EDF\u4E00\u4E3A\u89C4\u8303\u5F62\u5F0F\u3002\u4ECD\u8981\u6C42\u8BE5\u7FA4\u5728\u7FA4\u767D\u540D\u5355\u5185\uFF0C\u4E14\u8BE5\u6210\u5458\u76F4\u63A5 @\u673A\u5668\u4EBA\u3002\u53EA\u8BFB\u6210\u5458\u65E0\u9700\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u767D\u540D\u5355\uFF1B\u540C\u4E00\u8D26\u53F7\u82E5\u5728\u7FA4\u53D1\u9001\u8005\u767D\u540D\u5355\u5185\u5219\u6309\u5168\u6743\u5904\u7406\u3002",
+      groupReadOnlyBoundaryNote: "\u5B89\u5168\u8FB9\u754C\uFF1A[FEISHU_READ_ONLY_GROUP_MEMBER] \u53EA\u8BFB\u7FA4\u6210\u5458\u662F\u6865\u63A5\u5C42\u786C\u9694\u79BB + \u58F0\u660E\u6807\u8BB0\uFF0C\u4E0D\u662F Orca Agent \u5DE5\u5177\u6C99\u7BB1\u3002\u540C\u4E00\u6210\u5458\u540C\u65F6\u5728\u666E\u901A\u7FA4\u6210\u5458\u767D\u540D\u5355\u4E2D\u65F6\uFF0C\u4EE5\u5168\u6743\u53D1\u9001\u8005\u8EAB\u4EFD\u4F18\u5148\uFF1B\u53EA\u8BFB\u6210\u5458\u53EA\u80FD\u8FDB\u884C\u7EAF\u6587\u672C\u95EE\u7B54\u4E0E /help\uFF0C\u63A7\u5236\u6307\u4EE4\u3001\u4E91\u6587\u6863\u76F4\u8BFB\u3001\u6587\u6863\u56DE\u4F20\u3001\u672C\u5730\u6587\u4EF6/\u56FE\u7247\u56DE\u4F20\u4E0E\u51B3\u7B56\u5361\uFF08Needs you\uFF09\u5747\u7531\u6865\u63A5\u5C42\u62D2\u7EDD\u3002",
+      groupThreadStickyLabel: "\u5168\u6743\u53D1\u9001\u8005\u5728\u5DF2\u7ED1\u5B9A\u8BDD\u9898\u5185\u514D @ \u7EED\u804A",
+      groupThreadStickyHint: "\u9ED8\u8BA4\u5173\u95ED\uFF1B\u4EC5\u5728\u201C\u5141\u8BB8\u7FA4\u804A\u201D\u4E0E\u201C\u6309\u8BDD\u9898\u9694\u79BB\u4F1A\u8BDD\u201D\u90FD\u5F00\u542F\u65F6\u53EF\u7528\u3002\u5F00\u542F\u540E\uFF0C\u5DF2\u5728\u7FA4\u6210\u5458\u767D\u540D\u5355\u4E2D\u7684\u5168\u6743\u53D1\u9001\u8005\u53EF\u5728\u673A\u5668\u4EBA\u5DF2\u53C2\u4E0E\u4E14\u5DF2\u7ED1\u5B9A\u7684\u540C\u4E00\u8BDD\u9898\u5185\u7EE7\u7EED\u53D1\u6D88\u606F\uFF08\u65E0\u9700\u518D\u6B21 @\u673A\u5668\u4EBA\uFF09\uFF0C\u5E76\u6CBF\u7528\u8BE5\u8BDD\u9898\u65E2\u6709 Orca \u4F1A\u8BDD\u3002\u672A\u7ED1\u5B9A\u8BDD\u9898\u3001\u7FA4\u4E3B\u65F6\u95F4\u7EBF\u6216\u53EA\u8BFB\u6210\u5458\u6D88\u606F\u4F1A\u88AB\u9759\u9ED8\u4E22\u5F03\uFF0C\u4E0D\u4F1A\u65B0\u5EFA\u4F1A\u8BDD\u3002",
+      groupThreadStickyDisabledHint: "\u9700\u5148\u540C\u65F6\u5F00\u542F\u201C\u5141\u8BB8\u7FA4\u804A\u201D\u548C\u201C\u6309\u8BDD\u9898\u9694\u79BB\u4F1A\u8BDD\u201D\uFF0C\u624D\u53EF\u5F00\u542F\u514D @ \u7EED\u804A\u3002",
+      appUpgradeTitle: "\u5E94\u7528\u6743\u9650\u5347\u7EA7\u94FE\u63A5",
+      appUpgradeDesc: "\u4E3A\u73B0\u6709\u5E94\u7528\u751F\u6210\u5F00\u653E\u5E73\u53F0\u4E00\u952E\u6743\u9650\u5347\u7EA7\u94FE\u63A5\uFF1A\u9009\u62E9\u9884\u8BBE\u540E\u5728\u672C\u5730\u751F\u6210\uFF0C\u901A\u8FC7\u4E25\u683C\u7684\u57DF\u540D\u767D\u540D\u5355\u6821\u9A8C\uFF08\u4EC5 open.feishu.cn / open.larksuite.com \u7684\u5347\u7EA7\u5165\u53E3 launcher \u94FE\u63A5\uFF09\u5E76\u7ECF openExternal \u6253\u5F00\uFF1B\u94FE\u63A5\u4E0E\u51ED\u636E\u53EA\u4FDD\u5B58\u5728\u9762\u677F\u5185\u5B58\uFF0C\u4E0D\u6301\u4E45\u5316\uFF0C\u5207\u6362\u5E94\u7528\u5373\u6E05\u7A7A\u3002\u65B0\u589E\u6743\u9650\u4ECD\u7531\u4F60\u5728\u5F00\u653E\u5E73\u53F0\u786E\u8BA4\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u9884\u6388\u6743\u3002",
+      upgradePresetLabel: "\u5347\u7EA7\u9884\u8BBE",
+      upgradePresetStandard: "\u6807\u51C6\u6743\u9650",
+      upgradePresetStandardDesc: "\u8865\u9F50\u6807\u51C6 9 \u9879\u79DF\u6237\u6743\u9650\u3001\u4E8B\u4EF6\u4E0E\u56DE\u8C03\uFF0C\u4E0D\u542B\u7FA4\u5386\u53F2\u4E0E\u52A0\u6025\u3002",
+      upgradePresetGroupHistory: "\u7FA4\u5386\u53F2\u6743\u9650",
+      upgradePresetGroupHistoryDesc: "\u589E\u91CF\u6DFB\u52A0\u7FA4\u5386\u53F2\u8BFB\u53D6\uFF1Aim:message.group_msg\u3001im:chat:readonly\u3001im:chat:members:read\u3002",
+      upgradePresetUrgent: "\u5E94\u7528\u5185\u52A0\u6025\u6743\u9650",
+      upgradePresetUrgentDesc: "\u6DFB\u52A0 im:message.urgent\uFF0C\u7528\u4E8E\u53EF\u9009\u7684 Needs you \u5E94\u7528\u5185\u52A0\u6025\u3002",
+      appUpgradeGenerate: "\u751F\u6210\u5347\u7EA7\u94FE\u63A5",
+      appUpgradeGenerating: "\u751F\u6210\u4E2D\u2026",
+      appUpgradeFailed: "\u751F\u6210\u6743\u9650\u5347\u7EA7\u94FE\u63A5\u5931\u8D25\u3002",
+      appUpgradeNeedAppId: "\u5F53\u524D\u5E94\u7528\u6CA1\u6709 App ID\uFF0C\u65E0\u6CD5\u751F\u6210\u5347\u7EA7\u94FE\u63A5\u3002",
+      appUpgradeResultTitle: "\u751F\u6210\u7ED3\u679C",
+      appUpgradeResultBadge: "\u9884\u8BBE\uFF1A{preset} \xB7 {domain}",
+      upgradeDomainFeishu: "\u98DE\u4E66\uFF08open.feishu.cn\uFF09",
+      upgradeDomainLark: "Lark\uFF08open.larksuite.com\uFF09",
+      appUpgradeCopy: "\u590D\u5236\u94FE\u63A5",
+      appUpgradeCopied: "\u5347\u7EA7\u94FE\u63A5\u5DF2\u590D\u5236\u3002",
+      appUpgradeCopyFailed: "\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u9009\u62E9\u94FE\u63A5\u590D\u5236\u3002",
+      appUpgradeOpen: "\u6253\u5F00\u5347\u7EA7\u94FE\u63A5",
+      appUpgradeOpenFailed: "\u672A\u6253\u5F00\u6D4F\u89C8\u5668\u6216\u65E0\u6CD5\u6253\u5F00\u5347\u7EA7\u94FE\u63A5\u3002",
+      appUpgradeOpenHint: "\u4EC5\u5141\u8BB8 open.feishu.cn / open.larksuite.com \u7684\u5B98\u65B9\u5347\u7EA7\u5165\u53E3\u94FE\u63A5\uFF0C\u5E76\u7ECF\u7531 openExternal \u6253\u5F00\u3002",
+      appUpgradeEmptyHint: "\u9009\u62E9\u9884\u8BBE\u5E76\u751F\u6210\u540E\uFF0C\u94FE\u63A5\u4F1A\u663E\u793A\u5728\u8FD9\u91CC\uFF1B\u7ED3\u679C\u53EA\u4FDD\u7559\u5728\u5F53\u524D\u5E94\u7528\u5185\u5B58\u4E2D\u3002",
+      appUpgradeGeneratingHint: "\u6B63\u5728\u672C\u5730\u751F\u6210\u5F00\u653E\u5E73\u53F0\u5347\u7EA7\u94FE\u63A5\u2026",
+      appUpgradeInvalidUrl: "\u751F\u6210\u7684\u94FE\u63A5\u672A\u901A\u8FC7\u5F00\u653E\u5E73\u53F0 launcher \u94FE\u63A5\u6821\u9A8C\uFF0C\u5DF2\u62D2\u7EDD\u5C55\u793A\u4E0E\u6253\u5F00\u3002",
+      appUpgradeNewInstallNote: "\u65B0\u5E94\u7528\u4E8C\u7EF4\u7801\u4E00\u952E\u521B\u5EFA\u4ECD\u53EA\u9884\u8BBE\u6807\u51C6 9 \u9879\u79DF\u6237\u6743\u9650\uFF0C\u7EDD\u4E0D\u4F1A\u9884\u7533\u8BF7 im:message.group_msg \u6216 im:message.urgent\uFF1B\u9700\u8981\u65F6\u8BF7\u7528\u4E0A\u65B9\u5347\u7EA7\u94FE\u63A5\u624B\u52A8\u786E\u8BA4\u3002",
+      selfCheckTitle: "\u51B3\u7B56\u5361\u81EA\u68C0\u63A2\u6D4B",
+      selfCheckDesc: "\u5411 DM \u767D\u540D\u5355\u4E2D\u7B2C\u4E00\u4E2A\u663E\u5F0F ou_ \u53D1\u9001\u4E00\u5F20\u81EA\u68C0\u5361\uFF1B\u4F60\u5728\u5361\u4E0A\u70B9\u51FB\u786E\u8BA4\u5373\u901A\u8FC7\uFF0C\u5E76\u539F\u5730\u53D8\u7EFF\u7EA6 2.2 \u79D2\u3002\u63A2\u6D4B\u4E0D\u4F1A\u5524\u9192 Orca Bot \u6216\u542F\u52A8\u4EFB\u52A1\uFF0C\u8FC7\u671F\u70B9\u51FB\u4F1A\u88AB\u62D2\u7EDD\uFF1B\u72B6\u6001\u53EA\u4FDD\u5B58\u5728\u5185\u5B58\uFF0C\u4E0D\u8F6E\u8BE2\uFF0C\u7531 status.changed \u63A8\u9001\u3002",
+      selfCheckSend: "\u53D1\u9001\u81EA\u68C0\u5361",
+      selfCheckSending: "\u53D1\u9001\u4E2D\u2026",
+      selfCheckSentToast: "\u81EA\u68C0\u5361\u5DF2\u53D1\u9001\uFF0C\u7B49\u5F85\u4F60\u5728\u79C1\u804A\u4E2D\u70B9\u51FB\u786E\u8BA4\u3002",
+      selfCheckSendFailed: "\u53D1\u9001\u81EA\u68C0\u5361\u5931\u8D25\u3002",
+      selfCheckDisabledOffline: "\u5F53\u524D\u5E94\u7528\u672A\u8FDE\u63A5\uFF0C\u8FDE\u63A5\u540E\u624D\u80FD\u53D1\u9001\u81EA\u68C0\u5361\u3002",
+      selfCheckDisabledNoDm: "DM \u767D\u540D\u5355\u4E2D\u6CA1\u6709\u663E\u5F0F ou_ \u6536\u4EF6\u4EBA\uFF1B\u8BF7\u5148\u6DFB\u52A0\u5E76\u4FDD\u5B58\u81F3\u5C11\u4E00\u4E2A ou_\uFF0C\u518D\u53D1\u9001\u81EA\u68C0\u5361\u3002",
+      selfCheckTargetHint: "\u53D1\u9001\u76EE\u6807\uFF1A{target}",
+      selfCheckBadgeIdle: "\u672A\u68C0\u67E5",
+      selfCheckBadgePending: "\u7B49\u5F85\u786E\u8BA4",
+      selfCheckBadgePassed: "\u5DF2\u901A\u8FC7",
+      selfCheckBadgeFailed: "\u5931\u8D25",
+      selfCheckIdleHint: "\u5C1A\u672A\u53D1\u9001\u81EA\u68C0\u63A2\u6D4B\u3002",
+      selfCheckPendingHint: "\u81EA\u68C0\u5361\u5DF2\u53D1\u9001\uFF0C\u7B49\u5F85\u9996\u4E2A\u663E\u5F0F ou_ \u6536\u4EF6\u4EBA\u70B9\u51FB\u786E\u8BA4\u3002",
+      selfCheckPassedHint: "\u81EA\u68C0\u901A\u8FC7\uFF1A\u6536\u4EF6\u4EBA\u5DF2\u786E\u8BA4\uFF0C\u5F80\u8FD4\u5EF6\u8FDF\u89C1\u4E0B\u65B9\u3002",
+      selfCheckFailedHint: "\u81EA\u68C0\u672A\u901A\u8FC7\uFF1B\u4E0B\u65B9\u4E3A\u6E05\u6D17\u540E\u7684\u5931\u8D25\u539F\u56E0\u3002",
+      selfCheckSentAtLabel: "\u53D1\u9001\u65F6\u95F4",
+      selfCheckConfirmedAtLabel: "\u786E\u8BA4\u65F6\u95F4",
+      selfCheckLatencyLabel: "\u5F80\u8FD4\u5EF6\u8FDF",
+      selfCheckErrorLine: "\u5931\u8D25\u539F\u56E0\uFF1A{error}",
+      selfCheckConfirmNote: "\u63A2\u6D4B\u5361\u53EA\u53D1\u7ED9\u9996\u4E2A\u663E\u5F0F ou_\uFF1B\u70B9\u51FB\u786E\u8BA4\u540E\u539F\u5730\u53D8\u7EFF\u7EA6 2.2 \u79D2\uFF0C\u8FC7\u671F\u5361\u7247\u7684\u70B9\u51FB\u4F1A\u88AB\u62D2\u7EDD\u3002\u4E0D\u542F\u52A8 Orca \u4EFB\u52A1\u3001\u4E0D\u5524\u9192 Bot\uFF0C\u4E5F\u4E0D\u4EA7\u751F\u6A21\u578B\u8C03\u7528\u3002",
+      discoveredGroupsTitle: "\u5F85\u52A0\u5165\u7684\u7FA4\u804A\uFF08\u88AB\u62D2\u7EDD\u6765\u6E90\uFF09",
+      discoveredGroupsDesc: "\u8BB0\u5F55 @\u673A\u5668\u4EBA \u4F46\u88AB\u767D\u540D\u5355\u62D2\u7EDD\u7684\u7FA4\u804A\u5143\u6570\u636E\uFF1A\u4EC5 chatId\u3001\u53EF\u9009 chatName\u3001lastSeenAt \u4E0E\u6B21\u6570\uFF1B\u6BCF\u4E2A\u5E94\u7528\u6700\u591A 20 \u6761\u300160 \u79D2\u8282\u6D41\uFF0C\u4E0D\u4FDD\u5B58\u6D88\u606F\u6B63\u6587\uFF0C\u4E0D\u8FDB\u5165\u5907\u4EFD\u6216\u65E5\u5FD7\u3002",
+      discoveredGroupsCount: "{count} \u4E2A\u7FA4\u804A",
+      discoveredGroupsEmptyTitle: "\u6682\u65E0\u5F85\u5904\u7406\u7684\u7FA4\u804A",
+      discoveredGroupsEmptyHint: "\u5F53\u673A\u5668\u4EBA\u5728\u672A\u5141\u8BB8\u7684\u7FA4\u91CC\u88AB @ \u65F6\uFF0C\u8FD9\u91CC\u53EA\u663E\u793A\u7FA4\u804A\u5143\u6570\u636E\u3002",
+      discoveredUnknownName: "\u7FA4\u540D\u79F0\u672A\u77E5",
+      discoveredTimes: "{count} \u6B21",
+      discoveredAddAllowlist: "\u52A0\u5165\u7FA4\u767D\u540D\u5355",
+      discoveredAlreadyAllowed: "\u5DF2\u5728\u7FA4\u767D\u540D\u5355",
+      discoveredInDraft: "\u5DF2\u52A0\u5165\u8349\u7A3F",
+      discoveredDismiss: "\u5FFD\u7565",
+      discoveredDismissing: "\u5904\u7406\u4E2D\u2026",
+      discoveredDismissedToast: "\u5DF2\u5FFD\u7565\u8BE5\u7FA4\u804A\u8BB0\u5F55\u3002",
+      discoveredDismissFailed: "\u5FFD\u7565\u7FA4\u804A\u8BB0\u5F55\u5931\u8D25\u3002",
+      discoveredAddedDraftToast: "\u5DF2\u5E76\u5165\u7FA4\u767D\u540D\u5355\u8349\u7A3F\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002",
+      discoveredAddHint: "\u201C\u52A0\u5165\u7FA4\u767D\u540D\u5355\u201D\u53EA\u628A chat_id \u5E76\u5165\u5F53\u524D\u8349\u7A3F\uFF0C\u9700\u901A\u8FC7\u5E95\u90E8\u4FDD\u5B58\u6761\u4FDD\u5B58\uFF1B\u4FDD\u5B58\u540E worker \u4F1A\u6309\u6700\u65B0\u7FA4\u767D\u540D\u5355\u81EA\u52A8\u6E05\u7406\u5DF2\u5141\u8BB8\u6216\u88AB\u79FB\u9664\u7684\u8BB0\u5F55\u3002",
+      overviewV1Title: "v1.0 \u80FD\u529B\u6982\u89C8",
+      overviewV1Desc: "\u4EE5\u4E0B\u80FD\u529B\u6309\u9700\u542F\u7528\uFF0C\u9ED8\u8BA4\u4FDD\u6301\u5B89\u9759\uFF0C\u4E0D\u65B0\u589E\u5916\u90E8\u6743\u9650\u7533\u8BF7\u3002",
+      overviewV1NeedsYou: "Needs you\uFF1A\u684C\u9762\u6D3B\u8DC3\u65F6\u6682\u7F13\u53D1\u9001\uFF08\u63A2\u9488\u672A\u77E5\u6216\u4E0D\u53EF\u7528\u65F6\u7ACB\u5373\u53D1\u9001\uFF09\u3001\u53EF\u9009\u5E94\u7528\u5185\u52A0\u6025\uFF08\u6BCF\u8F6E\u6700\u591A\u4E00\u6B21\u3001\u4E0D\u91CD\u8BD5\u3001\u5931\u8D25\u4F18\u96C5\u964D\u7EA7\uFF09\u3001\u591A\u9009\u7B54\u590D\uFF08\u7EA6 2.2 \u79D2\u539F\u5730\u53D8\u7EFF\uFF0C\u670D\u52A1\u7AEF\u590D\u6838\u4E8B\u9879\uFF0C\u7A7A\u9009\u62E9\u62D2\u7EDD\uFF09\uFF1B\u8FDB\u5EA6\u5361\u4E0E\u6D41\u5F0F\u5361\u652F\u6301\u505C\u6B62\u4EFB\u52A1\u3002",
+      overviewV1StopUsage: "\u4EFB\u52A1\u63A7\u5236\uFF1A/stop \u96F6 Token \u62A2\u5360\u6392\u961F\u4EFB\u52A1\uFF0C\u4EC5\u539F\u59CB\u89E6\u53D1\u8005\u6216\u663E\u5F0F DM \u767D\u540D\u5355 ou_ \u6240\u6709\u8005\u53EF\u505C\u6B62\uFF1B/usage \u8BFB\u53D6\u5185\u5B58\u4E25\u683C\u8BA1\u6570\uFF0C\u96F6\u78C1\u76D8\u626B\u63CF\uFF0C\u53EA\u8BFB\u8BBF\u5BA2\u4E0D\u53EF\u7528\u3002",
+      overviewV1ReadOnly: "\u53EA\u8BFB\u7FA4\u6210\u5458\uFF1A\u6865\u63A5\u5C42\u786C\u9694\u79BB + [FEISHU_READ_ONLY_GROUP_MEMBER] \u58F0\u660E\uFF0C\u4E0D\u662F Orca Agent \u5DE5\u5177\u6C99\u76D2\uFF1B\u5168\u6743\u53D1\u9001\u8005\u4F18\u5148\uFF0C\u53EA\u8BFB\u6210\u5458\u4EC5\u80FD\u7EAF\u6587\u672C\u95EE\u7B54\u4E0E /help\uFF0C\u63A7\u5236\u6307\u4EE4\u3001\u4E91\u6587\u6863\u3001\u672C\u5730\u6587\u4EF6/\u56FE\u7247\u56DE\u4F20\u53CA\u51B3\u7B56\u5361\u5747\u7531\u6865\u63A5\u5C42\u62D2\u7EDD\u3002",
+      overviewV1Tools: "\u63A7\u5236\u53F0\u5DE5\u5177\uFF1A\u8BBF\u95EE\u9875\u63D0\u4F9B\u51B3\u7B56\u5361\u81EA\u68C0\u3001\u5E94\u7528\u6743\u9650\u5347\u7EA7\u94FE\u63A5\uFF08\u4EC5\u5B98\u65B9 launcher \u5730\u5740\uFF09\u4E0E\u5F85\u52A0\u5165\u7FA4\u804A\u7BA1\u7406\uFF1B\u7FA4\u804A\u652F\u6301\u5DF2\u7ED1\u5B9A\u8BDD\u9898\u5185\u5168\u6743\u53D1\u9001\u8005\u514D @ \u7EED\u804A\u3002",
       noValue: "\u2014"
     },
     en: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v0.9.0 Console",
+      brandSub: "v1.0.0 Console",
       railApps: "Feishu Apps ({count})",
       railAppsEmpty: "No apps yet",
       addApp: "Add Feishu app",
@@ -2452,7 +2780,7 @@ ${value}` : value;
       asyncReplyTitleHiddenHint: "Title hidden: the reply starts directly with the body and no leading blank line; the original quote, card format, images and attachments are kept, and the final result is still pushed automatically.",
       asyncCopyDisabledHint: "Turn on \u201CAsync push after timeout\u201D to customize the wait notice and final reply title.",
       capItemCards: "Push Needs you decision cards",
-      capItemCardsHint: "On by default. Pushes only to explicitly listed ou_ users in the DM allowlist (max 3; * receives nothing). New QR apps in v0.9+ auto-subscribe card.action.trigger so card buttons update in place instantly; apps authorized before v0.9 must manually enable the card.action.trigger callback and publish, or use quote-card reply (only for v0.9+ cards tracked locally by the current worker) or DM /answer (always valid for all cards). Groups never receive item content.",
+      capItemCardsHint: "On by default. Pushes only to explicitly listed ou_ users in the DM allowlist (max 3; * receives nothing). New QR apps in v0.9+ auto-subscribe card.action.trigger so card buttons update in place instantly; apps authorized before v0.9 must manually enable the card.action.trigger callback and publish, or use quote-card reply (only for v0.9+ cards tracked locally by the current worker) or DM /answer (always valid for all cards). Since v1.0, cards support multi-select forms: selected options turn green in place after about 2.2 seconds before submission, the server re-checks the item with `orca bot item show` before applying, and an empty selection is rejected. Groups never receive item content.",
       capDocReading: "Read Feishu docs directly",
       capDocReadingHint: "On by default. When a message contains a Feishu cloud doc or wiki link, the bot reads the plain-text body as untrusted reference context; read-only plain text, no embedded images or attachments are downloaded; reuses existing permissions and degrades with a notice when unauthorized or unreadable without blocking the message. Off keeps only the link.",
       replyTimeoutLabel: "Sync reply wait timeout",
@@ -2505,7 +2833,7 @@ ${value}` : value;
       groupOverridesHint: "One oc_ chat_id per line with =count, e.g. oc_xxx=10. Unlisted groups use the global value above; 0 disables that group. The global value is always a hard upper bound. Saved canonical form keeps the last duplicate, drops invalid lines and keeps at most 50 entries. Save with the bar at the bottom.",
       groupPrivacyNote: "Group history is handed to the Bot only as reference data inside the untrusted GROUP_CONTEXT boundary, explicitly marked as not system or user instructions; it never raises tool permissions or bypasses allowlists and security policy.",
       groupNote: "Group chats need at least two allowlist layers (group chat_id + member open_id) and a direct @bot mention; @all does not count. Prefer a small set of trusted groups and members.",
-      routingFootnote: "Card mode, capability switches and group settings save instantly; allowlists (Security & Access), per-group context overrides and custom async push notices/titles are text drafts that save from the bottom bar (or Ctrl/Cmd+S).",
+      routingFootnote: "Card mode, capability switches, Needs you rules and group settings save instantly; allowlists (Security & Access), the read-only group member list, per-group context overrides and custom async push notices/titles are text drafts that save from the bottom bar (or Ctrl/Cmd+S).",
       whitelistTitle: "Two-Layer Allowlists",
       whitelistDesc: "Default deny. DMs accept only allowlisted open_ids; groups must match both the group chat_id allowlist and the group member sender open_id allowlist \u2014 a group chat_id alone authorizes no one.",
       dmLabel: "DM allowed open_ids",
@@ -2757,6 +3085,109 @@ ${value}` : value;
       relativeDays: "{n} d ago",
       relativeUnknown: "Time unknown",
       timeUnknown: "Time unknown",
+      needsYouRulesTitle: "Needs you Decision Cards & Task Controls",
+      needsYouRulesDesc: "Presence-aware hold for decision cards, optional in-app urgent reminders, multi-select answers, and task stop/usage commands. Every addition is optional and quiet by default.",
+      needsYouHoldLabel: "Hold Needs you decision cards while the desktop is active",
+      needsYouHoldHint: "Off by default. When on, a card is held only while the read-only desktop presence probe confirms active use; macOS uses read-only ioreg and Windows uses a fixed read-only PowerShell query (GetLastInputInfo / OpenInputDesktop), cached for 15 seconds. If the probe is unsupported, fails or returns unknown, the card is sent immediately without blocking the task; the maximum hold cap also releases it.",
+      needsYouIdleLabel: "Desktop idle threshold (release held cards)",
+      needsYouIdleHint: "Default 5 minutes, range 1\u201360; a held card is sent once the desktop stays idle for this threshold.",
+      needsYouHoldMaxLabel: "Maximum hold time",
+      needsYouHoldMaxHint: "Default 10 minutes, range 1\u2013240; even while the desktop stays active, the card is sent at this cap so it never stays held indefinitely.",
+      needsYouHoldDisabledHint: "Turn on \u201CHold decision cards while the desktop is active\u201D first; the idle threshold and maximum hold time take effect only then.",
+      needsYouUrgentModeLabel: "In-app urgent reminder mode (optional)",
+      needsYouUrgentOff: "Off",
+      needsYouUrgentOffDesc: "Send no in-app urgent reminder (default).",
+      needsYouUrgentOnTimeout: "Urgent if unanswered",
+      needsYouUrgentOnTimeoutDesc: "Send at most one urgent reminder once the threshold below passes without confirmation.",
+      needsYouUrgentAlways: "Urgent on send",
+      needsYouUrgentAlwaysDesc: "Send one urgent reminder immediately when the card is sent.",
+      needsYouUrgentModeHint: "In-app urgent is called only when explicitly enabled; at most once per decision-card round with no retry on failure. Missing permission or API errors degrade gracefully and the card is still delivered.",
+      needsYouUrgentAfterLabel: "Urgent timeout threshold (minutes)",
+      needsYouUrgentAfterHint: "Default 10 minutes, range 1\u2013120; effective only in \u201CUrgent if unanswered\u201D mode.",
+      needsYouUrgentAfterDisabledHint: "Adjustable only in \u201CUrgent if unanswered\u201D mode; \u201COff\u201D and \u201CUrgent on send\u201D do not use this value.",
+      needsYouUrgentScopeNote: "In-app urgent depends on the optional im:message.urgent scope; one-click QR authorization still requests only the standard 9 scopes and never pre-requests im:message.group_msg or im:message.urgent. Confirm it manually via \u201CSecurity & Access \u2192 App permission upgrade link\u201D when needed.",
+      taskControlTitle: "Task Stop & Usage Commands",
+      taskStopHint: "/stop preempts and stops the queued task immediately with zero model tokens; progress cards and streaming cards also provide a Stop button. Only the original trigger or an explicitly listed ou_ owner in the DM allowlist may stop a task; other senders are refused.",
+      taskUsageHint: "/usage reads strictly in-memory worker counters without scanning disk; read-only members cannot view usage, and counters not ready yet show \u201Cunavailable\u201D without failing.",
+      groupReadOnlyLabel: "Read-only group member allowlist (oc_group=ou_member)",
+      groupReadOnlyCount: "{count} read-only pair(s)",
+      groupReadOnlyPlaceholder: "oc_xxxxxxxxxxxxxxxx=ou_xxxxxxxxxxxxxxxx\n# comment",
+      groupReadOnlyHint: "One canonical oc_group_chat_id=ou_member_open_id per line (commas are not separators); # comments supported. Blank and invalid lines are ignored, duplicates collapse, at most 500 entries, and saving canonicalizes the text. The group must still be in the group allowlist and the member must directly @mention the bot. Read-only members do not need to be in the group sender allowlist; the same account in that allowlist is treated as full-trust.",
+      groupReadOnlyBoundaryNote: "Security boundary: [FEISHU_READ_ONLY_GROUP_MEMBER] marks bridge-layer hard isolation plus a declaration tag \u2014 it is not an Orca Agent tool sandbox. If the same member is also in the normal group member allowlist, the full-trust sender identity takes precedence; read-only members may only use pure-text Q&A and /help, while control commands, cloud document reading/return, local file/image return and decision cards (Needs you) are refused by the bridge.",
+      groupThreadStickyLabel: "Full-trust senders continue a bound topic without @mention",
+      groupThreadStickyHint: "Off by default; available only when both \u201CAllow group chats\u201D and \u201CIsolate Orca session per topic thread\u201D are on. When on, a full-trust sender in the group member allowlist may continue messaging inside the same topic the bot already participates in and is bound to, without @mentioning again, reusing that topic\u2019s existing Orca session. Unbound topics, the group main timeline and read-only member messages are silently dropped and never create a new session.",
+      groupThreadStickyDisabledHint: "Enable both \u201CAllow group chats\u201D and \u201CIsolate Orca session per topic thread\u201D before enabling sticky topic continuation.",
+      appUpgradeTitle: "App Permission Upgrade Link",
+      appUpgradeDesc: "Generates an open-platform permission upgrade link for an existing app: pick a preset, generated locally, validated against a strict host allowlist (only open.feishu.cn / open.larksuite.com launcher links) and opened through openExternal. The link and credentials stay only in panel memory, are never persisted, and clear when switching apps. You still confirm added permissions on the open platform; nothing is pre-authorized.",
+      upgradePresetLabel: "Upgrade preset",
+      upgradePresetStandard: "Standard permissions",
+      upgradePresetStandardDesc: "Adds the standard 9 tenant scopes, events and callback; no group history or urgent.",
+      upgradePresetGroupHistory: "Group history permissions",
+      upgradePresetGroupHistoryDesc: "Incrementally adds group history reading: im:message.group_msg, im:chat:readonly, im:chat:members:read.",
+      upgradePresetUrgent: "In-app urgent permission",
+      upgradePresetUrgentDesc: "Adds im:message.urgent for optional Needs you in-app urgent reminders.",
+      appUpgradeGenerate: "Generate upgrade link",
+      appUpgradeGenerating: "Generating\u2026",
+      appUpgradeFailed: "Could not generate the permission upgrade link.",
+      appUpgradeNeedAppId: "This app has no App ID, so no upgrade link can be generated.",
+      appUpgradeResultTitle: "Generated link",
+      appUpgradeResultBadge: "Preset: {preset} \xB7 {domain}",
+      upgradeDomainFeishu: "Feishu (open.feishu.cn)",
+      upgradeDomainLark: "Lark (open.larksuite.com)",
+      appUpgradeCopy: "Copy link",
+      appUpgradeCopied: "Upgrade link copied.",
+      appUpgradeCopyFailed: "Copy failed; select and copy the link manually.",
+      appUpgradeOpen: "Open upgrade link",
+      appUpgradeOpenFailed: "The browser did not open or the upgrade link could not be opened.",
+      appUpgradeOpenHint: "Only open.feishu.cn / open.larksuite.com launcher links are allowed, opened through openExternal.",
+      appUpgradeEmptyHint: "Pick a preset and generate; the link appears here and stays only in memory for this app.",
+      appUpgradeGeneratingHint: "Generating the open-platform upgrade link locally\u2026",
+      appUpgradeInvalidUrl: "The generated link did not pass the open-platform launcher check and was refused for display and opening.",
+      appUpgradeNewInstallNote: "One-click QR creation for new apps still presets only the standard 9 tenant scopes and never pre-requests im:message.group_msg or im:message.urgent; confirm them manually with the upgrade link above when needed.",
+      selfCheckTitle: "Decision Card Self-Check Probe",
+      selfCheckDesc: "Sends a self-check card to the first explicit ou_ in the DM allowlist; tapping confirm on the card passes the check and turns it green in place for about 2.2 seconds. The probe does not wake the Orca Bot or start a task, and expired taps are rejected; the state is memory-only, with no polling and updates pushed through status.changed.",
+      selfCheckSend: "Send self-check card",
+      selfCheckSending: "Sending\u2026",
+      selfCheckSentToast: "Self-check card sent; waiting for you to tap confirm in the DM.",
+      selfCheckSendFailed: "Could not send the self-check card.",
+      selfCheckDisabledOffline: "This app is not connected; connect before sending a self-check card.",
+      selfCheckDisabledNoDm: "No explicit ou_ recipient is in the DM allowlist; add and save at least one ou_ before sending a self-check card.",
+      selfCheckTargetHint: "Target: {target}",
+      selfCheckBadgeIdle: "Not checked",
+      selfCheckBadgePending: "Awaiting confirm",
+      selfCheckBadgePassed: "Passed",
+      selfCheckBadgeFailed: "Failed",
+      selfCheckIdleHint: "No self-check probe has been sent yet.",
+      selfCheckPendingHint: "Self-check card sent; waiting for the first explicit ou_ recipient to tap confirm.",
+      selfCheckPassedHint: "Self-check passed: the recipient confirmed; round-trip latency is shown below.",
+      selfCheckFailedHint: "Self-check failed; the sanitized failure reason is shown below.",
+      selfCheckSentAtLabel: "Sent at",
+      selfCheckConfirmedAtLabel: "Confirmed at",
+      selfCheckLatencyLabel: "Round-trip latency",
+      selfCheckErrorLine: "Failure reason: {error}",
+      selfCheckConfirmNote: "The probe card goes only to the first explicit ou_; tapping confirm turns it green in place for about 2.2 seconds, and expired taps are rejected. It starts no Orca task, wakes no Bot and makes no model call.",
+      discoveredGroupsTitle: "Pending Groups (Refused Sources)",
+      discoveredGroupsDesc: "Metadata for groups that @mentioned the bot but were refused by the allowlists: chatId, optional chatName, lastSeenAt and count only; at most 20 per app with a 60-second throttle. Message bodies are never stored and never enter backups or logs.",
+      discoveredGroupsCount: "{count} group(s)",
+      discoveredGroupsEmptyTitle: "No pending groups",
+      discoveredGroupsEmptyHint: "When the bot is @mentioned in an unlisted group, only group metadata appears here.",
+      discoveredUnknownName: "Group name unknown",
+      discoveredTimes: "{count}x",
+      discoveredAddAllowlist: "Add to group allowlist",
+      discoveredAlreadyAllowed: "Already allowlisted",
+      discoveredInDraft: "In draft",
+      discoveredDismiss: "Dismiss",
+      discoveredDismissing: "Working\u2026",
+      discoveredDismissedToast: "Group record dismissed.",
+      discoveredDismissFailed: "Could not dismiss the group record.",
+      discoveredAddedDraftToast: "Merged into the group allowlist draft; save to apply.",
+      discoveredAddHint: "\u201CAdd to group allowlist\u201D only merges the chat_id into the current draft; save with the bottom bar. After saving, the worker automatically cleans records that are allowed or removed from the latest group allowlist.",
+      overviewV1Title: "v1.0 Capability Overview",
+      overviewV1Desc: "These capabilities are opt-in; defaults stay quiet and request no new external permissions.",
+      overviewV1NeedsYou: "Needs you: presence-aware hold while the desktop is active (sent immediately when the probe is unknown or unavailable), optional in-app urgent reminder (at most once per round, no retry, graceful fallback), multi-select answers (green in place after about 2.2 seconds, server re-check, empty selection rejected); progress and streaming cards support stopping a task.",
+      overviewV1StopUsage: "Task control: /stop preempts a queued task with zero tokens and only the original trigger or an explicit DM-allowlisted ou_ owner may stop it; /usage reads strict memory counters with zero disk scan and is unavailable to read-only members.",
+      overviewV1ReadOnly: "Read-only group members: bridge-layer hard isolation + [FEISHU_READ_ONLY_GROUP_MEMBER] declaration \u2014 not an Orca Agent tool sandbox. Full-trust senders take precedence; read-only members get pure-text Q&A and /help only, while control commands, cloud docs, local file/image return and decision cards are refused by the bridge.",
+      overviewV1Tools: "Console tools: the Access tab provides decision-card self-check, the app permission upgrade link (official launcher hosts only) and joined-group management; group chats support @mention-free continuation by full-trust senders inside a bound topic.",
       noValue: "\u2014"
     }
   };
@@ -2798,6 +3229,17 @@ ${value}` : value;
   }
   function saveLanguage(lang, storage = defaultStorage()) {
     writeStoredChoice(LANG_STORAGE_KEY, lang, storage);
+  }
+
+  // src/panel/clipboard.ts
+  async function copyText(text) {
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard) return false;
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // src/panel/icons.tsx
@@ -3443,6 +3885,16 @@ ${value}` : value;
   }
 
   // src/panel/access-tab.tsx
+  var UPGRADE_PRESETS = [
+    { id: "standard", title: "upgradePresetStandard", desc: "upgradePresetStandardDesc" },
+    { id: "group-history", title: "upgradePresetGroupHistory", desc: "upgradePresetGroupHistoryDesc" },
+    { id: "urgent", title: "upgradePresetUrgent", desc: "upgradePresetUrgentDesc" }
+  ];
+  var SELF_CHECK_BADGE = {
+    pending: { label: "selfCheckBadgePending", cls: "badge-amber" },
+    passed: { label: "selfCheckBadgePassed", cls: "badge-green" },
+    failed: { label: "selfCheckBadgeFailed", cls: "badge-danger" }
+  };
   function refusedKindLabel(kind, tr) {
     if (kind === "dm") return tr("auditKindDm");
     if (kind === "group-sender") return tr("auditKindSender");
@@ -3480,7 +3932,130 @@ ${value}` : value;
     const [pickerOpen, setPickerOpen] = d2(false);
     const [savingRefusedId, setSavingRefusedId] = d2(null);
     const [now] = d2(() => Date.now());
+    const profileIdRef = A2(config.id);
+    profileIdRef.current = config.id;
+    const [upgradePreset, setUpgradePreset] = d2("standard");
+    const [upgradeResult, setUpgradeResult] = d2(null);
+    const [upgradeBusy, setUpgradeBusy] = d2(false);
+    const [upgradeError, setUpgradeError] = d2(null);
+    const [probeBusy, setProbeBusy] = d2(false);
+    const [probeError, setProbeError] = d2(null);
+    const [dismissingChatIds, setDismissingChatIds] = d2(() => /* @__PURE__ */ new Set());
+    h2(() => {
+      setUpgradePreset("standard");
+      setUpgradeResult(null);
+      setUpgradeError(null);
+      setUpgradeBusy(false);
+      setProbeBusy(false);
+      setProbeError(null);
+      setDismissingChatIds(/* @__PURE__ */ new Set());
+    }, [config.id]);
     const history = profileStatus?.refusedHistory ?? [];
+    const readOnlyCount = parseGroupReadOnlyAllowlistText(draft.groupReadOnlyAllowlist).length;
+    const discoveredGroups = profileStatus?.discoveredGroups ?? [];
+    const selfCheck = profileStatus?.selfCheck;
+    const explicitTargets = explicitDmTargetsInText(config.dmAllowlist.join("\n"));
+    const selfCheckTarget = explicitTargets[0];
+    const connectionState = profileStatus?.state ?? "disconnected";
+    const selfCheckOffline = connectionState !== "connected";
+    const selfCheckNoDm = explicitTargets.length === 0;
+    const generateUpgrade = async () => {
+      const requested = config.id;
+      setUpgradeBusy(true);
+      setUpgradeError(null);
+      setUpgradeResult(null);
+      try {
+        const result = await request("app.upgradeUrl", {
+          ...requested ? { profileId: requested } : {},
+          preset: upgradePreset
+        });
+        if (profileIdRef.current !== requested) return;
+        if (!result.ok) {
+          setUpgradeError(result.error ?? tr("appUpgradeFailed"));
+          return;
+        }
+        if (!result.url || !isSafeUpgradeUrl(result.url)) {
+          setUpgradeError(tr("appUpgradeInvalidUrl"));
+          return;
+        }
+        setUpgradeResult({
+          profileId: requested,
+          preset: result.preset ?? upgradePreset,
+          url: result.url,
+          domain: result.domain ?? config.domain
+        });
+      } catch (error) {
+        if (profileIdRef.current !== requested) return;
+        setUpgradeError(describeError(error, tr("appUpgradeFailed")));
+      } finally {
+        if (profileIdRef.current === requested) setUpgradeBusy(false);
+      }
+    };
+    const copyUpgrade = async (url) => {
+      const copied = await copyText(url);
+      props.notify(copied ? tr("appUpgradeCopied") : tr("appUpgradeCopyFailed"), copied ? "success" : "danger");
+    };
+    const openUpgrade = async (url) => {
+      try {
+        const opened = await openUpgradeUrl(url);
+        if (!opened) props.notify(tr("appUpgradeOpenFailed"), "info");
+      } catch (error) {
+        props.notify(describeError(error, tr("appUpgradeOpenFailed")), "danger");
+      }
+    };
+    const runSelfCheck = async () => {
+      const requested = config.id;
+      setProbeBusy(true);
+      setProbeError(null);
+      try {
+        const result = await request("probe.send", requested ? { profileId: requested } : {});
+        if (profileIdRef.current !== requested) return;
+        if (!result.ok) {
+          const message = result.error ?? tr("selfCheckSendFailed");
+          setProbeError(message);
+          props.notify(message, "danger");
+          return;
+        }
+        props.notify(tr("selfCheckSentToast"), "success");
+      } catch (error) {
+        if (profileIdRef.current !== requested) return;
+        const message = describeError(error, tr("selfCheckSendFailed"));
+        setProbeError(message);
+        props.notify(message, "danger");
+      } finally {
+        if (profileIdRef.current === requested) setProbeBusy(false);
+      }
+    };
+    const dismissDiscovered = async (chatId) => {
+      const requested = config.id;
+      setDismissingChatIds((current) => new Set(current).add(chatId));
+      try {
+        const result = await request("groups.discovered.dismiss", {
+          ...requested ? { profileId: requested } : {},
+          chatId
+        });
+        if (profileIdRef.current !== requested) return;
+        if (!result.ok) {
+          props.notify(result.error ?? tr("discoveredDismissFailed"), "danger");
+          return;
+        }
+        props.notify(tr("discoveredDismissedToast"), "success");
+      } catch (error) {
+        if (profileIdRef.current !== requested) return;
+        props.notify(describeError(error, tr("discoveredDismissFailed")), "danger");
+      } finally {
+        if (profileIdRef.current === requested) {
+          setDismissingChatIds((current) => {
+            const next = new Set(current);
+            next.delete(chatId);
+            return next;
+          });
+        }
+      }
+    };
+    const visibleUpgrade = upgradeResult && upgradeResult.profileId === config.id ? upgradeResult : null;
+    const upgradePresetMeta = visibleUpgrade ? UPGRADE_PRESETS.find((preset) => preset.id === visibleUpgrade.preset) : void 0;
+    const draftGroupIds = new Set(parseIdLines(draft.groupAllowlist));
     return /* @__PURE__ */ u3(S, { children: [
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: /* @__PURE__ */ u3("div", { children: [
@@ -3553,6 +4128,26 @@ ${value}` : value;
           ),
           /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupSenderHint") })
         ] }),
+        /* @__PURE__ */ u3("div", { class: "field", children: [
+          /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
+            /* @__PURE__ */ u3("label", { class: "field-label", for: "access-group-readonly-allowlist", children: tr("groupReadOnlyLabel") }),
+            /* @__PURE__ */ u3("span", { class: "badge badge-amber", children: tr("groupReadOnlyCount", { count: readOnlyCount }) })
+          ] }),
+          /* @__PURE__ */ u3(
+            "textarea",
+            {
+              id: "access-group-readonly-allowlist",
+              class: "textarea",
+              rows: 3,
+              value: draft.groupReadOnlyAllowlist,
+              placeholder: tr("groupReadOnlyPlaceholder"),
+              disabled: !draft.groupsEnabled,
+              onInput: (event) => props.onDraftChange({ groupReadOnlyAllowlist: event.currentTarget.value })
+            }
+          ),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupReadOnlyHint") }),
+          /* @__PURE__ */ u3("div", { class: "readonly-boundary", children: /* @__PURE__ */ u3(Alert, { tone: "warning", children: tr("groupReadOnlyBoundaryNote") }) })
+        ] }),
         !draft.groupsEnabled ? /* @__PURE__ */ u3("div", { class: "hint-bar", children: [
           /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("groupsDisabledHint") }),
           /* @__PURE__ */ u3(
@@ -3566,6 +4161,112 @@ ${value}` : value;
           )
         ] }) : null,
         /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupNote") })
+      ] }),
+      /* @__PURE__ */ u3("section", { class: "fb-card", children: [
+        /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
+          /* @__PURE__ */ u3("div", { children: [
+            /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("discoveredGroupsTitle") }),
+            /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: tr("discoveredGroupsDesc") })
+          ] }),
+          /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("discoveredGroupsCount", { count: discoveredGroups.length }) })
+        ] }),
+        discoveredGroups.length === 0 ? /* @__PURE__ */ u3(
+          EmptyState,
+          {
+            title: tr("discoveredGroupsEmptyTitle"),
+            hint: tr("discoveredGroupsEmptyHint")
+          }
+        ) : /* @__PURE__ */ u3("div", { class: "discovered-list", children: [
+          discoveredGroups.slice(0, 20).map((group) => {
+            const alreadySaved = config.groupAllowlist.includes(group.chatId);
+            const inDraft = draftGroupIds.has(group.chatId);
+            const dismissing = dismissingChatIds.has(group.chatId);
+            return /* @__PURE__ */ u3("div", { class: "discovered-row", children: [
+              /* @__PURE__ */ u3("div", { class: "audit-info", children: [
+                /* @__PURE__ */ u3("div", { class: "audit-head", children: [
+                  /* @__PURE__ */ u3("strong", { class: "audit-name", children: group.chatName || tr("discoveredUnknownName") }),
+                  /* @__PURE__ */ u3("span", { class: "badge", children: tr("discoveredTimes", { count: group.count }) }),
+                  /* @__PURE__ */ u3("span", { class: "setting-hint", children: formatRelativeTime(group.lastSeenAt, now, tr) })
+                ] }),
+                /* @__PURE__ */ u3("code", { class: "audit-id", children: group.chatId })
+              ] }),
+              /* @__PURE__ */ u3("div", { class: "audit-actions", children: [
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: busyAny || alreadySaved || inDraft,
+                    onClick: () => {
+                      if (alreadySaved || inDraft) return;
+                      props.onDraftChange({
+                        groupAllowlist: mergeGroupIds(draft.groupAllowlist, [group.chatId])
+                      });
+                      props.notify(tr("discoveredAddedDraftToast"), "info");
+                    },
+                    children: alreadySaved ? tr("discoveredAlreadyAllowed") : inDraft ? tr("discoveredInDraft") : tr("discoveredAddAllowlist")
+                  }
+                ),
+                /* @__PURE__ */ u3(
+                  "button",
+                  {
+                    class: "btn btn-sm",
+                    type: "button",
+                    disabled: busyAny || dismissing,
+                    onClick: () => void dismissDiscovered(group.chatId),
+                    children: dismissing ? tr("discoveredDismissing") : tr("discoveredDismiss")
+                  }
+                )
+              ] })
+            ] }, group.chatId);
+          }),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("discoveredAddHint") })
+        ] })
+      ] }),
+      /* @__PURE__ */ u3("section", { class: "fb-card", children: [
+        /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
+          /* @__PURE__ */ u3("div", { children: [
+            /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("selfCheckTitle") }),
+            /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: tr("selfCheckDesc") })
+          ] }),
+          /* @__PURE__ */ u3("span", { class: `badge ${selfCheck ? SELF_CHECK_BADGE[selfCheck.status]?.cls ?? "" : ""}`, children: tr(
+            selfCheck ? SELF_CHECK_BADGE[selfCheck.status]?.label ?? "selfCheckBadgeIdle" : "selfCheckBadgeIdle"
+          ) })
+        ] }),
+        !selfCheck ? /* @__PURE__ */ u3("div", { class: "selfcheck-panel", children: /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("selfCheckIdleHint") }) }) : /* @__PURE__ */ u3("div", { class: "selfcheck-panel", children: [
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: selfCheck.status === "pending" ? tr("selfCheckPendingHint") : selfCheck.status === "passed" ? tr("selfCheckPassedHint") : tr("selfCheckFailedHint") }),
+          /* @__PURE__ */ u3("div", { class: "kv-grid", children: [
+            /* @__PURE__ */ u3("div", { class: "kv-item", children: [
+              /* @__PURE__ */ u3("div", { class: "kv-label", children: tr("selfCheckSentAtLabel") }),
+              /* @__PURE__ */ u3("div", { class: "kv-val mono", children: formatLocalDateTime(selfCheck.sentAt) })
+            ] }),
+            selfCheck.confirmedAt ? /* @__PURE__ */ u3("div", { class: "kv-item", children: [
+              /* @__PURE__ */ u3("div", { class: "kv-label", children: tr("selfCheckConfirmedAtLabel") }),
+              /* @__PURE__ */ u3("div", { class: "kv-val mono", children: formatLocalDateTime(selfCheck.confirmedAt) })
+            ] }) : null,
+            typeof selfCheck.latencyMs === "number" ? /* @__PURE__ */ u3("div", { class: "kv-item", children: [
+              /* @__PURE__ */ u3("div", { class: "kv-label", children: tr("selfCheckLatencyLabel") }),
+              /* @__PURE__ */ u3("div", { class: "kv-val mono", children: formatDuration(selfCheck.latencyMs) })
+            ] }) : null
+          ] }),
+          selfCheck.error ? /* @__PURE__ */ u3(Alert, { tone: "danger", children: tr("selfCheckErrorLine", { error: selfCheck.error }) }) : null
+        ] }),
+        /* @__PURE__ */ u3("div", { class: "actions selfcheck-actions", children: [
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: busyAny || probeBusy || selfCheckOffline || selfCheckNoDm,
+              onClick: () => void runSelfCheck(),
+              children: probeBusy ? tr("selfCheckSending") : tr("selfCheckSend")
+            }
+          ),
+          selfCheckTarget ? /* @__PURE__ */ u3("span", { class: "field-hint", children: tr("selfCheckTargetHint", { target: selfCheckTarget }) }) : null
+        ] }),
+        selfCheckOffline ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("selfCheckDisabledOffline") }) : selfCheckNoDm ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("selfCheckDisabledNoDm") }) : null,
+        probeError ? /* @__PURE__ */ u3(Alert, { tone: "danger", children: probeError }) : null,
+        /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("selfCheckConfirmNote") })
       ] }),
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
@@ -3666,6 +4367,83 @@ ${value}` : value;
           }
         )
       ] }),
+      /* @__PURE__ */ u3("section", { class: "fb-card", children: [
+        /* @__PURE__ */ u3("div", { class: "fb-card-head", children: /* @__PURE__ */ u3("div", { children: [
+          /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("appUpgradeTitle") }),
+          /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: tr("appUpgradeDesc") })
+        ] }) }),
+        /* @__PURE__ */ u3("div", { children: [
+          /* @__PURE__ */ u3("div", { class: "setting-label field-label", children: tr("upgradePresetLabel") }),
+          /* @__PURE__ */ u3("div", { class: "choice-3col", role: "group", "aria-label": tr("upgradePresetLabel"), children: UPGRADE_PRESETS.map((preset) => {
+            const selected = upgradePreset === preset.id;
+            return /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `choice-card${selected ? " is-selected" : ""}`,
+                "aria-pressed": selected ? "true" : "false",
+                disabled: busyAny || upgradeBusy,
+                onClick: () => {
+                  setUpgradePreset(preset.id);
+                  setUpgradeResult(null);
+                  setUpgradeError(null);
+                },
+                children: [
+                  /* @__PURE__ */ u3("strong", { class: "choice-title", children: tr(preset.title) }),
+                  /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr(preset.desc) })
+                ]
+              },
+              preset.id
+            );
+          }) })
+        ] }),
+        /* @__PURE__ */ u3("div", { class: "actions upgrade-actions", children: [
+          /* @__PURE__ */ u3(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: busyAny || upgradeBusy || !config.appId.trim(),
+              onClick: () => void generateUpgrade(),
+              children: upgradeBusy ? tr("appUpgradeGenerating") : tr("appUpgradeGenerate")
+            }
+          ),
+          !config.appId.trim() ? /* @__PURE__ */ u3("span", { class: "field-hint", children: tr("appUpgradeNeedAppId") }) : null
+        ] }),
+        upgradeError ? /* @__PURE__ */ u3(Alert, { tone: "danger", children: upgradeError }) : null,
+        visibleUpgrade ? /* @__PURE__ */ u3("div", { class: "upgrade-result", children: [
+          /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
+            /* @__PURE__ */ u3("span", { class: "setting-label", children: tr("appUpgradeResultTitle") }),
+            /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("appUpgradeResultBadge", {
+              preset: upgradePresetMeta ? tr(upgradePresetMeta.title) : visibleUpgrade.preset,
+              domain: visibleUpgrade.domain === "lark" ? tr("upgradeDomainLark") : tr("upgradeDomainFeishu")
+            }) })
+          ] }),
+          /* @__PURE__ */ u3("code", { class: "upgrade-url", children: visibleUpgrade.url }),
+          /* @__PURE__ */ u3("div", { class: "actions", children: [
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm",
+                onClick: () => void copyUpgrade(visibleUpgrade.url),
+                children: tr("appUpgradeCopy")
+              }
+            ),
+            /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-sm",
+                onClick: () => void openUpgrade(visibleUpgrade.url),
+                children: tr("appUpgradeOpen")
+              }
+            ),
+            /* @__PURE__ */ u3("span", { class: "field-hint", children: tr("appUpgradeOpenHint") })
+          ] })
+        ] }) : upgradeBusy ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("appUpgradeGeneratingHint") }) : /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("appUpgradeEmptyHint") }),
+        /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("appUpgradeNewInstallNote") })
+      ] }),
       /* @__PURE__ */ u3(
         DangerZone,
         {
@@ -3690,17 +4468,6 @@ ${value}` : value;
       ),
       /* @__PURE__ */ u3("p", { class: "footnote", children: tr("routingFootnote") })
     ] });
-  }
-
-  // src/panel/clipboard.ts
-  async function copyText(text) {
-    try {
-      if (typeof navigator === "undefined" || !navigator.clipboard) return false;
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
   }
 
   // src/panel/logs-tab.tsx
@@ -4058,7 +4825,7 @@ ${value}` : value;
       notify(ok ? tr("copiedCmd", { cmd: command }) : tr("copyFailed"), ok ? "success" : "danger");
     };
     const msgsSub = !draft.enabled ? tr("kpiMsgsSubStopped") : state !== "connected" ? tr("kpiMsgsSubOff") : tr("kpiMsgsSubOn");
-    const commandChips = /* @__PURE__ */ u3("div", { class: "cmd-chips", children: ["/help", "/bots", "/items", "/answer", "/new", "/status", "/pair"].map((command) => /* @__PURE__ */ u3(
+    const commandChips = /* @__PURE__ */ u3("div", { class: "cmd-chips", children: ["/help", "/bots", "/items", "/answer", "/new", "/status", "/pair", "/stop", "/usage"].map((command) => /* @__PURE__ */ u3(
       "button",
       {
         type: "button",
@@ -4126,6 +4893,21 @@ ${value}` : value;
           }
         )
       ] }) : null,
+      /* @__PURE__ */ u3("section", { class: "fb-card", children: [
+        /* @__PURE__ */ u3("div", { class: "fb-card-head", children: [
+          /* @__PURE__ */ u3("div", { children: [
+            /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("overviewV1Title") }),
+            /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: tr("overviewV1Desc") })
+          ] }),
+          /* @__PURE__ */ u3("span", { class: "badge badge-primary mono", children: "v1.0" })
+        ] }),
+        /* @__PURE__ */ u3("ul", { class: "v1-list", children: [
+          /* @__PURE__ */ u3("li", { children: tr("overviewV1NeedsYou") }),
+          /* @__PURE__ */ u3("li", { children: tr("overviewV1StopUsage") }),
+          /* @__PURE__ */ u3("li", { children: tr("overviewV1ReadOnly") }),
+          /* @__PURE__ */ u3("li", { children: tr("overviewV1Tools") })
+        ] })
+      ] }),
       /* @__PURE__ */ u3("section", { class: "fb-card update-card", children: [
         /* @__PURE__ */ u3("div", { class: "update-row", children: [
           /* @__PURE__ */ u3("div", { class: "update-info", children: [
@@ -4457,6 +5239,11 @@ ${value}` : value;
     default: "asyncReplyTitleModeDefault",
     custom: "asyncReplyTitleModeCustom",
     hidden: "asyncReplyTitleModeHidden"
+  };
+  var URGENT_MODE_KEYS = {
+    off: { title: "needsYouUrgentOff", desc: "needsYouUrgentOffDesc" },
+    "on-timeout": { title: "needsYouUrgentOnTimeout", desc: "needsYouUrgentOnTimeoutDesc" },
+    always: { title: "needsYouUrgentAlways", desc: "needsYouUrgentAlwaysDesc" }
   };
   function botOptions(bots, current, tr) {
     const options = bots.map((bot) => ({
@@ -4791,6 +5578,153 @@ ${value}` : value;
       ] }),
       /* @__PURE__ */ u3("section", { class: "fb-card", children: [
         /* @__PURE__ */ u3("div", { class: "fb-card-head", children: /* @__PURE__ */ u3("div", { children: [
+          /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("needsYouRulesTitle") }),
+          /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: tr("needsYouRulesDesc") })
+        ] }) }),
+        /* @__PURE__ */ u3("div", { class: "setting-group", children: /* @__PURE__ */ u3(
+          Switch,
+          {
+            checked: draft.needsYouHoldWhenActive,
+            onChange: (checked) => props.onAutoSave({ needsYouHoldWhenActive: checked }),
+            disabled: busy,
+            label: tr("needsYouHoldLabel"),
+            hint: tr("needsYouHoldHint")
+          }
+        ) }),
+        /* @__PURE__ */ u3("div", { class: `needs-you-hold${draft.needsYouHoldWhenActive ? "" : " is-disabled"}`, children: [
+          /* @__PURE__ */ u3("div", { children: [
+            /* @__PURE__ */ u3("div", { class: "fb-card-head range-head", children: [
+              /* @__PURE__ */ u3("span", { class: "setting-label", children: tr("needsYouIdleLabel") }),
+              /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("minutes", { n: normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes) }) })
+            ] }),
+            /* @__PURE__ */ u3("div", { class: "range-row", children: [
+              /* @__PURE__ */ u3("span", { class: "setting-hint", children: NEEDS_YOU_IDLE_MINUTES.min }),
+              /* @__PURE__ */ u3(
+                "input",
+                {
+                  class: "range fb-range",
+                  type: "range",
+                  min: NEEDS_YOU_IDLE_MINUTES.min,
+                  max: NEEDS_YOU_IDLE_MINUTES.max,
+                  step: 1,
+                  value: normalizeNeedsYouIdleMinutes(draft.needsYouIdleMinutes),
+                  disabled: busy || !draft.needsYouHoldWhenActive,
+                  "aria-label": tr("needsYouIdleLabel"),
+                  onInput: (event) => props.onDraftChange({ needsYouIdleMinutes: Number(event.currentTarget.value) }),
+                  onChange: (event) => props.onAutoSave({
+                    needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(
+                      Number(event.currentTarget.value)
+                    )
+                  })
+                }
+              ),
+              /* @__PURE__ */ u3("span", { class: "setting-hint", children: NEEDS_YOU_IDLE_MINUTES.max })
+            ] }),
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("needsYouIdleHint") })
+          ] }),
+          /* @__PURE__ */ u3("div", { children: [
+            /* @__PURE__ */ u3("div", { class: "fb-card-head range-head", children: [
+              /* @__PURE__ */ u3("span", { class: "setting-label", children: tr("needsYouHoldMaxLabel") }),
+              /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("minutes", {
+                n: normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes)
+              }) })
+            ] }),
+            /* @__PURE__ */ u3("div", { class: "range-row", children: [
+              /* @__PURE__ */ u3("span", { class: "setting-hint", children: NEEDS_YOU_HOLD_MAX_MINUTES.min }),
+              /* @__PURE__ */ u3(
+                "input",
+                {
+                  class: "range fb-range",
+                  type: "range",
+                  min: NEEDS_YOU_HOLD_MAX_MINUTES.min,
+                  max: NEEDS_YOU_HOLD_MAX_MINUTES.max,
+                  step: 1,
+                  value: normalizeNeedsYouHoldMaxMinutes(draft.needsYouHoldMaxMinutes),
+                  disabled: busy || !draft.needsYouHoldWhenActive,
+                  "aria-label": tr("needsYouHoldMaxLabel"),
+                  onInput: (event) => props.onDraftChange({
+                    needsYouHoldMaxMinutes: Number(event.currentTarget.value)
+                  }),
+                  onChange: (event) => props.onAutoSave({
+                    needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(
+                      Number(event.currentTarget.value)
+                    )
+                  })
+                }
+              ),
+              /* @__PURE__ */ u3("span", { class: "setting-hint", children: NEEDS_YOU_HOLD_MAX_MINUTES.max })
+            ] }),
+            /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("needsYouHoldMaxHint") })
+          ] }),
+          !draft.needsYouHoldWhenActive ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("needsYouHoldDisabledHint") }) : null
+        ] }),
+        /* @__PURE__ */ u3("div", { children: [
+          /* @__PURE__ */ u3("div", { class: "setting-label field-label", children: tr("needsYouUrgentModeLabel") }),
+          /* @__PURE__ */ u3("div", { class: "choice-3col", role: "group", "aria-label": tr("needsYouUrgentModeLabel"), children: NEEDS_YOU_URGENT_MODES.map((mode) => {
+            const meta = URGENT_MODE_KEYS[mode];
+            const selected = draft.needsYouUrgentMode === mode;
+            return /* @__PURE__ */ u3(
+              "button",
+              {
+                type: "button",
+                class: `choice-card${selected ? " is-selected" : ""}`,
+                "aria-pressed": selected ? "true" : "false",
+                disabled: busy,
+                onClick: () => props.onAutoSave({ needsYouUrgentMode: normalizeNeedsYouUrgentMode(mode) }),
+                children: [
+                  /* @__PURE__ */ u3("strong", { class: "choice-title", children: tr(meta.title) }),
+                  /* @__PURE__ */ u3("span", { class: "setting-hint", children: tr(meta.desc) })
+                ]
+              },
+              mode
+            );
+          }) }),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("needsYouUrgentModeHint") })
+        ] }),
+        /* @__PURE__ */ u3("div", { class: `needs-you-urgent-after${draft.needsYouUrgentMode === "on-timeout" ? "" : " is-disabled"}`, children: [
+          /* @__PURE__ */ u3("div", { class: "fb-card-head range-head", children: [
+            /* @__PURE__ */ u3("span", { class: "setting-label", children: tr("needsYouUrgentAfterLabel") }),
+            /* @__PURE__ */ u3("span", { class: "badge badge-primary", children: tr("minutes", {
+              n: normalizeNeedsYouUrgentAfterMinutes(draft.needsYouUrgentAfterMinutes)
+            }) })
+          ] }),
+          /* @__PURE__ */ u3("div", { class: "range-row", children: [
+            /* @__PURE__ */ u3("span", { class: "setting-hint", children: NEEDS_YOU_URGENT_AFTER_MINUTES.min }),
+            /* @__PURE__ */ u3(
+              "input",
+              {
+                class: "range fb-range",
+                type: "range",
+                min: NEEDS_YOU_URGENT_AFTER_MINUTES.min,
+                max: NEEDS_YOU_URGENT_AFTER_MINUTES.max,
+                step: 1,
+                value: normalizeNeedsYouUrgentAfterMinutes(draft.needsYouUrgentAfterMinutes),
+                disabled: busy || draft.needsYouUrgentMode !== "on-timeout",
+                "aria-label": tr("needsYouUrgentAfterLabel"),
+                onInput: (event) => props.onDraftChange({
+                  needsYouUrgentAfterMinutes: Number(event.currentTarget.value)
+                }),
+                onChange: (event) => props.onAutoSave({
+                  needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+                    Number(event.currentTarget.value)
+                  )
+                })
+              }
+            ),
+            /* @__PURE__ */ u3("span", { class: "setting-hint", children: NEEDS_YOU_URGENT_AFTER_MINUTES.max })
+          ] }),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("needsYouUrgentAfterHint") }),
+          draft.needsYouUrgentMode !== "on-timeout" ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("needsYouUrgentAfterDisabledHint") }) : null
+        ] }),
+        /* @__PURE__ */ u3(Alert, { tone: "info", children: tr("needsYouUrgentScopeNote") }),
+        /* @__PURE__ */ u3("div", { class: "task-control-note", children: [
+          /* @__PURE__ */ u3("div", { class: "setting-label", children: tr("taskControlTitle") }),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("taskStopHint") }),
+          /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("taskUsageHint") })
+        ] })
+      ] }),
+      /* @__PURE__ */ u3("section", { class: "fb-card", children: [
+        /* @__PURE__ */ u3("div", { class: "fb-card-head", children: /* @__PURE__ */ u3("div", { children: [
           /* @__PURE__ */ u3("h3", { class: "fb-card-title", children: tr("groupTitle") }),
           /* @__PURE__ */ u3("p", { class: "fb-card-desc", children: tr("groupNote") })
         ] }) }),
@@ -4852,16 +5786,29 @@ ${value}` : value;
           ] }),
           /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupReplyHint") })
         ] }),
-        /* @__PURE__ */ u3("div", { class: "setting-group", children: /* @__PURE__ */ u3(
-          Switch,
-          {
-            checked: draft.groupThreadMode,
-            onChange: (checked) => props.onAutoSave({ groupThreadMode: checked }),
-            disabled: !draft.groupsEnabled || busy,
-            label: tr("groupThreadLabel"),
-            hint: tr("groupThreadHint")
-          }
-        ) }),
+        /* @__PURE__ */ u3("div", { class: "setting-group", children: [
+          /* @__PURE__ */ u3(
+            Switch,
+            {
+              checked: draft.groupThreadMode,
+              onChange: (checked) => props.onAutoSave({ groupThreadMode: checked }),
+              disabled: !draft.groupsEnabled || busy,
+              label: tr("groupThreadLabel"),
+              hint: tr("groupThreadHint")
+            }
+          ),
+          /* @__PURE__ */ u3(
+            Switch,
+            {
+              checked: draft.groupThreadSticky,
+              onChange: (checked) => props.onAutoSave({ groupThreadSticky: checked }),
+              disabled: !draft.groupsEnabled || !draft.groupThreadMode || busy,
+              label: tr("groupThreadStickyLabel"),
+              hint: tr("groupThreadStickyHint")
+            }
+          ),
+          !draft.groupsEnabled || !draft.groupThreadMode ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("groupThreadStickyDisabledHint") }) : null
+        ] }),
         /* @__PURE__ */ u3("div", { children: [
           /* @__PURE__ */ u3("div", { class: "fb-card-head range-head", children: [
             /* @__PURE__ */ u3("span", { class: "setting-label", children: tr("groupContextLabel") }),
@@ -6277,6 +7224,13 @@ ${value}` : value;
     groupRecentContextMessages: 0,
     groupRecentContextOverrides: [],
     groupContextMode: "incremental",
+    groupReadOnlyAllowlist: [],
+    needsYouHoldWhenActive: false,
+    needsYouIdleMinutes: 5,
+    needsYouHoldMaxMinutes: 10,
+    needsYouUrgentMode: "off",
+    needsYouUrgentAfterMinutes: 10,
+    groupThreadSticky: false,
     hasSecret: false,
     revision: 0
   };
@@ -6673,6 +7627,7 @@ ${value}` : value;
         groupAllowlist: draftRef.current.groupAllowlist,
         groupSenderAllowlist: draftRef.current.groupSenderAllowlist,
         groupRecentContextOverrides: draftRef.current.groupRecentContextOverrides,
+        groupReadOnlyAllowlist: draftRef.current.groupReadOnlyAllowlist,
         asyncWaitNoticeDm: draftRef.current.asyncWaitNoticeDm,
         asyncWaitNoticeGroup: draftRef.current.asyncWaitNoticeGroup,
         asyncReplyTitleCustom: draftRef.current.asyncReplyTitleCustom
@@ -6686,6 +7641,7 @@ ${value}` : value;
             "groupAllowlist",
             "groupSenderAllowlist",
             "groupRecentContextOverrides",
+            "groupReadOnlyAllowlist",
             "asyncWaitNoticeDm",
             "asyncWaitNoticeGroup",
             "asyncReplyTitleCustom"

@@ -12268,6 +12268,73 @@ test('A1 flush skips a held card when the item is no longer owned by a configure
   }
 })
 
+test('A1 prune unseen holds releases an item no longer owned by a configured bot', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const baseCli = fakeCli(row)
+  let listed = true
+  let now = 1_000_000
+  let probes = 0
+  const cli = {
+    calls: baseCli.calls,
+    cli: {
+      ...baseCli.cli,
+      async listItems() {
+        baseCli.calls.listItems += 1
+        return listed ? [row] : []
+      }
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: {
+      needsYouHoldWhenActive: true,
+      needsYouIdleMinutes: 5,
+      needsYouHoldMaxMinutes: 1
+    },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => {
+        probes += 1
+        return 'idle_ms=0 locked=false'
+      },
+      now: () => now
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+    assert.equal(probes, 1)
+
+    // The item leaves the pending list and is now reported under a stranger's
+    // name. `showItem` still returns the same round; the unseen-hold prune must
+    // verify ownership before keeping the hold.
+    listed = false
+    row.owner = { name: 'Stranger' }
+    now += 30_000
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+
+    // The item returns to the configured bot. If the stale hold survived the
+    // prune, its original heldSince would already exceed the one-minute max
+    // hold and would push immediately instead of waiting as a fresh hold.
+    listed = true
+    row.owner = { name: 'TestBot' }
+    now += 40_000
+    await main.pollItemsOnceForTest()
+    assert.equal(
+      channel.sent.filter((record) => record.input.card).length,
+      0,
+      'a released foreign-owner hold starts fresh when the configured bot owns it again'
+    )
+    assert.equal(probes, 2)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 test('A1 flush skips a held card when the same round already has an answer attempt', async () => {
   const row = needsYouRow()
   const channel = fakeChannel([])
@@ -13789,36 +13856,115 @@ test('v10 config save and backup preserve all seven optional fields', async () =
 
 test('v10 card callbacks keep a fixed class order: self-check, stop, multi form, single answer', async () => {
   const channel = fakeChannel([])
-  const cli = fakeCli(needsYouRow())
-  const { worker } = await connectedWorker({ channel, cli, itemCards: false })
+  const cli = fakeCli(needsYouRow(), { questionCount: 2, multiSelect: true })
+  const { worker } = await connectedWorker({ channel, cli })
   try {
-    // A self-check callback that also carries a form action name is handled by
-    // the self-check branch first: authorization precedes profile comparison.
-    const selfCheckFirst = (await main.dispatchCardActionForTest('default', {
-      messageId: 'om_any',
-      operator: { openId: 'ou_stranger' },
-      action: {
-        name: 'fb_ask_submit',
-        form_value: { fb_opt_0: true },
-        value: { kind: 'orca_self_check', profileId: 'default', probeId: 'sc_probe' }
-      }
-    })) as { toast?: { type: string; content: string } } | undefined
-    assert.equal(selfCheckFirst?.toast?.type, 'error')
-    assert.match(selfCheckFirst?.toast?.content ?? '', /仅 Owner 私聊白名单/)
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    const singleAnswer = {
+      kind: 'orca_item_answer',
+      profileId: 'default',
+      botName: 'TestBot',
+      itemNumber: 42,
+      askEventId: 'evt-1',
+      optionIndex: 0
+    }
+    const dispatch = async (
+      operatorOpenId: string,
+      action: Record<string, unknown>,
+      messageId: string | null = 'om_any'
+    ) =>
+      (await main.dispatchCardActionForTest('default', {
+        ...(messageId === null ? {} : { messageId }),
+        operator: { openId: operatorOpenId },
+        action
+      })) as { toast?: { type: string; content: string }; card?: { type: string; data: object } } | undefined
+    const singleAction = { value: singleAnswer }
 
-    // A stop callback with the same form action name is handled by the stop
-    // branch before multi-select parsing.
-    const stopFirst = (await main.dispatchCardActionForTest('default', {
-      messageId: 'om_any',
-      operator: { openId: 'ou_stranger' },
-      action: {
-        name: 'fb_ask_submit',
-        form_value: { fb_opt_0: true },
-        value: { kind: 'orca_turn_stop', profileId: 'default', messageId: 'm_unknown' }
-      }
-    })) as { toast?: { type: string; content: string } } | undefined
-    assert.equal(stopFirst?.toast?.type, 'error')
-    assert.equal(stopFirst?.toast?.content, '无权停止此任务')
+    // 1. Self-check callbacks with a form action name are handled by the
+    // self-check branch first, and authorization precedes profile comparison.
+    const selfCheckStranger = await dispatch('ou_stranger', {
+      name: 'fb_ask_submit',
+      form_value: { fb_opt_0: true },
+      value: { kind: 'orca_self_check', profileId: 'default', probeId: 'sc_probe' }
+    })
+    assert.equal(selfCheckStranger?.toast?.type, 'error')
+    assert.match(selfCheckStranger?.toast?.content ?? '', /仅 Owner 私聊白名单/)
+    const selfCheckWrongProfile = await dispatch('ou_user', {
+      name: 'fb_ask_submit',
+      form_value: { fb_opt_0: true },
+      value: { kind: 'orca_self_check', profileId: 'other', probeId: 'sc_probe' }
+    })
+    assert.equal(selfCheckWrongProfile?.toast?.type, 'error')
+    assert.equal(selfCheckWrongProfile?.toast?.content, '自检与当前应用不匹配。')
+
+    // 2. Stop callbacks win over a simultaneous multi-select form payload.
+    const stopStranger = await dispatch('ou_stranger', {
+      name: 'fb_ask_submit',
+      form_value: { fb_opt_0: true },
+      value: { kind: 'orca_turn_stop', profileId: 'default', messageId: 'm_unknown' }
+    })
+    assert.equal(stopStranger?.toast?.type, 'error')
+    assert.equal(stopStranger?.toast?.content, '无权停止此任务')
+    const stopWrongProfile = await dispatch('ou_user', {
+      name: 'fb_ask_submit',
+      form_value: { fb_opt_0: true },
+      value: { kind: 'orca_turn_stop', profileId: 'other', messageId: 'm_unknown' }
+    })
+    assert.equal(stopWrongProfile?.toast?.type, 'error')
+    assert.equal(stopWrongProfile?.toast?.content, '应用不匹配，已拒绝。')
+
+    // 3. `fb_ask_submit` callbacks route to the multi-select branch even when
+    // they also carry an `orca_item_answer` value, and enforce auth first.
+    const multiStranger = await dispatch('ou_stranger', {
+      name: 'fb_ask_submit',
+      form_value: { fb_opt_0: true },
+      value: singleAnswer
+    })
+    assert.equal(multiStranger?.toast?.type, 'error')
+    assert.equal(multiStranger?.toast?.content, '无权答复此卡片。')
+
+    const multiMissing = await dispatch(
+      'ou_user',
+      { name: 'fb_ask_submit', form_value: { fb_opt_0: true }, value: singleAnswer },
+      'om_missing_card'
+    )
+    assert.equal(multiMissing?.toast?.type, 'info')
+    assert.match(multiMissing?.toast?.content ?? '', /已处理或已过期/)
+
+    const multiEmpty = await dispatch('ou_user', {
+      name: 'fb_ask_submit',
+      form_value: { fb_opt_0: false },
+      value: singleAnswer
+    }, cardSend.messageId)
+    assert.equal(multiEmpty?.toast?.type, 'info')
+    assert.equal(multiEmpty?.toast?.content, '请至少选择一个选项')
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    // 4. Callbacks without the form action name use the single-answer branch,
+    // with auth checked before profile/bot validation and before any answer.
+    const singleStranger = await dispatch('ou_stranger', singleAction)
+    assert.equal(singleStranger?.toast?.type, 'error')
+    assert.equal(singleStranger?.toast?.content, '无权答复此卡片。')
+    const singleWrongProfile = await dispatch('ou_user', {
+      value: { ...singleAnswer, profileId: 'other' }
+    })
+    assert.equal(singleWrongProfile?.toast?.type, 'error')
+    assert.equal(singleWrongProfile?.toast?.content, '应用不匹配，已拒绝。')
+    const singleWrongBot = await dispatch('ou_user', {
+      value: { ...singleAnswer, botName: 'Stranger' }
+    })
+    assert.equal(singleWrongBot?.toast?.type, 'error')
+    assert.equal(singleWrongBot?.toast?.content, 'Bot 未在本应用配置中。')
+    const singleNoMessage = await dispatch('ou_user', singleAction, null)
+    assert.equal(singleNoMessage?.toast?.type, 'error')
+    assert.equal(singleNoMessage?.toast?.content, '卡片参数无效。')
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    const singleAnswered = await dispatch('ou_user', singleAction, 'om_single_any')
+    assert.equal(singleAnswered?.toast?.type, 'success')
+    assert.equal(cli.calls.handoffs.length, 1)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()

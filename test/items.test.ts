@@ -16,6 +16,7 @@ import {
   itemSnapshotKey,
   matchesConfiguredBot,
   normalizePushedItems,
+  owningConfiguredBot,
   parseCardAnswerAction,
   parseItemDetailResult,
   parseItemListResult,
@@ -287,6 +288,16 @@ function service(
   })
   return { svc, handoffs, updates, registry, logs, logEntries }
 }
+
+test('owningConfiguredBot rejects malformed owner names without throwing', () => {
+  assert.equal(owningConfiguredBot(item({ owner: { botId: 'b', name: BOT } }), [BOT]), BOT)
+  assert.equal(owningConfiguredBot(item({ owner: { botId: 'b', name: '   ' } }), [BOT]), null)
+  assert.equal(
+    owningConfiguredBot(item({ owner: { botId: 'b', name: 42 as unknown as string } }), [BOT]),
+    null
+  )
+  assert.equal(owningConfiguredBot({ owner: null as never }, [BOT]), null)
+})
 
 test('an item owned by another bot is never answered', async () => {
   const { svc, handoffs } = service(async () =>
