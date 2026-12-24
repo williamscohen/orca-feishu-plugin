@@ -22,6 +22,10 @@ import {
   normalizeAsyncWaitNotice,
   normalizeConfig,
   normalizeGroupContextMode,
+  normalizeNeedsYouHoldMaxMinutes,
+  normalizeNeedsYouIdleMinutes,
+  normalizeNeedsYouUrgentAfterMinutes,
+  normalizeNeedsYouUrgentMode,
   normalizeRefused,
   normalizeReplyTimeoutMinutes,
   normalizeStringList,
@@ -43,7 +47,15 @@ test('allowlist text is trimmed, de-duplicated and comments are dropped', () => 
 })
 
 test('a damaged config falls back to defaults', () => {
-  const expected = { ...DEFAULT_CONFIG, groupContextMode: 'incremental' }
+  const expected = {
+    ...DEFAULT_CONFIG,
+    groupContextMode: 'incremental',
+    needsYouHoldWhenActive: false,
+    needsYouIdleMinutes: 5,
+    needsYouHoldMaxMinutes: 10,
+    needsYouUrgentMode: 'off',
+    needsYouUrgentAfterMinutes: 10
+  }
   assert.deepEqual(normalizeConfig(null), expected)
   assert.deepEqual(normalizeConfig('nope'), expected)
   assert.deepEqual(normalizeConfig({ appId: 42, groupsEnabled: 'yes' }), expected)
@@ -87,9 +99,40 @@ test('a valid config is normalised, including string textareas', () => {
       replyCardMetaFooter: false,
       groupRecentContextMessages: 0,
       groupRecentContextOverrides: [],
-      groupContextMode: 'incremental'
+      groupContextMode: 'incremental',
+      needsYouHoldWhenActive: false,
+      needsYouIdleMinutes: 5,
+      needsYouHoldMaxMinutes: 10,
+      needsYouUrgentMode: 'off',
+      needsYouUrgentAfterMinutes: 10
     }
   )
+})
+
+test('Phase 1 presence and urgent fields normalize to safe defaults and clamped ranges', () => {
+  const base = normalizeConfig({})
+  assert.equal(base.needsYouHoldWhenActive, false)
+  assert.equal(base.needsYouIdleMinutes, 5)
+  assert.equal(base.needsYouHoldMaxMinutes, 10)
+  assert.equal(base.needsYouUrgentMode, 'off')
+  assert.equal(base.needsYouUrgentAfterMinutes, 10)
+  assert.equal(normalizeConfig({ needsYouHoldWhenActive: 'yes' }).needsYouHoldWhenActive, false)
+  assert.equal(normalizeConfig({ needsYouHoldWhenActive: true }).needsYouHoldWhenActive, true)
+  assert.equal(normalizeNeedsYouIdleMinutes(0), 1)
+  assert.equal(normalizeNeedsYouIdleMinutes(-2), 1)
+  assert.equal(normalizeNeedsYouIdleMinutes(61), 60)
+  assert.equal(normalizeNeedsYouIdleMinutes('12'), 12)
+  assert.equal(normalizeNeedsYouIdleMinutes('bad'), 5)
+  assert.equal(normalizeNeedsYouHoldMaxMinutes(0), 1)
+  assert.equal(normalizeNeedsYouHoldMaxMinutes(999), 240)
+  assert.equal(normalizeNeedsYouHoldMaxMinutes(undefined), 10)
+  assert.equal(normalizeNeedsYouUrgentAfterMinutes(0), 1)
+  assert.equal(normalizeNeedsYouUrgentAfterMinutes(500), 120)
+  assert.equal(normalizeNeedsYouUrgentAfterMinutes('bad'), 10)
+  assert.equal(normalizeNeedsYouUrgentMode('always'), 'always')
+  assert.equal(normalizeNeedsYouUrgentMode('on-timeout'), 'on-timeout')
+  assert.equal(normalizeNeedsYouUrgentMode('phone'), 'off')
+  assert.equal(normalizeConfig({ needsYouUrgentMode: 'on-timeout' }).needsYouUrgentMode, 'on-timeout')
 })
 
 test('the domain defaults to feishu and only accepts lark explicitly', () => {

@@ -18,6 +18,8 @@
 //   /bots                only this app's configured bots and their state
 //   /items [Bot]         this app's open items (private chats only)
 //   /answer <n> <text>   answer a pending item (private chats only)
+//   /stop                cancel this session's running/queued Feishu tasks
+//   /usage               zero-token memory-only usage summary
 //
 // `/help me` is deliberately ordinary text: built-ins match only the bare
 // command, so a bot prompt that starts with a built-in name still works.
@@ -35,6 +37,8 @@ export type RouteCommand =
   | { kind: 'answer'; text: string }
   /** `/pair [code]`: always intercepted, never forwarded to a bot. */
   | { kind: 'pair'; code: string }
+  | { kind: 'stop' }
+  | { kind: 'usage' }
   | { kind: 'route'; bot: string; text: string }
   | { kind: 'message'; text: string }
 
@@ -198,6 +202,8 @@ export function resolveRoute(
     return { kind: 'items', bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null }
   }
   if (sameName(name, 'answer')) return { kind: 'answer', text: rest }
+  if (sameName(name, 'stop') && !rest) return { kind: 'stop' }
+  if (sameName(name, 'usage') && !rest) return { kind: 'usage' }
   // `/pair` at the head was already consumed above by `nestedPairCommand`.
 
   // A routable bot wins over the primary so an owner can also prefix the
@@ -346,6 +352,8 @@ export function isBuiltInCommand(content: string): boolean {
     sameName(name, 'bots') ||
     sameName(name, 'items') ||
     sameName(name, 'answer') ||
-    sameName(name, 'pair')
+    sameName(name, 'pair') ||
+    sameName(name, 'stop') ||
+    sameName(name, 'usage')
   )
 }

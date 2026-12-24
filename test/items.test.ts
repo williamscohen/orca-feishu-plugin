@@ -19,9 +19,14 @@ import {
   parseCardAnswerAction,
   parseItemDetailResult,
   parseItemListResult,
+  parseMultiSelectAction,
+  parseMultiSelectFormValue,
+  isUrgentScopeError,
   sendDecisionCard,
+  urgentAppRequest,
   type OrcaItem,
-  type OrcaItemDetail
+  type OrcaItemDetail,
+  type OrcaItemAsk
 } from '../src/items'
 import { createStateFile, fakeEnv, fakeOrcaScript, memoryStorage } from './helpers'
 
@@ -939,4 +944,224 @@ test('sendDecisionCard awaits remember and logs a persistence failure without lo
   assert.equal(logs.length, 1)
   assert.match(logs[0]!.message, /storage down/)
   assert.equal(logs[0]!.level, 'error')
+})
+
+
+function multiDetail(overrides: Partial<OrcaItem> = {}): OrcaItemDetail {
+  const ask: OrcaItemAsk = {
+    askEventId: 'e9',
+    context: 'Pick any',
+    prompt: 'Which ones?',
+    options: [{ label: 'Alpha' }, { label: 'Beta' }, { label: 'Gamma' }],
+    recommended: 1,
+    multiSelect: true
+  }
+  return { item: item(overrides), ask }
+}
+
+function multiConfig(overrides: Partial<{
+  profileId: string
+  dmAllowlist: string[]
+  itemCardsEnabled: boolean
+  allowedBots: string[]
+}> = {}) {
+  return {
+    profileId: 'default',
+    dmAllowlist: ['ou_owner'],
+    itemCardsEnabled: true,
+    allowedBots: [BOT],
+    ...overrides
+  }
+}
+
+test('multi-select form values read only checked fb_opt_0..5 entries in order', () => {
+  assert.deepEqual(parseMultiSelectFormValue(undefined), [])
+  assert.deepEqual(parseMultiSelectFormValue(null), [])
+  assert.deepEqual(parseMultiSelectFormValue([]), null)
+  assert.deepEqual(parseMultiSelectFormValue('fb_opt_0'), null)
+  assert.deepEqual(
+    parseMultiSelectFormValue({
+      fb_opt_2: true,
+      fb_opt_0: 'on',
+      fb_opt_1: { checked: false },
+      fb_opt_3: { checked: true },
+      fb_opt_4: 1,
+      fb_opt_5: false,
+      fb_opt_6: true,
+      other: true
+    }),
+    [0, 2, 3, 4]
+  )
+  assert.deepEqual(
+    parseMultiSelectFormValue({ fb_opt_0: 'checked', fb_opt_1: 'yes', fb_opt_2: 'false' }),
+    [0, 1]
+  )
+})
+
+test('multi-select card submit validates whitelist, config, registry, profile and bot', () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_form', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'T',
+    createdAt: 1,
+    profileId: 'default'
+  })
+  const base = {
+    actionName: 'fb_ask_submit',
+    formValue: { fb_opt_0: true, fb_opt_2: true },
+    messageId: 'om_form',
+    operatorOpenId: 'ou_owner',
+    config: multiConfig(),
+    registry
+  }
+  assert.equal(parseMultiSelectAction({ ...base, actionName: 'other_btn' }).kind, 'ignore')
+
+  const outsider = parseMultiSelectAction({ ...base, operatorOpenId: 'ou_stranger' })
+  assert.equal(outsider.kind, 'reject')
+  if (outsider.kind === 'reject') {
+    assert.equal(outsider.toast, 'error')
+    assert.equal(outsider.message, '无权答复此卡片。')
+    assert.ok(outsider.log)
+  }
+
+  const disabled = parseMultiSelectAction({
+    ...base,
+    config: multiConfig({ itemCardsEnabled: false })
+  })
+  assert.equal(disabled.kind, 'reject')
+  if (disabled.kind === 'reject') assert.equal(disabled.toast, 'info')
+
+  const missing = parseMultiSelectAction({ ...base, messageId: 'om_unknown' })
+  assert.equal(missing.kind, 'reject')
+  if (missing.kind === 'reject') {
+    assert.equal(missing.toast, 'info')
+    assert.match(missing.message, /已处理或已过期/)
+    assert.ok(missing.log)
+  }
+
+  const wrongProfile = parseMultiSelectAction({
+    ...base,
+    config: multiConfig({ profileId: 'other' })
+  })
+  assert.equal(wrongProfile.kind, 'reject')
+  if (wrongProfile.kind === 'reject') assert.equal(wrongProfile.message, '应用不匹配，已拒绝。')
+
+  const wrongBot = parseMultiSelectAction({
+    ...base,
+    config: multiConfig({ allowedBots: ['OtherBot'] })
+  })
+  assert.equal(wrongBot.kind, 'reject')
+  if (wrongBot.kind === 'reject') assert.equal(wrongBot.message, 'Bot 未在本应用配置中。')
+
+  const invalid = parseMultiSelectAction({ ...base, formValue: [] })
+  assert.equal(invalid.kind, 'reject')
+  if (invalid.kind === 'reject') assert.equal(invalid.message, '卡片参数无效。')
+
+  const empty = parseMultiSelectAction({ ...base, formValue: {} })
+  assert.equal(empty.kind, 'reject')
+  if (empty.kind === 'reject') {
+    assert.equal(empty.toast, 'info')
+    assert.equal(empty.message, '请至少选择一个选项')
+  }
+
+  const accepted = parseMultiSelectAction(base)
+  assert.deepEqual(accepted, {
+    kind: 'accept',
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndices: [0, 2],
+    cardMessageId: 'om_form'
+  })
+})
+
+test('multi-select answers re-read labels from Orca, join with a顿号 and keep idempotence', async () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_form', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'Ship it?',
+    createdAt: 1,
+    profileId: 'default'
+  })
+  const ctx = service(async () => multiDetail(), { registry })
+  const result = await ctx.svc.answerByOptions({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndices: [2, 0, 2],
+    cardMessageId: 'om_form',
+    deferClickedCardUpdate: () => true
+  })
+  assert.equal(result.ok, true)
+  assert.equal(ctx.handoffs.length, 1)
+  assert.match(ctx.handoffs[0]!.body, /答复：Alpha、Gamma/)
+  assert.equal((result.answeredCard as { header: { template: string } }).header.template, 'green')
+  assert.match(result.message, /Alpha、Gamma/)
+
+  const again = await ctx.svc.answerByOptions({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndices: [0],
+    cardMessageId: 'om_form'
+  })
+  assert.equal(again.ok, false)
+  assert.match(again.message, /已答复/)
+  assert.equal(ctx.handoffs.length, 1)
+})
+
+test('multi-select answers reject empty, invalid, single-select and unsupported rounds', async () => {
+  const ctx = service(async () => multiDetail())
+  const empty = await ctx.svc.answerByOptions({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndices: [],
+    cardMessageId: 'om_form'
+  })
+  assert.equal(empty.ok, false)
+  assert.equal(empty.message, '请至少选择一个选项')
+
+  const invalid = await ctx.svc.answerByOptions({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndices: [0, 9],
+    cardMessageId: 'om_form'
+  })
+  assert.equal(invalid.ok, false)
+  assert.match(invalid.message, /选项无效/)
+  assert.equal(ctx.handoffs.length, 0)
+
+  const single = service(async () => detail())
+  const refused = await single.svc.answerByOptions({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndices: [0],
+    cardMessageId: 'om_form'
+  })
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /不支持多选/)
+  assert.equal(single.handoffs.length, 0)
+})
+
+test('urgent_app request is open_id in-app only and scope errors are classified', () => {
+  assert.deepEqual(urgentAppRequest('om_card_1', 'ou_owner'), {
+    path: { message_id: 'om_card_1' },
+    params: { user_id_type: 'open_id' },
+    data: { user_id_list: ['ou_owner'] }
+  })
+
+  assert.equal(isUrgentScopeError({ code: 99991672 }), true)
+  assert.equal(isUrgentScopeError({ code: 99991679, message: 'no permission' }), true)
+  assert.equal(isUrgentScopeError({ message: 'missing scope im:message.urgent' }), true)
+  assert.equal(isUrgentScopeError({ response: { data: { code: '99991672' } } }), true)
+  assert.equal(isUrgentScopeError({ message: '权限不足' }), true)
+  assert.equal(isUrgentScopeError({ code: 99991663 }), true)
+  assert.equal(isUrgentScopeError(new Error('network reset')), false)
+  assert.equal(isUrgentScopeError(null), false)
+  assert.equal(isUrgentScopeError({ code: 40003, message: 'invalid user' }), false)
 })

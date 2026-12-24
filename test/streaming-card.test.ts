@@ -4,6 +4,8 @@ import { Delivery, type DeliveryInput } from '../src/delivery'
 import { OwnMessageIds } from '../src/own-message'
 import {
   buildStreamingCard,
+  buildStoppedStreamingCard,
+  buildCompletedEmptyStreamingCard,
   isCardKitUnsupportedError,
   resolveCardKitClient,
   sanitizeStreamingText,
@@ -481,4 +483,129 @@ test('delivery.send permission failure does not pollute cardkitUnsupported and m
   assert.ok(updateCall, 'already-sent streaming card must still be upgraded in place')
   assert.match(JSON.stringify(updateCall.cardJson), /最终完整正文/)
   assert.match(JSON.stringify(updateCall.cardJson), /Bot · 用时 2s/)
+})
+
+
+test('streaming cards add a compact stop button only when a stop identity exists', () => {
+  const plain = buildStreamingCard('hello')
+  assert.doesNotMatch(JSON.stringify(plain), /停止等待/)
+  const withStop = buildStreamingCard('hello', undefined, {
+    profileId: 'default',
+    messageId: 'om_trigger'
+  })
+  const body = (withStop as { body: { elements: Array<Record<string, unknown>> } }).body
+  const button = body.elements.find((element) => element.tag === 'button')
+  assert.ok(button)
+  assert.equal(JSON.stringify(button).includes('停止等待'), true)
+  assert.equal(JSON.stringify(button).includes('"kind":"orca_turn_stop"'), true)
+  assert.equal(JSON.stringify(button).includes('"profileId":"default"'), true)
+  assert.equal(JSON.stringify(button).includes('"messageId":"om_trigger"'), true)
+
+  const stopped = buildStoppedStreamingCard('partial text')
+  assert.equal((stopped as { header: { template: string } }).header.template, 'grey')
+  assert.match(JSON.stringify(stopped), /⏹ 已停止/)
+  assert.match(JSON.stringify(stopped), /partial text/)
+  assert.doesNotMatch(JSON.stringify(stopped), /停止等待/)
+  assert.match(JSON.stringify(buildStoppedStreamingCard('   ')), /（已停止）/)
+})
+
+test('stop writes a grey stopped streaming card without the button and blocks later pushes', async () => {
+  const kit = fakeCardKit()
+  const del = fakeDelivery()
+  const controller = new StreamingReplyController({
+    client: kit.client,
+    delivery: del.delivery,
+    target: { chatId: 'oc_group', replyTo: 'om_trigger' },
+    dedupeKey: 'stream:stop',
+    stop: { profileId: 'default', messageId: 'om_trigger' },
+    throttleMs: 0
+  })
+  await controller.push('第一段')
+  const created = kit.calls[0]?.cardJson as { body: { elements: Array<{ tag: string }> } }
+  assert.equal(created.body.elements.some((element) => element.tag === 'button'), true)
+
+  await controller.stop()
+  const stoppedCall = kit.calls.find((call) => call.op === 'update')
+  assert.ok(stoppedCall, 'stopping an already-sent card rewrites it')
+  const stoppedCard = JSON.stringify(stoppedCall!.cardJson)
+  assert.match(stoppedCard, /⏹ 已停止/)
+  assert.match(stoppedCard, /第一段/)
+  assert.doesNotMatch(stoppedCard, /停止等待/)
+  assert.equal(kit.calls.some((call) => call.op === 'settings'), true)
+
+  const before = kit.calls.length
+  await controller.push('第二段不应发送')
+  assert.equal(kit.calls.length, before)
+  await controller.stop()
+  assert.equal(kit.calls.length, before, 'stop is idempotent')
+})
+
+test('cancel with a stop identity marks the sent streaming card stopped; without one it only closes', async () => {
+  for (const withStop of [true, false]) {
+    const kit = fakeCardKit()
+    const del = fakeDelivery()
+    const controller = new StreamingReplyController({
+      client: kit.client,
+      delivery: del.delivery,
+      target: { chatId: 'oc_dm', replyTo: 'om_trigger' },
+      ...(withStop ? { stop: { profileId: 'default', messageId: 'om_trigger' } } : {})
+    })
+    await controller.push('partial')
+    await controller.cancel()
+    const updates = kit.calls.filter((call) => call.op === 'update')
+    assert.equal(updates.length, withStop ? 1 : 0)
+    if (withStop) {
+      assert.match(JSON.stringify(updates[0]!.cardJson), /⏹ 已停止/)
+      assert.doesNotMatch(JSON.stringify(updates[0]!.cardJson), /停止等待/)
+    }
+  }
+})
+
+test('a stopped streaming card respects the owner-active gate and never finalizes', async () => {
+  const kit = fakeCardKit()
+  const del = fakeDelivery()
+  let active = false
+  const controller = new StreamingReplyController({
+    client: kit.client,
+    delivery: del.delivery,
+    target: { chatId: 'oc_dm', replyTo: 'om_trigger' },
+    stop: { profileId: 'default', messageId: 'om_trigger' },
+    isOwnerActive: () => active
+  })
+  await controller.push('partial')
+  await controller.stop()
+  assert.equal(kit.calls.some((call) => call.op === 'update'), false)
+  active = true
+  const result = await controller.finalize('final answer', { mode: 'classic' })
+  assert.deepEqual(result, { handled: true, delivered: false })
+  assert.equal(
+    kit.calls.some((call) => call.op === 'update' && JSON.stringify(call.cardJson).includes('final answer')),
+    false
+  )
+})
+
+
+test('an empty streaming completion removes the stop button without showing a stopped state', async () => {
+  const kit = fakeCardKit()
+  const del = fakeDelivery()
+  const controller = new StreamingReplyController({
+    client: kit.client,
+    delivery: del.delivery,
+    target: { chatId: 'oc_dm', replyTo: 'om_trigger' },
+    stop: { profileId: 'default', messageId: 'om_trigger' }
+  })
+  await controller.push('部分内容')
+  const result = await controller.finalize('   ', { mode: 'classic' })
+  assert.deepEqual(result, { handled: true, delivered: true })
+  const update = kit.calls.find((call) => call.op === 'update')
+  assert.ok(update)
+  const rendered = JSON.stringify(update!.cardJson)
+  assert.match(rendered, /✅ 已完成/)
+  assert.match(rendered, /部分内容/)
+  assert.doesNotMatch(rendered, /停止等待/)
+  assert.doesNotMatch(rendered, /已停止/)
+
+  const preview = buildCompletedEmptyStreamingCard('   ')
+  assert.match(JSON.stringify(preview), /（无文字回复）/)
+  assert.doesNotMatch(JSON.stringify(preview), /停止等待/)
 })

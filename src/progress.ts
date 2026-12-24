@@ -6,7 +6,7 @@ import { sanitizeCliText } from './cli'
 import type { ProgressView } from './replies'
 import type { LogLevel } from './protocol'
 
-export type ProgressStatus = 'working' | 'done' | 'timeout' | 'failed'
+export type ProgressStatus = 'working' | 'done' | 'timeout' | 'failed' | 'stopped'
 
 export interface ProgressCardInput {
   status: ProgressStatus
@@ -19,6 +19,8 @@ export interface ProgressCardInput {
   detail?: boolean
   /** Extra plain-text context, shown on the detail card only. */
   context?: string
+  /** When present on a working card, render the callback stop button. */
+  stop?: { profileId: string; messageId: string }
 }
 
 interface StatusMeta {
@@ -31,7 +33,8 @@ const STATUS: Record<ProgressStatus, StatusMeta> = {
   working: { title: 'Orca Bot 处理中…', template: 'blue', label: '处理中' },
   done: { title: '✅ 已完成', template: 'green', label: '完成' },
   timeout: { title: '⏱ 等待超时', template: 'orange', label: '超时' },
-  failed: { title: '❌ 回复转发失败', template: 'red', label: '失败' }
+  failed: { title: '❌ 回复转发失败', template: 'red', label: '失败' },
+  stopped: { title: '⏹ 已停止', template: 'grey', label: '已停止' }
 }
 
 const DEFAULTS = {
@@ -186,6 +189,24 @@ export function buildProgressCard(input: ProgressCardInput): object {
     })
   }
 
+  if (input.status === 'working' && input.stop) {
+    elements.push({
+      tag: 'action',
+      actions: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '停止等待' },
+          type: 'default',
+          value: {
+            kind: 'orca_turn_stop',
+            profileId: input.stop.profileId,
+            messageId: input.stop.messageId
+          }
+        }
+      ]
+    })
+  }
+
   elements.push({
     tag: 'note',
     elements: [{ tag: 'plain_text', content: detail ? FOOTER_DETAIL : FOOTER_BASIC }]
@@ -225,6 +246,13 @@ export interface ProgressCardOptions {
    * stop/retire.
    */
   isActive?: () => boolean
+  /** Optional stop button identity rendered on the working card only. */
+  stop?: { profileId: string; messageId: string }
+  /**
+   * Checked only by `markStopped`, which may write after a local `finish` or
+   * `dispose` caused by user cancellation, but never after the owner retired.
+   */
+  isOwnerActive?: () => boolean
 }
 
 /**
@@ -246,6 +274,8 @@ export class ProgressCard {
   private readonly detail: boolean
   private readonly context: string | undefined
   private readonly isActive: () => boolean
+  private readonly stopIdentity: { profileId: string; messageId: string } | undefined
+  private readonly isOwnerActive: () => boolean
 
   private lastSummary: string | null = null
   private lastAttemptAt = Number.NEGATIVE_INFINITY
@@ -279,6 +309,8 @@ export class ProgressCard {
     this.detail = options.detail !== false
     this.context = options.context
     this.isActive = options.isActive ?? (() => true)
+    this.stopIdentity = options.stop
+    this.isOwnerActive = options.isOwnerActive ?? this.isActive
   }
 
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
@@ -312,6 +344,18 @@ export class ProgressCard {
     return written
   }
 
+  /**
+   * Explicit user stop: bypasses the local working gate so a recalled or
+   * cancelled turn can turn its card into `stopped` and remove the button,
+   * while still respecting the owner-active gate.
+   */
+  async markStopped(view: ProgressView): Promise<boolean> {
+    if (this.stopped || this.recalled) return false
+    const written = await this.enqueue('stopped', view, this.summary('stopped', view), false, true)
+    this.stopped = true
+    return written
+  }
+
   dispose(): void {
     this.stopped = true
   }
@@ -338,11 +382,12 @@ export class ProgressCard {
     status: ProgressStatus,
     view: ProgressView,
     summary: string,
-    force: boolean
+    force: boolean,
+    bypassLocalStop = false
   ): Promise<boolean> {
     const run = this.chain.then(
-      () => this.apply(status, view, summary, force),
-      () => this.apply(status, view, summary, force)
+      () => this.apply(status, view, summary, force, bypassLocalStop),
+      () => this.apply(status, view, summary, force, bypassLocalStop)
     )
     this.chain = run.then(
       () => undefined,
@@ -355,15 +400,16 @@ export class ProgressCard {
     status: ProgressStatus,
     view: ProgressView,
     summary: string,
-    force: boolean
+    force: boolean,
+    bypassLocalStop = false
   ): Promise<boolean> {
-    if (this.stopped && !force) return false
+    if (this.stopped && !force && !bypassLocalStop) return false
     if (this.recalled) return false
     // The owner gate is independent of `force`: a queued update or a late
     // `complete` that was enqueued before a stop/retire still runs through the
     // card chain, so the decision must be made here, immediately before the
     // direct `updateCard` call — not when the operation was enqueued.
-    if (!this.isActive()) return false
+    if (!(bypassLocalStop ? this.isOwnerActive() : this.isActive())) return false
     const updateCard = this.channel.updateCard
     if (typeof updateCard !== 'function') {
       this.stopped = true
@@ -381,7 +427,8 @@ export class ProgressCard {
           view,
           maxSteps: this.maxSteps,
           detail: this.detail,
-          context: this.context
+          context: this.context,
+          ...(this.stopIdentity && status === 'working' ? { stop: this.stopIdentity } : {})
         })
       )
       this.lastSummary = summary
@@ -475,6 +522,18 @@ export class ProgressCards {
       this.bindings.map(async (binding) => ({
         primary: binding.primary === true,
         written: await binding.card.complete(this.viewFor(binding, basic, detail))
+      }))
+    )
+    const primary = results.find((result) => result.primary)
+    return primary ? primary.written : false
+  }
+
+  /** Marks every card `⏹ 已停止` and removes its stop button; returns primary written. */
+  async stop(basic: ProgressView, detail: ProgressView | null): Promise<boolean> {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.markStopped(this.viewFor(binding, basic, detail))
       }))
     )
     const primary = results.find((result) => result.primary)

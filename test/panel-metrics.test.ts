@@ -298,3 +298,9 @@ test('BridgeObserver callbacks are optional and metadata-only', () => {
   assert.equal(observer.taskStarted, undefined)
   assert.equal(observer.mappingChanged, undefined)
 })
+
+
+test('commandKindOfRoute maps /stop and /usage', () => {
+  assert.equal(commandKindOfRoute({ kind: 'stop' }), '/stop')
+  assert.equal(commandKindOfRoute({ kind: 'usage' }), '/usage')
+})

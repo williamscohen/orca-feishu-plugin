@@ -692,3 +692,52 @@ test('decision card metadata is local state and never exported or accepted from 
   assert.equal(topLevel.ok, false)
   assert.match((topLevel as { error: string }).error, /敏感字段 decisionCards/)
 })
+
+
+test('needs-you presence and urgent settings survive an export/import round-trip', () => {
+  const exported = exportBackup(
+    [
+      profile('default', 'cli_1', {
+        needsYouHoldWhenActive: true,
+        needsYouIdleMinutes: 12,
+        needsYouHoldMaxMinutes: 25,
+        needsYouUrgentMode: 'on-timeout',
+        needsYouUrgentAfterMinutes: 7
+      })
+    ],
+    Date.UTC(2026, 0, 1)
+  )
+  assert.equal(exported.apps[0].needsYouHoldWhenActive, true)
+  assert.equal(exported.apps[0].needsYouIdleMinutes, 12)
+  assert.equal(exported.apps[0].needsYouHoldMaxMinutes, 25)
+  assert.equal(exported.apps[0].needsYouUrgentMode, 'on-timeout')
+  assert.equal(exported.apps[0].needsYouUrgentAfterMinutes, 7)
+
+  const parsed = parseBackup(serializeBackup(exported))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.equal(parsed.apps[0].needsYouHoldWhenActive, true)
+  assert.equal(parsed.apps[0].needsYouIdleMinutes, 12)
+  assert.equal(parsed.apps[0].needsYouHoldMaxMinutes, 25)
+  assert.equal(parsed.apps[0].needsYouUrgentMode, 'on-timeout')
+  assert.equal(parsed.apps[0].needsYouUrgentAfterMinutes, 7)
+
+  const merged = mergeBackupIntoProfiles(
+    [profile('default', 'cli_1')],
+    parsed.apps,
+    () => 'app_generated'
+  )
+  assert.equal(merged.ok, true)
+  if (!merged.ok) return
+  assert.equal(merged.apps[0].needsYouHoldWhenActive, true)
+  assert.equal(merged.apps[0].needsYouUrgentMode, 'on-timeout')
+
+  const legacy = parseBackup(payload([{ appId: 'cli_2' }]))
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.equal(legacy.apps[0].needsYouHoldWhenActive, false)
+  assert.equal(legacy.apps[0].needsYouIdleMinutes, 5)
+  assert.equal(legacy.apps[0].needsYouHoldMaxMinutes, 10)
+  assert.equal(legacy.apps[0].needsYouUrgentMode, 'off')
+  assert.equal(legacy.apps[0].needsYouUrgentAfterMinutes, 10)
+})

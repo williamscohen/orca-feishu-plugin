@@ -145,6 +145,10 @@ interface SetupOverrides {
   /** Opt-in persisted recovery stores; absent keeps existing tests in-memory. */
   openRuns?: OpenRunStore
   deliveredRefs?: DeliveredRefStore
+  /** Profile id used for stop-button identities and profile validation. */
+  profileId?: string
+  /** In-memory counters for `/usage` (never read from disk by the bridge). */
+  usage?: () => import('../src/commands').UsageCounters
 }
 
 interface ReactionRecord {
@@ -286,6 +290,8 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     observer: overrides.observer,
     openRuns: overrides.openRuns,
     deliveredRefs: overrides.deliveredRefs,
+    profileId: overrides.profileId,
+    usage: overrides.usage,
     now,
     sleep
   })
@@ -2998,6 +3004,8 @@ test('/help is a zero-token cheatsheet and lists only configured bots', async ()
     assert.match(text, /\/help/)
     assert.match(text, /\/items/)
     assert.match(text, /\/answer/)
+    assert.match(text, /\/stop/)
+    assert.match(text, /\/usage/)
     assert.match(text, /TestBot/)
   } finally {
     ctx.stateFile.cleanup()
@@ -9698,6 +9706,289 @@ test('a transient delivered-ref read failure in an async reply keeps the watch a
     assert.ok(deliveredWrites >= 1)
     assert.equal(openRuns.entries().length, 0)
     assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+
+test('stop button on a progress card authorizes the sender, rewrites stopped and removes it', async () => {
+  const readStarted = deferred()
+  const release = deferred()
+  const handoffs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+    },
+    async readReply() {
+      if (handoffs.length === 0) return emptyRead('done')
+      readStarted.resolve()
+      await release.promise
+      return emptyRead('working')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: DM_MAPPING,
+      progress: true,
+      profileId: 'default',
+      config: { dmAllowlist: ['ou_user', 'ou_trusted'] }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_stop_progress', 'long task')), {
+      allowed: true
+    })
+    await readStarted.promise
+    assert.equal(ctx.sent.length, 1)
+    const working = JSON.stringify(ctx.sent[0]!.input)
+    assert.match(working, /停止等待/)
+    assert.match(working, /orca_turn_stop/)
+    assert.match(working, /m_stop_progress/)
+    assert.match(working, /"profileId":"default"/)
+
+    // A non-allowlisted stranger is refused before anything is cancelled.
+    assert.deepEqual(
+      await ctx.bridge.stopTurnByMessage({
+        messageId: 'm_stop_progress',
+        profileId: 'default',
+        operatorOpenId: 'ou_stranger'
+      }),
+      { ok: false, reason: 'forbidden' }
+    )
+    // A wrong profile id is refused even for an otherwise allowed operator.
+    assert.deepEqual(
+      await ctx.bridge.stopTurnByMessage({
+        messageId: 'm_stop_progress',
+        profileId: 'other',
+        operatorOpenId: 'ou_trusted'
+      }),
+      { ok: false, reason: 'forbidden' }
+    )
+    // An explicitly allowlisted DM owner who is not the trigger sender may stop.
+    assert.deepEqual(
+      await ctx.bridge.stopTurnByMessage({
+        messageId: 'm_stop_progress',
+        profileId: 'default',
+        operatorOpenId: 'ou_trusted'
+      }),
+      { ok: true }
+    )
+    release.resolve()
+    await settle(ctx.bridge)
+
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, [], 'a stopped turn must not send a reply or timeout notice')
+    assert.equal(ctx.updates.length, 1)
+    const stopped = ctx.updates[0]!.card as { header: { template: string; title: { content: string } } }
+    assert.equal(stopped.header.template, 'grey')
+    assert.equal(stopped.header.title.content, '⏹ 已停止')
+    const rendered = JSON.stringify(ctx.updates[0]!.card)
+    assert.doesNotMatch(rendered, /停止等待/)
+    assert.doesNotMatch(rendered, /orca_turn_stop/)
+
+    // Once the turn is stopped it is gone even for the original sender.
+    assert.deepEqual(
+      await ctx.bridge.stopTurnByMessage({
+        messageId: 'm_stop_progress',
+        profileId: 'default',
+        operatorOpenId: 'ou_user'
+      }),
+      { ok: false, reason: 'not_found' }
+    )
+  } finally {
+    release.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('stop button accepts the original trigger sender and refuses unknown turns', async () => {
+  const readStarted = deferred()
+  const release = deferred()
+  let handoffSent = false
+  const handoffs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+      handoffSent = true
+    },
+    async readReply() {
+      if (!handoffSent) return emptyRead('done')
+      readStarted.resolve()
+      await release.promise
+      return emptyRead('working')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, mappings: DM_MAPPING, profileId: 'default' }
+  )
+  try {
+    assert.deepEqual(
+      await ctx.bridge.stopTurnByMessage({
+        messageId: 'm_unknown_turn',
+        profileId: 'default',
+        operatorOpenId: 'ou_stranger'
+      }),
+      { ok: false, reason: 'forbidden' }
+    )
+    const unknown = await ctx.bridge.stopTurnByMessage({
+      messageId: 'm_unknown_turn',
+      profileId: 'default',
+      operatorOpenId: 'ou_user'
+    })
+    assert.deepEqual(unknown, { ok: false, reason: 'not_found' })
+
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_sender_stop', 'work')), { allowed: true })
+    await readStarted.promise
+    assert.deepEqual(
+      await ctx.bridge.stopTurnByMessage({
+        messageId: 'm_sender_stop',
+        profileId: 'default',
+        operatorOpenId: 'ou_user'
+      }),
+      { ok: true }
+    )
+    release.resolve()
+    await settle(ctx.bridge)
+    assert.equal(handoffs.length, 1)
+  } finally {
+    release.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/stop preempts the queue, cancels the running turn and queued messages, and replies once', async () => {
+  const readStarted = deferred()
+  const release = deferred()
+  const handoffs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+    },
+    async readReply() {
+      if (handoffs.length === 0) return emptyRead('done')
+      readStarted.resolve()
+      await release.promise
+      return emptyRead('working')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    { gateway, mappings: DM_MAPPING, options: { replyTimeoutMs: 60_000 } }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_run', 'first long task')), {
+      allowed: true
+    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_queue', 'queued task')), {
+      allowed: true
+    })
+    await readStarted.promise
+    // `/stop` must not wait behind the running turn it has to cancel.
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_stop_cmd', '/stop')), { allowed: true })
+    release.resolve()
+    await settle(ctx.bridge)
+
+    assert.equal(handoffs.length, 1, 'the queued task never reaches the agent')
+    assert.match(handoffs[0]!, /first long task/)
+    assert.equal(handoffs.some((body) => body.includes('queued task')), false)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.deepEqual(texts, ['已停止当前会话的 2 个任务。'])
+    assert.ok(ctx.logs.includes('已通过 /stop 停止 2 个任务。'))
+  } finally {
+    release.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/stop and /usage honor the read-only seam without cancelling or reading counters', async () => {
+  let usageCalls = 0
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      usage: () => {
+        usageCalls += 1
+        return {
+          messagesToday: 3,
+          activeBindings: 1,
+          foregroundInFlight: 0,
+          asyncWatches: 0,
+          recoveredRuns: 0,
+          recentTasks: []
+        }
+      }
+    }
+  )
+  try {
+    const readOnly = (messageId: string, content: string) =>
+      ({ ...dm(messageId, content), accessLevel: 'read-only' }) as unknown as IncomingMessage
+    await ctx.bridge.handleMessage(readOnly('m_ro_stop', '/stop'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.map(textOf).at(-1), '只读访客无权停止任务。')
+    await ctx.bridge.handleMessage(readOnly('m_ro_usage', '/usage'))
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.map(textOf).at(-1), '只读访客无权查看用量。')
+    assert.equal(usageCalls, 0, 'read-only denial happens before reading any counter')
+    assert.equal(ctx.sent.some((record) => 'card' in record.input), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/usage formats only the supplied in-memory counters and never hands off', async () => {
+  const handoffs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+    },
+    async readReply() {
+      return emptyRead('done')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: DM_MAPPING,
+      usage: () => ({
+        messagesToday: 5,
+        activeBindings: 2,
+        foregroundInFlight: 1,
+        asyncWatches: 1,
+        recoveredRuns: 3,
+        recentTasks: [
+          { status: 'done', durationMs: 2000 },
+          { status: 'error', durationMs: 4000 }
+        ]
+      })
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_usage', '/usage')), { allowed: true })
+    await settle(ctx.bridge)
+    assert.equal(handoffs.length, 0)
+    const text = ctx.sent.map(textOf).filter((value): value is string => value !== null).join('\n')
+    assert.match(text, /仅本插件运行内存/)
+    assert.match(text, /今日消息：5/)
+    assert.match(text, /活跃会话绑定：2/)
+    assert.match(text, /进行中：前台 1 · 异步 1 · 恢复 3/)
+    assert.match(text, /近期任务：完成 1 · 失败 1/)
+    assert.match(text, /近期用时：平均 3\.0s · P50 3\.0s/)
   } finally {
     ctx.stateFile.cleanup()
   }

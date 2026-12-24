@@ -38,6 +38,8 @@ export interface PersistedDecisionCard {
 export interface TrackedDecisionCard extends PersistedDecisionCard {
   /** In-memory only; never written to storage. */
   options?: OrcaItemAskOption[]
+  /** In-memory only; never written to storage. */
+  profileId?: string
 }
 
 const MAX_PERSISTED_TITLE_LENGTH = 120
@@ -223,7 +225,10 @@ export class DecisionCardRegistry {
       askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
       title: sanitizePersistedTitle(record.title),
       createdAt: record.createdAt,
-      ...(record.options ? { options: record.options } : {})
+      ...(record.options ? { options: record.options } : {}),
+      ...(typeof record.profileId === 'string' && record.profileId !== ''
+        ? { profileId: record.profileId }
+        : {})
     }
     this.rememberInMemory(messageId, entry)
     return this.enqueuePersist()
@@ -327,6 +332,32 @@ function contextPanel(context: string, chars: number): object {
   }
 }
 
+function multiSelectForm(input: DecisionCardInput, options: readonly OrcaItemAskOption[]): object {
+  const elements: object[] = []
+  for (const [index, option] of options.entries()) {
+    const label = cardText(option.label, 60) || `选项 ${index + 1}`
+    const text = input.recommended === index ? `${label}（推荐）` : label
+    elements.push({
+      tag: 'checker',
+      name: `fb_opt_${index}`,
+      checked: false,
+      text: { tag: 'plain_text', content: text }
+    })
+  }
+  elements.push({
+    tag: 'button',
+    name: 'fb_ask_submit',
+    text: { tag: 'plain_text', content: '提交所选' },
+    type: 'primary',
+    form_action_type: 'submit'
+  })
+  return {
+    tag: 'form',
+    name: 'fb_ask_form',
+    elements
+  }
+}
+
 function answerButton(
   input: DecisionCardInput,
   askEventId: string,
@@ -408,12 +439,19 @@ export function buildDecisionCard(input: DecisionCardInput & { askEventId: strin
     )
   }
 
-  // A Card 2.0 button is a direct body element; the v1 `action` container is
-  // gone. Duplicate option labels are kept as-is: each button still carries its
-  // own index, so a repeated label is unambiguous.
+  // Multi-select asks with up to six options use a non-folded Card 2.0 form:
+  // one checker per option plus a submit button. The callback carries only
+  // opaque option indexes; labels are re-read from Orca on submit.
   const options = input.options.slice(0, MAX_DECISION_OPTIONS)
-  for (const [index, option] of options.entries()) {
-    elements.push(answerButton(input, input.askEventId, option, index))
+  if (input.multiSelect === true && options.length >= 1 && options.length <= MAX_DECISION_OPTIONS) {
+    elements.push(multiSelectForm(input, options))
+  } else {
+    // A Card 2.0 button is a direct body element; the v1 `action` container is
+    // gone. Duplicate option labels are kept as-is: each button still carries its
+    // own index, so a repeated label is unambiguous.
+    for (const [index, option] of options.entries()) {
+      elements.push(answerButton(input, input.askEventId, option, index))
+    }
   }
   if (input.options.length > options.length) {
     elements.push(

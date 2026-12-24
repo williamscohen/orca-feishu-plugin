@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ProgressCard, buildProgressCard, redactSecrets, stepIcon } from '../src/progress'
+import { ProgressCard, ProgressCards, buildProgressCard, redactSecrets, stepIcon } from '../src/progress'
 
 const BASE = { botName: 'TestBot', startedAt: 0, now: 0, view: { steps: [] } }
 
@@ -402,4 +402,100 @@ test('a channel without updateCard never writes and reports failure', async () =
   await card.update({ steps: [{ name: 'Bash' }] })
   assert.equal(await card.finish('done', { steps: [] }), false)
   card.dispose()
+})
+
+
+test('progress cards render a stopped status and only working cards carry the stop button', () => {
+  const stopped = buildProgressCard({ ...BASE, status: 'stopped' })
+  assert.equal(header(stopped).template, 'grey')
+  assert.equal(header(stopped).title.content, '⏹ 已停止')
+  assert.doesNotMatch(JSON.stringify(stopped), /停止等待/)
+
+  const stop = { profileId: 'default', messageId: 'om_trigger' }
+  const working = buildProgressCard({ ...BASE, status: 'working', stop })
+  const rendered = JSON.stringify(working)
+  assert.match(rendered, /停止等待/)
+  assert.match(rendered, /"kind":"orca_turn_stop","profileId":"default","messageId":"om_trigger"/)
+  for (const status of ['done', 'timeout', 'failed', 'stopped'] as const) {
+    const terminal = buildProgressCard({ ...BASE, status, stop })
+    assert.doesNotMatch(JSON.stringify(terminal), /orca_turn_stop/, status)
+  }
+  // Without an identity there is no button even on a working card.
+  assert.doesNotMatch(JSON.stringify(buildProgressCard({ ...BASE, status: 'working' })), /停止等待/)
+})
+
+test('markStopped rewrites the card grey, removes the button and stops later updates', async () => {
+  const cards: object[] = []
+  let writes = 0
+  const card = new ProgressCard(
+    {
+      updateCard: async (_messageId, value) => {
+        writes += 1
+        cards.push(value)
+      }
+    },
+    'om_progress',
+    () => {},
+    { stop: { profileId: 'default', messageId: 'om_trigger' } }
+  )
+  await card.update({ steps: [{ name: 'Bash', state: 'running' }] })
+  assert.match(JSON.stringify(cards[0]), /停止等待/)
+
+  const written = await card.markStopped({ steps: [{ name: 'Bash', state: 'running' }] })
+  assert.equal(written, true)
+  assert.equal(header(cards[1]!).template, 'grey')
+  assert.equal(header(cards[1]!).title.content, '⏹ 已停止')
+  assert.doesNotMatch(JSON.stringify(cards[1]), /停止等待/)
+  assert.equal(await card.markStopped({ steps: [] }), false, 'idempotent')
+  assert.equal(await card.finish('done', { steps: [] }), false, 'a stopped card never becomes done')
+  await card.update({ steps: [{ name: 'Late' }] })
+  assert.equal(writes, 2)
+})
+
+test('ProgressCards.stop marks both cards stopped through the owner-active gate', async () => {
+  const updates: Array<{ id: string; card: object }> = []
+  let ownerActive = true
+  const make = (id: string) =>
+    new ProgressCard(
+      {
+        updateCard: async (messageId, value) => {
+          updates.push({ id: messageId, card: value })
+        }
+      },
+      id,
+      () => {},
+      {
+        stop: { profileId: 'default', messageId: 'om_trigger' },
+        isOwnerActive: () => ownerActive
+      }
+    )
+  const cards = new ProgressCards([
+    { card: make('om_basic'), level: 'basic', primary: true },
+    { card: make('om_detail'), level: 'detail' }
+  ])
+  const written = await cards.stop({ steps: [] }, { steps: [] })
+  assert.equal(written, true)
+  assert.deepEqual(updates.map((entry) => entry.id).sort(), ['om_basic', 'om_detail'])
+  for (const update of updates) {
+    assert.equal(header(update.card).template, 'grey')
+    assert.doesNotMatch(JSON.stringify(update.card), /停止等待/)
+  }
+
+  let retiredWrites = 0
+  const retiredCard = new ProgressCard(
+    {
+      updateCard: async () => {
+        retiredWrites += 1
+      }
+    },
+    'om_retired',
+    () => {},
+    {
+      stop: { profileId: 'default', messageId: 'om_trigger' },
+      isOwnerActive: () => false
+    }
+  )
+  assert.equal(await retiredCard.markStopped({ steps: [] }), false)
+  assert.equal(retiredWrites, 0, 'a retired instance never writes')
+  assert.equal(ownerActive, true)
 })

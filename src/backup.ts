@@ -75,7 +75,12 @@ const APP_FIELDS = [
   'replyCardMetaFooter',
   'groupRecentContextMessages',
   'groupRecentContextOverrides',
-  'groupContextMode'
+  'groupContextMode',
+  'needsYouHoldWhenActive',
+  'needsYouIdleMinutes',
+  'needsYouHoldMaxMinutes',
+  'needsYouUrgentMode',
+  'needsYouUrgentAfterMinutes'
 ] as const
 
 const TOP_LEVEL_FIELDS = ['schemaVersion', 'exportedAt', 'apps'] as const
@@ -142,7 +147,12 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides],
-    groupContextMode: app.groupContextMode ?? 'incremental'
+    groupContextMode: app.groupContextMode ?? 'incremental',
+    needsYouHoldWhenActive: app.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: app.needsYouIdleMinutes ?? 5,
+    needsYouHoldMaxMinutes: app.needsYouHoldMaxMinutes ?? 10,
+    needsYouUrgentMode: app.needsYouUrgentMode ?? 'off',
+    needsYouUrgentAfterMinutes: app.needsYouUrgentAfterMinutes ?? 10
   }
 }
 

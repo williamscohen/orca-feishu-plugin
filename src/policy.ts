@@ -84,6 +84,8 @@ export interface PolicyMessage {
   /** Root message id of a topic thread (used when `threadId` is absent). */
   rootId?: string
   createTime?: number
+  /** Optional access classification used by read-only seams; absent means default. */
+  accessLevel?: string
 }
 
 export interface PolicyOptions {

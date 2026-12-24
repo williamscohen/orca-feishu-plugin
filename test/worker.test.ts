@@ -27,6 +27,12 @@ interface RuntimeOverrides {
   updateChecker?: Record<string, unknown>
   now?: () => number
   cardActionBudgetMs?: number
+  presenceRunner?: (
+    file: string,
+    args: readonly string[],
+    options: { timeoutMs: number }
+  ) => Promise<string>
+  presencePlatform?: () => string
 }
 
 const main = (await import(bundlePath)) as unknown as Parameters<typeof mountWorker>[0] & {
@@ -89,6 +95,11 @@ const EMPTY_PROFILE = {
   groupRecentContextMessages: 0,
   groupRecentContextOverrides: [],
   groupContextMode: 'incremental',
+  needsYouHoldWhenActive: false,
+  needsYouIdleMinutes: 5,
+  needsYouHoldMaxMinutes: 10,
+  needsYouUrgentMode: 'off',
+  needsYouUrgentAfterMinutes: 10,
   hasSecret: false,
   revision: 1
 }
@@ -11939,4 +11950,621 @@ test('a reconnected event during a foreground wait sends one normal reply', asyn
 
 test('a reconnected event during a foreground wait sends one terminal failure notice', async () => {
   await assertParkedForegroundReconnect('error')
+})
+
+
+// ---------------------------------------------------------------------------
+// v1.0.0 Phase 1: presence hold, optional in-app urgent, multi-select form,
+// stop callback and memory-only /usage.
+// ---------------------------------------------------------------------------
+
+function needsYouRow(overrides: Record<string, unknown> = {}) {
+  return {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Ship the release?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1,
+    ...overrides
+  }
+}
+
+function urgentRawClient(handler: (payload: unknown) => Promise<unknown>) {
+  const calls: unknown[] = []
+  async function urgentApp(this: unknown, payload: unknown) {
+    calls.push(payload)
+    return handler(payload)
+  }
+  return {
+    calls,
+    rawClient: { im: { v1: { message: { urgentApp } } } }
+  }
+}
+
+test('A1 no presence probe runs when there is no pending Needs you item', async () => {
+  const channel = fakeChannel([])
+  let probes = 0
+  const cli = {
+    cli: {
+      async listBots() {
+        return []
+      },
+      chatSubject(subject: string) {
+        return subject
+      },
+      async listItems() {
+        return []
+      },
+      async showItem() {
+        return null
+      },
+      async sendHandoff() {},
+      async readReply() {
+        return { text: null, state: 'done', entries: [], limited: false }
+      }
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouHoldWhenActive: true },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => {
+        probes += 1
+        return 'idle_ms=0 locked=false'
+      }
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(probes, 0)
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A1 active presence holds, caches the probe for 15s, and sends at max hold', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  let now = 1_000_000
+  let probes = 0
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: {
+      needsYouHoldWhenActive: true,
+      needsYouIdleMinutes: 5,
+      needsYouHoldMaxMinutes: 1
+    },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => {
+        probes += 1
+        return 'idle_ms=0 locked=false'
+      },
+      now: () => now
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0, 'active desktop holds')
+    assert.equal(probes, 1)
+    assert.equal(cli.calls.showItem, 1)
+
+    now += 10_000
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+    assert.equal(probes, 1, 'the 15s probe cache avoids a second sample')
+    assert.equal(cli.calls.showItem, 2, 'a held item keeps being re-evaluated')
+
+    now += 50_000
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1, 'max hold expires')
+    assert.equal(probes, 2)
+    const card = JSON.stringify(channel.sent.find((record) => record.input.card)!.input.card)
+    assert.match(card, /Needs you · #42/)
+    assert.match(card, /"tag":"button"/)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A1 unknown presence sends immediately instead of blocking cards', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  let probes = 0
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouHoldWhenActive: true },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => {
+        probes += 1
+        throw new Error('probe unavailable')
+      }
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(probes, 1)
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1)
+    assert.equal(cli.calls.showItem, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A1 deactivate flushes a still-held unchanged card and skips a closed one', async () => {
+  for (const closeBeforeDeactivate of [false, true]) {
+    const row = needsYouRow()
+    const channel = fakeChannel([])
+    const cli = fakeCli(row)
+    const { worker } = await connectedWorker({
+      channel,
+      cli,
+      config: { needsYouHoldWhenActive: true },
+      overrides: {
+        presencePlatform: () => 'win32',
+        presenceRunner: async () => 'idle_ms=0 locked=false',
+        now: () => 2_000_000
+      }
+    })
+    try {
+      await main.pollItemsOnceForTest()
+      assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+      if (closeBeforeDeactivate) row.status = 'done'
+      await worker.deactivate()
+      assert.equal(
+        channel.sent.filter((record) => record.input.card).length,
+        closeBeforeDeactivate ? 0 : 1
+      )
+      if (!closeBeforeDeactivate) {
+        assert.ok(
+          worker.logs.some((line) => line.includes('停用前已补发暂缓的 Needs you 决策卡。'))
+        )
+      }
+    } finally {
+      main.resetRuntimeOverrides()
+      await worker.deactivate()
+    }
+  }
+})
+
+test('A2 urgent always makes one in-app urgent_app call per sent card and never retries', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const urgent = urgentRawClient(async () => ({ code: 0, data: {} }))
+  channel.channel.rawClient = urgent.rawClient
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouUrgentMode: 'always' }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    assert.equal(urgent.calls.length, 1)
+    assert.deepEqual(urgent.calls[0], {
+      path: { message_id: cardSend.messageId },
+      params: { user_id_type: 'open_id' },
+      data: { user_id_list: ['ou_user'] }
+    })
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1)
+    assert.equal(urgent.calls.length, 1, 'a sent card is attempted at most once')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A2 urgent off makes zero urgent calls', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const urgent = urgentRawClient(async () => ({ code: 0 }))
+  channel.channel.rawClient = urgent.rawClient
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({ channel, cli })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1)
+    assert.equal(urgent.calls.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A2 missing urgent scope downgrades once per connection without blocking card sends', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  let urgentCalls = 0
+  channel.channel.rawClient = {
+    im: {
+      v1: {
+        message: {
+          async urgentApp() {
+            urgentCalls += 1
+            throw Object.assign(new Error('missing scope im:message.urgent'), { code: 99991672 })
+          }
+        }
+      }
+    }
+  }
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouUrgentMode: 'always' }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1)
+    assert.equal(urgentCalls, 1)
+    assert.equal(
+      worker.logs.filter((line) => line.includes('缺少 im:message.urgent')).length,
+      1
+    )
+    row.number = 43
+    row.title = 'Second card'
+    row.version = 5
+    row.lastEventId = 'evt-2'
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 2)
+    assert.equal(urgentCalls, 1, 'the connection stays downgraded')
+    assert.equal(
+      worker.logs.filter((line) => line.includes('缺少 im:message.urgent')).length,
+      1,
+      'the downgrade warning is logged only once'
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A2 on-timeout urgent waits for the threshold and re-reads the same pending round', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const urgent = urgentRawClient(async () => ({ code: 0 }))
+  channel.channel.rawClient = urgent.rawClient
+  const cli = fakeCli(row)
+  let now = 3_000_000
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouUrgentMode: 'on-timeout', needsYouUrgentAfterMinutes: 1 },
+    overrides: { now: () => now }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    assert.equal(urgent.calls.length, 0)
+
+    now += 30_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 0, 'below the threshold')
+
+    now += 30_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 1)
+    assert.deepEqual(urgent.calls[0], {
+      path: { message_id: cardSend.messageId },
+      params: { user_id_type: 'open_id' },
+      data: { user_id_list: ['ou_user'] }
+    })
+    assert.equal(cli.calls.showItem, 2, 'on-timeout re-reads the item before urgent')
+
+    now += 60_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 1, 'never retried')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A2 on-timeout skips a card when the item is no longer pending', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const urgent = urgentRawClient(async () => ({ code: 0 }))
+  channel.channel.rawClient = urgent.rawClient
+  const cli = fakeCli(row)
+  let now = 4_000_000
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouUrgentMode: 'on-timeout', needsYouUrgentAfterMinutes: 1 },
+    overrides: { now: () => now }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 1)
+    row.status = 'done'
+    now += 60_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 0)
+    // Reopening the same round later cannot resurrect the discarded attempt.
+    row.status = 'needs_you'
+    now += 60_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A2 on-timeout skips a card after an answer attempt in the same round', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const urgent = urgentRawClient(async () => ({ code: 0 }))
+  channel.channel.rawClient = urgent.rawClient
+  const cli = fakeCli(row)
+  let now = 5_000_000
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouUrgentMode: 'on-timeout', needsYouUrgentAfterMinutes: 1 },
+    overrides: { now: () => now }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    const response = (await main.dispatchCardActionForTest('default', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })) as { toast?: { type: string } } | undefined
+    assert.equal(response?.toast?.type, 'success')
+    const showItemBefore = cli.calls.showItem
+    now += 60_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 0, 'an answer in the same round suppresses urgent')
+    assert.equal(cli.calls.showItem, showItemBefore, 'no re-read once the round was answered')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A3 multi-select form callbacks validate, toast empty selections and return the green raw card', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const updates: Array<{ messageId: string; card: Record<string, unknown> }> = []
+  channel.channel.updateCard = async (messageId: string, card: Record<string, unknown>) => {
+    updates.push({ messageId, card })
+  }
+  const cli = fakeCli(row, { questionCount: 2, multiSelect: true })
+  const { worker } = await connectedWorker({ channel, cli })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    const rendered = JSON.stringify(cardSend.input.card)
+    assert.match(rendered, /"tag":"form"/)
+    assert.match(rendered, /fb_opt_0/)
+    assert.match(rendered, /fb_ask_submit/)
+    assert.equal(rendered.includes('"kind":"orca_item_answer"'), false)
+    assert.match(rendered, /支持多选/)
+
+    const submit = async (
+      operatorOpenId: string,
+      formValue: unknown,
+      messageId = cardSend.messageId
+    ) =>
+      (await main.dispatchCardActionForTest('default', {
+        messageId,
+        operator: { openId: operatorOpenId },
+        action: { name: 'fb_ask_submit', form_value: formValue }
+      })) as { toast?: { type: string; content: string }; card?: { type: string; data: object } } | undefined
+
+    const stranger = await submit('ou_stranger', { fb_opt_0: true })
+    assert.equal(stranger?.toast?.type, 'error')
+    assert.equal(stranger?.toast?.content, '无权答复此卡片。')
+
+    const empty = await submit('ou_user', { fb_opt_0: false })
+    assert.equal(empty?.toast?.type, 'info')
+    assert.equal(empty?.toast?.content, '请至少选择一个选项')
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    const missing = await submit('ou_user', { fb_opt_0: true }, 'om_missing_card')
+    assert.equal(missing?.toast?.type, 'info')
+    assert.match(missing?.toast?.content ?? '', /已处理或已过期/)
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    const response = await submit('ou_user', { fb_opt_0: true, fb_opt_1: true })
+    assert.equal(response?.toast?.type, 'success')
+    assert.ok(response?.card)
+    assert.equal(response.card.type, 'raw')
+    const card = response.card.data as { header: { template: string } }
+    assert.equal(card.header.template, 'green')
+    assert.equal(cli.calls.handoffs.length, 1)
+    assert.match(cli.calls.handoffs[0]!.body, /答复：Yes、No/)
+    await flushAsyncWork()
+    assert.equal(updates.length, 0, 'the clicked raw card replaces the serial update')
+
+    const again = await submit('ou_user', { fb_opt_0: true })
+    assert.ok(again?.toast)
+    assert.match(again?.toast?.content ?? '', /已答复|已处理或已过期/)
+    assert.equal(cli.calls.handoffs.length, 1, 'a second submit cannot answer twice')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A4 stop card callback enforces auth/profile and stops a running turn with a success toast', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const base = fakeCli(row)
+  const handoffStarted = deferred()
+  const releaseReply = deferred()
+  let handoffSent = false
+  const cli = {
+    calls: base.calls,
+    cli: {
+      ...base.cli,
+      async listChats() {
+        if (!handoffSent) return []
+        return [
+          { id: 'chat-1', title: 'Feishu: Owner', lastActivityAt: 0, lastSaid: null, closed: false }
+        ]
+      },
+      async sendHandoff(input: { bot: string; subject: string; body: string }) {
+        base.calls.handoffs.push(input)
+        handoffSent = true
+        handoffStarted.resolve()
+      },
+      async readReply() {
+        await releaseReply.promise
+        return { text: null, state: 'done', entries: [], limited: false }
+      }
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    itemCards: false,
+    overrides: { bridgeOptions: { pollIntervalMs: 5, replyTimeoutMs: 500 } }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'm_stop_main',
+      chatId: 'oc_dm_stop',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: 'long task',
+      mentionedBot: false,
+      createTime: Date.now()
+    })
+    await handoffStarted.promise
+
+    const dispatch = (operatorOpenId: string, profileId: string) =>
+      main.dispatchCardActionForTest('default', {
+        messageId: 'om_stop_card',
+        operator: { openId: operatorOpenId },
+        action: { value: { kind: 'orca_turn_stop', profileId, messageId: 'm_stop_main' } }
+      }) as Promise<{ toast?: { type: string; content: string } } | undefined>
+
+    const stranger = await dispatch('ou_stranger', 'default')
+    assert.equal(stranger?.toast?.type, 'error')
+    assert.equal(stranger?.toast?.content, '无权停止此任务')
+
+    const wrongProfile = await dispatch('ou_user', 'other')
+    assert.equal(wrongProfile?.toast?.type, 'error')
+    assert.equal(wrongProfile?.toast?.content, '应用不匹配，已拒绝。')
+
+    const stopped = await dispatch('ou_user', 'default')
+    assert.equal(stopped?.toast?.type, 'success')
+    assert.equal(stopped?.toast?.content, '已停止等待。')
+    releaseReply.resolve()
+    await flushAsyncWork()
+    await flushAsyncWork()
+    assert.equal(cli.calls.handoffs.length, 1)
+    assert.equal(
+      channel.sent.some((record) => JSON.stringify(record.input).includes('long task')),
+      false,
+      'a stopped turn sends no reply or timeout notice'
+    )
+  } finally {
+    releaseReply.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A4 /stop and /usage work from messages and honor the read-only seam', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    channel.emit('message', {
+      messageId: 'm_stop_idle',
+      chatId: 'oc_dm_cmd',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: '/stop',
+      mentionedBot: false,
+      createTime: Date.now()
+    })
+    await waitFor(() =>
+      channel.sent.some((record) => JSON.stringify(record.input).includes('当前会话没有正在运行或排队的任务。'))
+    )
+
+    channel.emit('message', {
+      messageId: 'm_usage_cmd',
+      chatId: 'oc_dm_cmd',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: '/usage',
+      mentionedBot: false,
+      createTime: Date.now()
+    })
+    await waitFor(() =>
+      channel.sent.some((record) => JSON.stringify(record.input).includes('仅本插件运行内存'))
+    )
+    assert.equal(
+      JSON.stringify(channel.sent.map((record) => record.input)).includes('今日消息：'),
+      true
+    )
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    channel.emit('message', {
+      messageId: 'm_usage_ro',
+      chatId: 'oc_dm_cmd',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: '/usage',
+      mentionedBot: false,
+      accessLevel: 'read-only',
+      createTime: Date.now()
+    })
+    await waitFor(() =>
+      channel.sent.some((record) => JSON.stringify(record.input).includes('只读访客无权查看用量。'))
+    )
+    assert.equal(cli.calls.handoffs.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
 })

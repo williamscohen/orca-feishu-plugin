@@ -257,6 +257,19 @@ export class AsyncWatchRegistry {
     return (this.delivering.get(key) ?? 0) > 0
   }
 
+  /** Snapshot of active watches (newest registration order); used by `/stop`. */
+  list(): AsyncWatch[] {
+    return [...this.watches.values()]
+  }
+
+  /** The active watch started by one Feishu message id, when any. */
+  findByMessageId(messageId: string): AsyncWatch | null {
+    for (const watch of this.watches.values()) {
+      if (watch.item.messageId === messageId) return watch
+    }
+    return null
+  }
+
   /**
    * Registers (or replaces) one watch. Replacing the same conversation+bot
    * watch is the dedupe rule: a new turn or `/new` must never produce two

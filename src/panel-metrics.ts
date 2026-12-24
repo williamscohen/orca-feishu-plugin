@@ -118,6 +118,10 @@ export function commandKindOfRoute(route: Pick<RouteCommand, 'kind'>): TaskComma
       return '/new'
     case 'status':
       return '/status'
+    case 'stop':
+      return '/stop'
+    case 'usage':
+      return '/usage'
     default:
       return 'message'
   }
