@@ -43,7 +43,12 @@ test('allowlist text is trimmed, de-duplicated and comments are dropped', () => 
 })
 
 test('a damaged config falls back to defaults', () => {
-  const expected = { ...DEFAULT_CONFIG, groupContextMode: 'incremental' }
+  const expected = {
+    ...DEFAULT_CONFIG,
+    groupContextMode: 'incremental',
+    groupReadOnlyAllowlist: [],
+    groupThreadSticky: false
+  }
   assert.deepEqual(normalizeConfig(null), expected)
   assert.deepEqual(normalizeConfig('nope'), expected)
   assert.deepEqual(normalizeConfig({ appId: 42, groupsEnabled: 'yes' }), expected)
@@ -69,6 +74,8 @@ test('a valid config is normalised, including string textareas', () => {
       groupSenderAllowlist: ['ou_trusted'],
       groupReplyMode: 'in-place',
       groupThreadMode: false,
+      groupReadOnlyAllowlist: [],
+      groupThreadSticky: false,
       routableBots: [],
       onItReaction: true,
       showProgress: false,

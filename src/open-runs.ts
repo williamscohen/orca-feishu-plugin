@@ -99,8 +99,11 @@ function cleanSessionKey(value: unknown): string {
   if (!value || value.length > MAX_KEY_LENGTH) return ''
   if (value.trim() !== value) return ''
   if (UNSAFE_SEGMENT_CONTROL_PATTERN.test(value)) return ''
-  const parts = value.split('\u0000')
+  const allParts = value.split('\u0000')
+  const parts = allParts[allParts.length - 1] === 'ro' ? allParts.slice(0, -1) : allParts
+  if (parts.length === 0 || parts.length > 3) return ''
   if (parts.some((part) => part === '' || part !== part.trim())) return ''
+  if (parts.slice(1).some((part) => part === 'ro')) return ''
   if (
     parts.length === 3 &&
     parts[1]!.startsWith('thread:') &&
@@ -651,6 +654,7 @@ export class DeliveredRefStore {
  * or sent anywhere; policy only needs a non-empty text marker here.
  */
 export function openRunPolicyMessage(run: OpenRunRecord): PolicyMessage {
+  const readOnly = parseMappingKey(run.key)?.readOnly === true
   return {
     chatType: run.chatType,
     chatId: run.chatId,
@@ -660,6 +664,7 @@ export function openRunPolicyMessage(run: OpenRunRecord): PolicyMessage {
     senderType: 'user',
     rawContentType: 'text',
     content: '[recovered]',
+    ...(readOnly ? { accessLevel: 'read-only' as const } : {}),
     ...(run.threadId ? { threadId: run.threadId } : {}),
     ...(run.rootId ? { rootId: run.rootId } : {})
   }

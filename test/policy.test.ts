@@ -32,7 +32,7 @@ function message(overrides: Record<string, unknown> = {}) {
 }
 
 test('a DM from an allowlisted open_id is allowed', () => {
-  assert.deepEqual(evaluatePolicy(message(), config, OPTIONS), { allowed: true })
+  assert.deepEqual(evaluatePolicy(message(), config, OPTIONS), { allowed: true, accessLevel: 'full' })
 })
 
 test('a DM from anyone else is denied and is an allowlist refusal', () => {
@@ -86,7 +86,7 @@ test('@all alone is refused as mention_all_only; @all plus the bot is allowed', 
       config,
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
 })
 
@@ -106,7 +106,7 @@ test('a missing or false mentionAll with no direct bot mention is no_mention', (
 test('@all in a DM is ignored; the DM allowlist still decides', () => {
   assert.deepEqual(
     evaluatePolicy(message({ mentionAll: true, mentionedBot: false }), config, OPTIONS),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   assert.deepEqual(
     evaluatePolicy(
@@ -161,7 +161,7 @@ test('a group sender in the configured allowlist is allowed with a direct mentio
       withSenders,
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   // The sender gate comes before the mention gate, so a trusted sender still
   // needs a direct @bot.
@@ -191,9 +191,7 @@ test('a configured group sender allowlist rejects senders not in it', () => {
 test('the group sender allowlist does not affect DMs', () => {
   const withSenders = { ...config, groupSenderAllowlist: ['ou_trusted'] }
   // An allowlisted DM sender who is absent from the group sender list still works.
-  assert.deepEqual(evaluatePolicy(message({ senderId: 'ou_allowed' }), withSenders, OPTIONS), {
-    allowed: true
-  })
+  assert.deepEqual(evaluatePolicy(message({ senderId: 'ou_allowed' }), withSenders, OPTIONS), { allowed: true, accessLevel: 'full' })
   // And being in the group sender list alone does not grant DM access.
   assert.deepEqual(
     evaluatePolicy(message({ senderId: 'ou_trusted' }), withSenders, OPTIONS),
@@ -265,11 +263,11 @@ test('a forwarded chat record is admitted even without its own text', () => {
       config,
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   assert.deepEqual(
     evaluatePolicy(message({ rawContentType: 'merge_forward', content: '' }), config, OPTIONS),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   // Empty text is still refused: only a record may be empty.
   assert.deepEqual(evaluatePolicy(message({ content: '' }), config, OPTIONS), {
@@ -286,7 +284,7 @@ test('an image message or image-bearing post is admitted only with a usable imag
       config,
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   assert.deepEqual(
     evaluatePolicy(
@@ -294,7 +292,7 @@ test('an image message or image-bearing post is admitted only with a usable imag
       config,
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   // A malformed event without a resource stays unsupported.
   assert.deepEqual(
@@ -338,7 +336,7 @@ test('a group image still needs both allowlists and a direct mention', () => {
     senderType: 'user',
     createTime: NOW - 1000
   }
-  assert.deepEqual(evaluatePolicy(base, config, OPTIONS), { allowed: true })
+  assert.deepEqual(evaluatePolicy(base, config, OPTIONS), { allowed: true, accessLevel: 'full' })
   assert.deepEqual(evaluatePolicy({ ...base, mentionedBot: false }, config, OPTIONS), {
     allowed: false,
     reason: 'no_mention'
@@ -353,7 +351,7 @@ test('a file message is admitted only with a usable file resource', () => {
   const resources = [{ type: 'file', fileKey: 'file_v1_1', fileName: 'report.md' }]
   assert.deepEqual(
     evaluatePolicy(message({ rawContentType: 'file', content: '', resources }), config, OPTIONS),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   // A pure file message has no text, but an empty body is fine with a resource.
   assert.deepEqual(
@@ -387,7 +385,7 @@ test('a post carrying only a file resource is admitted; an image message is not'
       config,
       OPTIONS
     ),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
   assert.deepEqual(
     evaluatePolicy(
@@ -412,7 +410,7 @@ test('a group file still needs both allowlists and a direct mention', () => {
     senderType: 'user',
     createTime: NOW - 1000
   }
-  assert.deepEqual(evaluatePolicy(base, config, OPTIONS), { allowed: true })
+  assert.deepEqual(evaluatePolicy(base, config, OPTIONS), { allowed: true, accessLevel: 'full' })
   assert.deepEqual(evaluatePolicy({ ...base, mentionedBot: false }, config, OPTIONS), {
     allowed: false,
     reason: 'no_mention'
@@ -434,6 +432,6 @@ test('stale events are dropped; a seconds-based createTime is tolerated', () => 
   })
   assert.deepEqual(
     evaluatePolicy(message({ createTime: Math.floor((NOW - 1000) / 1000) }), config, OPTIONS),
-    { allowed: true }
+    { allowed: true, accessLevel: 'full' }
   )
 })

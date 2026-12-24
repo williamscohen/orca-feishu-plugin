@@ -37,6 +37,8 @@ export type RouteCommand =
   | { kind: 'pair'; code: string }
   | { kind: 'route'; bot: string; text: string }
   | { kind: 'message'; text: string }
+  /** A read-only member tried a control/admin command other than `/help`. */
+  | { kind: 'forbidden' }
 
 /** The first whitespace-delimited token, and the remainder with one space removed. */
 function splitToken(content: string): { token: string; rest: string } {
@@ -128,7 +130,9 @@ export function isReservedBotName(name: unknown): boolean {
   if (!trimmed) return false
   if (trimmed.includes('\u0000')) return true
   if (isReservedObjectKey(trimmed)) return true
-  return /^thread:/i.test(trimmed)
+  if (/^thread:/i.test(trimmed)) return true
+  // `ro` is the read-only mapping-key suffix; never let a bot name collide.
+  return trimmed.toLowerCase() === 'ro'
 }
 
 /** Finds the configured name whose case-insensitive spelling matches `token`. */
@@ -252,7 +256,8 @@ export function mappingKey(
   chatId: string,
   bot: string,
   primaryBot: string,
-  threadKey?: string
+  threadKey?: string,
+  readOnly = false
 ): string {
   const primary = primaryBot.trim()
   const thread = typeof threadKey === 'string' ? threadKey.trim() : ''
@@ -260,7 +265,10 @@ export function mappingKey(
     primary && bot.trim().toLowerCase() === primary.toLowerCase()
       ? chatId
       : `${chatId}\u0000${bot.trim()}`
-  return thread ? `${base}\u0000thread:${thread}` : base
+  const threaded = thread ? `${base}\u0000thread:${thread}` : base
+  // Read-only members always get an isolated namespace, even in the same chat
+  // or topic as an owner/trusted sender.
+  return readOnly ? `${threaded}\u0000ro` : threaded
 }
 
 export interface ParsedMappingKey {
@@ -270,6 +278,8 @@ export interface ParsedMappingKey {
   botName: string
   /** The topic/thread dimension; empty unless `groupThreadMode` was on. */
   threadKey: string
+  /** True when the key belongs to the isolated read-only member namespace. */
+  readOnly?: boolean
 }
 
 /**
@@ -280,8 +290,16 @@ export interface ParsedMappingKey {
  */
 export function parseMappingKey(key: string): ParsedMappingKey | null {
   if (typeof key !== 'string' || key === '') return null
-  const parts = key.split('\u0000')
+  const allParts = key.split('\u0000')
+  let readOnly = false
+  let parts = allParts
+  if (parts[parts.length - 1] === 'ro') {
+    readOnly = true
+    parts = parts.slice(0, -1)
+  }
   if (parts.length > 3) return null
+  if (parts.some((part) => part === '')) return null
+  if (parts.slice(1).some((part) => part === 'ro')) return null
   const chatId = parts[0] ?? ''
   if (!chatId.trim()) return null
   // A reserved object key would be read as an own/prototype property instead
@@ -301,16 +319,21 @@ export function parseMappingKey(key: string): ParsedMappingKey | null {
   }
   const trimmedBot = botName.trim()
   const trimmedThread = threadKey.trim()
-  if (trimmedBot && isReservedObjectKey(trimmedBot)) return null
+  if (trimmedBot && (isReservedObjectKey(trimmedBot) || isReservedBotName(trimmedBot))) return null
   if (trimmedThread && isReservedObjectKey(trimmedThread)) return null
-  return { chatId, botName: trimmedBot, threadKey: trimmedThread }
+  return {
+    chatId,
+    botName: trimmedBot,
+    threadKey: trimmedThread,
+    ...(readOnly ? { readOnly: true } : {})
+  }
 }
 
 /**
  * Strips leading whitespace-delimited `@mention` tokens in linear time
  * (no nested quantifiers or regex backtracking).
  */
-function stripLeadingMentions(input: string): string {
+export function stripLeadingMentions(input: string): string {
   let rest = input.trimStart()
   while (rest.startsWith('@')) {
     const { rest: after } = splitToken(rest)
@@ -348,4 +371,55 @@ export function isBuiltInCommand(content: string): boolean {
     sameName(name, 'answer') ||
     sameName(name, 'pair')
   )
+}
+
+
+/** Control/admin slash names a read-only member may never drive. */
+const READ_ONLY_BLOCKED_COMMANDS = new Set([
+  'pair',
+  'new',
+  'status',
+  'bots',
+  'items',
+  'answer',
+  'stop',
+  'usage'
+])
+
+/**
+ * Route resolution for a read-only group member. Only `/help` and ordinary
+ * text reach the default primary bot. A `/<Bot>` prefix never switches bots:
+ * it falls back to the primary bot with the prefix stripped. Every other slash
+ * command is `forbidden`, including future commands resolved elsewhere.
+ */
+export function resolveReadOnlyRoute(
+  content: string,
+  primaryBot: string,
+  routableBots: readonly string[]
+): RouteCommand {
+  const primary = primaryBot.trim()
+  const raw = typeof content === 'string' ? content.trim() : ''
+  const body = stripLeadingMentions(raw)
+  if (!body.startsWith('/')) return { kind: 'message', text: raw }
+  const { token, rest } = splitToken(body)
+  if (!token.startsWith('/') || token.length < 2) return { kind: 'message', text: raw }
+  const name = token.slice(1)
+  // Built-ins win over configured bot names, exactly like `resolveRoute`.
+  if (READ_ONLY_BLOCKED_COMMANDS.has(name.toLowerCase())) return { kind: 'forbidden' }
+  if (sameName(name, 'help')) {
+    return rest ? { kind: 'message', text: body } : { kind: 'help' }
+  }
+  const namedBot = knownBot(name, primary, routableBots)
+  if (namedBot) {
+    const nested = stripLeadingMentions(rest)
+    if (!nested) return { kind: 'message', text: '' }
+    if (nested.startsWith('/')) {
+      // A nested command after a bot prefix is still checked by the same
+      // read-only gate (e.g. `/Bot /new` cannot reset a mapping).
+      return resolveReadOnlyRoute(nested, primary, routableBots)
+    }
+    return { kind: 'message', text: rest }
+  }
+  // Any other slash token is treated as a control-like command and refused.
+  return { kind: 'forbidden' }
 }

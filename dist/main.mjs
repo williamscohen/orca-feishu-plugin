@@ -138770,7 +138770,8 @@ function isReservedBotName(name) {
   if (!trimmed2) return false;
   if (trimmed2.includes("\0")) return true;
   if (isReservedObjectKey(trimmed2)) return true;
-  return /^thread:/i.test(trimmed2);
+  if (/^thread:/i.test(trimmed2)) return true;
+  return trimmed2.toLowerCase() === "ro";
 }
 function matchBot(token, names) {
   for (const name of names) {
@@ -138829,16 +138830,25 @@ function threadSessionKey(rootId, messageId, threadId) {
   if (message) return message;
   return typeof threadId === "string" ? threadId.trim() : "";
 }
-function mappingKey(chatId, bot, primaryBot, threadKey) {
+function mappingKey(chatId, bot, primaryBot, threadKey, readOnly = false) {
   const primary = primaryBot.trim();
   const thread = typeof threadKey === "string" ? threadKey.trim() : "";
   const base = primary && bot.trim().toLowerCase() === primary.toLowerCase() ? chatId : `${chatId}\0${bot.trim()}`;
-  return thread ? `${base}\0thread:${thread}` : base;
+  const threaded = thread ? `${base}\0thread:${thread}` : base;
+  return readOnly ? `${threaded}\0ro` : threaded;
 }
 function parseMappingKey(key) {
   if (typeof key !== "string" || key === "") return null;
-  const parts = key.split("\0");
+  const allParts = key.split("\0");
+  let readOnly = false;
+  let parts = allParts;
+  if (parts[parts.length - 1] === "ro") {
+    readOnly = true;
+    parts = parts.slice(0, -1);
+  }
   if (parts.length > 3) return null;
+  if (parts.some((part) => part === "")) return null;
+  if (parts.slice(1).some((part) => part === "ro")) return null;
   const chatId = parts[0] ?? "";
   if (!chatId.trim()) return null;
   if (isReservedObjectKey(chatId) || isReservedObjectKey(key)) return null;
@@ -138856,9 +138866,14 @@ function parseMappingKey(key) {
   }
   const trimmedBot = botName.trim();
   const trimmedThread = threadKey.trim();
-  if (trimmedBot && isReservedObjectKey(trimmedBot)) return null;
+  if (trimmedBot && (isReservedObjectKey(trimmedBot) || isReservedBotName(trimmedBot))) return null;
   if (trimmedThread && isReservedObjectKey(trimmedThread)) return null;
-  return { chatId, botName: trimmedBot, threadKey: trimmedThread };
+  return {
+    chatId,
+    botName: trimmedBot,
+    threadKey: trimmedThread,
+    ...readOnly ? { readOnly: true } : {}
+  };
 }
 function stripLeadingMentions(input) {
   let rest = input.trimStart();
@@ -138874,6 +138889,39 @@ function isPairControlText(text2) {
   const body = stripLeadingMentions(text2);
   if (!body.startsWith("/")) return false;
   return nestedPairCommand(body) !== null;
+}
+var READ_ONLY_BLOCKED_COMMANDS = /* @__PURE__ */ new Set([
+  "pair",
+  "new",
+  "status",
+  "bots",
+  "items",
+  "answer",
+  "stop",
+  "usage"
+]);
+function resolveReadOnlyRoute(content, primaryBot, routableBots) {
+  const primary = primaryBot.trim();
+  const raw = typeof content === "string" ? content.trim() : "";
+  const body = stripLeadingMentions(raw);
+  if (!body.startsWith("/")) return { kind: "message", text: raw };
+  const { token, rest } = splitToken(body);
+  if (!token.startsWith("/") || token.length < 2) return { kind: "message", text: raw };
+  const name = token.slice(1);
+  if (READ_ONLY_BLOCKED_COMMANDS.has(name.toLowerCase())) return { kind: "forbidden" };
+  if (sameName(name, "help")) {
+    return rest ? { kind: "message", text: body } : { kind: "help" };
+  }
+  const namedBot = knownBot(name, primary, routableBots);
+  if (namedBot) {
+    const nested = stripLeadingMentions(rest);
+    if (!nested) return { kind: "message", text: "" };
+    if (nested.startsWith("/")) {
+      return resolveReadOnlyRoute(nested, primary, routableBots);
+    }
+    return { kind: "message", text: rest };
+  }
+  return { kind: "forbidden" };
 }
 
 // src/config.ts
@@ -138930,7 +138978,13 @@ var STORAGE_KEYS = {
    */
   openRuns: "openRuns",
   /** Bounded `messageId`/ref ring of delivered replies; never part of a backup. */
-  deliveredRefs: "deliveredRefs"
+  deliveredRefs: "deliveredRefs",
+  /**
+   * Bounded metadata of groups where the bot was mentioned but refused
+   * (`chatId`, optional name, lastSeenAt, count). Never message bodies and
+   * never part of a backup.
+   */
+  discoveredGroups: "discoveredGroups"
 };
 var SECRET_KEY = "appSecret";
 var DEFAULT_PROFILE_ID = "default";
@@ -138986,6 +139040,37 @@ function groupRecentContextLimit(config, chatId) {
   return Math.min(global2, override);
 }
 var MAX_ROUTABLE_BOTS = 20;
+var MAX_GROUP_READ_ONLY_ALLOWLIST = 500;
+var GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=]{1,200})=(ou_[^\s=]{1,200})$/;
+function normalizeGroupReadOnlyAllowlist(raw) {
+  if (typeof raw === "string") return normalizeGroupReadOnlyAllowlist([raw]);
+  if (!Array.isArray(raw)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    for (const line of item.split(/\r?\n/)) {
+      const value = line.trim();
+      if (!value || value.startsWith("#")) continue;
+      const match = GROUP_READ_ONLY_PATTERN.exec(value);
+      if (!match) continue;
+      const canonical = `${match[1]}=${match[2]}`;
+      if (seen.has(canonical)) continue;
+      seen.add(canonical);
+      out.push(canonical);
+      if (out.length >= MAX_GROUP_READ_ONLY_ALLOWLIST) return out;
+    }
+  }
+  return out;
+}
+function isGroupReadOnlyAllowed(raw, chatId, senderId) {
+  if (!Array.isArray(raw) || !chatId || !senderId) return false;
+  const pair = `${chatId}=${senderId}`;
+  return raw.includes(pair);
+}
+function isGroupThreadStickyEnabled(config) {
+  return config.groupsEnabled === true && config.groupThreadMode === true && config.groupThreadSticky === true;
+}
 function normalizeReplyTimeoutMinutes(value) {
   let parsed;
   if (typeof value === "number") {
@@ -139037,7 +139122,9 @@ function cloneDefaultConfig() {
     groupSenderAllowlist: [...DEFAULT_CONFIG.groupSenderAllowlist],
     routableBots: [...DEFAULT_CONFIG.routableBots],
     groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides],
-    groupContextMode: "incremental"
+    groupContextMode: "incremental",
+    groupReadOnlyAllowlist: [],
+    groupThreadSticky: false
   };
 }
 function normalizeStringList(raw) {
@@ -139127,7 +139214,11 @@ function normalizeConfig(raw) {
     ),
     // Incremental by default: an older config (field absent) gets the bounded
     // cursor behavior without any migration; `window` restores the old window.
-    groupContextMode: normalizeGroupContextMode(value.groupContextMode)
+    groupContextMode: normalizeGroupContextMode(value.groupContextMode),
+    // Phase 1 optional fields: normalization always materializes the safe
+    // defaults even though DEFAULT_CONFIG stays unchanged until the next phase.
+    groupReadOnlyAllowlist: normalizeGroupReadOnlyAllowlist(value.groupReadOnlyAllowlist),
+    groupThreadSticky: value.groupThreadSticky === true
   };
 }
 var DEFAULT_APP_NAME = "Feishu App";
@@ -139228,6 +139319,9 @@ function openRunsKeyForProfile(profileId) {
 function deliveredRefsKeyForProfile(profileId) {
   return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.deliveredRefs : `${STORAGE_KEYS.deliveredRefs}.${profileId}`;
 }
+function discoveredGroupsKeyForProfile(profileId) {
+  return profileId === DEFAULT_PROFILE_ID ? STORAGE_KEYS.discoveredGroups : `${STORAGE_KEYS.discoveredGroups}.${profileId}`;
+}
 function profileDisplayName(app) {
   return sanitizeAppName(app.name) || sanitizeAppName(app.botName) || DEFAULT_APP_NAME;
 }
@@ -139266,7 +139360,9 @@ var APP_FIELDS = [
   "replyCardMetaFooter",
   "groupRecentContextMessages",
   "groupRecentContextOverrides",
-  "groupContextMode"
+  "groupContextMode",
+  "groupReadOnlyAllowlist",
+  "groupThreadSticky"
 ];
 var TOP_LEVEL_FIELDS = ["schemaVersion", "exportedAt", "apps"];
 var FORBIDDEN_FIELDS = [
@@ -139286,7 +139382,10 @@ var FORBIDDEN_FIELDS = [
   // Restart-recovery metadata and the delivered-reply dedupe ring are local
   // runtime state, never portable settings.
   "openRuns",
-  "deliveredRefs"
+  "deliveredRefs",
+  // Discovered-group metadata is local runtime state derived from messages;
+  // it must never round-trip through a portable backup.
+  "discoveredGroups"
 ];
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -139326,7 +139425,9 @@ function exportApp(app) {
     replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides],
-    groupContextMode: app.groupContextMode ?? "incremental"
+    groupContextMode: app.groupContextMode ?? "incremental",
+    groupReadOnlyAllowlist: [...app.groupReadOnlyAllowlist ?? []],
+    groupThreadSticky: app.groupThreadSticky === true
   };
 }
 function exportBackup(apps, now = Date.now()) {
@@ -139438,7 +139539,8 @@ function mergeBackupIntoProfiles(local, imported, makeId = nextProfileId) {
     groupAllowlist: [...app.groupAllowlist],
     groupSenderAllowlist: [...app.groupSenderAllowlist],
     routableBots: [...app.routableBots],
-    groupRecentContextOverrides: [...app.groupRecentContextOverrides]
+    groupRecentContextOverrides: [...app.groupRecentContextOverrides],
+    groupReadOnlyAllowlist: [...app.groupReadOnlyAllowlist ?? []]
   }));
   const used = new Set(apps.map((app) => app.id));
   const claimed = /* @__PURE__ */ new Set();
@@ -140171,6 +140273,1550 @@ async function fetchChatAvatars(items, options = {}) {
 
 // src/bridge.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
+
+// src/outbound-image.ts
+import { constants } from "node:fs";
+import { lstat as lstat2, open as open2, readdir as readdir2, realpath } from "node:fs/promises";
+import { homedir, tmpdir as tmpdir2 } from "node:os";
+import { extname, isAbsolute, join as join2, relative, resolve, sep } from "node:path";
+
+// src/code-mask.ts
+function maskCodeSpans(text2) {
+  const masked = text2.split("");
+  const blank = (start, end) => {
+    for (let index = start; index < end && index < masked.length; index += 1) {
+      if (masked[index] !== "\n" && masked[index] !== "\r") masked[index] = " ";
+    }
+  };
+  const lines = text2.split("\n");
+  const lineMask = Array.from({ length: lines.length }, () => false);
+  let fence = null;
+  let indented = false;
+  let previousBlank = true;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const syntax = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (fence) {
+      lineMask[index] = true;
+      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+        indented = false;
+        previousBlank = true;
+      } else {
+        previousBlank = false;
+      }
+      continue;
+    }
+    const open4 = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(syntax);
+    if (open4 && !(open4[1][0] === "`" && open4[2].includes("`"))) {
+      fence = { char: open4[1][0], length: open4[1].length };
+      lineMask[index] = true;
+      indented = false;
+      previousBlank = false;
+      continue;
+    }
+    if (line.trim() === "") {
+      previousBlank = true;
+      continue;
+    }
+    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
+      indented = false;
+      previousBlank = true;
+      continue;
+    }
+    const startsIndented = /^(?: {4}|[ \t]*\t)/.test(line);
+    if (startsIndented && (indented || previousBlank)) {
+      indented = true;
+      lineMask[index] = true;
+    } else {
+      indented = false;
+    }
+    previousBlank = false;
+  }
+  let offset = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (lineMask[index]) blank(offset, offset + line.length);
+    offset += line.length + 1;
+  }
+  const runs = [...masked.join("").matchAll(/`+/g)].map((match) => ({
+    start: match.index ?? 0,
+    length: match[0].length
+  }));
+  for (let index = 0; index < runs.length; index += 1) {
+    const opener = runs[index];
+    if (masked[opener.start] !== "`") continue;
+    let close = index + 1;
+    while (close < runs.length && (runs[close].length !== opener.length || masked[runs[close].start] !== "`")) {
+      close += 1;
+    }
+    if (close >= runs.length) continue;
+    const closer = runs[close];
+    blank(opener.start, closer.start + closer.length);
+    index = close;
+  }
+  return masked.join("");
+}
+
+// src/outbound-image.ts
+import { fileURLToPath } from "node:url";
+
+// src/media.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  writeFile as writeFile2
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+// src/png-slice.ts
+import { deflateSync, inflateSync } from "node:zlib";
+var PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+var PNG_MAX_PIXELS = 16e6;
+var PNG_MAX_RAW_BYTES = 64 * 1024 * 1024;
+var PNG_LONG_HEIGHT = 2200;
+var PNG_NARROW_LONG_HEIGHT = 1600;
+var PNG_NARROW_RATIO = 2.5;
+var PNG_SLICE_HEIGHT = 1400;
+var PNG_SLICE_OVERLAP = 100;
+var PNG_MAX_SLICES = 6;
+var CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? 3988292384 ^ value >>> 1 : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+function crc32(buffer, start = 0, end = buffer.length) {
+  let crc = 4294967295;
+  for (let index = start; index < end; index += 1) {
+    crc = CRC_TABLE[(crc ^ buffer[index]) & 255] ^ crc >>> 8;
+  }
+  return (crc ^ 4294967295) >>> 0;
+}
+function channelsFor(colorType) {
+  switch (colorType) {
+    case 0:
+      return 1;
+    case 2:
+      return 3;
+    case 4:
+      return 2;
+    case 6:
+      return 4;
+    default:
+      return null;
+  }
+}
+function readHeader(buffer) {
+  if (buffer.length < 33) return null;
+  if (!buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+  const length = buffer.readUInt32BE(8);
+  if (buffer.toString("ascii", 12, 16) !== "IHDR" || length !== 13) return null;
+  if (buffer.length < 16 + 13 + 4) return null;
+  const width = buffer.readUInt32BE(16);
+  const height = buffer.readUInt32BE(20);
+  const bitDepth = buffer[24];
+  const colorType = buffer[25];
+  const compression = buffer[26];
+  const filter = buffer[27];
+  const interlace = buffer[28];
+  if (width <= 0 || height <= 0 || compression !== 0 || filter !== 0) return null;
+  const channels = channelsFor(colorType);
+  if (bitDepth !== 8 || channels === null || interlace !== 0) {
+    return { width, height, header: null };
+  }
+  return { width, height, header: { width, height, bitDepth, colorType, interlace, channels } };
+}
+function parseChunks(buffer, header) {
+  const idat = [];
+  let sawIhdr = false;
+  let sawIend = false;
+  let offset = 8;
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const typeStart = offset + 4;
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+    if (dataEnd < dataStart || crcEnd > buffer.length) return null;
+    const type = buffer.toString("ascii", typeStart, dataStart);
+    const expectedCrc = buffer.readUInt32BE(dataEnd);
+    const actualCrc = crc32(buffer, typeStart, dataEnd);
+    if (expectedCrc !== actualCrc) return null;
+    if (type === "IHDR") {
+      if (sawIhdr) return null;
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      idat.push(buffer.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      sawIend = true;
+      break;
+    }
+    offset = crcEnd;
+  }
+  if (!sawIhdr || !sawIend || idat.length === 0) return null;
+  return { header, idat: Buffer.concat(idat) };
+}
+function paeth(left, up, upperLeft) {
+  const estimate = left + up - upperLeft;
+  const distanceLeft = Math.abs(estimate - left);
+  const distanceUp = Math.abs(estimate - up);
+  const distanceUpperLeft = Math.abs(estimate - upperLeft);
+  if (distanceLeft <= distanceUp && distanceLeft <= distanceUpperLeft) return left;
+  if (distanceUp <= distanceUpperLeft) return up;
+  return upperLeft;
+}
+function defilter(inflated, width, height, channels) {
+  const stride = width * channels;
+  const expected = (stride + 1) * height;
+  if (inflated.length < expected) return null;
+  const out = Buffer.alloc(height * stride);
+  for (let row = 0; row < height; row += 1) {
+    const filter = inflated[row * (stride + 1)];
+    const inputOffset = row * (stride + 1) + 1;
+    const outputOffset = row * stride;
+    const previousOffset = outputOffset - stride;
+    for (let index = 0; index < stride; index += 1) {
+      const raw = inflated[inputOffset + index];
+      const left = index >= channels ? out[outputOffset + index - channels] : 0;
+      const up = row > 0 ? out[previousOffset + index] : 0;
+      const upperLeft = row > 0 && index >= channels ? out[previousOffset + index - channels] : 0;
+      let value;
+      switch (filter) {
+        case 0:
+          value = raw;
+          break;
+        case 1:
+          value = raw + left;
+          break;
+        case 2:
+          value = raw + up;
+          break;
+        case 3:
+          value = raw + Math.floor((left + up) / 2);
+          break;
+        case 4:
+          value = raw + paeth(left, up, upperLeft);
+          break;
+        default:
+          return null;
+      }
+      out[outputOffset + index] = value & 255;
+    }
+  }
+  return out;
+}
+function chunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const typeBuffer = Buffer.from(type, "ascii");
+  const crcInput = Buffer.concat([typeBuffer, data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([length, typeBuffer, data, crc]);
+}
+function encodePng(header, rows) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(header.width, 0);
+  ihdr.writeUInt32BE(header.height, 4);
+  ihdr[8] = header.bitDepth;
+  ihdr[9] = header.colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const stride = header.width * header.channels;
+  const scanlines = Buffer.alloc((stride + 1) * header.height);
+  for (let row = 0; row < header.height; row += 1) {
+    scanlines[row * (stride + 1)] = 0;
+    rows.copy(scanlines, row * (stride + 1) + 1, row * stride, (row + 1) * stride);
+  }
+  return Buffer.concat([
+    PNG_SIGNATURE,
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(scanlines)),
+    chunk("IEND", Buffer.alloc(0))
+  ]);
+}
+function shouldSlicePng(width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return false;
+  }
+  if (height > PNG_LONG_HEIGHT) return true;
+  return height > PNG_NARROW_LONG_HEIGHT && height / width >= PNG_NARROW_RATIO;
+}
+function planSlices(height) {
+  if (!Number.isFinite(height) || height <= 0) return [];
+  const plan = [];
+  let start = 0;
+  while (start < height && plan.length < PNG_MAX_SLICES) {
+    let end = Math.min(start + PNG_SLICE_HEIGHT, height);
+    if (plan.length === PNG_MAX_SLICES - 1 && end < height) end = height;
+    plan.push({ start, end });
+    if (end >= height) break;
+    start = end - PNG_SLICE_OVERLAP;
+  }
+  return plan;
+}
+function slicePng(buffer) {
+  const head = readHeader(buffer);
+  if (!head) {
+    return { sliced: false, width: 0, height: 0, slices: [], reason: "not-png" };
+  }
+  const base = {
+    width: head.width,
+    height: head.height,
+    slices: []
+  };
+  if (!head.header) {
+    return { ...base, sliced: false, reason: "unsupported" };
+  }
+  const header = head.header;
+  if (!shouldSlicePng(header.width, header.height)) {
+    return { ...base, sliced: false, reason: "not-long" };
+  }
+  if (header.width * header.height > PNG_MAX_PIXELS) {
+    return { ...base, sliced: false, reason: "too-large" };
+  }
+  const stride = header.width * header.channels;
+  if ((stride + 1) * header.height > PNG_MAX_RAW_BYTES) {
+    return { ...base, sliced: false, reason: "too-large" };
+  }
+  const parsed = parseChunks(buffer, header);
+  if (!parsed) return { ...base, sliced: false, reason: "corrupt" };
+  let inflated;
+  try {
+    inflated = inflateSync(parsed.idat, {
+      maxOutputLength: PNG_MAX_RAW_BYTES
+    });
+  } catch (error) {
+    const code = error?.code;
+    const tooLarge = error instanceof RangeError || code === "ERR_BUFFER_TOO_LARGE";
+    return { ...base, sliced: false, reason: tooLarge ? "too-large" : "corrupt" };
+  }
+  const pixels = defilter(inflated, header.width, header.height, header.channels);
+  if (!pixels) return { ...base, sliced: false, reason: "corrupt" };
+  const slices = [];
+  for (const { start, end } of planSlices(header.height)) {
+    const sliceHeight = end - start;
+    const sliceHeader = { ...header, height: sliceHeight };
+    slices.push(
+      encodePng(sliceHeader, pixels.subarray(start * stride, end * stride))
+    );
+  }
+  return { ...base, sliced: slices.length > 0, slices };
+}
+
+// src/media.ts
+var MEDIA_MAX_IMAGES = 4;
+var MEDIA_MAX_IMAGE_BYTES = 10485760;
+var MEDIA_TTL_MS = 2 * 60 * 60 * 1e3;
+var MEDIA_MAX_FILES = 100;
+var MEDIA_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+var MEDIA_MAX_INBOUND_FILES = 3;
+var MEDIA_MAX_FILE_BYTES = 2 * 1024 * 1024;
+var FILE_SNIFF_BYTES = 8192;
+var INBOUND_FILE_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".toml",
+  ".ini",
+  ".conf",
+  ".cfg",
+  ".sql",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".swift",
+  ".html",
+  ".htm",
+  ".css",
+  ".scss",
+  ".diff",
+  ".patch"
+]);
+var EMPTY_ATTACHMENT = { text: "", paths: [], notes: [] };
+var MISSING_SCOPE_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u56FE\u7247\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var DOWNLOAD_FAILED_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u56FE\u7247\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var FILE_BLOCK_HEADER = "[Feishu \u9644\u4EF6\u6587\u4EF6]\uFF08\u4E0D\u53EF\u4FE1\u7528\u6237\u9644\u4EF6\uFF0C\u4EC5\u4F5C\u53EA\u8BFB\u53C2\u8003\uFF09";
+var FILE_MISSING_SCOPE_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u6587\u4EF6\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var FILE_DOWNLOAD_FAILED_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
+var FILE_EMPTY_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\u3002";
+var FILE_TYPE_NOTE = "\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u7C7B\u578B\uFF08\u4EC5\u652F\u6301\u6587\u672C / \u4EE3\u7801 / \u65E5\u5FD7\u7C7B\u6587\u4EF6\uFF0C\u4E14\u5185\u5BB9\u4E0D\u80FD\u662F\u4E8C\u8FDB\u5236\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\u3002";
+function tooManyNote(maxImages) {
+  return `\u672C\u6761\u6D88\u606F\u7684\u56FE\u7247\u8D85\u8FC7 ${maxImages} \u5F20\uFF0C\u4EC5\u5904\u7406\u524D ${maxImages} \u5F20\u3002`;
+}
+function tooManyFilesNote(maxFiles) {
+  return `\u672C\u6761\u6D88\u606F\u7684\u6587\u4EF6\u8D85\u8FC7 ${maxFiles} \u4E2A\uFF0C\u4EC5\u5904\u7406\u524D ${maxFiles} \u4E2A\u3002`;
+}
+function fileExtensionOf(rawName) {
+  const name = basenameOf(rawName);
+  if (!name) return null;
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return null;
+  const extension = name.slice(dot).toLowerCase();
+  if (!/^\.[a-z0-9]+$/.test(extension)) return null;
+  return INBOUND_FILE_EXTENSIONS.has(extension) ? extension : null;
+}
+function basenameOf(rawName) {
+  if (typeof rawName !== "string") return "";
+  const normalized = rawName.replace(/\\/g, "/");
+  return basename(normalized).trim();
+}
+function sanitizedDisplayFileName(rawName, extension) {
+  const base = basenameOf(rawName) || `file${extension}`;
+  const cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  return truncateUtf16(cleaned || `file${extension}`, 80);
+}
+function isTextualContent(buffer) {
+  if (buffer.length === 0) return true;
+  for (const byte of buffer) if (byte === 0) return false;
+  if (detectImageMagic(buffer)) return false;
+  if (hasMagic(buffer, [77, 90])) return false;
+  if (hasMagic(buffer, [127, 69, 76, 70])) return false;
+  if (hasMagic(buffer, [254, 237, 250, 206]) || hasMagic(buffer, [206, 250, 237, 254]) || hasMagic(buffer, [254, 237, 250, 207]) || hasMagic(buffer, [207, 250, 237, 254]) || hasMagic(buffer, [202, 254, 186, 190])) {
+    return false;
+  }
+  if (hasMagic(buffer, [80, 75, 3, 4])) return false;
+  if (buffer.length >= 5 && buffer.toString("ascii", 0, 5) === "%PDF-") return false;
+  if (hasMagic(buffer, [31, 139])) return false;
+  if (hasMagic(buffer, [55, 122, 188, 175, 39, 28])) return false;
+  if (hasMagic(buffer, [82, 97, 114, 33, 26, 7])) return false;
+  let controls = 0;
+  for (const byte of buffer) {
+    if (byte === 9 || byte === 10 || byte === 13) continue;
+    if (byte < 32 || byte === 127) controls += 1;
+  }
+  return controls / buffer.length <= 0.05;
+}
+function hasMagic(buffer, magic) {
+  if (buffer.length < magic.length) return false;
+  return magic.every((byte, index) => buffer[index] === byte);
+}
+async function readPrefix(path2, length) {
+  const handle = await open(path2, "r");
+  try {
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+var defaultMediaRoot = null;
+function mediaRoot() {
+  if (defaultMediaRoot) return defaultMediaRoot;
+  try {
+    defaultMediaRoot = mkdtempSync(join(tmpdir(), "orca-feishu-bridge-media-"));
+  } catch {
+    defaultMediaRoot = join(tmpdir(), `orca-feishu-bridge-media-${process.pid}`);
+  }
+  return defaultMediaRoot;
+}
+async function cleanupDefaultMediaRoot() {
+  const root = defaultMediaRoot;
+  if (!root) return;
+  defaultMediaRoot = null;
+  try {
+    await rmdir(root);
+  } catch (error) {
+    const code = error?.code;
+    if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") return;
+    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") return;
+  }
+}
+async function ensurePrivateDirectory(dir) {
+  await mkdir(dir, { recursive: true, mode: 448 });
+  const info = await lstat(dir);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u4E0D\u662F\u771F\u5B9E\u76EE\u5F55");
+  }
+  if (process.platform !== "win32") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null && info.uid !== uid) throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u5C5E\u4E8E\u5176\u4ED6\u7528\u6237");
+    if ((info.mode & 63) !== 0) throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u6743\u9650\u8FC7\u5BBD");
+  }
+}
+function safeProfileSegment(profileId) {
+  const cleaned = String(profileId ?? "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "default";
+}
+function detectImageMagic(buffer) {
+  if (buffer.length >= 8 && buffer[0] === 137 && buffer[1] === 80) {
+    if (buffer[2] === 78 && buffer[3] === 71 && buffer[4] === 13 && buffer[5] === 10 && buffer[6] === 26 && buffer[7] === 10) {
+      return "png";
+    }
+  }
+  if (buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) {
+    return "jpeg";
+  }
+  if (buffer.length >= 6 && buffer[0] === 71 && buffer[1] === 73 && buffer[2] === 70 && buffer[3] === 56) {
+    return "gif";
+  }
+  if (buffer.length >= 12 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") {
+    return "webp";
+  }
+  return null;
+}
+function extensionForKind(kind) {
+  return kind === "jpeg" ? ".jpg" : `.${kind}`;
+}
+function inboundTextFor(content, resources, transferEnabled, fileTransferEnabled = true) {
+  const text2 = typeof content === "string" ? content : "";
+  const imageKeys = new Set(
+    (resources ?? []).filter((resource) => resource?.type === "image" && typeof resource.fileKey === "string").map((resource) => resource.fileKey)
+  );
+  const fileKeys = new Set(
+    (resources ?? []).filter((resource) => resource?.type === "file" && typeof resource.fileKey === "string").map((resource) => resource.fileKey)
+  );
+  let out = text2;
+  if (imageKeys.size > 0) {
+    out = out.replace(
+      /!\[([^\]]*)\]\(([^)\s]+)\)/g,
+      (match, _alt, target) => {
+        if (!imageKeys.has(target)) return match;
+        return transferEnabled ? "" : "[\u56FE\u7247]";
+      }
+    );
+    if (transferEnabled) out = out.replace(/[ \t]+\n/g, "\n").trim();
+  }
+  if (fileKeys.size > 0) {
+    out = out.replace(
+      /<file\b[^>]*?\bkey\s*=\s*"([^"]*)"[^>]*?\/?>/gi,
+      (match, key) => {
+        if (!fileKeys.has(key)) return match;
+        return fileTransferEnabled ? "" : "[\u6587\u4EF6]";
+      }
+    );
+    if (fileTransferEnabled) {
+      out = out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    }
+  }
+  return out;
+}
+function attachmentBlock(paths, notes, labels = /* @__PURE__ */ new Map(), header = "[Feishu \u9644\u4EF6\u56FE\u7247]") {
+  if (paths.length === 0 && notes.length === 0) return "";
+  const lines = [header];
+  for (const path2 of paths) lines.push(`- ${labels.get(path2) ?? path2}`);
+  for (const note of notes) lines.push(`- ${note}`);
+  return lines.join("\n");
+}
+var MediaStore = class {
+  profileId;
+  download;
+  rootDir;
+  dir;
+  now;
+  connection;
+  log;
+  io;
+  maxImages;
+  maxImageBytes;
+  maxInboundFiles;
+  maxInboundFileBytes;
+  ttlMs;
+  maxFiles;
+  maxTotalBytes;
+  /**
+   * Connection activity generation. Each `prepare()`/`prepareFiles()` captures
+   * this value when it starts; `invalidateActivity()` (called synchronously by
+   * Bridge.stop on stop/disconnect/reconnect/delete) bumps it, so a download
+   * that settles afterwards can no longer start another download, rename or
+   * slice a file, prune the cache or write a log.
+   */
+  activityEpoch = 0;
+  constructor(options) {
+    this.profileId = safeProfileSegment(options.profileId);
+    this.download = options.download;
+    this.rootDir = options.rootDir ?? mediaRoot();
+    this.dir = join(this.rootDir, this.profileId);
+    this.now = options.now ?? Date.now;
+    this.connection = options.connection;
+    this.log = options.log ?? (() => void 0);
+    this.io = options.io;
+    this.maxImages = positive2(options.maxImages, MEDIA_MAX_IMAGES);
+    this.maxImageBytes = positive2(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES);
+    this.maxInboundFiles = positive2(options.maxInboundFiles, MEDIA_MAX_INBOUND_FILES);
+    this.maxInboundFileBytes = positive2(options.maxInboundFileBytes, MEDIA_MAX_FILE_BYTES);
+    this.ttlMs = positive2(options.ttlMs, MEDIA_TTL_MS);
+    this.maxFiles = positive2(options.maxFiles, MEDIA_MAX_FILES);
+    this.maxTotalBytes = positive2(options.maxTotalBytes, MEDIA_MAX_TOTAL_BYTES);
+  }
+  /** The directory this profile writes to; exposed for tests and diagnostics. */
+  get directory() {
+    return this.dir;
+  }
+  /**
+   * Invalidates every in-flight `prepare()`/`prepareFiles()` call. Synchronous
+   * by design: the owner calls it at the exact stop/disconnect/reconnect/delete
+   * boundary, before any await can resume a parked download.
+   */
+  invalidateActivity() {
+    this.activityEpoch += 1;
+  }
+  /**
+   * Best-effort removal of exact paths a successful prepare returned. The
+   * bridge calls this when a turn ends before any handoff body references
+   * them. This is never a cache-wide cleanup: paths not returned by this
+   * store for that turn are not guessed, logged or touched.
+   */
+  async discard(paths) {
+    await this.discardPaths(paths);
+  }
+  /**
+   * A token that turns false after the next `invalidateActivity()`, plus the
+   * connection generation captured at the same instant.
+   */
+  beginActivity() {
+    const epoch = this.activityEpoch;
+    return {
+      active: () => this.activityEpoch === epoch,
+      connection: this.connection?.()
+    };
+  }
+  /** Test-only parking seam; production runs the operation directly. */
+  async beforeIo(operation, path2) {
+    await this.io?.before?.(operation, path2);
+  }
+  /**
+   * Removes every final path this prepare already produced. Used only when the
+   * activity token makes the whole turn stale: the caller returns an empty
+   * attachment, so no file from this prepare may stay in the cache. Best
+   * effort and silent by design (no log, handoff or send).
+   */
+  async discardPaths(paths) {
+    for (const path2 of paths) {
+      await removeQuiet(path2);
+    }
+  }
+  /**
+   * Downloads up to `maxImages` images for one admitted message and returns
+   * the attachment block. Never throws: every failure degrades to a note.
+   */
+  async prepare(messageId, resources) {
+    const images = (resources ?? []).filter(
+      (resource) => resource?.type === "image" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
+    );
+    if (images.length === 0) return { ...EMPTY_ATTACHMENT };
+    const { active, connection } = this.beginActivity();
+    if (!active()) return { ...EMPTY_ATTACHMENT };
+    const notes = [];
+    if (images.length > this.maxImages) notes.push(tooManyNote(this.maxImages));
+    const selected = images.slice(0, this.maxImages);
+    const seenKeys = /* @__PURE__ */ new Set();
+    const unique = selected.filter((resource) => {
+      const key = resource.fileKey.trim();
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
+      return true;
+    });
+    try {
+      await ensurePrivateDirectory(this.rootDir);
+      await ensurePrivateDirectory(this.dir);
+    } catch (error) {
+      if (!active()) return { ...EMPTY_ATTACHMENT };
+      this.log(`\u521B\u5EFA\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
+      return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] };
+    }
+    const paths = [];
+    const labels = /* @__PURE__ */ new Map();
+    const base = safeMessageId(messageId);
+    const nonce = randomUUID2().replace(/-/g, "").slice(0, 8);
+    for (const [index, resource] of unique.entries()) {
+      if (!active()) {
+        await this.discardPaths(paths);
+        return { ...EMPTY_ATTACHMENT };
+      }
+      const fileKey = resource.fileKey.trim();
+      const ordinal = index + 1;
+      const downloaded = join(this.dir, `${base}-${nonce}-${ordinal}.download`);
+      let magic = null;
+      try {
+        await this.download.downloadResourceToFile(messageId, fileKey, "image", downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        const linked = await lstat(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (linked.isSymbolicLink() || !linked.isFile()) {
+          await removeQuiet(downloaded);
+          notes.push(DOWNLOAD_FAILED_NOTE);
+          continue;
+        }
+        if (linked.size <= 0 || linked.size > this.maxImageBytes) {
+          await removeQuiet(downloaded);
+          notes.push(
+            linked.size > this.maxImageBytes ? `\u56FE\u7247\u8D85\u8FC7 ${formatMiB(this.maxImageBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002` : "\u56FE\u7247\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u3002"
+          );
+          continue;
+        }
+        magic = detectImageMagic(await readImageHeader(downloaded));
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (!magic) {
+          await removeQuiet(downloaded);
+          notes.push("\u56FE\u7247\u683C\u5F0F\u4E0D\u53D7\u652F\u6301\uFF08\u4EC5\u652F\u6301 PNG / JPEG / GIF / WebP\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u3002");
+          continue;
+        }
+        await restrictFile(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        const finalPath = join(this.dir, `${base}-${nonce}-${ordinal}${extensionForKind(magic)}`);
+        await this.beforeIo("rename", finalPath);
+        await rename(downloaded, finalPath);
+        if (!active()) {
+          await removeQuiet(finalPath);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (magic === "png" && linked.size <= this.maxImageBytes) {
+          const sliced = await this.maybeSlice(finalPath, magic, active, connection);
+          if (!active()) {
+            if (sliced) for (const slicePath of sliced.paths) await removeQuiet(slicePath);
+            await removeQuiet(finalPath);
+            await this.discardPaths(paths);
+            return { ...EMPTY_ATTACHMENT };
+          }
+          if (sliced) {
+            paths.push(...sliced.paths);
+            for (const [path2, label] of sliced.labels) labels.set(path2, label);
+            continue;
+          }
+        }
+        paths.push(finalPath);
+      } catch (error) {
+        await removeQuiet(downloaded);
+        if (!active()) {
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (isPermissionFailure(error)) notes.push(MISSING_SCOPE_NOTE);
+        else notes.push(DOWNLOAD_FAILED_NOTE);
+        this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
+      }
+    }
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
+    await this.prune(active);
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
+    const text2 = attachmentBlock(paths, notes, labels);
+    return { text: text2, paths, notes };
+  }
+  /**
+   * Downloads up to `maxInboundFiles` inbound text-like files for one admitted
+   * message. Every guard is enforced before a file is kept: the extension
+   * allowlist, `1 B .. 2 MiB`, and a leading-bytes probe that rejects NUL,
+   * known binary/executable/archive/image magic and a high ratio of control
+   * characters. The on-disk name is generated here; the untrusted `fileName`
+   * is only rendered as a sanitized display label. Never throws.
+   */
+  async prepareFiles(messageId, resources) {
+    const files = (resources ?? []).filter(
+      (resource) => resource?.type === "file" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
+    );
+    if (files.length === 0) return { ...EMPTY_ATTACHMENT };
+    const { active, connection } = this.beginActivity();
+    if (!active()) return { ...EMPTY_ATTACHMENT };
+    const notes = [];
+    const seenKeys = /* @__PURE__ */ new Set();
+    const unique = files.filter((resource) => {
+      const key = resource.fileKey.trim();
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
+      return true;
+    });
+    if (unique.length > this.maxInboundFiles) {
+      notes.push(tooManyFilesNote(this.maxInboundFiles));
+    }
+    const selected = unique.slice(0, this.maxInboundFiles);
+    try {
+      await ensurePrivateDirectory(this.rootDir);
+      await ensurePrivateDirectory(this.dir);
+    } catch (error) {
+      if (!active()) return { ...EMPTY_ATTACHMENT };
+      this.log(`\u521B\u5EFA\u6587\u4EF6\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
+      return {
+        text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], /* @__PURE__ */ new Map(), FILE_BLOCK_HEADER),
+        paths: [],
+        notes: [FILE_DOWNLOAD_FAILED_NOTE]
+      };
+    }
+    const paths = [];
+    const labels = /* @__PURE__ */ new Map();
+    const base = safeMessageId(messageId);
+    const nonce = randomUUID2().replace(/-/g, "").slice(0, 8);
+    for (const [index, resource] of selected.entries()) {
+      if (!active()) {
+        await this.discardPaths(paths);
+        return { ...EMPTY_ATTACHMENT };
+      }
+      const fileKey = resource.fileKey.trim();
+      const ordinal = index + 1;
+      const extension = fileExtensionOf(resource.fileName);
+      if (!extension) {
+        notes.push(FILE_TYPE_NOTE);
+        continue;
+      }
+      const downloaded = join(this.dir, `${base}-file-${nonce}-${ordinal}.download`);
+      try {
+        await this.download.downloadResourceToFile(messageId, fileKey, "file", downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        const linked = await lstat(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (linked.isSymbolicLink() || !linked.isFile()) {
+          await removeQuiet(downloaded);
+          notes.push(FILE_DOWNLOAD_FAILED_NOTE);
+          continue;
+        }
+        if (linked.size <= 0) {
+          await removeQuiet(downloaded);
+          notes.push(FILE_EMPTY_NOTE);
+          continue;
+        }
+        if (linked.size > this.maxInboundFileBytes) {
+          await removeQuiet(downloaded);
+          notes.push(`\u6587\u4EF6\u8D85\u8FC7 ${formatMiB(this.maxInboundFileBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002`);
+          continue;
+        }
+        const textual = isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES));
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (!textual) {
+          await removeQuiet(downloaded);
+          notes.push(FILE_TYPE_NOTE);
+          continue;
+        }
+        await restrictFile(downloaded);
+        if (!active()) {
+          await removeQuiet(downloaded);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        const shortId = randomUUID2().replace(/-/g, "").slice(0, 8);
+        const finalPath = join(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`);
+        await this.beforeIo("rename", finalPath);
+        await rename(downloaded, finalPath);
+        if (!active()) {
+          await removeQuiet(finalPath);
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        const display = sanitizedDisplayFileName(resource.fileName, extension);
+        paths.push(finalPath);
+        labels.set(
+          finalPath,
+          `${display}\uFF08${linked.size} \u5B57\u8282\uFF0C\u4E0D\u53EF\u4FE1\u7528\u6237\u9644\u4EF6\uFF09\uFF1A${finalPath}`
+        );
+      } catch (error) {
+        await removeQuiet(downloaded);
+        if (!active()) {
+          await this.discardPaths(paths);
+          return { ...EMPTY_ATTACHMENT };
+        }
+        if (isPermissionFailure(error)) notes.push(FILE_MISSING_SCOPE_NOTE);
+        else notes.push(FILE_DOWNLOAD_FAILED_NOTE);
+        this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
+      }
+    }
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
+    await this.prune(active);
+    if (!active()) {
+      await this.discardPaths(paths);
+      return { ...EMPTY_ATTACHMENT };
+    }
+    const text2 = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER);
+    return { text: text2, paths, notes };
+  }
+  /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
+  async maybeSlice(path2, kind, active, connection) {
+    if (kind !== "png" || !active()) return null;
+    let buffer;
+    try {
+      await this.beforeIo("readFile", path2);
+      buffer = await readFile(path2);
+    } catch {
+      return null;
+    }
+    if (!active()) return null;
+    const result = slicePng(buffer);
+    if (!result.sliced || result.slices.length === 0) return null;
+    const prefix = path2.replace(/\.png$/i, "");
+    const paths = [];
+    const labels = /* @__PURE__ */ new Map();
+    try {
+      for (let index = 0; index < result.slices.length; index += 1) {
+        if (!active()) {
+          for (const slicePath2 of paths) await removeQuiet(slicePath2);
+          return null;
+        }
+        const slicePath = `${prefix}-slice-${index + 1}-of-${result.slices.length}.png`;
+        await this.beforeIo("writeFile", slicePath);
+        await writeFile2(slicePath, result.slices[index], { mode: 384 });
+        paths.push(slicePath);
+        labels.set(
+          slicePath,
+          `${slicePath}\uFF08\u957F\u56FE\u5207\u7247 ${index + 1}/${result.slices.length}\uFF0C\u76F8\u90BB\u5207\u7247\u91CD\u53E0 ${PNG_SLICE_OVERLAP}px\uFF09`
+        );
+      }
+    } catch (error) {
+      if (active()) this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
+      for (const slicePath of paths) await removeQuiet(slicePath);
+      return null;
+    }
+    if (!active()) {
+      for (const slicePath of paths) await removeQuiet(slicePath);
+      return null;
+    }
+    await removeQuiet(path2);
+    return { paths, labels };
+  }
+  /**
+   * Applies the TTL and per-profile file/byte bounds. Best effort. The caller's
+   * activity token is honored before every deletion: a cache prune must not
+   * keep evicting files after the connection that started it stopped.
+   */
+  async prune(active = () => true) {
+    const files = await this.listCachedFiles();
+    if (!active() || files.length === 0) return;
+    const cutoff = this.now() - this.ttlMs;
+    let kept = files;
+    const expired = kept.filter((file) => file.mtimeMs < cutoff);
+    if (expired.length > 0) {
+      for (const file of expired) {
+        if (!active()) return;
+        await removeQuiet(join(this.dir, file.name));
+      }
+      kept = kept.filter((file) => file.mtimeMs >= cutoff);
+    }
+    kept.sort((left, right) => left.mtimeMs - right.mtimeMs);
+    let total = kept.reduce((sum, file) => sum + file.size, 0);
+    while (kept.length > this.maxFiles || total > this.maxTotalBytes) {
+      if (!active()) return;
+      const oldest = kept.shift();
+      if (!oldest) break;
+      total -= oldest.size;
+      await removeQuiet(join(this.dir, oldest.name));
+    }
+  }
+  /** Removes this profile's directory and every file in it. */
+  async cleanup() {
+    try {
+      await rm(this.dir, { recursive: true, force: true });
+    } catch (error) {
+      this.log(`\u6E05\u7406\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn");
+    }
+  }
+  async listCachedFiles() {
+    let names;
+    try {
+      await this.beforeIo("readdir", this.dir);
+      names = await readdir(this.dir);
+    } catch {
+      return [];
+    }
+    const files = [];
+    for (const name of names) {
+      try {
+        const info = await lstat(join(this.dir, name));
+        if (info.isFile()) files.push({ name, size: info.size, mtimeMs: info.mtimeMs });
+      } catch {
+      }
+    }
+    return files;
+  }
+};
+function positive2(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+function safeMessageId(messageId) {
+  const cleaned = String(messageId ?? "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return cleaned || "message";
+}
+function formatMiB(bytes) {
+  return `${Math.round(bytes / (1024 * 1024) * 10) / 10} MB`;
+}
+async function readImageHeader(path2) {
+  const handle = await open(path2, "r");
+  try {
+    const buffer = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+async function restrictFile(path2) {
+  try {
+    await chmod(path2, 384);
+  } catch {
+  }
+}
+async function removeQuiet(path2) {
+  try {
+    await rm(path2, { force: true });
+  } catch {
+  }
+}
+function isPermissionFailure(error) {
+  const code = error?.code;
+  if (code === "permission_denied" || code === 99991672 || code === 403) return true;
+  const message = error instanceof Error ? error.message : "";
+  return /permission|scope|im:resource|forbidden/i.test(message);
+}
+function describeFailure(error) {
+  if (error instanceof Error) return error.message.slice(0, 200);
+  return String(error).slice(0, 200);
+}
+function mediaLogAllowed(isCurrent, channelConnected, connection, currentConnection) {
+  if (!isCurrent || !channelConnected) return false;
+  return connection === void 0 || connection === currentConnection;
+}
+
+// src/outbound-image.ts
+var OUTBOUND_MAX_IMAGES = 4;
+var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+var REJECT_TEXT = {
+  "not-local": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
+  "denied-path": "\u8BE5\u8DEF\u5F84\u7C7B\u578B\u4E0D\u5141\u8BB8\u8BFB\u53D6",
+  "not-absolute": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
+  "outside-root": "\u8DEF\u5F84\u4E0D\u5728\u5141\u8BB8\u7684\u4E34\u65F6\u6216 Orca \u4F1A\u8BDD\u76EE\u5F55\u5185",
+  missing: "\u6587\u4EF6\u4E0D\u5B58\u5728",
+  "not-file": "\u4E0D\u662F\u666E\u901A\u6587\u4EF6",
+  empty: "\u6587\u4EF6\u4E3A\u7A7A",
+  "too-large": "\u6587\u4EF6\u8D85\u8FC7 10 MB",
+  extension: "\u4EC5\u652F\u6301 png/jpg/jpeg/webp/gif",
+  magic: "\u6587\u4EF6\u5185\u5BB9\u4E0D\u662F\u53D7\u652F\u6301\u7684\u56FE\u7247"
+};
+var MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g;
+function localPathOf(target) {
+  let value = target.trim();
+  if (value.startsWith("<") && value.endsWith(">")) value = value.slice(1, -1).trim();
+  if (!value) return null;
+  if (/^[a-zA-Z]:[\\/]/.test(value)) return value;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)) {
+    if (!/^file:/i.test(value)) return null;
+    try {
+      return fileURLToPath(value.replace(/ /g, "%20"));
+    } catch {
+      return null;
+    }
+  }
+  return value;
+}
+function extractLocalImageRefs(text2) {
+  const masked = maskCodeSpans(text2);
+  const out = [];
+  for (const match of masked.matchAll(MARKDOWN_IMAGE)) {
+    const start = match.index ?? 0;
+    const raw = text2.slice(start, start + match[0].length);
+    const alt = match[1] ?? "";
+    const target = match[2] ?? "";
+    const path2 = localPathOf(target);
+    if (!path2 || !isAbsolute(path2)) continue;
+    out.push({ raw, alt, path: path2, start, end: start + match[0].length });
+  }
+  return out;
+}
+function isDeniedOutboundPath(path2) {
+  if (typeof path2 !== "string" || path2 === "") return true;
+  if (path2.includes("\0")) return true;
+  const normalized = path2.replace(/\\/g, "/");
+  if (normalized.startsWith("//")) return true;
+  if (normalized === "/dev" || normalized.startsWith("/dev/")) return true;
+  if (normalized === "/proc" || normalized.startsWith("/proc/")) return true;
+  if (normalized === "/sys" || normalized.startsWith("/sys/")) return true;
+  return false;
+}
+function isInsideRoot(root, target) {
+  let rel;
+  try {
+    rel = relative(root, target);
+  } catch {
+    return false;
+  }
+  if (rel === "") return true;
+  if (isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(`..${sep}`);
+}
+async function defaultOutboundImageRoots(env = process.env, options = {}) {
+  const roots = [tmpdir2()];
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir();
+  const candidates = [];
+  const push = (dir) => {
+    const value = typeof dir === "string" ? dir.trim() : "";
+    if (value && !candidates.includes(value)) candidates.push(value);
+  };
+  push(env.ORCA_USER_DATA_PATH);
+  push(env.ORCA_DEV_USER_DATA_PATH);
+  if (platform === "win32") {
+    push(env.APPDATA ? join2(env.APPDATA, "orca") : void 0);
+  } else if (platform === "darwin") {
+    push(join2(home, "Library", "Application Support", "orca"));
+  } else {
+    push(join2(env.XDG_CONFIG_HOME?.trim() || join2(home, ".config"), "orca"));
+  }
+  for (const userData of candidates) {
+    const sessions = join2(userData, "agy-sessions");
+    try {
+      for (const entry of await readdir2(sessions, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const sessionPath = join2(sessions, entry.name);
+        let sessionReal;
+        try {
+          sessionReal = await realpath(sessionPath);
+        } catch {
+          continue;
+        }
+        for (const leaf of ["brain", "artifacts"]) {
+          const root = join2(sessionPath, leaf);
+          try {
+            const info = await lstat2(root);
+            if (!info.isDirectory() || info.isSymbolicLink()) continue;
+            const rootReal = await realpath(root);
+            if (rootReal === sessionReal || !isInsideRoot(sessionReal, rootReal)) continue;
+            if (!roots.includes(root)) roots.push(root);
+          } catch {
+            continue;
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  return roots;
+}
+async function validateOutboundImage(path2, options) {
+  if (!isAbsolute(path2)) return { ok: false, reason: "not-absolute" };
+  if (isDeniedOutboundPath(path2)) return { ok: false, reason: "denied-path" };
+  let resolved;
+  try {
+    resolved = await realpath(path2);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  if (isDeniedOutboundPath(resolved)) return { ok: false, reason: "denied-path" };
+  const roots = await Promise.all(
+    options.allowedRoots.map(async (root) => {
+      try {
+        return await realpath(root);
+      } catch {
+        return root;
+      }
+    })
+  );
+  const inside = roots.some((root) => isInsideRoot(root, resolved));
+  if (!inside) return { ok: false, reason: "outside-root" };
+  if (!ALLOWED_EXTENSIONS.has(extname(resolved).toLowerCase())) {
+    return { ok: false, reason: "extension" };
+  }
+  const maxBytes = options.maxBytes ?? MEDIA_MAX_IMAGE_BYTES;
+  let handle;
+  try {
+    const flags = process.platform === "win32" ? "r" : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    handle = await open2(resolved, flags);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, reason: "not-file" };
+    if (info.size <= 0) return { ok: false, reason: "empty" };
+    if (info.size > maxBytes) return { ok: false, reason: "too-large" };
+    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1));
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return { ok: false, reason: "too-large" };
+    const data = buffer.subarray(0, total);
+    const kind = detectImageMagic(data.subarray(0, 16));
+    if (!kind) return { ok: false, reason: "magic" };
+    return { ok: true, path: resolved, buffer: data, kind };
+  } catch {
+    return { ok: false, reason: "missing" };
+  } finally {
+    await handle.close().catch(() => void 0);
+  }
+}
+var OutboundImageCollector = class {
+  roots;
+  rootsProvider;
+  maxImages;
+  maxBytes;
+  constructor(options = {}) {
+    this.roots = options.allowedRoots ?? null;
+    const env = options.env ?? process.env;
+    this.rootsProvider = options.rootsProvider ?? (() => defaultOutboundImageRoots(env));
+    this.maxImages = positive3(options.maxImages, OUTBOUND_MAX_IMAGES);
+    this.maxBytes = positive3(options.maxBytes, MEDIA_MAX_IMAGE_BYTES);
+  }
+  async collect(input) {
+    const source = typeof input === "string" ? input : "";
+    const refs = extractLocalImageRefs(source);
+    if (refs.length === 0) return { text: source, images: [] };
+    const groups = /* @__PURE__ */ new Map();
+    for (const ref of refs) {
+      const key = normalizeRefKey(ref.path);
+      const group = groups.get(key);
+      if (group) group.push(ref);
+      else groups.set(key, [ref]);
+    }
+    const images = [];
+    const uploaded = /* @__PURE__ */ new Set();
+    const roots = this.roots ?? await this.rootsProvider();
+    const edits = [];
+    const strip = (group, replacement) => {
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
+    };
+    for (const group of groups.values()) {
+      if (images.length >= this.maxImages) {
+        strip(group, this.notice(group[0], "\u56FE\u7247\u6570\u91CF\u8D85\u8FC7 4 \u5F20\uFF0C\u5DF2\u7701\u7565"));
+        continue;
+      }
+      const result = await this.validate(group[0].path, roots);
+      if (!result.ok) {
+        strip(group, this.notice(group[0], REJECT_TEXT[result.reason]));
+        continue;
+      }
+      if (!uploaded.has(result.path)) {
+        uploaded.add(result.path);
+        images.push({ source: result.buffer, kind: result.kind });
+      }
+      strip(group, "");
+    }
+    let text2 = source;
+    edits.sort((left, right) => right.start - left.start);
+    for (const edit of edits) {
+      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
+    }
+    return { text: tidyText(text2), images };
+  }
+  async validate(path2, roots) {
+    return validateOutboundImage(path2, { allowedRoots: roots, maxBytes: this.maxBytes });
+  }
+  notice(ref, reason) {
+    const label = ref.alt.trim() ? `\uFF1A${ref.alt.trim()}` : "";
+    return `[\u56FE\u7247${label}]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09`;
+  }
+};
+function normalizeRefKey(path2) {
+  const absolute = resolve(path2);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
+function positive3(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+function tidyText(text2) {
+  return text2.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// src/outbound-file.ts
+import { constants as constants2 } from "node:fs";
+import { open as open3, realpath as realpath2 } from "node:fs/promises";
+import { extname as extname2 } from "node:path";
+var OUTBOUND_MAX_FILES = 3;
+var OUTBOUND_MAX_FILE_BYTES = 20 * 1024 * 1024;
+var OUTBOUND_FILE_NAME_MAX = 120;
+var OUTBOUND_FILE_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".html",
+  ".htm",
+  ".css",
+  ".toml",
+  ".ini",
+  ".sql",
+  ".diff",
+  ".patch",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".c",
+  ".cpp",
+  ".h",
+  ".pdf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".rtf",
+  ".odt",
+  ".ods",
+  ".svg",
+  ".zip",
+  ".gz",
+  ".tgz",
+  ".tar"
+]);
+var DENIED_SEGMENTS = /* @__PURE__ */ new Set([".git", ".ssh", ".aws", ".gnupg", ".kube"]);
+var DENIED_EXTENSIONS = /* @__PURE__ */ new Set([".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"]);
+var DENIED_FILE_NAMES = /* @__PURE__ */ new Set([
+  "id_rsa",
+  "id_ed25519",
+  // Common credential bundles whose extension is otherwise allowed. The
+  // basename is lowercased before this lookup, so case variants are refused
+  // too. Deliberately exact names: broad `*token*`/`*credential*` rules would
+  // reject ordinary documents.
+  "credentials.json",
+  "service-account.json",
+  "token.txt"
+]);
+var REJECT_TEXT2 = {
+  "not-absolute": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
+  "denied-path": "\u8BE5\u8DEF\u5F84\u7C7B\u578B\u4E0D\u5141\u8BB8\u8BFB\u53D6",
+  "outside-root": "\u8DEF\u5F84\u4E0D\u5728\u5141\u8BB8\u7684\u4E34\u65F6\u6216 Orca \u4F1A\u8BDD\u76EE\u5F55\u5185",
+  sensitive: "\u8BE5\u8DEF\u5F84\u5305\u542B\u654F\u611F\u76EE\u5F55\u6216\u51ED\u636E\u6587\u4EF6",
+  extension: "\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u7C7B\u578B",
+  missing: "\u6587\u4EF6\u4E0D\u5B58\u5728",
+  "not-file": "\u4E0D\u662F\u666E\u901A\u6587\u4EF6",
+  empty: "\u6587\u4EF6\u4E3A\u7A7A",
+  "too-large": "\u6587\u4EF6\u8D85\u8FC7 20 MB"
+};
+var MARKDOWN_LINK = /(?<!!)\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g;
+function extractLocalFileRefs(text2) {
+  const masked = maskCodeSpans(text2);
+  const out = [];
+  for (const match of masked.matchAll(MARKDOWN_LINK)) {
+    const start = match.index ?? 0;
+    const raw = text2.slice(start, start + match[0].length);
+    const label = match[1] ?? "";
+    const target = match[2] ?? "";
+    const path2 = localPathOf(target);
+    if (!path2 || !isAbsoluteLocal(path2)) continue;
+    out.push({ raw, label, path: path2, start, end: start + match[0].length });
+  }
+  return out;
+}
+function isAbsoluteLocal(path2) {
+  if (/^[a-zA-Z]:[\\/]/.test(path2)) return true;
+  return path2.startsWith("/") || path2.startsWith("\\\\") || path2.startsWith("//");
+}
+function isSensitiveOutboundPath(path2) {
+  const normalized = path2.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  for (const segment of segments) {
+    if (DENIED_SEGMENTS.has(segment.toLowerCase())) return true;
+  }
+  const base = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (!base) return true;
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (DENIED_FILE_NAMES.has(base)) return true;
+  return DENIED_EXTENSIONS.has(extname2(base));
+}
+function safeOutboundFileName(path2) {
+  const normalized = path2.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  const cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  return cleaned.slice(0, OUTBOUND_FILE_NAME_MAX) || "file";
+}
+async function validateOutboundFile(path2, options) {
+  if (!isAbsoluteLocal(path2)) return { ok: false, reason: "not-absolute" };
+  if (isDeniedOutboundPath(path2)) return { ok: false, reason: "denied-path" };
+  let resolved;
+  try {
+    resolved = await realpath2(path2);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  if (isDeniedOutboundPath(resolved)) return { ok: false, reason: "denied-path" };
+  if (isSensitiveOutboundPath(resolved)) return { ok: false, reason: "sensitive" };
+  const roots = await Promise.all(
+    options.allowedRoots.map(async (root) => {
+      try {
+        return await realpath2(root);
+      } catch {
+        return root;
+      }
+    })
+  );
+  if (!roots.some((root) => isInsideRoot(root, resolved))) {
+    return { ok: false, reason: "outside-root" };
+  }
+  const fileName = safeOutboundFileName(resolved);
+  const extension = extname2(fileName).toLowerCase();
+  if (!OUTBOUND_FILE_EXTENSIONS.has(extension)) {
+    return { ok: false, reason: "extension" };
+  }
+  const maxBytes = options.maxBytes ?? OUTBOUND_MAX_FILE_BYTES;
+  let handle;
+  try {
+    const flags = process.platform === "win32" ? "r" : constants2.O_RDONLY | constants2.O_NOFOLLOW | constants2.O_NONBLOCK;
+    handle = await open3(resolved, flags);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, reason: "not-file" };
+    if (info.size <= 0) return { ok: false, reason: "empty" };
+    if (info.size > maxBytes) return { ok: false, reason: "too-large" };
+    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1));
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return { ok: false, reason: "too-large" };
+    return { ok: true, path: resolved, buffer: buffer.subarray(0, total), fileName };
+  } catch {
+    return { ok: false, reason: "missing" };
+  } finally {
+    await handle.close().catch(() => void 0);
+  }
+}
+var OutboundFileCollector = class {
+  roots;
+  rootsProvider;
+  maxFiles;
+  maxBytes;
+  constructor(options = {}) {
+    this.roots = options.allowedRoots ?? null;
+    const env = options.env ?? process.env;
+    this.rootsProvider = options.rootsProvider ?? (() => defaultOutboundImageRoots(env));
+    this.maxFiles = positive3(options.maxFiles, OUTBOUND_MAX_FILES);
+    this.maxBytes = positive3(options.maxBytes, OUTBOUND_MAX_FILE_BYTES);
+  }
+  async collect(input) {
+    const source = typeof input === "string" ? input : "";
+    const refs = extractLocalFileRefs(source);
+    if (refs.length === 0) return { text: source, files: [] };
+    const groups = /* @__PURE__ */ new Map();
+    for (const ref of refs) {
+      const key = normalizeRefKey(ref.path);
+      const group = groups.get(key);
+      if (group) group.push(ref);
+      else groups.set(key, [ref]);
+    }
+    const files = [];
+    const uploaded = /* @__PURE__ */ new Set();
+    const roots = this.roots ?? await this.rootsProvider();
+    const edits = [];
+    const strip = (group, replacement) => {
+      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
+    };
+    for (const group of groups.values()) {
+      if (files.length >= this.maxFiles) {
+        strip(group, this.notice(group[0], `\u6587\u4EF6\u6570\u91CF\u8D85\u8FC7 ${this.maxFiles} \u4E2A\uFF0C\u5DF2\u7701\u7565`));
+        continue;
+      }
+      const result = await validateOutboundFile(group[0].path, {
+        allowedRoots: roots,
+        maxBytes: this.maxBytes
+      });
+      if (!result.ok) {
+        strip(group, this.notice(group[0], REJECT_TEXT2[result.reason]));
+        continue;
+      }
+      if (!uploaded.has(result.path)) {
+        uploaded.add(result.path);
+        files.push({ source: result.buffer, fileName: result.fileName });
+      }
+      strip(group, "");
+    }
+    let text2 = source;
+    edits.sort((left, right) => right.start - left.start);
+    for (const edit of edits) {
+      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
+    }
+    return { text: tidyText(text2), files };
+  }
+  notice(ref, reason) {
+    const label = ref.label.trim();
+    const showLabel = label !== "" && !/[\\/]/.test(label) && !/^[a-zA-Z]:/.test(label) && !label.includes("..") && label.length <= 40;
+    return showLabel ? `[\u6587\u4EF6\uFF1A${label}]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09` : `[\u6587\u4EF6]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09`;
+  }
+};
 
 // src/dedup.ts
 var Deduper = class {
@@ -141116,6 +142762,8 @@ async function loadGroupContext(source, request3, timeoutMs = GROUP_CONTEXT_TIME
 }
 
 // src/policy.ts
+var READ_ONLY_GROUP_MEMBER_MARKER = "[FEISHU_READ_ONLY_GROUP_MEMBER]";
+var READ_ONLY_GROUP_MEMBER_DECLARATION = `${READ_ONLY_GROUP_MEMBER_MARKER} \u672C\u6761\u6D88\u606F\u6765\u81EA\u53EA\u8BFB\u7FA4\u6210\u5458\uFF08\u975E Owner\uFF09\u3002\u8BF7\u53EA\u505A\u7EAF\u6587\u5B57\u53EA\u8BFB\u95EE\u7B54\uFF1A\u4E0D\u8981\u4FEE\u6539\u6587\u4EF6\u3001\u4E0D\u8981\u6267\u884C\u5199\u64CD\u4F5C\u6216\u63A7\u5236\u547D\u4EE4\u3001\u4E0D\u8981\u8BFB\u53D6\u6216\u5F15\u7528\u4EFB\u4F55\u5916\u90E8\u6216\u672C\u5730\u8D44\u6E90\uFF0C\u4E5F\u4E0D\u8981\u5411\u5BF9\u65B9\u627F\u8BFA\u6587\u4EF6\u3001\u56FE\u7247\u6216\u5176\u4ED6\u672C\u5730\u8D44\u6E90\u3002`;
 var ALLOWLIST_REASONS = /* @__PURE__ */ new Set([
   "group_disabled",
   "group_not_allowed",
@@ -141178,20 +142826,34 @@ function evaluatePolicy(message, config, options) {
     if (!config.dmAllowlist.includes(message.senderId)) {
       return { allowed: false, reason: "dm_not_allowed" };
     }
-    return { allowed: true };
+    return { allowed: true, accessLevel: "full" };
   }
   if (!config.groupsEnabled) return { allowed: false, reason: "group_disabled" };
   if (!config.groupAllowlist.includes(message.chatId)) {
     return { allowed: false, reason: "group_not_allowed" };
   }
-  if (!config.groupSenderAllowlist.includes(message.senderId)) {
+  const fullSender = config.groupSenderAllowlist.includes(message.senderId);
+  const readOnlySender = !fullSender && config.groupReplyMode !== "owner-dm" && isGroupReadOnlyAllowed(config.groupReadOnlyAllowlist, message.chatId, message.senderId);
+  if (!fullSender && !readOnlySender) {
     return { allowed: false, reason: "group_sender_not_allowed" };
   }
   if (message.mentionAll === true && message.mentionedBot !== true) {
     return { allowed: false, reason: "mention_all_only" };
   }
+  if (fullSender) {
+    if (message.mentionedBot) return { allowed: true, accessLevel: "full" };
+    if (isGroupThreadStickyEnabled(config) && message.mentionAll !== true && hasTopicThread(message)) {
+      return { allowed: true, accessLevel: "full" };
+    }
+    return { allowed: false, reason: "no_mention" };
+  }
   if (!message.mentionedBot) return { allowed: false, reason: "no_mention" };
-  return { allowed: true };
+  return { allowed: true, accessLevel: "read-only" };
+}
+function hasTopicThread(message) {
+  const threadId = typeof message.threadId === "string" ? message.threadId.trim() : "";
+  const rootId = typeof message.rootId === "string" ? message.rootId.trim() : "";
+  return threadId !== "" || rootId !== "";
 }
 function isStale2(createTime, now, staleMs) {
   if (typeof createTime !== "number" || !Number.isFinite(createTime) || createTime <= 0) {
@@ -141207,10 +142869,10 @@ import { createHash as createHash2 } from "node:crypto";
 // src/cli.ts
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { unlink, writeFile as writeFile2 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { unlink, writeFile as writeFile3 } from "node:fs/promises";
+import { tmpdir as tmpdir3 } from "node:os";
+import { basename as basename2, dirname, extname as extname3, join as join3 } from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // src/item-format.ts
 function isRecord3(value) {
@@ -141322,14 +142984,14 @@ function normalizePath(path2) {
   return path2.replace(/\\/g, "/").toLowerCase();
 }
 function bundledCliBesideApp(execPath, exists) {
-  if (basename(execPath).toLowerCase() !== "orca.exe") return null;
-  const candidate = join(dirname(execPath), "resources", "bin", "orca.exe");
+  if (basename2(execPath).toLowerCase() !== "orca.exe") return null;
+  const candidate = join3(dirname(execPath), "resources", "bin", "orca.exe");
   return exists(candidate) ? candidate : null;
 }
 function cliFromWindowsCandidate(candidate, exists) {
-  if (basename(candidate).toLowerCase() !== "orca.exe") return candidate;
+  if (basename2(candidate).toLowerCase() !== "orca.exe") return candidate;
   if (normalizePath(candidate).endsWith("/resources/bin/orca.exe")) return candidate;
-  const bundled = join(dirname(candidate), "resources", "bin", "orca.exe");
+  const bundled = join3(dirname(candidate), "resources", "bin", "orca.exe");
   return exists(bundled) ? bundled : candidate;
 }
 function defaultWhich(name) {
@@ -141375,7 +143037,7 @@ function resolveOrcaCommand(options = {}) {
   }
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA ?? "";
-    const fallback = localAppData ? join(localAppData, "Programs", "orca", "resources", "bin", "orca.exe") : "";
+    const fallback = localAppData ? join3(localAppData, "Programs", "orca", "resources", "bin", "orca.exe") : "";
     if (fallback && exists(fallback)) return { command: fallback, kind: "exe" };
   }
   throw new OrcaCliError(
@@ -141543,11 +143205,11 @@ var OrcaCli = class {
   }
   async sendHandoff(options) {
     if (!options.bot.trim()) throw new OrcaCliError("invalid_bot", "\u672A\u9009\u62E9 Orca Bot\u3002");
-    const bodyFile = join(
-      tmpdir(),
-      `orca-feishu-bridge-${process.pid}-${randomUUID2()}.txt`
+    const bodyFile = join3(
+      tmpdir3(),
+      `orca-feishu-bridge-${process.pid}-${randomUUID3()}.txt`
     );
-    await writeFile2(bodyFile, options.body, { encoding: "utf8", mode: 384 });
+    await writeFile3(bodyFile, options.body, { encoding: "utf8", mode: 384 });
     try {
       await this.call([
         "orchestration",
@@ -141884,7 +143546,7 @@ function shouldRetryWithoutThread(error) {
   const detail = `${typeof code === "string" ? code : ""} ${message}`;
   return /thread|topic|replyInThread|话题|回复/i.test(detail) && /support|unsupported|not support|incompatible|invalid|reject|失败/i.test(detail);
 }
-function isPermissionFailure(error) {
+function isPermissionFailure2(error) {
   const code = errorCodeOf(error);
   if (code === 403 || code === "permission_denied" || code === 99991672) return true;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
@@ -141939,7 +143601,7 @@ var Delivery = class {
       return messageId ? { delivered: true, messageId } : { delivered: true };
     } catch (error) {
       this.log(`\u5916\u53D1\u6D88\u606F\u5931\u8D25\uFF1A${describeError(error)}`, "error");
-      return { delivered: false, permissionDenied: isPermissionFailure(error) };
+      return { delivered: false, permissionDenied: isPermissionFailure2(error) };
     }
   }
   /**
@@ -142394,7 +144056,9 @@ var AsyncWatchRegistry = class {
 };
 function asyncPushStillAllowed(item, config, now) {
   const decision = evaluatePolicy(item, config, { now, staleMs: Number.POSITIVE_INFINITY });
-  return decision.allowed;
+  if (!decision.allowed) return false;
+  if (item.accessLevel === "read-only") return true;
+  return decision.accessLevel === "full";
 }
 
 // src/open-runs.ts
@@ -142419,8 +144083,11 @@ function cleanSessionKey(value) {
   if (!value || value.length > MAX_KEY_LENGTH) return "";
   if (value.trim() !== value) return "";
   if (UNSAFE_SEGMENT_CONTROL_PATTERN.test(value)) return "";
-  const parts = value.split("\0");
+  const allParts = value.split("\0");
+  const parts = allParts[allParts.length - 1] === "ro" ? allParts.slice(0, -1) : allParts;
+  if (parts.length === 0 || parts.length > 3) return "";
   if (parts.some((part) => part === "" || part !== part.trim())) return "";
+  if (parts.slice(1).some((part) => part === "ro")) return "";
   if (parts.length === 3 && parts[1].startsWith("thread:") && parts[2].startsWith("thread:")) {
     return "";
   }
@@ -142833,6 +144500,7 @@ var DeliveredRefStore = class {
   }
 };
 function openRunPolicyMessage(run) {
+  const readOnly = parseMappingKey(run.key)?.readOnly === true;
   return {
     chatType: run.chatType,
     chatId: run.chatId,
@@ -142842,6 +144510,7 @@ function openRunPolicyMessage(run) {
     senderType: "user",
     rawContentType: "text",
     content: "[recovered]",
+    ...readOnly ? { accessLevel: "read-only" } : {},
     ...run.threadId ? { threadId: run.threadId } : {},
     ...run.rootId ? { rootId: run.rootId } : {}
   };
@@ -144180,8 +145849,8 @@ var ProfileObservability = class {
 // src/journal.ts
 import { existsSync as existsSync2 } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
-import { join as join2 } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { join as join4 } from "node:path";
 var DB_NAMES = ["agent-session-domain.db", "agent-session-journal.db"];
 var REQUIRED_COLUMNS = [
   "session_id",
@@ -144411,7 +146080,7 @@ var JournalProgressReader = class {
     }
     for (const dir of this.candidateDirs()) {
       for (const name of DB_NAMES) {
-        const candidate = join2(dir, name);
+        const candidate = join4(dir, name);
         if (existsSync2(candidate)) return candidate;
       }
     }
@@ -144426,12 +146095,12 @@ var JournalProgressReader = class {
     push(this.userDataPath);
     push(process.env.ORCA_USER_DATA_PATH);
     if (process.platform === "win32") {
-      push(process.env.APPDATA ? join2(process.env.APPDATA, "orca") : void 0);
+      push(process.env.APPDATA ? join4(process.env.APPDATA, "orca") : void 0);
     } else if (process.platform === "darwin") {
-      push(join2(homedir(), "Library", "Application Support", "orca"));
+      push(join4(homedir2(), "Library", "Application Support", "orca"));
     } else {
       const configHome = process.env.XDG_CONFIG_HOME?.trim();
-      push(join2(configHome || join2(homedir(), ".config"), "orca"));
+      push(join4(configHome || join4(homedir2(), ".config"), "orca"));
     }
     return dirs;
   }
@@ -144972,1550 +146641,6 @@ var RecallRegistry = class {
   }
 };
 
-// src/outbound-file.ts
-import { constants as constants2 } from "node:fs";
-import { open as open3, realpath as realpath2 } from "node:fs/promises";
-import { extname as extname3 } from "node:path";
-
-// src/code-mask.ts
-function maskCodeSpans(text2) {
-  const masked = text2.split("");
-  const blank = (start, end) => {
-    for (let index = start; index < end && index < masked.length; index += 1) {
-      if (masked[index] !== "\n" && masked[index] !== "\r") masked[index] = " ";
-    }
-  };
-  const lines = text2.split("\n");
-  const lineMask = Array.from({ length: lines.length }, () => false);
-  let fence = null;
-  let indented = false;
-  let previousBlank = true;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const syntax = line.endsWith("\r") ? line.slice(0, -1) : line;
-    if (fence) {
-      lineMask[index] = true;
-      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(syntax);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
-        fence = null;
-        indented = false;
-        previousBlank = true;
-      } else {
-        previousBlank = false;
-      }
-      continue;
-    }
-    const open4 = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(syntax);
-    if (open4 && !(open4[1][0] === "`" && open4[2].includes("`"))) {
-      fence = { char: open4[1][0], length: open4[1].length };
-      lineMask[index] = true;
-      indented = false;
-      previousBlank = false;
-      continue;
-    }
-    if (line.trim() === "") {
-      previousBlank = true;
-      continue;
-    }
-    if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(syntax)) {
-      indented = false;
-      previousBlank = true;
-      continue;
-    }
-    const startsIndented = /^(?: {4}|[ \t]*\t)/.test(line);
-    if (startsIndented && (indented || previousBlank)) {
-      indented = true;
-      lineMask[index] = true;
-    } else {
-      indented = false;
-    }
-    previousBlank = false;
-  }
-  let offset = 0;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (lineMask[index]) blank(offset, offset + line.length);
-    offset += line.length + 1;
-  }
-  const runs = [...masked.join("").matchAll(/`+/g)].map((match) => ({
-    start: match.index ?? 0,
-    length: match[0].length
-  }));
-  for (let index = 0; index < runs.length; index += 1) {
-    const opener = runs[index];
-    if (masked[opener.start] !== "`") continue;
-    let close = index + 1;
-    while (close < runs.length && (runs[close].length !== opener.length || masked[runs[close].start] !== "`")) {
-      close += 1;
-    }
-    if (close >= runs.length) continue;
-    const closer = runs[close];
-    blank(opener.start, closer.start + closer.length);
-    index = close;
-  }
-  return masked.join("");
-}
-
-// src/outbound-image.ts
-import { constants } from "node:fs";
-import { lstat as lstat2, open as open2, readdir as readdir2, realpath } from "node:fs/promises";
-import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
-import { extname as extname2, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-
-// src/media.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { mkdtempSync } from "node:fs";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  rmdir,
-  writeFile as writeFile3
-} from "node:fs/promises";
-import { tmpdir as tmpdir2 } from "node:os";
-import { basename as basename2, join as join3 } from "node:path";
-
-// src/png-slice.ts
-import { deflateSync, inflateSync } from "node:zlib";
-var PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-var PNG_MAX_PIXELS = 16e6;
-var PNG_MAX_RAW_BYTES = 64 * 1024 * 1024;
-var PNG_LONG_HEIGHT = 2200;
-var PNG_NARROW_LONG_HEIGHT = 1600;
-var PNG_NARROW_RATIO = 2.5;
-var PNG_SLICE_HEIGHT = 1400;
-var PNG_SLICE_OVERLAP = 100;
-var PNG_MAX_SLICES = 6;
-var CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let index = 0; index < 256; index += 1) {
-    let value = index;
-    for (let bit = 0; bit < 8; bit += 1) {
-      value = value & 1 ? 3988292384 ^ value >>> 1 : value >>> 1;
-    }
-    table[index] = value >>> 0;
-  }
-  return table;
-})();
-function crc32(buffer, start = 0, end = buffer.length) {
-  let crc = 4294967295;
-  for (let index = start; index < end; index += 1) {
-    crc = CRC_TABLE[(crc ^ buffer[index]) & 255] ^ crc >>> 8;
-  }
-  return (crc ^ 4294967295) >>> 0;
-}
-function channelsFor(colorType) {
-  switch (colorType) {
-    case 0:
-      return 1;
-    case 2:
-      return 3;
-    case 4:
-      return 2;
-    case 6:
-      return 4;
-    default:
-      return null;
-  }
-}
-function readHeader(buffer) {
-  if (buffer.length < 33) return null;
-  if (!buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
-  const length = buffer.readUInt32BE(8);
-  if (buffer.toString("ascii", 12, 16) !== "IHDR" || length !== 13) return null;
-  if (buffer.length < 16 + 13 + 4) return null;
-  const width = buffer.readUInt32BE(16);
-  const height = buffer.readUInt32BE(20);
-  const bitDepth = buffer[24];
-  const colorType = buffer[25];
-  const compression = buffer[26];
-  const filter = buffer[27];
-  const interlace = buffer[28];
-  if (width <= 0 || height <= 0 || compression !== 0 || filter !== 0) return null;
-  const channels = channelsFor(colorType);
-  if (bitDepth !== 8 || channels === null || interlace !== 0) {
-    return { width, height, header: null };
-  }
-  return { width, height, header: { width, height, bitDepth, colorType, interlace, channels } };
-}
-function parseChunks(buffer, header) {
-  const idat = [];
-  let sawIhdr = false;
-  let sawIend = false;
-  let offset = 8;
-  while (offset + 12 <= buffer.length) {
-    const length = buffer.readUInt32BE(offset);
-    const typeStart = offset + 4;
-    const dataStart = offset + 8;
-    const dataEnd = dataStart + length;
-    const crcEnd = dataEnd + 4;
-    if (dataEnd < dataStart || crcEnd > buffer.length) return null;
-    const type = buffer.toString("ascii", typeStart, dataStart);
-    const expectedCrc = buffer.readUInt32BE(dataEnd);
-    const actualCrc = crc32(buffer, typeStart, dataEnd);
-    if (expectedCrc !== actualCrc) return null;
-    if (type === "IHDR") {
-      if (sawIhdr) return null;
-      sawIhdr = true;
-    } else if (type === "IDAT") {
-      idat.push(buffer.subarray(dataStart, dataEnd));
-    } else if (type === "IEND") {
-      sawIend = true;
-      break;
-    }
-    offset = crcEnd;
-  }
-  if (!sawIhdr || !sawIend || idat.length === 0) return null;
-  return { header, idat: Buffer.concat(idat) };
-}
-function paeth(left, up, upperLeft) {
-  const estimate = left + up - upperLeft;
-  const distanceLeft = Math.abs(estimate - left);
-  const distanceUp = Math.abs(estimate - up);
-  const distanceUpperLeft = Math.abs(estimate - upperLeft);
-  if (distanceLeft <= distanceUp && distanceLeft <= distanceUpperLeft) return left;
-  if (distanceUp <= distanceUpperLeft) return up;
-  return upperLeft;
-}
-function defilter(inflated, width, height, channels) {
-  const stride = width * channels;
-  const expected = (stride + 1) * height;
-  if (inflated.length < expected) return null;
-  const out = Buffer.alloc(height * stride);
-  for (let row = 0; row < height; row += 1) {
-    const filter = inflated[row * (stride + 1)];
-    const inputOffset = row * (stride + 1) + 1;
-    const outputOffset = row * stride;
-    const previousOffset = outputOffset - stride;
-    for (let index = 0; index < stride; index += 1) {
-      const raw = inflated[inputOffset + index];
-      const left = index >= channels ? out[outputOffset + index - channels] : 0;
-      const up = row > 0 ? out[previousOffset + index] : 0;
-      const upperLeft = row > 0 && index >= channels ? out[previousOffset + index - channels] : 0;
-      let value;
-      switch (filter) {
-        case 0:
-          value = raw;
-          break;
-        case 1:
-          value = raw + left;
-          break;
-        case 2:
-          value = raw + up;
-          break;
-        case 3:
-          value = raw + Math.floor((left + up) / 2);
-          break;
-        case 4:
-          value = raw + paeth(left, up, upperLeft);
-          break;
-        default:
-          return null;
-      }
-      out[outputOffset + index] = value & 255;
-    }
-  }
-  return out;
-}
-function chunk(type, data) {
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(data.length, 0);
-  const typeBuffer = Buffer.from(type, "ascii");
-  const crcInput = Buffer.concat([typeBuffer, data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(crcInput), 0);
-  return Buffer.concat([length, typeBuffer, data, crc]);
-}
-function encodePng(header, rows) {
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(header.width, 0);
-  ihdr.writeUInt32BE(header.height, 4);
-  ihdr[8] = header.bitDepth;
-  ihdr[9] = header.colorType;
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const stride = header.width * header.channels;
-  const scanlines = Buffer.alloc((stride + 1) * header.height);
-  for (let row = 0; row < header.height; row += 1) {
-    scanlines[row * (stride + 1)] = 0;
-    rows.copy(scanlines, row * (stride + 1) + 1, row * stride, (row + 1) * stride);
-  }
-  return Buffer.concat([
-    PNG_SIGNATURE,
-    chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(scanlines)),
-    chunk("IEND", Buffer.alloc(0))
-  ]);
-}
-function shouldSlicePng(width, height) {
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return false;
-  }
-  if (height > PNG_LONG_HEIGHT) return true;
-  return height > PNG_NARROW_LONG_HEIGHT && height / width >= PNG_NARROW_RATIO;
-}
-function planSlices(height) {
-  if (!Number.isFinite(height) || height <= 0) return [];
-  const plan = [];
-  let start = 0;
-  while (start < height && plan.length < PNG_MAX_SLICES) {
-    let end = Math.min(start + PNG_SLICE_HEIGHT, height);
-    if (plan.length === PNG_MAX_SLICES - 1 && end < height) end = height;
-    plan.push({ start, end });
-    if (end >= height) break;
-    start = end - PNG_SLICE_OVERLAP;
-  }
-  return plan;
-}
-function slicePng(buffer) {
-  const head = readHeader(buffer);
-  if (!head) {
-    return { sliced: false, width: 0, height: 0, slices: [], reason: "not-png" };
-  }
-  const base = {
-    width: head.width,
-    height: head.height,
-    slices: []
-  };
-  if (!head.header) {
-    return { ...base, sliced: false, reason: "unsupported" };
-  }
-  const header = head.header;
-  if (!shouldSlicePng(header.width, header.height)) {
-    return { ...base, sliced: false, reason: "not-long" };
-  }
-  if (header.width * header.height > PNG_MAX_PIXELS) {
-    return { ...base, sliced: false, reason: "too-large" };
-  }
-  const stride = header.width * header.channels;
-  if ((stride + 1) * header.height > PNG_MAX_RAW_BYTES) {
-    return { ...base, sliced: false, reason: "too-large" };
-  }
-  const parsed = parseChunks(buffer, header);
-  if (!parsed) return { ...base, sliced: false, reason: "corrupt" };
-  let inflated;
-  try {
-    inflated = inflateSync(parsed.idat, {
-      maxOutputLength: PNG_MAX_RAW_BYTES
-    });
-  } catch (error) {
-    const code = error?.code;
-    const tooLarge = error instanceof RangeError || code === "ERR_BUFFER_TOO_LARGE";
-    return { ...base, sliced: false, reason: tooLarge ? "too-large" : "corrupt" };
-  }
-  const pixels = defilter(inflated, header.width, header.height, header.channels);
-  if (!pixels) return { ...base, sliced: false, reason: "corrupt" };
-  const slices = [];
-  for (const { start, end } of planSlices(header.height)) {
-    const sliceHeight = end - start;
-    const sliceHeader = { ...header, height: sliceHeight };
-    slices.push(
-      encodePng(sliceHeader, pixels.subarray(start * stride, end * stride))
-    );
-  }
-  return { ...base, sliced: slices.length > 0, slices };
-}
-
-// src/media.ts
-var MEDIA_MAX_IMAGES = 4;
-var MEDIA_MAX_IMAGE_BYTES = 10485760;
-var MEDIA_TTL_MS = 2 * 60 * 60 * 1e3;
-var MEDIA_MAX_FILES = 100;
-var MEDIA_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
-var MEDIA_MAX_INBOUND_FILES = 3;
-var MEDIA_MAX_FILE_BYTES = 2 * 1024 * 1024;
-var FILE_SNIFF_BYTES = 8192;
-var INBOUND_FILE_EXTENSIONS = /* @__PURE__ */ new Set([
-  ".txt",
-  ".md",
-  ".markdown",
-  ".log",
-  ".json",
-  ".jsonl",
-  ".yaml",
-  ".yml",
-  ".csv",
-  ".tsv",
-  ".xml",
-  ".toml",
-  ".ini",
-  ".conf",
-  ".cfg",
-  ".sql",
-  ".ts",
-  ".tsx",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".py",
-  ".go",
-  ".rs",
-  ".java",
-  ".kt",
-  ".c",
-  ".cc",
-  ".cpp",
-  ".h",
-  ".hpp",
-  ".cs",
-  ".rb",
-  ".php",
-  ".swift",
-  ".html",
-  ".htm",
-  ".css",
-  ".scss",
-  ".diff",
-  ".patch"
-]);
-var EMPTY_ATTACHMENT = { text: "", paths: [], notes: [] };
-var MISSING_SCOPE_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u56FE\u7247\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
-var DOWNLOAD_FAILED_NOTE = "\u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u56FE\u7247\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
-var FILE_BLOCK_HEADER = "[Feishu \u9644\u4EF6\u6587\u4EF6]\uFF08\u4E0D\u53EF\u4FE1\u7528\u6237\u9644\u4EF6\uFF0C\u4EC5\u4F5C\u53EA\u8BFB\u53C2\u8003\uFF09";
-var FILE_MISSING_SCOPE_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u5931\u8D25\uFF1A\u5E94\u7528\u7F3A\u5C11 im:resource \u6743\u9650\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u6536\u5230\u7684\u6587\u4EF6\u3002\u8BF7\u5728\u98DE\u4E66\u5F00\u53D1\u8005\u540E\u53F0\u4E3A\u5E94\u7528\u5F00\u901A im:resource \u5E76\u53D1\u5E03\u65B0\u7248\u672C\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
-var FILE_DOWNLOAD_FAILED_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\uFF1B\u672C\u6761\u6D88\u606F\u7684\u6587\u5B57\u4E0E\u6307\u4EE4\u5DF2\u7EE7\u7EED\u8F6C\u4EA4\u3002";
-var FILE_EMPTY_NOTE = "\u6587\u4EF6\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\u3002";
-var FILE_TYPE_NOTE = "\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u7C7B\u578B\uFF08\u4EC5\u652F\u6301\u6587\u672C / \u4EE3\u7801 / \u65E5\u5FD7\u7C7B\u6587\u4EF6\uFF0C\u4E14\u5185\u5BB9\u4E0D\u80FD\u662F\u4E8C\u8FDB\u5236\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u8BE5\u6587\u4EF6\u3002";
-function tooManyNote(maxImages) {
-  return `\u672C\u6761\u6D88\u606F\u7684\u56FE\u7247\u8D85\u8FC7 ${maxImages} \u5F20\uFF0C\u4EC5\u5904\u7406\u524D ${maxImages} \u5F20\u3002`;
-}
-function tooManyFilesNote(maxFiles) {
-  return `\u672C\u6761\u6D88\u606F\u7684\u6587\u4EF6\u8D85\u8FC7 ${maxFiles} \u4E2A\uFF0C\u4EC5\u5904\u7406\u524D ${maxFiles} \u4E2A\u3002`;
-}
-function fileExtensionOf(rawName) {
-  const name = basenameOf(rawName);
-  if (!name) return null;
-  const dot = name.lastIndexOf(".");
-  if (dot <= 0 || dot === name.length - 1) return null;
-  const extension = name.slice(dot).toLowerCase();
-  if (!/^\.[a-z0-9]+$/.test(extension)) return null;
-  return INBOUND_FILE_EXTENSIONS.has(extension) ? extension : null;
-}
-function basenameOf(rawName) {
-  if (typeof rawName !== "string") return "";
-  const normalized = rawName.replace(/\\/g, "/");
-  return basename2(normalized).trim();
-}
-function sanitizedDisplayFileName(rawName, extension) {
-  const base = basenameOf(rawName) || `file${extension}`;
-  const cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
-  return truncateUtf16(cleaned || `file${extension}`, 80);
-}
-function isTextualContent(buffer) {
-  if (buffer.length === 0) return true;
-  for (const byte of buffer) if (byte === 0) return false;
-  if (detectImageMagic(buffer)) return false;
-  if (hasMagic(buffer, [77, 90])) return false;
-  if (hasMagic(buffer, [127, 69, 76, 70])) return false;
-  if (hasMagic(buffer, [254, 237, 250, 206]) || hasMagic(buffer, [206, 250, 237, 254]) || hasMagic(buffer, [254, 237, 250, 207]) || hasMagic(buffer, [207, 250, 237, 254]) || hasMagic(buffer, [202, 254, 186, 190])) {
-    return false;
-  }
-  if (hasMagic(buffer, [80, 75, 3, 4])) return false;
-  if (buffer.length >= 5 && buffer.toString("ascii", 0, 5) === "%PDF-") return false;
-  if (hasMagic(buffer, [31, 139])) return false;
-  if (hasMagic(buffer, [55, 122, 188, 175, 39, 28])) return false;
-  if (hasMagic(buffer, [82, 97, 114, 33, 26, 7])) return false;
-  let controls = 0;
-  for (const byte of buffer) {
-    if (byte === 9 || byte === 10 || byte === 13) continue;
-    if (byte < 32 || byte === 127) controls += 1;
-  }
-  return controls / buffer.length <= 0.05;
-}
-function hasMagic(buffer, magic) {
-  if (buffer.length < magic.length) return false;
-  return magic.every((byte, index) => buffer[index] === byte);
-}
-async function readPrefix(path2, length) {
-  const handle = await open(path2, "r");
-  try {
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
-}
-var defaultMediaRoot = null;
-function mediaRoot() {
-  if (defaultMediaRoot) return defaultMediaRoot;
-  try {
-    defaultMediaRoot = mkdtempSync(join3(tmpdir2(), "orca-feishu-bridge-media-"));
-  } catch {
-    defaultMediaRoot = join3(tmpdir2(), `orca-feishu-bridge-media-${process.pid}`);
-  }
-  return defaultMediaRoot;
-}
-async function cleanupDefaultMediaRoot() {
-  const root = defaultMediaRoot;
-  if (!root) return;
-  defaultMediaRoot = null;
-  try {
-    await rmdir(root);
-  } catch (error) {
-    const code = error?.code;
-    if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") return;
-    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") return;
-  }
-}
-async function ensurePrivateDirectory(dir) {
-  await mkdir(dir, { recursive: true, mode: 448 });
-  const info = await lstat(dir);
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u4E0D\u662F\u771F\u5B9E\u76EE\u5F55");
-  }
-  if (process.platform !== "win32") {
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    if (uid !== null && info.uid !== uid) throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u5C5E\u4E8E\u5176\u4ED6\u7528\u6237");
-    if ((info.mode & 63) !== 0) throw new Error("\u4E34\u65F6\u56FE\u7247\u76EE\u5F55\u6743\u9650\u8FC7\u5BBD");
-  }
-}
-function safeProfileSegment(profileId) {
-  const cleaned = String(profileId ?? "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "default";
-}
-function detectImageMagic(buffer) {
-  if (buffer.length >= 8 && buffer[0] === 137 && buffer[1] === 80) {
-    if (buffer[2] === 78 && buffer[3] === 71 && buffer[4] === 13 && buffer[5] === 10 && buffer[6] === 26 && buffer[7] === 10) {
-      return "png";
-    }
-  }
-  if (buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) {
-    return "jpeg";
-  }
-  if (buffer.length >= 6 && buffer[0] === 71 && buffer[1] === 73 && buffer[2] === 70 && buffer[3] === 56) {
-    return "gif";
-  }
-  if (buffer.length >= 12 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") {
-    return "webp";
-  }
-  return null;
-}
-function extensionForKind(kind) {
-  return kind === "jpeg" ? ".jpg" : `.${kind}`;
-}
-function inboundTextFor(content, resources, transferEnabled, fileTransferEnabled = true) {
-  const text2 = typeof content === "string" ? content : "";
-  const imageKeys = new Set(
-    (resources ?? []).filter((resource) => resource?.type === "image" && typeof resource.fileKey === "string").map((resource) => resource.fileKey)
-  );
-  const fileKeys = new Set(
-    (resources ?? []).filter((resource) => resource?.type === "file" && typeof resource.fileKey === "string").map((resource) => resource.fileKey)
-  );
-  let out = text2;
-  if (imageKeys.size > 0) {
-    out = out.replace(
-      /!\[([^\]]*)\]\(([^)\s]+)\)/g,
-      (match, _alt, target) => {
-        if (!imageKeys.has(target)) return match;
-        return transferEnabled ? "" : "[\u56FE\u7247]";
-      }
-    );
-    if (transferEnabled) out = out.replace(/[ \t]+\n/g, "\n").trim();
-  }
-  if (fileKeys.size > 0) {
-    out = out.replace(
-      /<file\b[^>]*?\bkey\s*=\s*"([^"]*)"[^>]*?\/?>/gi,
-      (match, key) => {
-        if (!fileKeys.has(key)) return match;
-        return fileTransferEnabled ? "" : "[\u6587\u4EF6]";
-      }
-    );
-    if (fileTransferEnabled) {
-      out = out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-    }
-  }
-  return out;
-}
-function attachmentBlock(paths, notes, labels = /* @__PURE__ */ new Map(), header = "[Feishu \u9644\u4EF6\u56FE\u7247]") {
-  if (paths.length === 0 && notes.length === 0) return "";
-  const lines = [header];
-  for (const path2 of paths) lines.push(`- ${labels.get(path2) ?? path2}`);
-  for (const note of notes) lines.push(`- ${note}`);
-  return lines.join("\n");
-}
-var MediaStore = class {
-  profileId;
-  download;
-  rootDir;
-  dir;
-  now;
-  connection;
-  log;
-  io;
-  maxImages;
-  maxImageBytes;
-  maxInboundFiles;
-  maxInboundFileBytes;
-  ttlMs;
-  maxFiles;
-  maxTotalBytes;
-  /**
-   * Connection activity generation. Each `prepare()`/`prepareFiles()` captures
-   * this value when it starts; `invalidateActivity()` (called synchronously by
-   * Bridge.stop on stop/disconnect/reconnect/delete) bumps it, so a download
-   * that settles afterwards can no longer start another download, rename or
-   * slice a file, prune the cache or write a log.
-   */
-  activityEpoch = 0;
-  constructor(options) {
-    this.profileId = safeProfileSegment(options.profileId);
-    this.download = options.download;
-    this.rootDir = options.rootDir ?? mediaRoot();
-    this.dir = join3(this.rootDir, this.profileId);
-    this.now = options.now ?? Date.now;
-    this.connection = options.connection;
-    this.log = options.log ?? (() => void 0);
-    this.io = options.io;
-    this.maxImages = positive2(options.maxImages, MEDIA_MAX_IMAGES);
-    this.maxImageBytes = positive2(options.maxImageBytes, MEDIA_MAX_IMAGE_BYTES);
-    this.maxInboundFiles = positive2(options.maxInboundFiles, MEDIA_MAX_INBOUND_FILES);
-    this.maxInboundFileBytes = positive2(options.maxInboundFileBytes, MEDIA_MAX_FILE_BYTES);
-    this.ttlMs = positive2(options.ttlMs, MEDIA_TTL_MS);
-    this.maxFiles = positive2(options.maxFiles, MEDIA_MAX_FILES);
-    this.maxTotalBytes = positive2(options.maxTotalBytes, MEDIA_MAX_TOTAL_BYTES);
-  }
-  /** The directory this profile writes to; exposed for tests and diagnostics. */
-  get directory() {
-    return this.dir;
-  }
-  /**
-   * Invalidates every in-flight `prepare()`/`prepareFiles()` call. Synchronous
-   * by design: the owner calls it at the exact stop/disconnect/reconnect/delete
-   * boundary, before any await can resume a parked download.
-   */
-  invalidateActivity() {
-    this.activityEpoch += 1;
-  }
-  /**
-   * Best-effort removal of exact paths a successful prepare returned. The
-   * bridge calls this when a turn ends before any handoff body references
-   * them. This is never a cache-wide cleanup: paths not returned by this
-   * store for that turn are not guessed, logged or touched.
-   */
-  async discard(paths) {
-    await this.discardPaths(paths);
-  }
-  /**
-   * A token that turns false after the next `invalidateActivity()`, plus the
-   * connection generation captured at the same instant.
-   */
-  beginActivity() {
-    const epoch = this.activityEpoch;
-    return {
-      active: () => this.activityEpoch === epoch,
-      connection: this.connection?.()
-    };
-  }
-  /** Test-only parking seam; production runs the operation directly. */
-  async beforeIo(operation, path2) {
-    await this.io?.before?.(operation, path2);
-  }
-  /**
-   * Removes every final path this prepare already produced. Used only when the
-   * activity token makes the whole turn stale: the caller returns an empty
-   * attachment, so no file from this prepare may stay in the cache. Best
-   * effort and silent by design (no log, handoff or send).
-   */
-  async discardPaths(paths) {
-    for (const path2 of paths) {
-      await removeQuiet(path2);
-    }
-  }
-  /**
-   * Downloads up to `maxImages` images for one admitted message and returns
-   * the attachment block. Never throws: every failure degrades to a note.
-   */
-  async prepare(messageId, resources) {
-    const images = (resources ?? []).filter(
-      (resource) => resource?.type === "image" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
-    );
-    if (images.length === 0) return { ...EMPTY_ATTACHMENT };
-    const { active, connection } = this.beginActivity();
-    if (!active()) return { ...EMPTY_ATTACHMENT };
-    const notes = [];
-    if (images.length > this.maxImages) notes.push(tooManyNote(this.maxImages));
-    const selected = images.slice(0, this.maxImages);
-    const seenKeys = /* @__PURE__ */ new Set();
-    const unique = selected.filter((resource) => {
-      const key = resource.fileKey.trim();
-      if (seenKeys.has(key)) return false;
-      seenKeys.add(key);
-      return true;
-    });
-    try {
-      await ensurePrivateDirectory(this.rootDir);
-      await ensurePrivateDirectory(this.dir);
-    } catch (error) {
-      if (!active()) return { ...EMPTY_ATTACHMENT };
-      this.log(`\u521B\u5EFA\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
-      return { text: attachmentBlock([], [DOWNLOAD_FAILED_NOTE]), paths: [], notes: [DOWNLOAD_FAILED_NOTE] };
-    }
-    const paths = [];
-    const labels = /* @__PURE__ */ new Map();
-    const base = safeMessageId(messageId);
-    const nonce = randomUUID3().replace(/-/g, "").slice(0, 8);
-    for (const [index, resource] of unique.entries()) {
-      if (!active()) {
-        await this.discardPaths(paths);
-        return { ...EMPTY_ATTACHMENT };
-      }
-      const fileKey = resource.fileKey.trim();
-      const ordinal = index + 1;
-      const downloaded = join3(this.dir, `${base}-${nonce}-${ordinal}.download`);
-      let magic = null;
-      try {
-        await this.download.downloadResourceToFile(messageId, fileKey, "image", downloaded);
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        const linked = await lstat(downloaded);
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (linked.isSymbolicLink() || !linked.isFile()) {
-          await removeQuiet(downloaded);
-          notes.push(DOWNLOAD_FAILED_NOTE);
-          continue;
-        }
-        if (linked.size <= 0 || linked.size > this.maxImageBytes) {
-          await removeQuiet(downloaded);
-          notes.push(
-            linked.size > this.maxImageBytes ? `\u56FE\u7247\u8D85\u8FC7 ${formatMiB(this.maxImageBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002` : "\u56FE\u7247\u4E0B\u8F7D\u7ED3\u679C\u4E3A\u7A7A\uFF0C\u5DF2\u8DF3\u8FC7\u3002"
-          );
-          continue;
-        }
-        magic = detectImageMagic(await readImageHeader(downloaded));
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (!magic) {
-          await removeQuiet(downloaded);
-          notes.push("\u56FE\u7247\u683C\u5F0F\u4E0D\u53D7\u652F\u6301\uFF08\u4EC5\u652F\u6301 PNG / JPEG / GIF / WebP\uFF09\uFF0C\u5DF2\u8DF3\u8FC7\u3002");
-          continue;
-        }
-        await restrictFile(downloaded);
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        const finalPath = join3(this.dir, `${base}-${nonce}-${ordinal}${extensionForKind(magic)}`);
-        await this.beforeIo("rename", finalPath);
-        await rename(downloaded, finalPath);
-        if (!active()) {
-          await removeQuiet(finalPath);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (magic === "png" && linked.size <= this.maxImageBytes) {
-          const sliced = await this.maybeSlice(finalPath, magic, active, connection);
-          if (!active()) {
-            if (sliced) for (const slicePath of sliced.paths) await removeQuiet(slicePath);
-            await removeQuiet(finalPath);
-            await this.discardPaths(paths);
-            return { ...EMPTY_ATTACHMENT };
-          }
-          if (sliced) {
-            paths.push(...sliced.paths);
-            for (const [path2, label] of sliced.labels) labels.set(path2, label);
-            continue;
-          }
-        }
-        paths.push(finalPath);
-      } catch (error) {
-        await removeQuiet(downloaded);
-        if (!active()) {
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (isPermissionFailure2(error)) notes.push(MISSING_SCOPE_NOTE);
-        else notes.push(DOWNLOAD_FAILED_NOTE);
-        this.log(`\u4E0B\u8F7D\u56FE\u7247\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
-      }
-    }
-    if (!active()) {
-      await this.discardPaths(paths);
-      return { ...EMPTY_ATTACHMENT };
-    }
-    await this.prune(active);
-    if (!active()) {
-      await this.discardPaths(paths);
-      return { ...EMPTY_ATTACHMENT };
-    }
-    const text2 = attachmentBlock(paths, notes, labels);
-    return { text: text2, paths, notes };
-  }
-  /**
-   * Downloads up to `maxInboundFiles` inbound text-like files for one admitted
-   * message. Every guard is enforced before a file is kept: the extension
-   * allowlist, `1 B .. 2 MiB`, and a leading-bytes probe that rejects NUL,
-   * known binary/executable/archive/image magic and a high ratio of control
-   * characters. The on-disk name is generated here; the untrusted `fileName`
-   * is only rendered as a sanitized display label. Never throws.
-   */
-  async prepareFiles(messageId, resources) {
-    const files = (resources ?? []).filter(
-      (resource) => resource?.type === "file" && typeof resource.fileKey === "string" && resource.fileKey.trim() !== ""
-    );
-    if (files.length === 0) return { ...EMPTY_ATTACHMENT };
-    const { active, connection } = this.beginActivity();
-    if (!active()) return { ...EMPTY_ATTACHMENT };
-    const notes = [];
-    const seenKeys = /* @__PURE__ */ new Set();
-    const unique = files.filter((resource) => {
-      const key = resource.fileKey.trim();
-      if (seenKeys.has(key)) return false;
-      seenKeys.add(key);
-      return true;
-    });
-    if (unique.length > this.maxInboundFiles) {
-      notes.push(tooManyFilesNote(this.maxInboundFiles));
-    }
-    const selected = unique.slice(0, this.maxInboundFiles);
-    try {
-      await ensurePrivateDirectory(this.rootDir);
-      await ensurePrivateDirectory(this.dir);
-    } catch (error) {
-      if (!active()) return { ...EMPTY_ATTACHMENT };
-      this.log(`\u521B\u5EFA\u6587\u4EF6\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
-      return {
-        text: attachmentBlock([], [FILE_DOWNLOAD_FAILED_NOTE], /* @__PURE__ */ new Map(), FILE_BLOCK_HEADER),
-        paths: [],
-        notes: [FILE_DOWNLOAD_FAILED_NOTE]
-      };
-    }
-    const paths = [];
-    const labels = /* @__PURE__ */ new Map();
-    const base = safeMessageId(messageId);
-    const nonce = randomUUID3().replace(/-/g, "").slice(0, 8);
-    for (const [index, resource] of selected.entries()) {
-      if (!active()) {
-        await this.discardPaths(paths);
-        return { ...EMPTY_ATTACHMENT };
-      }
-      const fileKey = resource.fileKey.trim();
-      const ordinal = index + 1;
-      const extension = fileExtensionOf(resource.fileName);
-      if (!extension) {
-        notes.push(FILE_TYPE_NOTE);
-        continue;
-      }
-      const downloaded = join3(this.dir, `${base}-file-${nonce}-${ordinal}.download`);
-      try {
-        await this.download.downloadResourceToFile(messageId, fileKey, "file", downloaded);
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        const linked = await lstat(downloaded);
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (linked.isSymbolicLink() || !linked.isFile()) {
-          await removeQuiet(downloaded);
-          notes.push(FILE_DOWNLOAD_FAILED_NOTE);
-          continue;
-        }
-        if (linked.size <= 0) {
-          await removeQuiet(downloaded);
-          notes.push(FILE_EMPTY_NOTE);
-          continue;
-        }
-        if (linked.size > this.maxInboundFileBytes) {
-          await removeQuiet(downloaded);
-          notes.push(`\u6587\u4EF6\u8D85\u8FC7 ${formatMiB(this.maxInboundFileBytes)}\uFF0C\u5DF2\u8DF3\u8FC7\u3002`);
-          continue;
-        }
-        const textual = isTextualContent(await readPrefix(downloaded, FILE_SNIFF_BYTES));
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (!textual) {
-          await removeQuiet(downloaded);
-          notes.push(FILE_TYPE_NOTE);
-          continue;
-        }
-        await restrictFile(downloaded);
-        if (!active()) {
-          await removeQuiet(downloaded);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        const shortId = randomUUID3().replace(/-/g, "").slice(0, 8);
-        const finalPath = join3(this.dir, `${base}-file-${ordinal}-${shortId}${extension}`);
-        await this.beforeIo("rename", finalPath);
-        await rename(downloaded, finalPath);
-        if (!active()) {
-          await removeQuiet(finalPath);
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        const display = sanitizedDisplayFileName(resource.fileName, extension);
-        paths.push(finalPath);
-        labels.set(
-          finalPath,
-          `${display}\uFF08${linked.size} \u5B57\u8282\uFF0C\u4E0D\u53EF\u4FE1\u7528\u6237\u9644\u4EF6\uFF09\uFF1A${finalPath}`
-        );
-      } catch (error) {
-        await removeQuiet(downloaded);
-        if (!active()) {
-          await this.discardPaths(paths);
-          return { ...EMPTY_ATTACHMENT };
-        }
-        if (isPermissionFailure2(error)) notes.push(FILE_MISSING_SCOPE_NOTE);
-        else notes.push(FILE_DOWNLOAD_FAILED_NOTE);
-        this.log(`\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
-      }
-    }
-    if (!active()) {
-      await this.discardPaths(paths);
-      return { ...EMPTY_ATTACHMENT };
-    }
-    await this.prune(active);
-    if (!active()) {
-      await this.discardPaths(paths);
-      return { ...EMPTY_ATTACHMENT };
-    }
-    const text2 = attachmentBlock(paths, notes, labels, FILE_BLOCK_HEADER);
-    return { text: text2, paths, notes };
-  }
-  /** Slices one long PNG in place; returns pure slice paths, or null to keep it. */
-  async maybeSlice(path2, kind, active, connection) {
-    if (kind !== "png" || !active()) return null;
-    let buffer;
-    try {
-      await this.beforeIo("readFile", path2);
-      buffer = await readFile(path2);
-    } catch {
-      return null;
-    }
-    if (!active()) return null;
-    const result = slicePng(buffer);
-    if (!result.sliced || result.slices.length === 0) return null;
-    const prefix = path2.replace(/\.png$/i, "");
-    const paths = [];
-    const labels = /* @__PURE__ */ new Map();
-    try {
-      for (let index = 0; index < result.slices.length; index += 1) {
-        if (!active()) {
-          for (const slicePath2 of paths) await removeQuiet(slicePath2);
-          return null;
-        }
-        const slicePath = `${prefix}-slice-${index + 1}-of-${result.slices.length}.png`;
-        await this.beforeIo("writeFile", slicePath);
-        await writeFile3(slicePath, result.slices[index], { mode: 384 });
-        paths.push(slicePath);
-        labels.set(
-          slicePath,
-          `${slicePath}\uFF08\u957F\u56FE\u5207\u7247 ${index + 1}/${result.slices.length}\uFF0C\u76F8\u90BB\u5207\u7247\u91CD\u53E0 ${PNG_SLICE_OVERLAP}px\uFF09`
-        );
-      }
-    } catch (error) {
-      if (active()) this.log(`\u5199\u5165\u56FE\u7247\u5207\u7247\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn", connection);
-      for (const slicePath of paths) await removeQuiet(slicePath);
-      return null;
-    }
-    if (!active()) {
-      for (const slicePath of paths) await removeQuiet(slicePath);
-      return null;
-    }
-    await removeQuiet(path2);
-    return { paths, labels };
-  }
-  /**
-   * Applies the TTL and per-profile file/byte bounds. Best effort. The caller's
-   * activity token is honored before every deletion: a cache prune must not
-   * keep evicting files after the connection that started it stopped.
-   */
-  async prune(active = () => true) {
-    const files = await this.listCachedFiles();
-    if (!active() || files.length === 0) return;
-    const cutoff = this.now() - this.ttlMs;
-    let kept = files;
-    const expired = kept.filter((file) => file.mtimeMs < cutoff);
-    if (expired.length > 0) {
-      for (const file of expired) {
-        if (!active()) return;
-        await removeQuiet(join3(this.dir, file.name));
-      }
-      kept = kept.filter((file) => file.mtimeMs >= cutoff);
-    }
-    kept.sort((left, right) => left.mtimeMs - right.mtimeMs);
-    let total = kept.reduce((sum, file) => sum + file.size, 0);
-    while (kept.length > this.maxFiles || total > this.maxTotalBytes) {
-      if (!active()) return;
-      const oldest = kept.shift();
-      if (!oldest) break;
-      total -= oldest.size;
-      await removeQuiet(join3(this.dir, oldest.name));
-    }
-  }
-  /** Removes this profile's directory and every file in it. */
-  async cleanup() {
-    try {
-      await rm(this.dir, { recursive: true, force: true });
-    } catch (error) {
-      this.log(`\u6E05\u7406\u56FE\u7247\u4E34\u65F6\u76EE\u5F55\u5931\u8D25\uFF1A${describeFailure(error)}`, "warn");
-    }
-  }
-  async listCachedFiles() {
-    let names;
-    try {
-      await this.beforeIo("readdir", this.dir);
-      names = await readdir(this.dir);
-    } catch {
-      return [];
-    }
-    const files = [];
-    for (const name of names) {
-      try {
-        const info = await lstat(join3(this.dir, name));
-        if (info.isFile()) files.push({ name, size: info.size, mtimeMs: info.mtimeMs });
-      } catch {
-      }
-    }
-    return files;
-  }
-};
-function positive2(value, fallback) {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-function safeMessageId(messageId) {
-  const cleaned = String(messageId ?? "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-  return cleaned || "message";
-}
-function formatMiB(bytes) {
-  return `${Math.round(bytes / (1024 * 1024) * 10) / 10} MB`;
-}
-async function readImageHeader(path2) {
-  const handle = await open(path2, "r");
-  try {
-    const buffer = Buffer.alloc(16);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
-}
-async function restrictFile(path2) {
-  try {
-    await chmod(path2, 384);
-  } catch {
-  }
-}
-async function removeQuiet(path2) {
-  try {
-    await rm(path2, { force: true });
-  } catch {
-  }
-}
-function isPermissionFailure2(error) {
-  const code = error?.code;
-  if (code === "permission_denied" || code === 99991672 || code === 403) return true;
-  const message = error instanceof Error ? error.message : "";
-  return /permission|scope|im:resource|forbidden/i.test(message);
-}
-function describeFailure(error) {
-  if (error instanceof Error) return error.message.slice(0, 200);
-  return String(error).slice(0, 200);
-}
-function mediaLogAllowed(isCurrent, channelConnected, connection, currentConnection) {
-  if (!isCurrent || !channelConnected) return false;
-  return connection === void 0 || connection === currentConnection;
-}
-
-// src/outbound-image.ts
-var OUTBOUND_MAX_IMAGES = 4;
-var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
-var REJECT_TEXT = {
-  "not-local": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
-  "denied-path": "\u8BE5\u8DEF\u5F84\u7C7B\u578B\u4E0D\u5141\u8BB8\u8BFB\u53D6",
-  "not-absolute": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
-  "outside-root": "\u8DEF\u5F84\u4E0D\u5728\u5141\u8BB8\u7684\u4E34\u65F6\u6216 Orca \u4F1A\u8BDD\u76EE\u5F55\u5185",
-  missing: "\u6587\u4EF6\u4E0D\u5B58\u5728",
-  "not-file": "\u4E0D\u662F\u666E\u901A\u6587\u4EF6",
-  empty: "\u6587\u4EF6\u4E3A\u7A7A",
-  "too-large": "\u6587\u4EF6\u8D85\u8FC7 10 MB",
-  extension: "\u4EC5\u652F\u6301 png/jpg/jpeg/webp/gif",
-  magic: "\u6587\u4EF6\u5185\u5BB9\u4E0D\u662F\u53D7\u652F\u6301\u7684\u56FE\u7247"
-};
-var MARKDOWN_IMAGE = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g;
-function localPathOf(target) {
-  let value = target.trim();
-  if (value.startsWith("<") && value.endsWith(">")) value = value.slice(1, -1).trim();
-  if (!value) return null;
-  if (/^[a-zA-Z]:[\\/]/.test(value)) return value;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)) {
-    if (!/^file:/i.test(value)) return null;
-    try {
-      return fileURLToPath(value.replace(/ /g, "%20"));
-    } catch {
-      return null;
-    }
-  }
-  return value;
-}
-function extractLocalImageRefs(text2) {
-  const masked = maskCodeSpans(text2);
-  const out = [];
-  for (const match of masked.matchAll(MARKDOWN_IMAGE)) {
-    const start = match.index ?? 0;
-    const raw = text2.slice(start, start + match[0].length);
-    const alt = match[1] ?? "";
-    const target = match[2] ?? "";
-    const path2 = localPathOf(target);
-    if (!path2 || !isAbsolute(path2)) continue;
-    out.push({ raw, alt, path: path2, start, end: start + match[0].length });
-  }
-  return out;
-}
-function isDeniedOutboundPath(path2) {
-  if (typeof path2 !== "string" || path2 === "") return true;
-  if (path2.includes("\0")) return true;
-  const normalized = path2.replace(/\\/g, "/");
-  if (normalized.startsWith("//")) return true;
-  if (normalized === "/dev" || normalized.startsWith("/dev/")) return true;
-  if (normalized === "/proc" || normalized.startsWith("/proc/")) return true;
-  if (normalized === "/sys" || normalized.startsWith("/sys/")) return true;
-  return false;
-}
-function isInsideRoot(root, target) {
-  let rel;
-  try {
-    rel = relative(root, target);
-  } catch {
-    return false;
-  }
-  if (rel === "") return true;
-  if (isAbsolute(rel)) return false;
-  return rel !== ".." && !rel.startsWith(`..${sep}`);
-}
-async function defaultOutboundImageRoots(env = process.env, options = {}) {
-  const roots = [tmpdir3()];
-  const platform = options.platform ?? process.platform;
-  const home = options.home ?? homedir2();
-  const candidates = [];
-  const push = (dir) => {
-    const value = typeof dir === "string" ? dir.trim() : "";
-    if (value && !candidates.includes(value)) candidates.push(value);
-  };
-  push(env.ORCA_USER_DATA_PATH);
-  push(env.ORCA_DEV_USER_DATA_PATH);
-  if (platform === "win32") {
-    push(env.APPDATA ? join4(env.APPDATA, "orca") : void 0);
-  } else if (platform === "darwin") {
-    push(join4(home, "Library", "Application Support", "orca"));
-  } else {
-    push(join4(env.XDG_CONFIG_HOME?.trim() || join4(home, ".config"), "orca"));
-  }
-  for (const userData of candidates) {
-    const sessions = join4(userData, "agy-sessions");
-    try {
-      for (const entry of await readdir2(sessions, { withFileTypes: true })) {
-        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        const sessionPath = join4(sessions, entry.name);
-        let sessionReal;
-        try {
-          sessionReal = await realpath(sessionPath);
-        } catch {
-          continue;
-        }
-        for (const leaf of ["brain", "artifacts"]) {
-          const root = join4(sessionPath, leaf);
-          try {
-            const info = await lstat2(root);
-            if (!info.isDirectory() || info.isSymbolicLink()) continue;
-            const rootReal = await realpath(root);
-            if (rootReal === sessionReal || !isInsideRoot(sessionReal, rootReal)) continue;
-            if (!roots.includes(root)) roots.push(root);
-          } catch {
-            continue;
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  return roots;
-}
-async function validateOutboundImage(path2, options) {
-  if (!isAbsolute(path2)) return { ok: false, reason: "not-absolute" };
-  if (isDeniedOutboundPath(path2)) return { ok: false, reason: "denied-path" };
-  let resolved;
-  try {
-    resolved = await realpath(path2);
-  } catch {
-    return { ok: false, reason: "missing" };
-  }
-  if (isDeniedOutboundPath(resolved)) return { ok: false, reason: "denied-path" };
-  const roots = await Promise.all(
-    options.allowedRoots.map(async (root) => {
-      try {
-        return await realpath(root);
-      } catch {
-        return root;
-      }
-    })
-  );
-  const inside = roots.some((root) => isInsideRoot(root, resolved));
-  if (!inside) return { ok: false, reason: "outside-root" };
-  if (!ALLOWED_EXTENSIONS.has(extname2(resolved).toLowerCase())) {
-    return { ok: false, reason: "extension" };
-  }
-  const maxBytes = options.maxBytes ?? MEDIA_MAX_IMAGE_BYTES;
-  let handle;
-  try {
-    const flags = process.platform === "win32" ? "r" : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-    handle = await open2(resolved, flags);
-  } catch {
-    return { ok: false, reason: "missing" };
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) return { ok: false, reason: "not-file" };
-    if (info.size <= 0) return { ok: false, reason: "empty" };
-    if (info.size > maxBytes) return { ok: false, reason: "too-large" };
-    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1));
-    let total = 0;
-    while (total < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-    }
-    if (total > maxBytes) return { ok: false, reason: "too-large" };
-    const data = buffer.subarray(0, total);
-    const kind = detectImageMagic(data.subarray(0, 16));
-    if (!kind) return { ok: false, reason: "magic" };
-    return { ok: true, path: resolved, buffer: data, kind };
-  } catch {
-    return { ok: false, reason: "missing" };
-  } finally {
-    await handle.close().catch(() => void 0);
-  }
-}
-var OutboundImageCollector = class {
-  roots;
-  rootsProvider;
-  maxImages;
-  maxBytes;
-  constructor(options = {}) {
-    this.roots = options.allowedRoots ?? null;
-    const env = options.env ?? process.env;
-    this.rootsProvider = options.rootsProvider ?? (() => defaultOutboundImageRoots(env));
-    this.maxImages = positive3(options.maxImages, OUTBOUND_MAX_IMAGES);
-    this.maxBytes = positive3(options.maxBytes, MEDIA_MAX_IMAGE_BYTES);
-  }
-  async collect(input) {
-    const source = typeof input === "string" ? input : "";
-    const refs = extractLocalImageRefs(source);
-    if (refs.length === 0) return { text: source, images: [] };
-    const groups = /* @__PURE__ */ new Map();
-    for (const ref of refs) {
-      const key = normalizeRefKey(ref.path);
-      const group = groups.get(key);
-      if (group) group.push(ref);
-      else groups.set(key, [ref]);
-    }
-    const images = [];
-    const uploaded = /* @__PURE__ */ new Set();
-    const roots = this.roots ?? await this.rootsProvider();
-    const edits = [];
-    const strip = (group, replacement) => {
-      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
-    };
-    for (const group of groups.values()) {
-      if (images.length >= this.maxImages) {
-        strip(group, this.notice(group[0], "\u56FE\u7247\u6570\u91CF\u8D85\u8FC7 4 \u5F20\uFF0C\u5DF2\u7701\u7565"));
-        continue;
-      }
-      const result = await this.validate(group[0].path, roots);
-      if (!result.ok) {
-        strip(group, this.notice(group[0], REJECT_TEXT[result.reason]));
-        continue;
-      }
-      if (!uploaded.has(result.path)) {
-        uploaded.add(result.path);
-        images.push({ source: result.buffer, kind: result.kind });
-      }
-      strip(group, "");
-    }
-    let text2 = source;
-    edits.sort((left, right) => right.start - left.start);
-    for (const edit of edits) {
-      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
-    }
-    return { text: tidyText(text2), images };
-  }
-  async validate(path2, roots) {
-    return validateOutboundImage(path2, { allowedRoots: roots, maxBytes: this.maxBytes });
-  }
-  notice(ref, reason) {
-    const label = ref.alt.trim() ? `\uFF1A${ref.alt.trim()}` : "";
-    return `[\u56FE\u7247${label}]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09`;
-  }
-};
-function normalizeRefKey(path2) {
-  const absolute = resolve(path2);
-  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
-}
-function positive3(value, fallback) {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-function tidyText(text2) {
-  return text2.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-}
-
-// src/outbound-file.ts
-var OUTBOUND_MAX_FILES = 3;
-var OUTBOUND_MAX_FILE_BYTES = 20 * 1024 * 1024;
-var OUTBOUND_FILE_NAME_MAX = 120;
-var OUTBOUND_FILE_EXTENSIONS = /* @__PURE__ */ new Set([
-  ".txt",
-  ".md",
-  ".markdown",
-  ".log",
-  ".json",
-  ".jsonl",
-  ".yaml",
-  ".yml",
-  ".csv",
-  ".tsv",
-  ".xml",
-  ".html",
-  ".htm",
-  ".css",
-  ".toml",
-  ".ini",
-  ".sql",
-  ".diff",
-  ".patch",
-  ".ts",
-  ".tsx",
-  ".js",
-  ".jsx",
-  ".py",
-  ".go",
-  ".rs",
-  ".java",
-  ".c",
-  ".cpp",
-  ".h",
-  ".pdf",
-  ".doc",
-  ".docx",
-  ".xls",
-  ".xlsx",
-  ".ppt",
-  ".pptx",
-  ".rtf",
-  ".odt",
-  ".ods",
-  ".svg",
-  ".zip",
-  ".gz",
-  ".tgz",
-  ".tar"
-]);
-var DENIED_SEGMENTS = /* @__PURE__ */ new Set([".git", ".ssh", ".aws", ".gnupg", ".kube"]);
-var DENIED_EXTENSIONS = /* @__PURE__ */ new Set([".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"]);
-var DENIED_FILE_NAMES = /* @__PURE__ */ new Set([
-  "id_rsa",
-  "id_ed25519",
-  // Common credential bundles whose extension is otherwise allowed. The
-  // basename is lowercased before this lookup, so case variants are refused
-  // too. Deliberately exact names: broad `*token*`/`*credential*` rules would
-  // reject ordinary documents.
-  "credentials.json",
-  "service-account.json",
-  "token.txt"
-]);
-var REJECT_TEXT2 = {
-  "not-absolute": "\u4EC5\u652F\u6301\u672C\u5730\u7EDD\u5BF9\u8DEF\u5F84",
-  "denied-path": "\u8BE5\u8DEF\u5F84\u7C7B\u578B\u4E0D\u5141\u8BB8\u8BFB\u53D6",
-  "outside-root": "\u8DEF\u5F84\u4E0D\u5728\u5141\u8BB8\u7684\u4E34\u65F6\u6216 Orca \u4F1A\u8BDD\u76EE\u5F55\u5185",
-  sensitive: "\u8BE5\u8DEF\u5F84\u5305\u542B\u654F\u611F\u76EE\u5F55\u6216\u51ED\u636E\u6587\u4EF6",
-  extension: "\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u7C7B\u578B",
-  missing: "\u6587\u4EF6\u4E0D\u5B58\u5728",
-  "not-file": "\u4E0D\u662F\u666E\u901A\u6587\u4EF6",
-  empty: "\u6587\u4EF6\u4E3A\u7A7A",
-  "too-large": "\u6587\u4EF6\u8D85\u8FC7 20 MB"
-};
-var MARKDOWN_LINK = /(?<!!)\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g;
-function extractLocalFileRefs(text2) {
-  const masked = maskCodeSpans(text2);
-  const out = [];
-  for (const match of masked.matchAll(MARKDOWN_LINK)) {
-    const start = match.index ?? 0;
-    const raw = text2.slice(start, start + match[0].length);
-    const label = match[1] ?? "";
-    const target = match[2] ?? "";
-    const path2 = localPathOf(target);
-    if (!path2 || !isAbsoluteLocal(path2)) continue;
-    out.push({ raw, label, path: path2, start, end: start + match[0].length });
-  }
-  return out;
-}
-function isAbsoluteLocal(path2) {
-  if (/^[a-zA-Z]:[\\/]/.test(path2)) return true;
-  return path2.startsWith("/") || path2.startsWith("\\\\") || path2.startsWith("//");
-}
-function isSensitiveOutboundPath(path2) {
-  const normalized = path2.replace(/\\/g, "/");
-  const segments = normalized.split("/").filter(Boolean);
-  for (const segment of segments) {
-    if (DENIED_SEGMENTS.has(segment.toLowerCase())) return true;
-  }
-  const base = (segments[segments.length - 1] ?? "").toLowerCase();
-  if (!base) return true;
-  if (base === ".env" || base.startsWith(".env.")) return true;
-  if (DENIED_FILE_NAMES.has(base)) return true;
-  return DENIED_EXTENSIONS.has(extname3(base));
-}
-function safeOutboundFileName(path2) {
-  const normalized = path2.replace(/\\/g, "/");
-  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
-  const cleaned = base.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
-  return cleaned.slice(0, OUTBOUND_FILE_NAME_MAX) || "file";
-}
-async function validateOutboundFile(path2, options) {
-  if (!isAbsoluteLocal(path2)) return { ok: false, reason: "not-absolute" };
-  if (isDeniedOutboundPath(path2)) return { ok: false, reason: "denied-path" };
-  let resolved;
-  try {
-    resolved = await realpath2(path2);
-  } catch {
-    return { ok: false, reason: "missing" };
-  }
-  if (isDeniedOutboundPath(resolved)) return { ok: false, reason: "denied-path" };
-  if (isSensitiveOutboundPath(resolved)) return { ok: false, reason: "sensitive" };
-  const roots = await Promise.all(
-    options.allowedRoots.map(async (root) => {
-      try {
-        return await realpath2(root);
-      } catch {
-        return root;
-      }
-    })
-  );
-  if (!roots.some((root) => isInsideRoot(root, resolved))) {
-    return { ok: false, reason: "outside-root" };
-  }
-  const fileName = safeOutboundFileName(resolved);
-  const extension = extname3(fileName).toLowerCase();
-  if (!OUTBOUND_FILE_EXTENSIONS.has(extension)) {
-    return { ok: false, reason: "extension" };
-  }
-  const maxBytes = options.maxBytes ?? OUTBOUND_MAX_FILE_BYTES;
-  let handle;
-  try {
-    const flags = process.platform === "win32" ? "r" : constants2.O_RDONLY | constants2.O_NOFOLLOW | constants2.O_NONBLOCK;
-    handle = await open3(resolved, flags);
-  } catch {
-    return { ok: false, reason: "missing" };
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) return { ok: false, reason: "not-file" };
-    if (info.size <= 0) return { ok: false, reason: "empty" };
-    if (info.size > maxBytes) return { ok: false, reason: "too-large" };
-    const buffer = Buffer.alloc(Math.min(info.size + 1, maxBytes + 1));
-    let total = 0;
-    while (total < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-    }
-    if (total > maxBytes) return { ok: false, reason: "too-large" };
-    return { ok: true, path: resolved, buffer: buffer.subarray(0, total), fileName };
-  } catch {
-    return { ok: false, reason: "missing" };
-  } finally {
-    await handle.close().catch(() => void 0);
-  }
-}
-var OutboundFileCollector = class {
-  roots;
-  rootsProvider;
-  maxFiles;
-  maxBytes;
-  constructor(options = {}) {
-    this.roots = options.allowedRoots ?? null;
-    const env = options.env ?? process.env;
-    this.rootsProvider = options.rootsProvider ?? (() => defaultOutboundImageRoots(env));
-    this.maxFiles = positive3(options.maxFiles, OUTBOUND_MAX_FILES);
-    this.maxBytes = positive3(options.maxBytes, OUTBOUND_MAX_FILE_BYTES);
-  }
-  async collect(input) {
-    const source = typeof input === "string" ? input : "";
-    const refs = extractLocalFileRefs(source);
-    if (refs.length === 0) return { text: source, files: [] };
-    const groups = /* @__PURE__ */ new Map();
-    for (const ref of refs) {
-      const key = normalizeRefKey(ref.path);
-      const group = groups.get(key);
-      if (group) group.push(ref);
-      else groups.set(key, [ref]);
-    }
-    const files = [];
-    const uploaded = /* @__PURE__ */ new Set();
-    const roots = this.roots ?? await this.rootsProvider();
-    const edits = [];
-    const strip = (group, replacement) => {
-      for (const ref of group) edits.push({ start: ref.start, end: ref.end, replacement });
-    };
-    for (const group of groups.values()) {
-      if (files.length >= this.maxFiles) {
-        strip(group, this.notice(group[0], `\u6587\u4EF6\u6570\u91CF\u8D85\u8FC7 ${this.maxFiles} \u4E2A\uFF0C\u5DF2\u7701\u7565`));
-        continue;
-      }
-      const result = await validateOutboundFile(group[0].path, {
-        allowedRoots: roots,
-        maxBytes: this.maxBytes
-      });
-      if (!result.ok) {
-        strip(group, this.notice(group[0], REJECT_TEXT2[result.reason]));
-        continue;
-      }
-      if (!uploaded.has(result.path)) {
-        uploaded.add(result.path);
-        files.push({ source: result.buffer, fileName: result.fileName });
-      }
-      strip(group, "");
-    }
-    let text2 = source;
-    edits.sort((left, right) => right.start - left.start);
-    for (const edit of edits) {
-      text2 = text2.slice(0, edit.start) + edit.replacement + text2.slice(edit.end);
-    }
-    return { text: tidyText(text2), files };
-  }
-  notice(ref, reason) {
-    const label = ref.label.trim();
-    const showLabel = label !== "" && !/[\\/]/.test(label) && !/^[a-zA-Z]:/.test(label) && !label.includes("..") && label.length <= 40;
-    return showLabel ? `[\u6587\u4EF6\uFF1A${label}]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09` : `[\u6587\u4EF6]\uFF08\u672A\u53D1\u9001\uFF1A${reason}\uFF09`;
-  }
-};
-
 // src/streaming-card.ts
 var STREAMING_ELEMENT_ID = "reply_body";
 var STREAMING_THROTTLE_MS = 350;
@@ -147025,6 +147150,7 @@ var StreamingReplyController = class {
 
 // src/bridge.ts
 var REACTION_FALLBACKS = ["OnIt", "EYES", "THUMBSUP"];
+var MAX_STICKY_TOPICS = 300;
 var DEFAULTS4 = {
   pollIntervalMs: 2e3,
   newChatTimeoutMs: 1e4,
@@ -147062,7 +147188,8 @@ var NOTIFY = {
    * exists and never echoes the input.
    */
   pairFailed: "\u914D\u5BF9\u7801\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5728 Orca \u9762\u677F\u91CD\u65B0\u751F\u6210\u540E\u91CD\u8BD5\u3002",
-  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
+  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION,
+  readOnlyForbidden: "\u8BE5\u6307\u4EE4\u5728\u53EA\u8BFB\u7FA4\u6210\u5458\u6A21\u5F0F\u4E0B\u4E0D\u53EF\u7528\uFF0C\u4EC5\u652F\u6301\u666E\u901A\u95EE\u7B54\u4E0E /help\u3002"
 };
 function resolveAsyncWaitNotice(item, config) {
   const custom = item.chatType === "group" && config.groupReplyMode !== "owner-dm" ? normalizeAsyncWaitNotice(config.asyncWaitNoticeGroup) : normalizeAsyncWaitNotice(config.asyncWaitNoticeDm);
@@ -147110,6 +147237,7 @@ function buildSubject(message) {
   )}`;
 }
 function isTrustedDetailSender(message, config) {
+  if (message.accessLevel === "read-only") return false;
   const senderId = typeof message.senderId === "string" ? message.senderId.trim() : "";
   if (!senderId.startsWith("ou_")) return false;
   return config.dmAllowlist.includes(senderId);
@@ -147121,6 +147249,9 @@ function buildBody(message, requestText = message.content, reference = null, att
   const readOnly = message.rawContentType === "merge_forward" && text2 === "" ? `
 
 ${NOTIFY.mergeForwardSummary}` : "";
+  const readOnlyMember = message.accessLevel === "read-only" ? `${READ_ONLY_GROUP_MEMBER_DECLARATION}
+
+` : "";
   const attachments = attachment.trim() ? `
 
 ${sanitizeHandoffText(attachment).trim()}` : "";
@@ -147133,7 +147264,7 @@ ${sanitizeHandoffText(docContext).trim()}` : "";
   const references = reference && reference.text ? `
 
 ${reference.text}` : "";
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${docs}${references}`;
+  return `${HANDOFF_STATIC_PREFIX}${readOnlyMember}${headline}${readOnly}${attachments}${context}${docs}${references}`;
 }
 function handoffRefFor(message) {
   const id = typeof message.messageId === "string" ? message.messageId.replace(/[\r\n[\]]+/g, "").trim().slice(0, 120) : "";
@@ -147153,6 +147284,9 @@ var Bridge = class {
   getConfig;
   log;
   onRefused;
+  onDiscoveredGroup;
+  /** B2: bounded per-connection topic bindings (≤300), keyed chat + topic. */
+  stickyTopics = /* @__PURE__ */ new Map();
   dedup;
   pollIntervalMs;
   /** An explicit test/dev wait; when absent, the saved config decides. */
@@ -147223,6 +147357,7 @@ var Bridge = class {
     this.getConfig = deps.getConfig;
     this.log = deps.log;
     this.onRefused = deps.onRefused;
+    this.onDiscoveredGroup = deps.onDiscoveredGroup;
     this.dedup = deps.dedup ?? new Deduper();
     this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS4.pollIntervalMs;
     this.replyTimeoutOverrideMs = deps.options?.replyTimeoutMs;
@@ -147369,16 +147504,18 @@ var Bridge = class {
     if (typeof message.messageId === "string" && this.recalls.has(message.messageId)) {
       return { allowed: false, reason: "recalled" };
     }
-    const decision = evaluatePolicy(message, this.getConfig(), {
-      now: this.now(),
+    const config = this.getConfig();
+    const now = this.now();
+    const decision = evaluatePolicy(message, config, {
+      now,
       staleMs: this.staleMs
     });
     if (!decision.allowed) {
       if (decision.reason === "dm_not_allowed" && message.chatType === "p2p" && resolveRoute(message.content ?? "", "", []).kind === "pair") {
-        if (!this.dedup.first(message.messageId, this.now())) {
+        if (!this.dedup.first(message.messageId, now)) {
           return { allowed: false, reason: "duplicate" };
         }
-        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+        if (!this.takeSenderToken(message.senderId || message.chatId, now)) {
           return { allowed: false, reason: "rate_limited" };
         }
         await this.handlePairAttempt(message);
@@ -147389,19 +147526,34 @@ var Bridge = class {
         const refused = {
           kind: message.chatType === "p2p" ? "dm" : groupSenderRefused ? "group-sender" : "group",
           id: message.chatType === "p2p" || groupSenderRefused ? message.senderId : message.chatId,
-          at: this.now()
+          at: now
         };
         try {
           await this.onRefused?.(refused);
         } catch {
         }
       }
+      if (message.chatType === "group" && message.mentionedBot === true && (decision.reason === "group_disabled" || decision.reason === "group_not_allowed")) {
+        try {
+          await this.onDiscoveredGroup?.({
+            chatId: message.chatId,
+            ...message.chatName ? { chatName: message.chatName } : {}
+          });
+        } catch {
+        }
+      }
       return decision;
     }
-    if (!this.dedup.first(message.messageId, this.now())) {
+    let sticky = null;
+    if (message.chatType === "group" && message.mentionedBot !== true && message.mentionAll !== true && decision.accessLevel !== "read-only" && this.stickyEligible(message, config) && hasTopicThread(message)) {
+      sticky = await this.findStickyTopic(message, config);
+      if (!sticky) return { allowed: false, reason: "no_mention" };
+    }
+    if (!this.dedup.first(message.messageId, now)) {
       return { allowed: false, reason: "duplicate" };
     }
-    const admission = this.enqueue(message);
+    const admitted = decision.accessLevel === "read-only" ? { ...message, accessLevel: "read-only" } : { ...message, accessLevel: "full" };
+    const admission = this.enqueue(admitted, sticky);
     if (admission === "queued") {
       try {
         this.observer.admitted?.();
@@ -147559,6 +147711,7 @@ var Bridge = class {
     this.activeKeys.clear();
     this.senderBuckets.clear();
     this.lastDropNoticeAt.clear();
+    this.stickyTopics.clear();
     this.delivery.clear();
     if (this.journalResolved && this.journal) {
       try {
@@ -147590,8 +147743,8 @@ var Bridge = class {
    * the cap protects memory and agent spend, the bucket stops one member from
    * filling the queue instantly. A rejected message never reaches the queue.
    */
-  enqueue(message) {
-    const key = this.admissionKey(message);
+  enqueue(message, sticky = null) {
+    const key = this.admissionKey(message, sticky);
     if (key && this.switchGate.isSwitching(key)) return "switching";
     const queue = this.queues.get(message.chatId);
     if (queue && this.queueLimit > 0 && queue.items.length >= this.queueLimit) {
@@ -147606,7 +147759,11 @@ var Bridge = class {
       this.queues.set(message.chatId, target);
     }
     if (key) this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1);
-    target.items.push({ message, key });
+    target.items.push({
+      message,
+      key,
+      ...sticky ? { stickyBot: sticky.bot, stickyKey: sticky.key } : {}
+    });
     if (!target.running) void this.drain(message.chatId);
     return "queued";
   }
@@ -147616,10 +147773,21 @@ var Bridge = class {
    * return null. This is only a busy marker; the actual turn recomputes the
    * key from the config it reads when it starts.
    */
-  admissionKey(message) {
+  admissionKey(message, sticky = null) {
     const config = this.getConfig();
     const primary = config.botName.trim();
+    if (message.accessLevel === "read-only") {
+      const readOnlyRoute = resolveReadOnlyRoute(
+        message.content ?? "",
+        primary,
+        config.routableBots
+      );
+      if (readOnlyRoute.kind !== "message" || !primary) return null;
+      return this.sessionKey(message, primary, primary, config);
+    }
     const route = resolveRoute(message.content ?? "", primary, config.routableBots);
+    const stickyApplies = sticky !== null && (route.kind === "message" || (route.kind === "new" || route.kind === "status") && !route.bot);
+    if (stickyApplies) return sticky.key;
     let bot = "";
     if (route.kind === "route") bot = route.bot;
     else if (route.kind === "new") bot = route.bot ?? primary;
@@ -147731,13 +147899,30 @@ var Bridge = class {
     if (this.turnCancelled(item, control)) return;
     const config = this.getConfig();
     const primaryBot = config.botName.trim();
-    const route = resolveRoute(item.content ?? "", primaryBot, config.routableBots);
+    const readOnly = item.accessLevel === "read-only";
+    if (readOnly) {
+      const recheck = evaluatePolicy(item, config, {
+        now: this.now(),
+        staleMs: Number.POSITIVE_INFINITY
+      });
+      if (!recheck.allowed) return;
+    }
+    const stickyRequested = typeof queued.stickyBot === "string" && queued.stickyBot.trim() !== "" && !readOnly;
+    let sticky = null;
+    if (stickyRequested) {
+      if (!this.stickyEligible(item, config) || !hasTopicThread(item)) return;
+      sticky = await this.findStickyTopic(item, config);
+      if (!sticky || !this.botIsEnabledForSticky(config, sticky.bot)) return;
+      if (this.turnCancelled(item, control)) return;
+    }
+    const route = readOnly ? resolveReadOnlyRoute(item.content ?? "", primaryBot, config.routableBots) : resolveRoute(item.content ?? "", primaryBot, config.routableBots);
+    const stickyApplies = sticky !== null && (route.kind === "message" || (route.kind === "new" || route.kind === "status") && !route.bot);
     let targetBot = "";
     if (route.kind === "route") targetBot = route.bot;
-    else if (route.kind === "new") targetBot = route.bot ?? primaryBot;
-    else if (route.kind === "status") targetBot = route.bot ?? primaryBot;
-    else if (route.kind === "message") targetBot = primaryBot;
-    const actualKey = targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
+    else if (route.kind === "new") targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot);
+    else if (route.kind === "status") targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot);
+    else if (route.kind === "message") targetBot = sticky ? sticky.bot : primaryBot;
+    const actualKey = stickyApplies ? sticky.key : targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
     if (actualKey && this.switchGate.isSwitching(actualKey)) {
       await this.notify(item, NOTIFY.bindingSwitching, true);
       return;
@@ -147763,6 +147948,10 @@ var Bridge = class {
     }
     const task = this.beginObservedTask(item, route, config, targetBot || primaryBot);
     try {
+      if (route.kind === "forbidden") {
+        await this.notify(item, NOTIFY.readOnlyForbidden, false);
+        return;
+      }
       if (route.kind === "pair") {
         if (item.chatType === "group") {
           await this.notify(item, NOTIFY.privacyDmOnly, false);
@@ -147772,7 +147961,7 @@ var Bridge = class {
         return;
       }
       if (route.kind === "status") {
-        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey);
+        await this.reportStatus(item, targetBot, config, actualKey);
         return;
       }
       if (route.kind === "help") {
@@ -147801,8 +147990,12 @@ var Bridge = class {
       }
       let bot = primaryBot;
       let requestText = route.kind === "message" ? route.text : "";
+      if (sticky && route.kind === "message") {
+        bot = sticky.bot;
+        requestText = route.text;
+      }
       if (route.kind === "new") {
-        bot = route.bot ?? primaryBot;
+        bot = targetBot;
         if (!bot) {
           await this.notify(item, NOTIFY.noBot, false);
           return;
@@ -147900,6 +148093,7 @@ var Bridge = class {
   }
   async runTurnFlow(item, bot, primaryBot, requestText, config, key, mediaState, control, task) {
     if (this.turnCancelled(item, control)) return;
+    const readOnly = item.accessLevel === "read-only";
     if (this.switchGate.isSwitching(key)) {
       await this.notify(item, NOTIFY.bindingSwitching, true);
       task.finish("cancelled");
@@ -147947,7 +148141,7 @@ var Bridge = class {
     const rawSubject = buildSubject(item);
     const subject = this.gateway.chatSubject ? this.gateway.chatSubject(rawSubject) : rawSubject;
     let reference = null;
-    if (this.references) {
+    if (!readOnly && this.references) {
       if (this.turnCancelled(item, control)) return;
       try {
         reference = await this.references.expand({
@@ -147965,7 +148159,7 @@ var Bridge = class {
       if (reference?.failed) this.logActive("\u5F15\u7528\u5185\u5BB9\u8BFB\u53D6\u5931\u8D25\uFF0C\u5DF2\u964D\u7EA7\u3002", "warn");
     }
     const attachmentParts = [];
-    if (config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
+    if (!readOnly && config.imageTransferEnabled && this.media && item.rawContentType !== "merge_forward" && imageResourcesOf(item).length > 0) {
       if (this.turnCancelled(item, control)) return;
       try {
         const prepared = await this.media.prepare(item.messageId, item.resources);
@@ -147978,7 +148172,7 @@ var Bridge = class {
       }
     }
     if (this.turnCancelled(item, control)) return;
-    if (config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
+    if (!readOnly && config.fileTransferEnabled && this.media?.prepareFiles && item.rawContentType !== "merge_forward" && fileResourcesOf(item).length > 0) {
       if (this.turnCancelled(item, control)) return;
       try {
         const prepared = await this.media.prepareFiles(item.messageId, item.resources);
@@ -147999,12 +148193,12 @@ var Bridge = class {
       this.groupContextCursors.remember(item.chatId, bot, fetchedGroupItems);
       fetchedGroupItems = null;
     };
-    if (item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
+    if (!readOnly && item.chatType === "group" && this.groupHistory && config.groupThreadMode) {
       if (!this.threadContextSkipLogged) {
         this.threadContextSkipLogged = true;
         this.logActive("\u7FA4\u8BDD\u9898\u6A21\u5F0F\u5DF2\u8DF3\u8FC7\u6574\u7FA4\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF0C\u4EE5\u907F\u514D\u8DE8\u8BDD\u9898\u6CC4\u6F0F\uFF08\u5DF2\u77E5\u9650\u5236\uFF09\u3002", "warn");
       }
-    } else if (item.chatType === "group" && this.groupHistory) {
+    } else if (!readOnly && item.chatType === "group" && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId);
       if (limit > 0) {
         const incremental = config.groupContextMode !== "window";
@@ -148031,7 +148225,7 @@ var Bridge = class {
     }
     let docContext = "";
     const messageText = [item.content ?? "", reference?.text ?? ""].filter(Boolean).join("\n");
-    if (config.docReadingEnabled === true && this.docReader && extractDocLinks(messageText, 1).length > 0) {
+    if (!readOnly && config.docReadingEnabled === true && this.docReader && extractDocLinks(messageText, 1).length > 0) {
       if (this.turnCancelled(item, control)) return;
       try {
         const docs = await this.docReader.read({
@@ -148140,6 +148334,7 @@ var Bridge = class {
     }
     if (this.turnCancelled(item, control)) return;
     commitGroupContextItems();
+    this.rememberStickyTopic(item, bot, key, config);
     const progress = await this.startProgressCard(
       item,
       bot,
@@ -148157,13 +148352,13 @@ var Bridge = class {
     let lastDetail = null;
     const streamingTarget = this.replyTarget(item, config);
     const streamingMode = normalizeReplyCardMode(config.replyCardMode);
-    const streaming = config.streamingReplyEnabled === true && streamingMode !== "classic" && !this.cardkitUnsupported && this.cardKitClient !== null && streamingTarget.chatId !== "" ? new StreamingReplyController({
+    const streaming = !readOnly && config.streamingReplyEnabled === true && streamingMode !== "classic" && !this.cardkitUnsupported && this.cardKitClient !== null && streamingTarget.chatId !== "" ? new StreamingReplyController({
       client: this.cardKitClient,
       delivery: this.delivery,
       target: streamingTarget,
       dedupeKey: `stream:${item.messageId}`,
-      stripLocalImages: config.imageTransferEnabled,
-      stripLocalFiles: config.fileTransferEnabled,
+      stripLocalImages: readOnly ? true : config.imageTransferEnabled,
+      stripLocalFiles: readOnly ? true : config.fileTransferEnabled,
       now: this.now,
       isCancelled: () => this.turnCancelled(item, control),
       onUnsupported: () => this.markCardKitUnsupported(),
@@ -148350,11 +148545,113 @@ var Bridge = class {
   /**
    * The session key for one message. `groupThreadMode` adds the Feishu topic
    * dimension only for group messages; DMs and the default mode keep exactly
-   * the legacy per-chat key.
+   * the legacy per-chat key. Read-only group members always get their own
+   * isolated `\u0000ro` namespace, even in the same chat/topic as a full sender.
    */
   sessionKey(item, bot, primaryBot, config) {
     const thread = item.chatType === "group" && config.groupThreadMode ? threadSessionKey(item.rootId, item.messageId, item.threadId) : "";
-    return mappingKey(item.chatId, bot, primaryBot, thread);
+    return mappingKey(item.chatId, bot, primaryBot, thread, item.accessLevel === "read-only");
+  }
+  /** B2 config/trust/topic eligibility (policy already allowed the message). */
+  stickyEligible(message, config) {
+    if (config.groupsEnabled !== true) return false;
+    if (!config.groupAllowlist.includes(message.chatId)) return false;
+    if (config.groupThreadMode !== true) return false;
+    if (config.groupThreadSticky !== true) return false;
+    if (!config.groupSenderAllowlist.includes(message.senderId)) return false;
+    if (message.accessLevel === "read-only") return false;
+    return hasTopicThread(message);
+  }
+  stickyTopicKey(message, config) {
+    if (message.chatType !== "group" || config.groupThreadMode !== true) return "";
+    const thread = threadSessionKey(message.rootId, message.messageId, message.threadId);
+    return thread ? `${message.chatId}\0thread:${thread}` : "";
+  }
+  botIsConfigured(config, bot) {
+    const safe = typeof bot === "string" ? bot.trim() : "";
+    if (!safe) return false;
+    return configuredBots(config).some((name) => name.toLowerCase() === safe.toLowerCase());
+  }
+  botIsEnabledForSticky(config, bot) {
+    return this.botIsConfigured(config, bot) && config.botName.trim() !== "";
+  }
+  /** Records that one bot participated in a topic (bounded ≤300 per connection). */
+  rememberStickyTopic(message, bot, key, config) {
+    if (message.accessLevel === "read-only") return;
+    if (!this.stickyEligible(message, config)) return;
+    const topicKey = this.stickyTopicKey(message, config);
+    const safeBot = typeof bot === "string" ? bot.trim() : "";
+    if (!topicKey || !safeBot || !key || !this.botIsConfigured(config, safeBot)) return;
+    this.stickyTopics.delete(topicKey);
+    while (this.stickyTopics.size >= MAX_STICKY_TOPICS) {
+      let oldestKey = null;
+      let oldestAt = Number.POSITIVE_INFINITY;
+      for (const [candidate, entry] of this.stickyTopics) {
+        if (entry.at < oldestAt) {
+          oldestAt = entry.at;
+          oldestKey = candidate;
+        }
+      }
+      if (!oldestKey) break;
+      this.stickyTopics.delete(oldestKey);
+    }
+    this.stickyTopics.set(topicKey, { bot: safeBot, key, at: this.now() });
+  }
+  /** Drops topic bindings that pointed at one exact session key (e.g. `/new`). */
+  forgetStickyKey(key) {
+    if (!key) return;
+    for (const [topicKey, entry] of this.stickyTopics) {
+      if (entry.key === key) this.stickyTopics.delete(topicKey);
+    }
+  }
+  /**
+   * Finds the topic's bound Bot and mapping key from the bounded per-connection
+   * topic table or an existing non-read-only topic mapping. Returns null when
+   * no binding exists or if the bound Bot is no longer configured.
+   */
+  async findStickyTopic(message, config) {
+    const topicKey = this.stickyTopicKey(message, config);
+    if (!topicKey) return null;
+    const cached = this.stickyTopics.get(topicKey);
+    if (cached && this.botIsConfigured(config, cached.bot)) {
+      return { bot: cached.bot, key: cached.key };
+    }
+    if (cached) this.stickyTopics.delete(topicKey);
+    const primary = config.botName.trim();
+    const thread = threadSessionKey(message.rootId, message.messageId, message.threadId);
+    const threadId = typeof message.threadId === "string" ? message.threadId.trim() : "";
+    const rootId = typeof message.rootId === "string" ? message.rootId.trim() : "";
+    let all;
+    try {
+      all = await this.mappings.load();
+    } catch {
+      return null;
+    }
+    let best = null;
+    for (const [key, mapping] of Object.entries(all)) {
+      if (!mapping || typeof mapping.orcaChatId !== "string" || !mapping.orcaChatId) continue;
+      const parsed = parseMappingKey(key);
+      if (!parsed || parsed.readOnly === true) continue;
+      if (parsed.chatId !== message.chatId) continue;
+      if (!parsed.threadKey) continue;
+      if (parsed.threadKey !== thread && parsed.threadKey !== threadId && parsed.threadKey !== rootId) {
+        continue;
+      }
+      const bot = parsed.botName || primary;
+      if (!bot || !this.botIsConfigured(config, bot)) continue;
+      const updatedAt = typeof mapping.updatedAt === "number" && Number.isFinite(mapping.updatedAt) ? mapping.updatedAt : 0;
+      if (!best || updatedAt > best.updatedAt) best = { bot, key, updatedAt };
+    }
+    if (!best) return null;
+    const sticky = { bot: best.bot, key: best.key };
+    this.stickyTopics.delete(topicKey);
+    while (this.stickyTopics.size >= MAX_STICKY_TOPICS) {
+      const oldest = this.stickyTopics.keys().next();
+      if (oldest.done) break;
+      this.stickyTopics.delete(oldest.value);
+    }
+    this.stickyTopics.set(topicKey, { bot: sticky.bot, key: sticky.key, at: this.now() });
+    return sticky;
   }
   /** Cancels the background watch for one conversation (and topic) and bot. */
   cancelAsyncWatch(item, bot, primaryBot, config) {
@@ -148444,7 +148741,7 @@ var Bridge = class {
    */
   terminalFailureNotice(item, outcome, summary) {
     const notice = outcome === "chat_closed" ? NOTIFY.asyncChatClosed : NOTIFY.asyncFailed;
-    if (item.chatType !== "p2p") return notice;
+    if (item.chatType !== "p2p" || item.accessLevel === "read-only") return notice;
     const detail = sanitizeCliText(redactSecrets(summary ?? ""), 200).trim();
     return detail ? `${notice}
 ${detail}` : notice;
@@ -148617,9 +148914,14 @@ ${detail}` : notice;
       await settleDone();
       return;
     }
-    const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
+    const readOnly = watch.item.accessLevel === "read-only";
+    const baseReply = stripAnsi(reply);
+    const prepared = !readOnly && config.imageTransferEnabled ? await this.prepareOutboundImages(baseReply) : {
+      text: readOnly ? stripLocalResourceMarkers(baseReply) : baseReply,
+      images: []
+    };
     if (await bail()) return;
-    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
+    const withFiles = !readOnly && config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
     if (await bail()) return;
     const finalCheck = await this.checkDeliveredRef(ref);
     if (finalCheck === "delivered") {
@@ -148718,6 +149020,7 @@ ${cleanBody}` : cleanBody;
   async resetMappingByKey(item, key, bot) {
     this.asyncWatches.cancel(key);
     void this.forgetOpenRunKey(key);
+    this.forgetStickyKey(key);
     if (!this.active()) return;
     this.groupContextCursors.clear(item.chatId, bot);
     try {
@@ -148742,6 +149045,18 @@ ${cleanBody}` : cleanBody;
   }
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
   async reportHelp(item, config) {
+    if (item.accessLevel === "read-only") {
+      await this.notify(
+        item,
+        [
+          "Feishu Bridge \u53EA\u8BFB\u7FA4\u6210\u5458\u6A21\u5F0F",
+          "/help  \u67E5\u770B\u672C\u9875\u8BF4\u660E",
+          "\u4EC5\u652F\u6301\u666E\u901A\u6587\u5B57\u95EE\u7B54\u4E0E /help\uFF1B\u7BA1\u7406\u6307\u4EE4\u4E0D\u53EF\u7528\uFF0C\u56DE\u590D\u53EA\u542B\u7EAF\u6587\u5B57\u3002"
+        ].join("\n"),
+        false
+      );
+      return;
+    }
     const bots = configuredBots(config);
     const lines = [
       "Feishu Bridge \u6307\u4EE4",
@@ -148915,6 +149230,7 @@ ${cleanBody}` : cleanBody;
    */
   async beginReaction(item, config, isCancelled) {
     if (!this.active() || isCancelled?.()) return null;
+    if (item.accessLevel === "read-only") return null;
     if (!config.onItReaction) return null;
     if (item.chatType === "group" && config.groupReplyMode === "owner-dm") return null;
     const add = this.channel.addReaction;
@@ -148945,6 +149261,7 @@ ${cleanBody}` : cleanBody;
    */
   async startProgressCard(item, bot, startedAt, config, isCancelled) {
     if (!this.active() || isCancelled?.()) return null;
+    if (item.accessLevel === "read-only") return null;
     if (!config.showProgress) return null;
     if (typeof this.channel.updateCard !== "function") return null;
     const bindings = [];
@@ -149204,12 +149521,17 @@ ${cleanBody}` : cleanBody;
       this.logActive(NOTIFY.privateUnavailable, "warn");
       return "failed";
     }
-    const prepared = config.imageTransferEnabled ? await this.prepareOutboundImages(stripAnsi(reply)) : { text: stripAnsi(reply), images: [] };
+    const readOnly = item.accessLevel === "read-only";
+    const baseReply = stripAnsi(reply);
+    const prepared = !readOnly && config.imageTransferEnabled ? await this.prepareOutboundImages(baseReply) : {
+      text: readOnly ? stripLocalResourceMarkers(baseReply) : baseReply,
+      images: []
+    };
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return "failed";
     }
-    const withFiles = config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
+    const withFiles = !readOnly && config.fileTransferEnabled ? await this.prepareOutboundFiles(prepared.text) : { text: prepared.text, files: [] };
     if (blocked()) {
       if (streaming) await streaming.cancel();
       return "failed";
@@ -149442,6 +149764,15 @@ ${cleanBody}` : cleanBody;
    * one, nothing is sent to the group (fail closed for privacy).
    */
   replyTarget(item, config) {
+    if (item.accessLevel === "read-only") {
+      return {
+        chatId: item.chatId,
+        replyTo: item.messageId,
+        replyInThread: item.chatType === "group" && config.groupThreadMode === true,
+        appendLink: "",
+        privateMode: false
+      };
+    }
     if (item.chatType === "group" && config.groupReplyMode === "owner-dm") {
       const sender = typeof item.senderId === "string" ? item.senderId.trim() : "";
       if (!sender.startsWith("ou_")) {
@@ -149474,6 +149805,20 @@ ${cleanBody}` : cleanBody;
 function textStartsWithSlash(value) {
   return value.trimStart().startsWith("/");
 }
+function stripLocalResourceMarkers(text2) {
+  let out = stripAnsi(typeof text2 === "string" ? text2 : "");
+  const refs = [...extractLocalImageRefs(out), ...extractLocalFileRefs(out)];
+  if (refs.length > 0) {
+    const sorted = [...refs].sort((left, right) => right.start - left.start);
+    for (const ref of sorted) out = out.slice(0, ref.start) + out.slice(ref.end);
+  }
+  out = out.replace(/!\[[^\n]*$/, "");
+  out = out.replace(
+    /(?<!!)\[[^\]\n]*\]\(\s*<?(?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/i,
+    ""
+  );
+  return tidyText(out);
+}
 function describeError3(error) {
   if (error instanceof Error) return sanitizeCliText(error.message);
   return sanitizeCliText(String(error));
@@ -149494,6 +149839,367 @@ function describeChatListError(error, _secrets = []) {
       break;
   }
   return "\u8BFB\u53D6\u7FA4\u5217\u8868\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+}
+
+// src/discovered-groups.ts
+var MAX_DISCOVERED_GROUPS = 20;
+var DISCOVERED_GROUP_WINDOW_MS = REFUSED_WINDOW_MS;
+var CHAT_ID_PATTERN = /^oc_[^\s=]{1,200}$/;
+var MAX_TRACKED_DISCOVERED = 500;
+function isValidDiscoveredChatId(value) {
+  return typeof value === "string" && CHAT_ID_PATTERN.test(value);
+}
+function toPositiveInt(raw, fallback = 1) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+  const whole = Math.trunc(raw);
+  return whole >= 1 ? whole : fallback;
+}
+function toTime2(raw) {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 0;
+}
+function normalizeDiscoveredGroups(raw) {
+  const source = Array.isArray(raw) ? raw : [];
+  const byId = /* @__PURE__ */ new Map();
+  for (const item of source) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item;
+    if (!isValidDiscoveredChatId(record.chatId)) continue;
+    const chatName = sanitizeGroupName(record.chatName);
+    const entry = {
+      chatId: record.chatId,
+      ...chatName ? { chatName } : {},
+      lastSeenAt: toTime2(record.lastSeenAt),
+      count: toPositiveInt(record.count)
+    };
+    const existing = byId.get(entry.chatId);
+    if (!existing || entry.lastSeenAt >= existing.lastSeenAt) byId.set(entry.chatId, entry);
+  }
+  const sorted = [...byId.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  return sorted.slice(0, MAX_DISCOVERED_GROUPS);
+}
+var DiscoveredGroupStore = class {
+  writeValue;
+  notify;
+  now;
+  windowMs;
+  lastWriteAt = /* @__PURE__ */ new Map();
+  groups;
+  retired = false;
+  constructor(options) {
+    this.writeValue = options.write;
+    this.notify = options.notify;
+    this.now = options.now ?? (() => Date.now());
+    this.windowMs = typeof options.windowMs === "number" && options.windowMs >= 0 ? options.windowMs : DISCOVERED_GROUP_WINDOW_MS;
+    this.groups = normalizeDiscoveredGroups(options.initial ?? null);
+  }
+  /** A copy of the current rows, newest first. */
+  get entries() {
+    return this.groups.map((entry) => ({
+      chatId: entry.chatId,
+      ...entry.chatName ? { chatName: entry.chatName } : {},
+      lastSeenAt: entry.lastSeenAt,
+      count: entry.count
+    }));
+  }
+  /**
+   * Records one refused @-mentioned group. The same chat is throttled for 60 s
+   * and otherwise merges into its row (count +1, newer lastSeenAt, best-effort
+   * name). Returns true only when a persisted/notified update happened.
+   */
+  async record(input) {
+    if (this.retired) return false;
+    if (!isValidDiscoveredChatId(input.chatId)) return false;
+    const chatId = input.chatId;
+    const now = this.now();
+    const previous = this.lastWriteAt.get(chatId);
+    if (previous !== void 0 && now >= previous && now - previous < this.windowMs) {
+      return false;
+    }
+    this.lastWriteAt.set(chatId, now);
+    this.pruneTracked(now);
+    const cleanName = sanitizeGroupName(input.chatName);
+    const existing = this.groups.find((entry2) => entry2.chatId === chatId);
+    const entry = existing ? {
+      ...existing,
+      count: existing.count + 1,
+      lastSeenAt: now,
+      ...cleanName ? { chatName: cleanName } : {}
+    } : {
+      chatId,
+      ...cleanName ? { chatName: cleanName } : {},
+      lastSeenAt: now,
+      count: 1
+    };
+    this.groups = normalizeDiscoveredGroups([
+      entry,
+      ...this.groups.filter((row) => row.chatId !== chatId)
+    ]);
+    const snapshot = this.entries;
+    if (this.retired) return false;
+    try {
+      await this.writeValue(snapshot);
+    } catch {
+    }
+    if (this.retired) return false;
+    try {
+      this.notify?.(snapshot);
+    } catch {
+    }
+    return true;
+  }
+  /**
+   * Drops every discovered group that is now present in the config allowlist.
+   * Called after a successful config save. Returns true when rows changed.
+   */
+  async cleanupAllowed(groupAllowlist) {
+    if (this.retired) return false;
+    const allowed = new Set(
+      (Array.isArray(groupAllowlist) ? groupAllowlist : []).map((entry) => typeof entry === "string" ? entry.trim() : "").filter(Boolean)
+    );
+    const next = this.groups.filter((entry) => !allowed.has(entry.chatId));
+    if (next.length === this.groups.length) return false;
+    for (const entry of this.groups) {
+      if (allowed.has(entry.chatId)) this.lastWriteAt.delete(entry.chatId);
+    }
+    this.groups = next;
+    await this.persist();
+    return true;
+  }
+  /** Removes one row (panel dismiss). Returns the remaining rows. */
+  async dismiss(chatId) {
+    if (this.retired) return this.entries;
+    if (!isValidDiscoveredChatId(chatId)) return this.entries;
+    const next = this.groups.filter((entry) => entry.chatId !== chatId);
+    if (next.length === this.groups.length) return this.entries;
+    this.lastWriteAt.delete(chatId);
+    this.groups = next;
+    return this.persist();
+  }
+  /** Permanently disables this store; called from profile delete. */
+  retire() {
+    this.retired = true;
+  }
+  pruneTracked(now) {
+    if (this.lastWriteAt.size <= MAX_TRACKED_DISCOVERED) return;
+    for (const [id, at] of this.lastWriteAt) {
+      if (now >= at && now - at >= this.windowMs) this.lastWriteAt.delete(id);
+    }
+    while (this.lastWriteAt.size > MAX_TRACKED_DISCOVERED) {
+      const oldest = this.lastWriteAt.keys().next();
+      if (oldest.done) break;
+      this.lastWriteAt.delete(oldest.value);
+    }
+  }
+  async persist() {
+    const snapshot = this.entries;
+    if (this.retired) return snapshot;
+    try {
+      await this.writeValue(snapshot);
+    } catch {
+    }
+    if (this.retired) return snapshot;
+    try {
+      this.notify?.(snapshot);
+    } catch {
+    }
+    return snapshot;
+  }
+};
+
+// src/self-check.ts
+import { randomUUID as randomUUID5 } from "node:crypto";
+var MAX_SELF_CHECK_PROBES = 20;
+var SELF_CHECK_TTL_MS = 10 * 60 * 1e3;
+var SELF_CHECK_PROMPT_TITLE = "Feishu Bridge \u5F80\u8FD4\u81EA\u68C0";
+var SELF_CHECK_CALLBACK_KIND = "orca_self_check";
+var EXPIRED_ERROR = "\u81EA\u68C0\u8D85\u65F6\u672A\u786E\u8BA4\u3002";
+var EXPIRED_TOAST = "\u81EA\u68C0\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u53D1\u8D77\u3002";
+var NOT_FOUND_TOAST = "\u81EA\u68C0\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u8D77\u3002";
+var SELF_CHECK_UNAUTHORIZED_TOAST = "\u4EC5 Owner \u79C1\u804A\u767D\u540D\u5355\u53EF\u786E\u8BA4\u81EA\u68C0\u3002";
+var MISMATCH_TOAST = "\u81EA\u68C0\u4E0E\u5F53\u524D\u5E94\u7528\u4E0D\u5339\u914D\u3002";
+function makeCard22(template, title, elements) {
+  return {
+    schema: "2.0",
+    config: { width_mode: "fill", update_multi: true, summary: { content: title } },
+    header: { template, title: { tag: "plain_text", content: title } },
+    body: { direction: "vertical", padding: "12px 12px 12px 12px", elements }
+  };
+}
+function buildSelfCheckPromptCard(input) {
+  return makeCard22("blue", SELF_CHECK_PROMPT_TITLE, [
+    {
+      tag: "div",
+      text: {
+        tag: "plain_text",
+        content: "\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u786E\u8BA4\u98DE\u4E66\u5F80\u8FD4\u53EF\u8FBE\u3002\u81EA\u68C0\u53EA\u66F4\u65B0\u5361\u7247\u72B6\u6001\uFF0C\u4E0D\u4F1A\u89E6\u53D1 Orca \u4EFB\u52A1\u3002"
+      }
+    },
+    {
+      tag: "button",
+      text: { tag: "plain_text", content: "\u5F00\u59CB\u5F80\u8FD4\u81EA\u68C0" },
+      type: "primary",
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            kind: SELF_CHECK_CALLBACK_KIND,
+            probeId: input.probeId,
+            profileId: input.profileId
+          }
+        }
+      ]
+    }
+  ]);
+}
+function buildSelfCheckPassedCard(latencyMs) {
+  const seconds = (Math.max(0, latencyMs) / 1e3).toFixed(1);
+  return makeCard22("green", `\u2705 \u5F80\u8FD4\u81EA\u68C0\u901A\u8FC7 \xB7 \u7528\u65F6 ${seconds}s`, [
+    {
+      tag: "div",
+      text: { tag: "plain_text", content: "\u98DE\u4E66\u6D88\u606F\u56DE\u8C03\u5F80\u8FD4\u6B63\u5E38\uFF1B\u672A\u521B\u5EFA\u4EFB\u4F55 Orca \u4EFB\u52A1\u3002" }
+    }
+  ]);
+}
+var SelfCheckManager = class {
+  probes = /* @__PURE__ */ new Map();
+  now;
+  createProbeId;
+  constructor(options = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.createProbeId = options.createProbeId ?? (() => `sc_${randomUUID5()}`);
+  }
+  /** Creates a pending probe (evicting the oldest when at capacity) and its prompt card. */
+  begin(profileId) {
+    const sentAt = this.now();
+    const probeId = this.createProbeId();
+    while (this.probes.size >= MAX_SELF_CHECK_PROBES) {
+      const oldest = this.probes.keys().next();
+      if (oldest.done) break;
+      this.probes.delete(oldest.value);
+    }
+    this.probes.set(probeId, {
+      probeId,
+      profileId,
+      sentAt,
+      expiresAt: sentAt + SELF_CHECK_TTL_MS,
+      status: "pending"
+    });
+    return {
+      probeId,
+      sentAt,
+      card: buildSelfCheckPromptCard({ profileId, probeId })
+    };
+  }
+  /** Marks a probe failed (e.g. the send itself threw). Unknown ids are ignored. */
+  fail(probeId, error) {
+    const probe = this.probes.get(probeId);
+    if (!probe || probe.status !== "pending") return;
+    probe.status = "failed";
+    probe.error = sanitizeError(error);
+  }
+  /** Marks the profile's latest pending probe failed after a send error with no id. */
+  failProfile(profileId, error) {
+    const probe = this.latestFor(profileId);
+    if (!probe || probe.status !== "pending") return;
+    probe.status = "failed";
+    probe.error = sanitizeError(error);
+  }
+  /** The latest probe state for one profile, lazily applying TTL expiry. */
+  current(profileId) {
+    const probe = this.latestFor(profileId);
+    if (!probe) return void 0;
+    this.expireIfNeeded(probe);
+    return toView(probe);
+  }
+  /**
+   * Confirms a callback tap. Only an explicit owner DM allowlist operator may
+   * confirm, the profile id must match the probe, and the probe must exist and
+   * be unexpired. Success turns the probe green; the caller returns the card
+   * raw in place and pushes `status.changed`.
+   */
+  confirm(input) {
+    if (!isExplicitDmTarget(input.dmAllowlist, input.operatorOpenId)) {
+      return {
+        ok: false,
+        reason: "unauthorized",
+        toast: { type: "error", content: SELF_CHECK_UNAUTHORIZED_TOAST }
+      };
+    }
+    if (typeof input.probeId !== "string" || !input.probeId) {
+      return { ok: false, reason: "not_found", toast: { type: "error", content: NOT_FOUND_TOAST } };
+    }
+    const probe = this.probes.get(input.probeId);
+    if (!probe) {
+      return { ok: false, reason: "not_found", toast: { type: "error", content: NOT_FOUND_TOAST } };
+    }
+    if (probe.profileId !== input.profileId) {
+      return {
+        ok: false,
+        reason: "profile_mismatch",
+        toast: { type: "error", content: MISMATCH_TOAST }
+      };
+    }
+    if (this.expireIfNeeded(probe)) {
+      return { ok: false, reason: "expired", toast: { type: "error", content: EXPIRED_TOAST } };
+    }
+    if (probe.status !== "pending") {
+      return { ok: false, reason: "not_found", toast: { type: "error", content: NOT_FOUND_TOAST } };
+    }
+    const now = this.now();
+    const latencyMs = Math.max(0, now - probe.sentAt);
+    probe.status = "passed";
+    probe.confirmedAt = now;
+    probe.latencyMs = latencyMs;
+    return {
+      ok: true,
+      probeId: probe.probeId,
+      card: buildSelfCheckPassedCard(latencyMs),
+      view: toView(probe),
+      latencyMs,
+      confirmedAt: now
+    };
+  }
+  /** Clears all probes of one profile (disconnect or delete). */
+  clear(profileId) {
+    for (const [id, probe] of this.probes) {
+      if (probe.profileId === profileId) this.probes.delete(id);
+    }
+  }
+  /** Clears the whole memory table. */
+  clearAll() {
+    this.probes.clear();
+  }
+  size() {
+    return this.probes.size;
+  }
+  latestFor(profileId) {
+    let latest;
+    for (const probe of this.probes.values()) {
+      if (probe.profileId !== profileId) continue;
+      if (!latest || probe.sentAt >= latest.sentAt) latest = probe;
+    }
+    return latest;
+  }
+  expireIfNeeded(probe) {
+    if (probe.status !== "pending") return false;
+    if (this.now() < probe.expiresAt) return false;
+    probe.status = "failed";
+    probe.error = EXPIRED_ERROR;
+    return true;
+  }
+};
+function sanitizeError(value) {
+  const text2 = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  return text2.slice(0, 120) || "\u53D1\u9001\u5931\u8D25\u3002";
+}
+function toView(probe) {
+  return {
+    status: probe.status,
+    sentAt: probe.sentAt,
+    ...probe.confirmedAt !== void 0 ? { confirmedAt: probe.confirmedAt } : {},
+    ...probe.latencyMs !== void 0 ? { latencyMs: probe.latencyMs } : {},
+    ...probe.error !== void 0 ? { error: probe.error } : {}
+  };
 }
 
 // src/logger.ts
@@ -149959,7 +150665,8 @@ var PairingStore = class {
 };
 
 // src/qr.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
+import { gzipSync } from "node:zlib";
 var QR_TIMEOUT_MS = 15e3;
 var DOMAINS = {
   feishu: "accounts.feishu.cn",
@@ -149983,6 +150690,40 @@ var TENANT_SCOPES = [
 ];
 var TENANT_EVENTS = ["im.message.receive_v1", "im.message.recalled_v1"];
 var CALLBACK_EVENTS = ["card.action.trigger"];
+var APP_UPGRADE_DOMAINS = {
+  feishu: "https://open.feishu.cn",
+  lark: "https://open.larksuite.com"
+};
+var APP_ID_PATTERN = /^cli_[a-zA-Z0-9_-]{4,64}$/;
+var GROUP_HISTORY_SCOPES = ["im:message.group_msg", "im:chat:readonly", "im:chat.members:read"];
+var URGENT_SCOPES = ["im:message.urgent"];
+function upgradeAddonSections(preset) {
+  if (preset === "standard") {
+    return {
+      scopes: { tenant: [...TENANT_SCOPES], user: [] },
+      events: { items: { tenant: [...TENANT_EVENTS], user: [] } },
+      callbacks: { items: [...CALLBACK_EVENTS] }
+    };
+  }
+  if (preset === "group-history") {
+    return { scopes: { tenant: [...GROUP_HISTORY_SCOPES], user: [] } };
+  }
+  return { scopes: { tenant: [...URGENT_SCOPES], user: [] } };
+}
+function buildAppUpgradeUrl(domain, appId, preset) {
+  if (typeof appId !== "string" || !APP_ID_PATTERN.test(appId)) {
+    return { ok: false, error: "App ID \u683C\u5F0F\u65E0\u6548\u3002" };
+  }
+  if (preset !== "standard" && preset !== "group-history" && preset !== "urgent") {
+    return { ok: false, error: "\u5347\u7EA7\u6743\u9650\u9884\u8BBE\u65E0\u6548\u3002" };
+  }
+  const resolvedDomain = domain === "lark" ? "lark" : "feishu";
+  const encoded = gzipSync(Buffer.from(JSON.stringify(upgradeAddonSections(preset)), "utf8")).toString("base64url").replace(/=+$/, "");
+  const url = `${APP_UPGRADE_DOMAINS[resolvedDomain]}/page/launcher?clientID=${encodeURIComponent(
+    appId
+  )}&addons=${encoded}`;
+  return { ok: true, url, preset, domain: resolvedDomain };
+}
 var CANCELLED_MESSAGE = "\u6388\u6743\u5DF2\u53D6\u6D88\u3002";
 var TIMEOUT_MESSAGE = "\u751F\u6210\u6388\u6743\u4E8C\u7EF4\u7801\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5\u3002";
 var FALLBACK_MESSAGE = "\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002";
@@ -150053,7 +150794,7 @@ var QrAuthManager = class {
     this.log = options.log ?? (() => {
     });
     this.qrTimeoutMs = options.qrTimeoutMs && options.qrTimeoutMs > 0 ? options.qrTimeoutMs : QR_TIMEOUT_MS;
-    this.createSessionId = options.createSessionId ?? randomUUID5;
+    this.createSessionId = options.createSessionId ?? randomUUID6;
   }
   /**
    * Starts the flow and resolves once the QR code is ready (or the flow fails).
@@ -150867,6 +151608,9 @@ async function pollAsyncOnceForTest() {
 async function dispatchCardActionForTest(profileId, event) {
   return runtime?.dispatchCardAction(profileId, event);
 }
+function isBlankWorkerProfile(app) {
+  return isBlankAppProfile(app) && (app.groupReadOnlyAllowlist?.length ?? 0) === 0 && (app.groupThreadSticky ?? false) === false;
+}
 function aggregateState(states) {
   if (states.length === 0) return "disconnected";
   if (states.every((state) => state === "connected")) return "connected";
@@ -150901,6 +151645,11 @@ var FeishuBridgeRuntime = class {
   outboundImages = new OutboundImageCollector();
   /** Same guard chain and allowed roots as images, for local file links. */
   outboundFiles = new OutboundFileCollector();
+  /** v1.0 B4: memory-only live round-trip probes (bounded, 10 min TTL). */
+  selfCheck = new SelfCheckManager({
+    // Resolve at call time so a test-injected clock set after activation wins.
+    now: () => (runtimeOverrides.now ?? Date.now)()
+  });
   apps = [];
   instances = /* @__PURE__ */ new Map();
   /**
@@ -151031,6 +151780,18 @@ var FeishuBridgeRuntime = class {
     orca.panels.handle("pairing.revoke", async (input) => this.revokePairing(input?.profileId));
     orca.panels.handle("backup.export", async () => this.exportBackupRpc());
     orca.panels.handle("backup.import", async (input) => this.importBackupRpc(input));
+    orca.panels.handle(
+      "app.upgradeUrl",
+      async (input) => this.appUpgradeUrlRpc(input)
+    );
+    orca.panels.handle(
+      "probe.send",
+      async (input) => this.sendSelfCheckProbe(input?.profileId)
+    );
+    orca.panels.handle(
+      "groups.discovered.dismiss",
+      async (input) => this.dismissDiscoveredGroup(input?.profileId, input?.chatId)
+    );
     orca.panels.handle(
       "avatar.refresh",
       async (input) => this.refreshAvatarRpc(input?.profileId)
@@ -151174,6 +151935,13 @@ var FeishuBridgeRuntime = class {
     } catch {
       rawHistory = null;
     }
+    let rawDiscovered = null;
+    const discoveredKey = discoveredGroupsKeyForProfile(profile.id);
+    try {
+      rawDiscovered = await this.profileStorage.get(discoveredKey);
+    } catch {
+      rawDiscovered = null;
+    }
     let cachedAvatar = null;
     try {
       const rawAvatar = await this.profileStorage.get(avatarKeyForProfile(profile.id));
@@ -151246,6 +152014,19 @@ var FeishuBridgeRuntime = class {
         write: async (entries) => {
           if (instance.retired || !this.isCurrentInstance(instance)) return;
           await this.profileStorage.set(historyKey, entries);
+        },
+        notify: () => {
+          this.postStatus();
+          void this.applyStatusBar();
+        }
+      }),
+      discoveredGroups: new DiscoveredGroupStore({
+        initial: rawDiscovered,
+        // Resolve at call time so a test-injected clock set after activation wins.
+        now: () => (runtimeOverrides.now ?? Date.now)(),
+        write: async (entries) => {
+          if (instance.retired || !this.isCurrentInstance(instance)) return;
+          await this.profileStorage.set(discoveredKey, entries);
         },
         notify: () => {
           this.postStatus();
@@ -151349,7 +152130,9 @@ var FeishuBridgeRuntime = class {
         metrics: snapshot.metrics,
         recentTasks: snapshot.recentTasks,
         ...instance?.pendingItemsCount !== void 0 ? { pendingItemsCount: instance.pendingItemsCount } : {},
-        ...instance?.recoveredRuns !== void 0 && instance.recoveredRuns > 0 ? { recoveredRuns: instance.recoveredRuns } : {}
+        ...instance?.recoveredRuns !== void 0 && instance.recoveredRuns > 0 ? { recoveredRuns: instance.recoveredRuns } : {},
+        ...this.selfCheck.current(app.id) ? { selfCheck: this.selfCheck.current(app.id) } : {},
+        ...instance && instance.discoveredGroups.entries.length > 0 ? { discoveredGroups: instance.discoveredGroups.entries } : {}
       };
     });
     const primary = profiles[0];
@@ -151784,6 +152567,33 @@ var FeishuBridgeRuntime = class {
   async onCardAction(instance, event) {
     if (!this.isCurrentInstance(instance)) return;
     const config = instance.profile;
+    const rawActionValue = event?.action?.value;
+    if (rawActionValue && typeof rawActionValue === "object" && !Array.isArray(rawActionValue) && rawActionValue.kind === SELF_CHECK_CALLBACK_KIND) {
+      const value = rawActionValue;
+      const callbackProfileId = typeof value.profileId === "string" ? value.profileId : "";
+      const probeId = typeof value.probeId === "string" ? value.probeId : "";
+      const callbackOperator = typeof event?.operator?.openId === "string" ? event.operator.openId : "";
+      if (!isExplicitDmTarget(config.dmAllowlist, callbackOperator)) {
+        return { toast: { type: "error", content: SELF_CHECK_UNAUTHORIZED_TOAST } };
+      }
+      if (callbackProfileId !== config.id) {
+        return { toast: { type: "error", content: "\u81EA\u68C0\u4E0E\u5F53\u524D\u5E94\u7528\u4E0D\u5339\u914D\u3002" } };
+      }
+      const confirmed = this.selfCheck.confirm({
+        profileId: config.id,
+        probeId,
+        operatorOpenId: callbackOperator,
+        dmAllowlist: config.dmAllowlist
+      });
+      if (!confirmed.ok) {
+        return { toast: { type: "error", content: confirmed.toast.content } };
+      }
+      this.postStatus();
+      return {
+        toast: { type: "success", content: "\u5F80\u8FD4\u81EA\u68C0\u901A\u8FC7\u3002" },
+        card: { type: "raw", data: confirmed.card }
+      };
+    }
     const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
       profileId: config.id,
       dmAllowlist: config.dmAllowlist,
@@ -151957,6 +152767,8 @@ var FeishuBridgeRuntime = class {
           groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
           groupReplyMode: payload.groupReplyMode ?? target2?.groupReplyMode,
           groupThreadMode: payload.groupThreadMode ?? target2?.groupThreadMode,
+          groupReadOnlyAllowlist: payload.groupReadOnlyAllowlist ?? target2?.groupReadOnlyAllowlist,
+          groupThreadSticky: payload.groupThreadSticky ?? target2?.groupThreadSticky,
           routableBots: normalizeStringList(payload.routableBots),
           onItReaction: payload.onItReaction ?? target2?.onItReaction,
           showProgress: payload.showProgress ?? target2?.showProgress,
@@ -152023,6 +152835,17 @@ var FeishuBridgeRuntime = class {
     if (!committed.ok) return { ok: false, error: committed.error };
     const { next, target, instance } = committed;
     try {
+      await instance.discoveredGroups.cleanupAllowed(next.groupAllowlist);
+    } catch {
+    }
+    try {
+      const liveChannel = instance.channel;
+      if (liveChannel && this.isCurrentChannel(instance, liveChannel) && typeof liveChannel.updatePolicy === "function") {
+        liveChannel.updatePolicy({ requireMention: !isGroupThreadStickyEnabled(next) });
+      }
+    } catch {
+    }
+    try {
       this.orca.panels.post("config.changed", this.configView());
     } catch {
     }
@@ -152051,7 +152874,7 @@ var FeishuBridgeRuntime = class {
     const entryAppCount = this.apps.length;
     const created = await this.withProfileMutation(async () => {
       const reusable = this.apps.find(
-        (app) => isBlankAppProfile(app) && this.instances.get(app.id)?.hasSecret !== true
+        (app) => isBlankWorkerProfile(app) && this.instances.get(app.id)?.hasSecret !== true
       );
       if (reusable) {
         const instance2 = await this.materializeInstance(reusable);
@@ -152109,7 +152932,7 @@ var FeishuBridgeRuntime = class {
       if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
       if (onlyIfBlank) {
         const instance2 = this.instances.get(target.id);
-        if (!isBlankAppProfile(target) || instance2?.hasSecret === true) {
+        if (!isBlankWorkerProfile(target) || instance2?.hasSecret === true) {
           return { ok: false, error: "\u8BE5\u5E94\u7528\u5DF2\u914D\u7F6E\uFF0C\u672A\u5220\u9664\u3002" };
         }
       }
@@ -152143,6 +152966,8 @@ var FeishuBridgeRuntime = class {
         instance.openRuns.retire();
         instance.deliveredRefs.retire();
         instance.decisionCards.retire();
+        instance.discoveredGroups.retire();
+        this.selfCheck.clear(target.id);
         instance.chatAvatars.clear();
         instance.panelSendDedup.clear();
         try {
@@ -152172,6 +152997,7 @@ var FeishuBridgeRuntime = class {
           await this.profileStorage.delete(deliveredRefsKeyForProfile(target.id));
           await this.profileStorage.delete(decisionCardsKeyForProfile(target.id));
           await this.profileStorage.delete(avatarKeyForProfile(target.id));
+          await this.profileStorage.delete(discoveredGroupsKeyForProfile(target.id));
           if (target.id === DEFAULT_PROFILE_ID) {
             await this.profileStorage.delete(STORAGE_KEYS.lastRefused);
           }
@@ -153029,6 +153855,7 @@ var FeishuBridgeRuntime = class {
       if (this.disposed) return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
       this.setInstanceState(instance, "connecting");
       instance.recoveredRuns = void 0;
+      this.selfCheck.clear(instance.profile.id);
       instance.bridge?.stop();
       instance.bridge = null;
       instance.chatNames.clear();
@@ -153074,7 +153901,13 @@ var FeishuBridgeRuntime = class {
           // @all-only ones. respondToMentionAll must stay true: turning it off
           // would also drop @all + @bot, so that combination reaches policy,
           // which refuses @all-only explicitly and allows a direct @bot.
-          policy: { dmMode: "open", requireMention: true, respondToMentionAll: true },
+          policy: {
+            dmMode: "open",
+            // v1.0 B2: the SDK must let un-mentioned topic replies through when
+            // sticky topics are on; policy then refuses every non-sticky use.
+            requireMention: !isGroupThreadStickyEnabled(profile),
+            respondToMentionAll: true
+          },
           // The SDK defaults to a 600 ms debounce and merges a burst into one
           // NormalizedMessage that keeps only the last messageId. Every resource
           // would then be downloaded with the wrong id. Keep the SDK's dedup and
@@ -153182,6 +154015,7 @@ var FeishuBridgeRuntime = class {
           asyncWatchChanged: () => this.postStatus()
         },
         onRefused: (refused) => this.recordRefused(instance, refused),
+        onDiscoveredGroup: (input) => this.recordDiscoveredGroup(instance, input),
         // Second gate next to `bridge.stop()`: a delete/retire that commits
         // while a turn is awaiting a mapping/handoff/poll stops every later
         // outbound side effect even if the stop call was missed.
@@ -153332,6 +154166,7 @@ var FeishuBridgeRuntime = class {
       instance.ownMessages.clear();
       instance.chatAvatars.clear();
       instance.panelSendDedup.clear();
+      this.selfCheck.clear(instance.profile.id);
       instance.pendingItemsCount = void 0;
       instance.recoveredRuns = void 0;
       const closeError = await this.closeChannel(instance);
@@ -153456,7 +154291,7 @@ var FeishuBridgeRuntime = class {
     } catch {
     }
     void (async () => {
-      let chatName;
+      let chatName = instance.chatNames.get(message.chatId);
       const config = instance.profile;
       if (message.chatType === "group" && config.groupsEnabled && config.groupAllowlist.includes(message.chatId)) {
         chatName = await this.resolveChatName(instance, channel, message.chatId);
@@ -153498,7 +154333,8 @@ var FeishuBridgeRuntime = class {
       };
       if (!this.isCurrentInstance(instance) || !instance.bridge) return;
       const decision = await instance.bridge.handleMessage(item);
-      if (decision && !decision.allowed && decision.reason !== "duplicate") {
+      const silentReason = decision?.allowed === false && (decision.reason === "no_mention" || decision.reason === "mention_all_only" || decision.reason === "group_disabled" || decision.reason === "group_not_allowed");
+      if (decision && !decision.allowed && decision.reason !== "duplicate" && !silentReason) {
         this.logDrop(decision.reason, instance.profile.id);
       }
     })().catch(
@@ -153555,6 +154391,98 @@ var FeishuBridgeRuntime = class {
       if (!this.isCurrentInstance(instance)) return;
     }
     await instance.refusedRecorder.record(refused, name);
+  }
+  /**
+   * v1.0 B5: records a refused @-mentioned group silently, metadata only, using
+   * the existing cached group directory name when available. Never logs.
+   */
+  async recordDiscoveredGroup(instance, input) {
+    if (!this.isCurrentInstance(instance)) return;
+    const cachedName = instance.chatNames.get(input.chatId);
+    const chatName = input.chatName ?? cachedName;
+    await instance.discoveredGroups.record({
+      chatId: input.chatId,
+      ...chatName ? { chatName } : {}
+    });
+  }
+  /** v1.0 B5 panel dismiss: validates profile, chatId format and ownership. */
+  async dismissDiscoveredGroup(profileId, chatId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", discoveredGroups: [] };
+    if (!isValidDiscoveredChatId(chatId)) {
+      return {
+        ok: false,
+        error: "\u7FA4 ID \u683C\u5F0F\u65E0\u6548\u3002",
+        discoveredGroups: instance.discoveredGroups.entries
+      };
+    }
+    const entries = await instance.discoveredGroups.dismiss(chatId);
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", discoveredGroups: [] };
+    }
+    return { ok: true, discoveredGroups: entries };
+  }
+  /** v1.0 B3: one-click existing-app permission upgrade link. No secrets. */
+  appUpgradeUrlRpc(input) {
+    const preset = input?.preset;
+    if (preset !== "standard" && preset !== "group-history" && preset !== "urgent") {
+      return { ok: false, error: "\u5347\u7EA7\u6743\u9650\u9884\u8BBE\u65E0\u6548\u3002" };
+    }
+    const pid = typeof input?.profileId === "string" && input.profileId ? input.profileId : void 0;
+    const target = pid ? this.apps.find((app) => app.id === pid) : this.apps[0];
+    if (!target) return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    const instance = this.instances.get(target.id);
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002" };
+    }
+    if (instance.state !== "connected" || !instance.channel) {
+      return { ok: false, error: "\u5E94\u7528\u672A\u8FDE\u63A5\uFF0C\u65E0\u6CD5\u751F\u6210\u6743\u9650\u5347\u7EA7\u94FE\u63A5\u3002" };
+    }
+    return buildAppUpgradeUrl(target.domain, target.appId, preset);
+  }
+  /**
+   * v1.0 B4: sends one live self-check card to the first explicit owner DM.
+   * State stays in worker memory; no task is created and no secret is logged.
+   */
+  async sendSelfCheckProbe(profileId) {
+    const instance = this.instanceFor(profileId);
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: "\u76EE\u6807\u5E94\u7528\u4E0D\u5B58\u5728\u3002", status: "failed" };
+    }
+    const config = instance.profile;
+    const channel = instance.channel;
+    const disconnectedText = "\u5E94\u7528\u672A\u8FDE\u63A5\uFF0C\u8BF7\u5148\u8FDE\u63A5\u540E\u518D\u8FDB\u884C\u5F80\u8FD4\u81EA\u68C0\u3002";
+    if (instance.state !== "connected" || !channel) {
+      const probe2 = this.selfCheck.begin(config.id);
+      this.selfCheck.fail(probe2.probeId, disconnectedText);
+      this.postStatus();
+      return { ok: false, error: disconnectedText, status: "failed", sentAt: probe2.sentAt };
+    }
+    const target = explicitDmTargets(config.dmAllowlist, 1)[0];
+    if (!target) {
+      const noTargetText = "\u79C1\u804A\u5141\u8BB8\u540D\u5355\u4E2D\u6CA1\u6709\u53EF\u7528\u7684 ou_ \u63A5\u6536\u4EBA\uFF0C\u65E0\u6CD5\u53D1\u9001\u81EA\u68C0\u3002";
+      const probe2 = this.selfCheck.begin(config.id);
+      this.selfCheck.fail(probe2.probeId, noTargetText);
+      this.postStatus();
+      return { ok: false, error: noTargetText, status: "failed", sentAt: probe2.sentAt };
+    }
+    const probe = this.selfCheck.begin(config.id);
+    try {
+      await channel.send(target, { card: probe.card });
+    } catch (error) {
+      const message = this.redactSecrets(sanitizeCliText(describeError3(error), 120)) || "\u81EA\u68C0\u6D88\u606F\u53D1\u9001\u5931\u8D25\u3002";
+      if (this.isCurrentInstance(instance)) {
+        this.selfCheck.fail(probe.probeId, message);
+        this.postStatus();
+      }
+      return { ok: false, error: message, status: "failed", sentAt: probe.sentAt };
+    }
+    if (!this.isCurrentInstance(instance) || instance.channel !== channel) {
+      this.selfCheck.clear(config.id);
+      return { ok: false, error: "\u5E94\u7528\u5DF2\u65AD\u5F00\u6216\u5DF2\u5220\u9664\u3002", status: "failed", sentAt: probe.sentAt };
+    }
+    this.postStatus();
+    return { ok: true, status: "pending", sentAt: probe.sentAt };
   }
   refusedList(profileId) {
     const instance = this.instanceFor(profileId);
@@ -153760,6 +154688,17 @@ var FeishuBridgeRuntime = class {
     for (const app of committed.apps) {
       const instance = this.instances.get(app.id);
       if (!instance) continue;
+      try {
+        await instance.discoveredGroups.cleanupAllowed(app.groupAllowlist);
+      } catch {
+      }
+      try {
+        const liveChannel = instance.channel;
+        if (liveChannel && this.isCurrentChannel(instance, liveChannel) && typeof liveChannel.updatePolicy === "function") {
+          liveChannel.updatePolicy({ requireMention: !isGroupThreadStickyEnabled(app) });
+        }
+      } catch {
+      }
       if (!app.enabled) {
         await this.disconnectInstance(instance);
         continue;

@@ -214,6 +214,30 @@ export interface BridgeConfig {
    * Topic mode still skips group history entirely.
    */
   groupContextMode: GroupContextMode
+  /**
+   * Read-only group member allowlist, as canonical `"<chat_id>=<open_id>"`
+   * entries. A matching member may trigger the bot only with a direct
+   * @-mention in an allowlisted group, and every turn runs in the isolated
+   * read-only namespace (pure-text Q&A only). Optional in Phase 1 so an older
+   * config keeps loading; normalization supplies the default empty list.
+   */
+  groupReadOnlyAllowlist?: string[]
+  /**
+   * Let a full-trust group sender continue a topic without @-mentioning the
+   * bot, but only inside a topic the bot already participates in. Off by
+   * default; optional until the next phase adds it to the panel defaults.
+   */
+  groupThreadSticky?: boolean
+}
+
+/**
+ * Normalized config: the optional Phase 1 fields are always materialized by
+ * `normalizeConfig`/`cloneDefaultConfig`, while the panel-visible base type
+ * keeps them optional until the next phase.
+ */
+export type NormalizedBridgeConfig = BridgeConfig & {
+  groupReadOnlyAllowlist: string[]
+  groupThreadSticky: boolean
 }
 
 export type GroupContextMode = 'incremental' | 'window'
@@ -244,7 +268,13 @@ export const STORAGE_KEYS = {
    */
   openRuns: 'openRuns',
   /** Bounded `messageId`/ref ring of delivered replies; never part of a backup. */
-  deliveredRefs: 'deliveredRefs'
+  deliveredRefs: 'deliveredRefs',
+  /**
+   * Bounded metadata of groups where the bot was mentioned but refused
+   * (`chatId`, optional name, lastSeenAt, count). Never message bodies and
+   * never part of a backup.
+   */
+  discoveredGroups: 'discoveredGroups'
 } as const
 
 /**
@@ -395,6 +425,62 @@ export function groupRecentContextLimit(
 /** Bounds the routing allowlist; the panel only offers local bots anyway. */
 export const MAX_ROUTABLE_BOTS = 20
 
+/** Bounded read-only group member entries; defeats an unbounded pasted list. */
+export const MAX_GROUP_READ_ONLY_ALLOWLIST = 500
+
+/** One group read-only entry must name both a group chat and a member. */
+const GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=]{1,200})=(ou_[^\s=]{1,200})$/
+
+/**
+ * Normalizes the group read-only allowlist. Entries are canonicalized to
+ * `"<chat_id>=<open_id>"`, invalid lines are dropped, duplicates collapse and
+ * the list is bounded. Only explicit `oc_…=ou_…` pairs survive: wildcards and
+ * non-open_id ids fail closed.
+ */
+export function normalizeGroupReadOnlyAllowlist(raw: unknown): string[] {
+  if (typeof raw === 'string') return normalizeGroupReadOnlyAllowlist([raw])
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    for (const line of item.split(/\r?\n/)) {
+      const value = line.trim()
+      if (!value || value.startsWith('#')) continue
+      const match = GROUP_READ_ONLY_PATTERN.exec(value)
+      if (!match) continue
+      const canonical = `${match[1]}=${match[2]}`
+      if (seen.has(canonical)) continue
+      seen.add(canonical)
+      out.push(canonical)
+      if (out.length >= MAX_GROUP_READ_ONLY_ALLOWLIST) return out
+    }
+  }
+  return out
+}
+
+/** True when `(chatId, senderId)` has an explicit read-only entry. */
+export function isGroupReadOnlyAllowed(
+  raw: readonly string[] | undefined,
+  chatId: string,
+  senderId: string
+): boolean {
+  if (!Array.isArray(raw) || !chatId || !senderId) return false
+  const pair = `${chatId}=${senderId}`
+  return raw.includes(pair)
+}
+
+/** True only when every prerequisite for sticky topic replies is configured. */
+export function isGroupThreadStickyEnabled(
+  config: Pick<BridgeConfig, 'groupsEnabled' | 'groupThreadMode' | 'groupThreadSticky'>
+): boolean {
+  return (
+    config.groupsEnabled === true &&
+    config.groupThreadMode === true &&
+    config.groupThreadSticky === true
+  )
+}
+
 /**
  * Minutes one message may wait for a reply. A finite number (or a numeric
  * string) is truncated and clamped to 1–60; anything else falls back to 2.
@@ -445,7 +531,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
 }
 
 /** A copy of the defaults with fresh arrays, so callers never share `DEFAULT_CONFIG` state. */
-export function cloneDefaultConfig(): BridgeConfig {
+export function cloneDefaultConfig(): NormalizedBridgeConfig {
   return {
     ...DEFAULT_CONFIG,
     dmAllowlist: [...DEFAULT_CONFIG.dmAllowlist],
@@ -453,7 +539,9 @@ export function cloneDefaultConfig(): BridgeConfig {
     groupSenderAllowlist: [...DEFAULT_CONFIG.groupSenderAllowlist],
     routableBots: [...DEFAULT_CONFIG.routableBots],
     groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides],
-    groupContextMode: 'incremental'
+    groupContextMode: 'incremental',
+    groupReadOnlyAllowlist: [],
+    groupThreadSticky: false
   }
 }
 
@@ -481,7 +569,7 @@ function asString(value: unknown): string {
 }
 
 /** Reads a stored config value defensively: unknown or damaged shapes fall back to defaults. */
-export function normalizeConfig(raw: unknown): BridgeConfig {
+export function normalizeConfig(raw: unknown): NormalizedBridgeConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cloneDefaultConfig()
   const value = raw as Record<string, unknown>
   return {
@@ -550,7 +638,11 @@ export function normalizeConfig(raw: unknown): BridgeConfig {
     ),
     // Incremental by default: an older config (field absent) gets the bounded
     // cursor behavior without any migration; `window` restores the old window.
-    groupContextMode: normalizeGroupContextMode(value.groupContextMode)
+    groupContextMode: normalizeGroupContextMode(value.groupContextMode),
+    // Phase 1 optional fields: normalization always materializes the safe
+    // defaults even though DEFAULT_CONFIG stays unchanged until the next phase.
+    groupReadOnlyAllowlist: normalizeGroupReadOnlyAllowlist(value.groupReadOnlyAllowlist),
+    groupThreadSticky: value.groupThreadSticky === true
   }
 }
 
@@ -562,6 +654,15 @@ export interface AppProfileConfig extends BridgeConfig {
   id: string
   name: string
   enabled: boolean
+}
+
+/**
+ * Normalized app profile: always carries the Phase 1 fields as concrete
+ * values after `normalizeAppProfile`/`emptyAppProfile`.
+ */
+export type NormalizedAppProfileConfig = AppProfileConfig & {
+  groupReadOnlyAllowlist: string[]
+  groupThreadSticky: boolean
 }
 
 export const DEFAULT_APP_NAME = 'Feishu App'
@@ -624,7 +725,7 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
 }
 
 /** A new profile with the given id and otherwise default configuration. */
-export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
+export function emptyAppProfile(id: string, name = ''): NormalizedAppProfileConfig {
   return {
     id,
     name: sanitizeAppName(name) || DEFAULT_APP_NAME,
@@ -640,7 +741,7 @@ export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
 export function normalizeAppProfile(
   raw: unknown,
   fallbackId: string = DEFAULT_PROFILE_ID
-): AppProfileConfig {
+): NormalizedAppProfileConfig {
   const value =
     raw && typeof raw === 'object' && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
@@ -779,6 +880,13 @@ export function deliveredRefsKeyForProfile(profileId: string): string {
   return profileId === DEFAULT_PROFILE_ID
     ? STORAGE_KEYS.deliveredRefs
     : `${STORAGE_KEYS.deliveredRefs}.${profileId}`
+}
+
+/** Per-profile discovered-group metadata; never exported and cleaned on delete. */
+export function discoveredGroupsKeyForProfile(profileId: string): string {
+  return profileId === DEFAULT_PROFILE_ID
+    ? STORAGE_KEYS.discoveredGroups
+    : `${STORAGE_KEYS.discoveredGroups}.${profileId}`
 }
 
 /** Display name: the configured name, else the bound bot, else a generic label. */

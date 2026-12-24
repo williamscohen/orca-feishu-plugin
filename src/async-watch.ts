@@ -533,5 +533,11 @@ export function asyncPushStillAllowed(
   now: number
 ): boolean {
   const decision = evaluatePolicy(item, config, { now, staleMs: Number.POSITIVE_INFINITY })
-  return decision.allowed
+  if (!decision.allowed) return false
+  // A task admitted as full access must not silently downgrade to the
+  // read-only tier while it runs: the late push would still use the original
+  // full-access identity and local image/file capability. Originally read-only
+  // tasks keep their allowed decision and their narrowed outbound path.
+  if (item.accessLevel === 'read-only') return true
+  return decision.accessLevel === 'full'
 }
