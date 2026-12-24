@@ -7413,6 +7413,62 @@ test('Bridge recall stops streaming updates immediately and best-effort closes s
   }
 })
 
+test('Bridge streaming timeout to async keeps the partial body and removes the stop button without 已停止', async () => {
+  const kit = mockCardKitRawClient()
+  let lastBody = ''
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [{ id: 'chat-1', title: 'Chat', lastActivityAt: 1, lastSaid: null, closed: false }]
+    },
+    async sendHandoff(input) {
+      lastBody = input.body
+    },
+    async readReply() {
+      if (!lastBody) return { text: null, state: 'idle', entries: [], limited: false }
+      return {
+        text: '部分输出内容',
+        state: 'working',
+        entries: [
+          { kind: 'message', role: 'user', text: lastBody },
+          { kind: 'message', role: 'assistant', text: '部分输出内容' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: DM_MAPPING,
+      profileId: 'default',
+      channelOverrides: { rawClient: kit.rawClient },
+      config: { replyCardMode: 'smart', streamingReplyEnabled: true, asyncPushEnabled: true },
+      options: { pollIntervalMs: 500, replyTimeoutMs: 1000 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_stream_timeout')), { allowed: true })
+    await settle(ctx.bridge)
+
+    const created = kit.calls.find((call) => call.op === 'create')
+    assert.ok(created, 'a streaming card is created before the timeout')
+    assert.match(JSON.stringify(created!.card), /停止等待/)
+    assert.match(JSON.stringify(created!.card), /orca_turn_stop/)
+
+    const updates = kit.calls.filter((call) => call.op === 'update')
+    assert.equal(updates.length, 1, 'timeout rewrites the sent card once')
+    const rendered = JSON.stringify(updates[0]!.card)
+    assert.match(rendered, /部分输出内容/)
+    assert.doesNotMatch(rendered, /停止等待/)
+    assert.doesNotMatch(rendered, /orca_turn_stop/)
+    assert.doesNotMatch(rendered, /已停止/)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1, 'the timed-out turn keeps watching in the background')
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('Bridge does not create an empty streaming card for a pure-image reply or when disabled/classic', async () => {
   const png = makePng({ width: 4, height: 4, colorType: 6 })
   for (const scenario of ['pureImage', 'disabled', 'classic'] as const) {
@@ -9907,6 +9963,239 @@ test('/stop preempts the queue, cancels the running turn and queued messages, an
     const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
     assert.deepEqual(texts, ['已停止当前会话的 2 个任务。'])
     assert.ok(ctx.logs.includes('已通过 /stop 停止 2 个任务。'))
+  } finally {
+    release.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/stop cancels routed-bot running, queued and async tasks in the same DM chat', async () => {
+  const readStarted = deferred()
+  const release = deferred()
+  const handoffs: string[] = []
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-1')]
+    },
+    async sendHandoff({ body }) {
+      handoffs.push(body)
+    },
+    async readReply() {
+      if (handoffs.length === 0) return emptyRead('done')
+      readStarted.resolve()
+      await release.promise
+      return emptyRead('working')
+    }
+  }
+  const routedKey = 'oc_dm_1\u0000OtherBot'
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: {
+        ...DM_MAPPING,
+        [routedKey]: { orcaChatId: 'chat-1', updatedAt: 1 }
+      },
+      config: { routableBots: ['OtherBot'] },
+      options: { replyTimeoutMs: 60_000 }
+    }
+  )
+  try {
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_run', '/OtherBot long routed task')), {
+      allowed: true
+    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_queue', '/OtherBot queued routed task')), {
+      allowed: true
+    })
+    await readStarted.promise
+    ctx.bridge.asyncWatcher.register({
+      key: routedKey,
+      bot: 'OtherBot',
+      orcaChatId: 'chat-1',
+      item: dm('m_async', '/OtherBot async routed task'),
+      body: 'body',
+      baseline: { count: 0, newestAssistant: null, newestEntry: '' }
+    })
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_stop_cmd', '/stop')), { allowed: true })
+    release.resolve()
+    await settle(ctx.bridge)
+
+    assert.equal(handoffs.length, 1, 'only the already-running routed task reached the bot')
+    assert.match(handoffs[0]!, /long routed task/)
+    assert.equal(
+      handoffs.some((body) => body.includes('queued routed task')),
+      false,
+      'the queued routed task is cancelled'
+    )
+    assert.equal(
+      handoffs.some((body) => body.includes('async routed task')),
+      false
+    )
+    assert.equal(ctx.bridge.asyncWatcher.size, 0, 'the routed async watch is cancelled')
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.ok(
+      texts.includes('已停止当前会话的 3 个任务。'),
+      'running, queued and async tasks are all counted'
+    )
+  } finally {
+    release.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/stop in one group topic cancels routed-bot tasks only in that topic', async () => {
+  const readStarted = deferred()
+  const release = deferred()
+  const handoffs: Array<{ chat: string; body: string }> = []
+  let chatAHandedOff = false
+  let chatBBody = ''
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-a'), openChat('chat-b')]
+    },
+    async sendHandoff({ chat, body }) {
+      handoffs.push({ chat, body })
+      if (chat === 'chat-a') chatAHandedOff = true
+      if (chat === 'chat-b') chatBBody = body
+    },
+    async readReply(chatId) {
+      if (chatId === 'chat-a') {
+        if (!chatAHandedOff) return emptyRead('done')
+        readStarted.resolve()
+        await release.promise
+        return emptyRead('working')
+      }
+      if (!chatBBody) return emptyRead('done')
+      return {
+        text: 'topic B finished',
+        state: 'done',
+        entries: [
+          { kind: 'message', role: 'user', text: chatBBody },
+          { kind: 'message', role: 'assistant', text: 'topic B finished' }
+        ],
+        limited: false
+      }
+    }
+  }
+  const keyA = 'oc_group\u0000Helper\u0000thread:root_a'
+  const keyB = 'oc_group\u0000Helper\u0000thread:root_b'
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: {
+        [keyA]: { orcaChatId: 'chat-a', updatedAt: 1 },
+        [keyB]: { orcaChatId: 'chat-b', updatedAt: 1 }
+      },
+      config: { groupThreadMode: true, routableBots: ['Helper'] },
+      options: { replyTimeoutMs: 60_000 }
+    }
+  )
+  try {
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mA', 'omt_a', 'root_a', '/Helper topic A task')),
+      { allowed: true }
+    )
+    await readStarted.promise
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mA2', 'omt_a', 'root_a', '/Helper topic A queued')),
+      { allowed: true }
+    )
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mB', 'omt_b', 'root_b', '/Helper topic B task')),
+      { allowed: true }
+    )
+
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mStop', 'omt_a', 'root_a', '/stop')),
+      { allowed: true }
+    )
+    release.resolve()
+    await settle(ctx.bridge)
+
+    assert.deepEqual(
+      handoffs.map((entry) => entry.chat),
+      ['chat-a', 'chat-b'],
+      'topic A running is cancelled, queued A is dropped, topic B still runs'
+    )
+    assert.match(handoffs[0]!.body, /topic A task/)
+    assert.match(handoffs[1]!.body, /topic B task/)
+    assert.equal(
+      handoffs.some((entry) => entry.body.includes('topic A queued')),
+      false
+    )
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.ok(texts.includes('已停止当前会话的 2 个任务。'))
+    assert.ok(
+      ctx.sent.some(
+        (record) => 'markdown' in record.input && record.input.markdown === 'topic B finished'
+      ),
+      'the other topic reply still lands'
+    )
+  } finally {
+    release.resolve()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('/stop without an explicit topic cancels routed-bot tasks across topics in that group', async () => {
+  const readStarted = deferred()
+  const release = deferred()
+  const handoffs: Array<{ chat: string; body: string }> = []
+  let chatAHandedOff = false
+  const gateway: BridgeGateway = {
+    async listChats() {
+      return [openChat('chat-a'), openChat('chat-b')]
+    },
+    async sendHandoff({ chat, body }) {
+      handoffs.push({ chat, body })
+      if (chat === 'chat-a') chatAHandedOff = true
+    },
+    async readReply(chatId) {
+      if (chatId === 'chat-a') {
+        if (!chatAHandedOff) return emptyRead('done')
+        readStarted.resolve()
+        await release.promise
+        return emptyRead('working')
+      }
+      return emptyRead('done')
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: {
+        'oc_group\u0000Helper\u0000thread:root_a': { orcaChatId: 'chat-a', updatedAt: 1 },
+        'oc_group\u0000Helper\u0000thread:root_b': { orcaChatId: 'chat-b', updatedAt: 1 }
+      },
+      config: { groupThreadMode: true, routableBots: ['Helper'] },
+      options: { replyTimeoutMs: 60_000 }
+    }
+  )
+  try {
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mA', 'omt_a', 'root_a', '/Helper topic A task')),
+      { allowed: true }
+    )
+    await readStarted.promise
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mB', 'omt_b', 'root_b', '/Helper topic B queued')),
+      { allowed: true }
+    )
+    assert.deepEqual(
+      await ctx.bridge.handleMessage(groupMsg('mStopBroadcast', undefined, undefined, '/stop')),
+      { allowed: true }
+    )
+    release.resolve()
+    await settle(ctx.bridge)
+
+    assert.equal(handoffs.length, 1, 'the queued task in the other topic is also cancelled')
+    assert.match(handoffs[0]!.body, /topic A task/)
+    const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
+    assert.ok(texts.includes('已停止当前会话的 2 个任务。'))
   } finally {
     release.resolve()
     ctx.stateFile.cleanup()

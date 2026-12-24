@@ -53,7 +53,7 @@ import {
 } from './config'
 import type { LastRefused, LogLevel } from './protocol'
 import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
-import { mappingKey, resolveRoute, threadSessionKey } from './route'
+import { mappingKey, parseMappingKey, resolveRoute, threadSessionKey } from './route'
 import { Delivery } from './delivery'
 import {
   normalizeReplyCardMode,
@@ -2943,10 +2943,16 @@ export class Bridge {
     if (!primary) return 0
     const threadMode = item.chatType === 'group' && config.groupThreadMode === true
     const explicitThread = threadMode ? threadSessionKey(item.rootId, '', item.threadId) : ''
-    const targetKey = mappingKey(item.chatId, primary, primary, explicitThread || undefined)
-    const broadcast = threadMode && explicitThread === ''
-    const matches = (key: string | null | undefined, chatId?: string): boolean =>
-      key === targetKey || (broadcast && chatId === item.chatId)
+    // Match the whole Feishu chat (primary and every routable bot), narrowed to
+    // the current topic when `/stop` itself carries one. A malformed key falls
+    // back to the recorded chat id; a topic-mode stop without an explicit
+    // thread broadcasts to all topics in that group.
+    const matches = (key: string | null | undefined, chatId?: string): boolean => {
+      const parsed = typeof key === 'string' ? parseMappingKey(key) : null
+      if (!parsed) return chatId === item.chatId
+      if (parsed.chatId !== item.chatId) return false
+      return !threadMode || explicitThread === '' || parsed.threadKey === explicitThread
+    }
     const stoppedIds = new Set<string>()
     const tasks: Promise<void>[] = []
     for (const control of this.controls.values()) {

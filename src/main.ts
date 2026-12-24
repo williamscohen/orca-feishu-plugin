@@ -1613,6 +1613,11 @@ class FeishuBridgeRuntime {
     if (targets.length === 0) return
     const bots = configuredBots(config)
     if (bots.length === 0) return
+    try {
+      await instance.pushedItems.load()
+    } catch {
+      return
+    }
     for (const hold of holds) {
       if (!this.isCurrentChannel(instance, channel)) return
       let detail
@@ -1638,8 +1643,11 @@ class FeishuBridgeRuntime {
         continue
       }
       const ask = detail.ask
-      const snapshot = itemSnapshotKey(detail.item)
+      if (!owningConfiguredBot(detail.item, bots)) continue
       const key = itemPushKey(detail.item.number, ask.askEventId)
+      if (instance.pushedItems.has(key)) continue
+      if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue
+      const snapshot = itemSnapshotKey(detail.item)
       const botName = detail.item.owner?.name || bots[0]
       const card = buildDecisionCard({
         profileId: config.id,
@@ -1904,12 +1912,14 @@ class FeishuBridgeRuntime {
       typeof event?.operator?.openId === 'string' ? event.operator.openId : ''
     const rawAction =
       event && typeof event === 'object'
-        ? (event as unknown as { raw?: { action?: { form_value?: unknown } } }).raw?.action
+        ? (event as unknown as { raw?: { action?: { name?: unknown; form_value?: unknown } } })
+            .raw?.action
         : undefined
     const directFormValue =
       event?.action && typeof event.action === 'object'
         ? (event.action as unknown as { form_value?: unknown }).form_value
         : undefined
+    const actionName = event?.action?.name ?? rawAction?.name
 
     // Stop buttons carry only an opaque turn reference; authorization is
     // checked against the original trigger sender or explicit DM allowlist.
@@ -1925,10 +1935,10 @@ class FeishuBridgeRuntime {
     let answerByMessageId: string | null = null
     let runAnswer: ((defer: () => boolean) => Promise<ItemAnswerResult>) | null = null
 
-    if (event?.action?.name === 'fb_ask_submit') {
+    if (actionName === 'fb_ask_submit') {
       const parsed = parseMultiSelectAction({
-        actionName: event.action.name,
-        formValue: event.action.formValue ?? directFormValue ?? rawAction?.form_value,
+        actionName,
+        formValue: event?.action?.formValue ?? directFormValue ?? rawAction?.form_value,
         messageId,
         operatorOpenId,
         config: {
@@ -2000,6 +2010,7 @@ class FeishuBridgeRuntime {
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<CardActionOutcome>((resolve) => {
       timer = setTimeout(() => {
+        timedOut = true
         resolve({ kind: 'timeout' })
       }, budgetMs)
       ;(timer as { unref?: () => void }).unref?.()

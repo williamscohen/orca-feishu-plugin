@@ -5,6 +5,7 @@ import { OwnMessageIds } from '../src/own-message'
 import {
   buildStreamingCard,
   buildStoppedStreamingCard,
+  buildCancelledStreamingCard,
   buildCompletedEmptyStreamingCard,
   isCardKitUnsupportedError,
   resolveCardKitClient,
@@ -507,6 +508,11 @@ test('streaming cards add a compact stop button only when a stop identity exists
   assert.match(JSON.stringify(stopped), /partial text/)
   assert.doesNotMatch(JSON.stringify(stopped), /停止等待/)
   assert.match(JSON.stringify(buildStoppedStreamingCard('   ')), /（已停止）/)
+
+  const cancelled = JSON.stringify(buildCancelledStreamingCard('partial text'))
+  assert.match(cancelled, /partial text/)
+  assert.doesNotMatch(cancelled, /已停止/)
+  assert.doesNotMatch(cancelled, /停止等待/)
 })
 
 test('stop writes a grey stopped streaming card without the button and blocks later pushes', async () => {
@@ -540,7 +546,7 @@ test('stop writes a grey stopped streaming card without the button and blocks la
   assert.equal(kit.calls.length, before, 'stop is idempotent')
 })
 
-test('cancel with a stop identity marks the sent streaming card stopped; without one it only closes', async () => {
+test('cancel (timeout to async) removes the stop button without saying 已停止; stop writes ⏹ 已停止', async () => {
   for (const withStop of [true, false]) {
     const kit = fakeCardKit()
     const del = fakeDelivery()
@@ -555,10 +561,33 @@ test('cancel with a stop identity marks the sent streaming card stopped; without
     const updates = kit.calls.filter((call) => call.op === 'update')
     assert.equal(updates.length, withStop ? 1 : 0)
     if (withStop) {
-      assert.match(JSON.stringify(updates[0]!.cardJson), /⏹ 已停止/)
-      assert.doesNotMatch(JSON.stringify(updates[0]!.cardJson), /停止等待/)
+      const rendered = JSON.stringify(updates[0]!.cardJson)
+      assert.match(rendered, /partial/, 'the streamed body is kept')
+      assert.doesNotMatch(rendered, /已停止/, 'a non-user stop must never claim stopped')
+      assert.doesNotMatch(rendered, /停止等待/)
     }
   }
+
+  const stopKit = fakeCardKit()
+  const stopDel = fakeDelivery()
+  const stopping = new StreamingReplyController({
+    client: stopKit.client,
+    delivery: stopDel.delivery,
+    target: { chatId: 'oc_dm', replyTo: 'om_trigger' },
+    stop: { profileId: 'default', messageId: 'om_trigger' }
+  })
+  await stopping.push('partial')
+  await stopping.stop()
+  const stopUpdates = stopKit.calls.filter((call) => call.op === 'update')
+  assert.equal(stopUpdates.length, 1)
+  const stoppedRendered = JSON.stringify(stopUpdates[0]!.cardJson)
+  assert.match(stoppedRendered, /⏹ 已停止/)
+  assert.match(stoppedRendered, /partial/)
+  assert.doesNotMatch(stoppedRendered, /停止等待/)
+  assert.equal(
+    (stopUpdates[0]!.cardJson as { header: { template: string } }).header.template,
+    'grey'
+  )
 })
 
 test('a stopped streaming card respects the owner-active gate and never finalizes', async () => {

@@ -2087,6 +2087,18 @@ test('a slow card answer returns a loading toast and finishes the green card in 
   const { worker } = await connectedWorker({
     channel,
     cli: { cli },
+    storage: {
+      decisionCards: {
+        om_slow_ok: {
+          itemNumber: 42,
+          botName: 'TestBot',
+          chatId: 'chat-1',
+          askEventId: 'evt-1',
+          title: 'Slow?',
+          createdAt: 1
+        }
+      }
+    },
     overrides: { cardActionBudgetMs: 20 }
   })
   try {
@@ -2115,6 +2127,7 @@ test('a slow card answer returns a loading toast and finishes the green card in 
       (updates[0]!.card as { header: { template: string } }).header.template,
       'green'
     )
+    assert.match(JSON.stringify(updates[0]!.card), /答复：Yes/)
     await flushAsyncWork()
     assert.equal(
       channel.sent.some(
@@ -2123,6 +2136,82 @@ test('a slow card answer returns a loading toast and finishes the green card in 
       false
     )
     assert.equal(baseCli.calls.handoffs.length, 1)
+  } finally {
+    release.resolve()
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a slow multi-select form submit returns a loading toast and turns the tracked card green in the background', async () => {
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot' },
+    title: 'Slow multi?',
+    status: 'needs_you',
+    chat: { id: 'chat-1', title: 'Home' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-slow-multi',
+    updatedAt: 1
+  }
+  const channel = fakeChannel([])
+  const updates: Array<{ messageId: string; card: Record<string, unknown> }> = []
+  channel.channel.updateCard = async (messageId: string, card: Record<string, unknown>) => {
+    updates.push({ messageId, card })
+  }
+  const baseCli = fakeCli(row, { questionCount: 2, multiSelect: true })
+  const entered = deferred()
+  const release = deferred()
+  const cli = {
+    ...baseCli.cli,
+    async sendHandoff(input: { bot: string; subject: string; body: string }) {
+      baseCli.calls.handoffs.push(input)
+      entered.resolve()
+      await release.promise
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli: { cli },
+    storage: {
+      decisionCards: {
+        om_slow_multi: {
+          itemNumber: 42,
+          botName: 'TestBot',
+          chatId: 'chat-1',
+          askEventId: 'evt-1',
+          title: 'Slow multi?',
+          createdAt: 1
+        }
+      }
+    },
+    overrides: { cardActionBudgetMs: 20 }
+  })
+  try {
+    const pending = main.dispatchCardActionForTest('default', {
+      messageId: 'om_slow_multi',
+      operator: { openId: 'ou_user' },
+      action: { name: 'fb_ask_submit', form_value: { fb_opt_0: true, fb_opt_1: true } }
+    }) as Promise<{ toast?: { type: string; content: string } } | undefined>
+    await entered.promise
+    const response = await pending
+    assert.equal(response?.toast?.type, 'loading')
+    assert.equal(response?.toast?.content, '正在提交答复…')
+    assert.equal(updates.length, 0)
+    release.resolve()
+    await waitFor(() => updates.length >= 1)
+    const updated = updates[0]!
+    assert.equal(updated.messageId, 'om_slow_multi')
+    assert.equal(
+      (updated.card as { header: { template: string } }).header.template,
+      'green'
+    )
+    assert.match(JSON.stringify(updated.card), /答复：Yes、No/)
+    await flushAsyncWork()
+    assert.equal(baseCli.calls.handoffs.length, 1)
+    assert.match(baseCli.calls.handoffs[0]!.body, /答复：Yes、No/)
   } finally {
     release.resolve()
     main.resetRuntimeOverrides()
@@ -12143,6 +12232,142 @@ test('A1 deactivate flushes a still-held unchanged card and skips a closed one',
   }
 })
 
+test('A1 flush skips a held card when the item is no longer owned by a configured bot', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouHoldWhenActive: true },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => 'idle_ms=0 locked=false',
+      now: () => 2_000_000
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+    row.owner = { name: 'Stranger' }
+    await worker.deactivate()
+    assert.equal(
+      channel.sent.filter((record) => record.input.card).length,
+      0,
+      'an item now owned by an unconfigured bot is never pushed'
+    )
+    assert.equal(cli.calls.handoffs.length, 0)
+    assert.equal(
+      worker.logs.some((line) => line.includes('停用前已补发暂缓的 Needs you 决策卡。')),
+      false
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A1 flush skips a held card when the same round already has an answer attempt', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const cli = fakeCli(row)
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouHoldWhenActive: true },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => 'idle_ms=0 locked=false',
+      now: () => 2_000_000
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+    channel.emit('message', {
+      messageId: 'm_answer_held',
+      chatId: 'oc_dm_1',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: '/answer 42 Yes',
+      mentionedBot: false,
+      createTime: Date.now()
+    })
+    await waitFor(() => cli.calls.handoffs.length === 1)
+    await waitFor(() =>
+      channel.sent.some((record) => JSON.stringify(record.input).includes('已回复事项 #42'))
+    )
+    await worker.deactivate()
+    assert.equal(
+      channel.sent.filter((record) => record.input.card).length,
+      0,
+      'an answered round is never pushed as a decision card on flush'
+    )
+    assert.equal(
+      worker.logs.some((line) => line.includes('停用前已补发暂缓的 Needs you 决策卡。')),
+      false
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A1 flush skips a held card when the same round was already pushed meanwhile', async () => {
+  const row = needsYouRow()
+  const channel = fakeChannel([])
+  const baseCli = fakeCli(row)
+  let presenceSample = 'idle_ms=0 locked=false'
+  let clock = 2_000_000
+  let triggerNestedScan = false
+  const cli = {
+    ...baseCli.cli,
+    async showItem() {
+      if (triggerNestedScan) {
+        triggerNestedScan = false
+        // Simulate a concurrent scan that sees an inactive desktop and pushes
+        // the same round before the flush resumes after its own showItem.
+        presenceSample = 'idle_ms=600000 locked=false'
+        clock = 3_000_000
+        await main.pollItemsOnceForTest()
+      }
+      return baseCli.cli.showItem()
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli: { cli },
+    config: { needsYouHoldWhenActive: true },
+    overrides: {
+      presencePlatform: () => 'win32',
+      presenceRunner: async () => presenceSample,
+      now: () => clock
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    assert.equal(channel.sent.filter((record) => record.input.card).length, 0)
+    triggerNestedScan = true
+    const disconnected = (await worker.request('bridge.disconnect')) as { ok: boolean }
+    assert.equal(disconnected.ok, true)
+    assert.equal(
+      channel.sent.filter((record) => record.input.card).length,
+      1,
+      'the concurrent scan pushed the round once and the flush did not duplicate it'
+    )
+    assert.equal(
+      worker.logs.some((line) => line.includes('停用前已补发暂缓的 Needs you 决策卡。')),
+      false
+    )
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
 test('A2 urgent always makes one in-app urgent_app call per sent card and never retries', async () => {
   const row = needsYouRow()
   const channel = fakeChannel([])
@@ -12392,6 +12617,17 @@ test('A3 multi-select form callbacks validate, toast empty selections and return
     const empty = await submit('ou_user', { fb_opt_0: false })
     assert.equal(empty?.toast?.type, 'info')
     assert.equal(empty?.toast?.content, '请至少选择一个选项')
+    assert.equal(cli.calls.handoffs.length, 0)
+
+    // SDK-raw callbacks may only carry action.name/form_value under event.raw.
+    const rawFallback = (await main.dispatchCardActionForTest('default', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: {},
+      raw: { action: { name: 'fb_ask_submit', form_value: { fb_opt_0: false } } }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(rawFallback?.toast?.type, 'info')
+    assert.equal(rawFallback?.toast?.content, '请至少选择一个选项')
     assert.equal(cli.calls.handoffs.length, 0)
 
     const missing = await submit('ou_user', { fb_opt_0: true }, 'om_missing_card')

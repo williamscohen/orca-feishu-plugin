@@ -9,6 +9,7 @@ import type { JsonStorage } from './mapping'
 import {
   buildAnsweredDecisionCard,
   buildLegacyAnsweredDecisionCard,
+  MAX_DECISION_OPTIONS,
   type DecisionCardRegistry,
   type TrackedDecisionCard
 } from './decision-card'
@@ -192,7 +193,7 @@ export function parseMultiSelectFormValue(formValue: unknown): number[] | null {
     const match = /^fb_opt_(\d+)$/.exec(key)
     if (!match) continue
     const index = Number(match[1])
-    if (!Number.isInteger(index) || index < 0 || index > 5) continue
+    if (!Number.isInteger(index) || index < 0 || index > MAX_DECISION_OPTIONS - 1) continue
     let checked = false
     if (raw === true || raw === 1) checked = true
     else if (typeof raw === 'string' && /^(true|1|on|yes|checked)$/i.test(raw.trim())) checked = true
