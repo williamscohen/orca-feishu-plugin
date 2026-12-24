@@ -53,10 +53,14 @@ import {
   owningConfiguredBot,
   ITEM_POLL_INTERVAL_MS,
   parseCardAnswerAction,
+  parseMultiSelectAction,
+  urgentAppRequest,
+  isUrgentScopeError,
   sendDecisionCard,
   type ItemAnswerResult,
   type OrcaItem
 } from './items'
+
 import {
   avatarKeyForProfile,
   decisionCardsKeyForProfile,
@@ -81,8 +85,21 @@ import {
   secretKeyForProfile,
   shouldReconnectProfileChange,
   STORAGE_KEYS,
+  normalizeNeedsYouHoldMaxMinutes,
+  normalizeNeedsYouIdleMinutes,
+  normalizeNeedsYouUrgentAfterMinutes,
+  normalizeNeedsYouUrgentMode,
   type AppProfileConfig
 } from './config'
+import type { UsageCounters } from './commands'
+import {
+  PresenceHoldTable,
+  PresenceProbe,
+  defaultPresenceRunner,
+  resolveHoldAction,
+  resolvePresenceStatus,
+  type PresenceRunner
+} from './presence'
 import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
@@ -236,6 +253,9 @@ interface RuntimeOverrides {
   now?: () => number
   /** Test-only override of the card-action immediate response budget. */
   cardActionBudgetMs?: number
+  /** Test-only presence seams; production uses OS probes with no shell. */
+  presenceRunner?: PresenceRunner
+  presencePlatform?: () => string
 }
 
 /** Feishu card callbacks time out after 3 s; answer immediately within this budget. */
@@ -285,6 +305,11 @@ export async function dispatchCardActionForTest(
 function isBlankWorkerProfile(app: AppProfileConfig): boolean {
   return (
     isBlankAppProfile(app) &&
+    (app.needsYouHoldWhenActive ?? false) === false &&
+    normalizeNeedsYouIdleMinutes(app.needsYouIdleMinutes) === 5 &&
+    normalizeNeedsYouHoldMaxMinutes(app.needsYouHoldMaxMinutes) === 10 &&
+    normalizeNeedsYouUrgentMode(app.needsYouUrgentMode) === 'off' &&
+    normalizeNeedsYouUrgentAfterMinutes(app.needsYouUrgentAfterMinutes) === 10 &&
     (app.groupReadOnlyAllowlist?.length ?? 0) === 0 &&
     (app.groupThreadSticky ?? false) === false
   )
@@ -295,6 +320,14 @@ type PanelSendDedupEntry =
   | { state: 'done'; expiresAt: number }
 
 /** All per-profile connection state; nothing is shared between two apps. */
+interface UrgentDecisionCard {
+  messageId: string
+  openId: string
+  itemNumber: number
+  askEventId: string
+  sentAt: number
+}
+
 interface AppInstance {
   profile: AppProfileConfig
   hasSecret: boolean
@@ -378,6 +411,17 @@ interface AppInstance {
   activeBindingsSeq: number
   /** Owned `needs-you` rows counted by the most recent completed item scan. */
   pendingItemsCount?: number
+  /** Optional desktop-presence probe, bounded hold table and flush guard. */
+  presenceProbe: PresenceProbe
+  presenceHolds: PresenceHoldTable
+  /** True while a held-card flush is in progress to block concurrent duplicates. */
+  flushingPresenceHolds: boolean
+  /** Sent decision cards eligible for one in-app urgent attempt. */
+  urgentCards: Map<string, UrgentDecisionCard>
+  /** Message ids already attempted; never retried, bounded. */
+  urgentAttempted: Set<string>
+  /** Missing urgent scope/endpoint cached for the current connection. */
+  urgentUnavailable: boolean
   /** v1.0 B5: bounded metadata of refused @-mentioned groups. */
   discoveredGroups: DiscoveredGroupStore
 }
@@ -658,8 +702,15 @@ class FeishuBridgeRuntime {
     this.qrAuth.cancelAll()
     this.updateCheckerInstance?.clearCache()
     for (const instance of this.instances.values()) {
+      try {
+        await this.flushPresenceHolds(instance)
+      } catch (error) {
+        this.logEvent('warn', 'items', `停用前补发暂缓决策卡失败：${describeError(error)}`, instance.profile.id)
+      }
       instance.bridge?.stop()
       instance.bridge = null
+      instance.urgentCards.clear()
+      instance.urgentAttempted.clear()
       instance.itemAnswers.dispose()
       instance.ownMessages.clear()
       instance.chatAvatars.clear()
@@ -892,6 +943,22 @@ class FeishuBridgeRuntime {
       ownMessages: new OwnMessageIds(),
       itemSnapshots: new Map<string, string>(),
       observability: new ProfileObservability(),
+      presenceProbe: new PresenceProbe({
+        // Resolve test seams at call time: an instance is materialized at
+        // activation, before worker tests can install their overrides.
+        now: () => (runtimeOverrides.now ? runtimeOverrides.now() : Date.now()),
+        platform: () =>
+          runtimeOverrides.presencePlatform
+            ? runtimeOverrides.presencePlatform()
+            : process.platform,
+        runner: (file, args, options) =>
+          (runtimeOverrides.presenceRunner ?? defaultPresenceRunner)(file, args, options)
+      }),
+      presenceHolds: new PresenceHoldTable(),
+      flushingPresenceHolds: false,
+      urgentCards: new Map<string, UrgentDecisionCard>(),
+      urgentAttempted: new Set<string>(),
+      urgentUnavailable: false,
       ...(cachedAvatar ? { avatarDataUri: cachedAvatar.dataUri } : {}),
       ...(cachedAvatar?.botDisplayName ? { botDisplayName: cachedAvatar.botDisplayName } : {}),
       avatarSyncSeq: 0,
@@ -1333,23 +1400,35 @@ class FeishuBridgeRuntime {
    * A wildcard or a non-`ou_` entry never receives card text, so a misconfigured
    * DM allowlist cannot send item content to a stranger.
    */
+  private nowMs(): number {
+    try {
+      return runtimeOverrides.now ? runtimeOverrides.now() : Date.now()
+    } catch {
+      return Date.now()
+    }
+  }
+
   private async pollInstanceItems(instance: AppInstance): Promise<void> {
     const config = instance.profile
     if (!config.itemCardsEnabled) {
+      instance.presenceHolds.clear()
       this.setPendingItemsCount(instance, undefined)
       return
     }
     if (instance.state !== 'connected' || !instance.channel) {
+      instance.presenceHolds.clear()
       this.setPendingItemsCount(instance, undefined)
       return
     }
     const targets = explicitDmTargets(config.dmAllowlist)
     if (targets.length === 0) {
+      instance.presenceHolds.clear()
       this.setPendingItemsCount(instance, undefined)
       return
     }
     const bots = configuredBots(config)
     if (bots.length === 0) {
+      instance.presenceHolds.clear()
       this.setPendingItemsCount(instance, undefined)
       return
     }
@@ -1361,10 +1440,14 @@ class FeishuBridgeRuntime {
       return
     }
     if (!this.isCurrentChannel(instance, channel)) return
+    const holdEnabled = config.needsYouHoldWhenActive === true
+    if (!holdEnabled) instance.presenceHolds.clear()
     // Owned `needs-you` rows seen in this scan; published only once every
     // configured bot has been listed so a partial scan never undercounts.
     let pendingCount = 0
     let scanIncomplete = false
+    const seenHoldKeys = new Set<string>()
+    const immediateUrgent: UrgentDecisionCard[] = []
     for (const bot of bots) {
       if (this.disposed || !this.isCurrentChannel(instance, channel)) return
       let items: OrcaItem[]
@@ -1380,7 +1463,10 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentChannel(instance, channel)) return
       for (const listed of items) {
         if (!this.isCurrentChannel(instance, channel)) return
-        if (!isNeedsYou(listed)) continue
+        if (!isNeedsYou(listed)) {
+          this.releasePresenceHoldsForItem(instance, listed.number)
+          continue
+        }
         // Secondary owner gate, mirroring `/items`: a row echoed under another
         // bot's name is never treated as this app's item.
         if (!owningConfiguredBot(listed, bots)) continue
@@ -1388,7 +1474,9 @@ class FeishuBridgeRuntime {
         const snapshot = itemSnapshotKey(listed)
         // Cheap pre-dedupe: the row is byte-identical to the previous scan, so
         // skip `showItem` and the whole card pipeline. The persistent
-        // `pushedItems` gate below still guards a first-ever scan.
+        // `pushedItems` gate below still guards a first-ever scan. Held items
+        // intentionally do not remember a fingerprint so their next scan can
+        // re-evaluate presence and expiration.
         if (snapshot !== null && instance.itemSnapshots.get(String(listed.number)) === snapshot) {
           continue
         }
@@ -1402,47 +1490,85 @@ class FeishuBridgeRuntime {
         // The delete may have committed while showItem was in flight. Nothing
         // on the revoked instance may be sent, remembered or recorded.
         if (!this.isCurrentChannel(instance, channel)) return
-        if (!detail?.ask) {
-          this.rememberItemSnapshot(instance, listed.number, snapshot)
+        if (!detail?.ask || !isNeedsYou(detail.item)) {
+          if (holdEnabled) this.releasePresenceHoldsForItem(instance, listed.number)
+          if (detail) this.rememberItemSnapshot(instance, listed.number, snapshot)
           continue
         }
-        const key = itemPushKey(detail.item.number, detail.ask.askEventId)
+        const ask = detail.ask
+        const key = itemPushKey(detail.item.number, ask.askEventId)
         if (instance.pushedItems.has(key)) {
+          instance.presenceHolds.release(key)
           this.rememberItemSnapshot(instance, detail.item.number, snapshot)
           continue
         }
         if (!this.isCurrentChannel(instance, channel)) return
+        if (holdEnabled) {
+          // A changed askEventId silently cancels the old hold for this item.
+          this.releasePresenceHoldsForItem(instance, detail.item.number, key)
+          const holdDecision = await this.presenceHoldDecision(
+            instance,
+            channel,
+            detail.item.number,
+            ask.askEventId,
+            key,
+            this.nowMs()
+          )
+          if (holdDecision === null) return
+          if (holdDecision === 'hold') {
+            seenHoldKeys.add(key)
+            continue
+          }
+          // A concurrent flush or another scan may have claimed this round
+          // between the presence await and the send below.
+          if (holdDecision === 'send') {
+            if (instance.flushingPresenceHolds) continue
+            if (instance.pushedItems.has(key)) continue
+            if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue
+          }
+        }
+        const sentAt = this.nowMs()
         const botName = detail.item.owner?.name || bot
         const card = buildDecisionCard({
           profileId: config.id,
           itemNumber: detail.item.number,
           botName,
           title: detail.item.title,
-          context: detail.ask.context,
-          prompt: detail.ask.prompt,
-          options: detail.ask.options,
-          recommended: detail.ask.recommended,
-          questionCount: detail.ask.questionCount,
-          multiSelect: detail.ask.multiSelect,
-          askEventId: detail.ask.askEventId
+          context: ask.context,
+          prompt: ask.prompt,
+          options: ask.options,
+          recommended: ask.recommended,
+          questionCount: ask.questionCount,
+          multiSelect: ask.multiSelect,
+          askEventId: ask.askEventId
         })
         const record: Omit<TrackedDecisionCard, 'createdAt'> = {
           itemNumber: detail.item.number,
           botName,
           chatId: detail.item.chat?.id || '',
-          askEventId: detail.ask.askEventId,
-          options: detail.ask.options,
+          askEventId: ask.askEventId,
+          options: ask.options,
+          profileId: config.id,
           title: detail.item.title
         }
         const stillCurrent = (): boolean => this.isCurrentChannel(instance, channel)
         const delivered = await sendDecisionCard(
           targets,
           (target) => channel.send(target, { card }),
-          (messageId) => {
+          (messageId, target) => {
             if (!stillCurrent()) return
             instance.ownMessages.add(messageId)
+            const urgent: UrgentDecisionCard = {
+              messageId,
+              openId: target,
+              itemNumber: detail.item.number,
+              askEventId: ask.askEventId,
+              sentAt
+            }
+            this.recordUrgentCard(instance, urgent)
+            if (instance.profile.needsYouUrgentMode === 'always') immediateUrgent.push(urgent)
             return instance.decisionCards
-              .remember(messageId, { ...record, createdAt: Date.now() })
+              .remember(messageId, { ...record, createdAt: this.nowMs() })
               .catch((error) => {
                 this.logEvent(
                   'warn',
@@ -1463,6 +1589,7 @@ class FeishuBridgeRuntime {
         // Remember only after a card actually went out: a transient send
         // failure should retry on the next tick, not silently lose the item.
         if (delivered) {
+          instance.presenceHolds.release(key)
           // Only a real delivery updates the in-memory fingerprint: a failed
           // send must retry on the next tick instead of being skipped forever.
           this.rememberItemSnapshot(instance, detail.item.number, snapshot)
@@ -1476,6 +1603,367 @@ class FeishuBridgeRuntime {
       }
     }
     if (!scanIncomplete) this.setPendingItemsCount(instance, pendingCount)
+    if (holdEnabled) await this.pruneUnseenPresenceHolds(instance, channel, seenHoldKeys)
+    await this.processUrgentCards(instance, immediateUrgent)
+  }
+
+  /** One `Needs you` card's presence hold decision; `null` means the instance changed. */
+  private async presenceHoldDecision(
+    instance: AppInstance,
+    channel: LarkChannel,
+    _itemNumber: number,
+    _askEventId: string,
+    key: string,
+    now: number
+  ): Promise<'hold' | 'send' | null> {
+    if (instance.profile.needsYouHoldWhenActive !== true) return 'send'
+    const entry = instance.presenceHolds.get(key)
+    const heldSince = entry?.heldSince ?? now
+    const sample = await instance.presenceProbe.sample()
+    if (!this.isCurrentChannel(instance, channel)) return null
+    if (instance.profile.needsYouHoldWhenActive !== true) {
+      instance.presenceHolds.release(key)
+      return 'send'
+    }
+    const idleThresholdMs = normalizeNeedsYouIdleMinutes(instance.profile.needsYouIdleMinutes) * 60_000
+    const holdMaxMs = normalizeNeedsYouHoldMaxMinutes(instance.profile.needsYouHoldMaxMinutes) * 60_000
+    const status = resolvePresenceStatus(sample, idleThresholdMs)
+    const action = resolveHoldAction({ now, heldSince, status, holdMaxMs })
+    if (action === 'hold') {
+      if (!entry) {
+        instance.presenceHolds.hold({
+          key,
+          itemNumber: _itemNumber,
+          askEventId: _askEventId,
+          heldSince: now
+        })
+      }
+      return 'hold'
+    }
+    instance.presenceHolds.release(key)
+    return 'send'
+  }
+
+  /** Releases every hold for one item, except an optional current-round key. */
+  private releasePresenceHoldsForItem(instance: AppInstance, itemNumber: number, keepKey?: string): void {
+    for (const hold of instance.presenceHolds.drain()) {
+      if (hold.itemNumber === itemNumber && hold.key !== keepKey) {
+        instance.presenceHolds.release(hold.key)
+      }
+    }
+  }
+
+  /**
+   * Holds not seen as pending in this scan are confirmed with `showItem`: a
+   * closed/answered item or a changed askEventId silently cancels its hold.
+   */
+  private async pruneUnseenPresenceHolds(
+    instance: AppInstance,
+    channel: LarkChannel,
+    seenHoldKeys: ReadonlySet<string>
+  ): Promise<void> {
+    const unseen = instance.presenceHolds.drain().filter((hold) => !seenHoldKeys.has(hold.key))
+    for (const hold of unseen) {
+      if (!this.isCurrentChannel(instance, channel)) return
+      let detail
+      try {
+        detail = await this.cli.showItem(hold.itemNumber)
+      } catch {
+        continue
+      }
+      if (!this.isCurrentChannel(instance, channel)) return
+      if (
+        !detail ||
+        !isNeedsYou(detail.item) ||
+        !detail.ask ||
+        detail.item.number !== hold.itemNumber ||
+        detail.ask.askEventId !== hold.askEventId
+      ) {
+        instance.presenceHolds.release(hold.key)
+      }
+    }
+  }
+
+  /**
+   * Flushes every still-held card before a stop/disconnect/reconnect. Each
+   * held item is re-read with `showItem`; only an unchanged `needs_you` round
+   * is sent, so a closed item or changed askEventId is silently cancelled.
+   */
+  private async flushPresenceHolds(instance: AppInstance): Promise<void> {
+    if (instance.flushingPresenceHolds) return
+    instance.flushingPresenceHolds = true
+    try {
+      await this.flushPresenceHoldsInner(instance)
+    } finally {
+      instance.flushingPresenceHolds = false
+    }
+  }
+
+  private async flushPresenceHoldsInner(instance: AppInstance): Promise<void> {
+    const holds = instance.presenceHolds.drain()
+    instance.presenceHolds.clear()
+    if (holds.length === 0) return
+    const config = instance.profile
+    const channel = instance.channel
+    if (!channel || !this.isCurrentChannel(instance, channel) || !config.itemCardsEnabled) return
+    const targets = explicitDmTargets(config.dmAllowlist)
+    if (targets.length === 0) return
+    const bots = configuredBots(config)
+    if (bots.length === 0) return
+    try {
+      await instance.pushedItems.load()
+    } catch {
+      return
+    }
+    for (const hold of holds) {
+      if (!this.isCurrentChannel(instance, channel)) return
+      let detail
+      try {
+        detail = await this.cli.showItem(hold.itemNumber)
+      } catch (error) {
+        this.logEvent(
+          'warn',
+          'items',
+          `停用前补发暂缓决策卡失败：${describeError(error)}`,
+          instance.profile.id
+        )
+        continue
+      }
+      if (!this.isCurrentChannel(instance, channel)) return
+      if (
+        !detail ||
+        !isNeedsYou(detail.item) ||
+        !detail.ask ||
+        detail.item.number !== hold.itemNumber ||
+        detail.ask.askEventId !== hold.askEventId
+      ) {
+        continue
+      }
+      const ask = detail.ask
+      if (!owningConfiguredBot(detail.item, bots)) continue
+      const key = itemPushKey(detail.item.number, ask.askEventId)
+      if (instance.pushedItems.has(key)) continue
+      if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue
+      const snapshot = itemSnapshotKey(detail.item)
+      const botName = detail.item.owner?.name || bots[0]
+      const card = buildDecisionCard({
+        profileId: config.id,
+        itemNumber: detail.item.number,
+        botName,
+        title: detail.item.title,
+        context: ask.context,
+        prompt: ask.prompt,
+        options: ask.options,
+        recommended: ask.recommended,
+        questionCount: ask.questionCount,
+        multiSelect: ask.multiSelect,
+        askEventId: ask.askEventId
+      })
+      const record: Omit<TrackedDecisionCard, 'createdAt'> = {
+        itemNumber: detail.item.number,
+        botName,
+        chatId: detail.item.chat?.id || '',
+        askEventId: ask.askEventId,
+        options: ask.options,
+        profileId: config.id,
+        title: detail.item.title
+      }
+      const stillCurrent = (): boolean => this.isCurrentChannel(instance, channel)
+      const delivered = await sendDecisionCard(
+        targets,
+        (target) => channel.send(target, { card }),
+        (messageId) => {
+          if (!stillCurrent()) return
+          instance.ownMessages.add(messageId)
+          return instance.decisionCards
+            .remember(messageId, { ...record, createdAt: this.nowMs() })
+            .catch((error) => {
+              this.logEvent(
+                'warn',
+                'items',
+                `保存决策卡记录失败：${describeError(error)}`,
+                instance.profile.id
+              )
+            })
+        },
+        (message, level = 'error') =>
+          this.logEvent(level, 'items', `补发暂缓决策卡失败：${describeError(message)}`, instance.profile.id),
+        () => !stillCurrent()
+      )
+      if (!stillCurrent()) return
+      if (delivered) {
+        this.rememberItemSnapshot(instance, detail.item.number, snapshot)
+        try {
+          await instance.pushedItems.remember([key])
+        } catch (error) {
+          this.logEvent('warn', 'items', `保存事项推送记录失败：${describeError(error)}`, instance.profile.id)
+        }
+        if (!stillCurrent()) return
+        this.logEvent('info', 'items', '停用前已补发暂缓的 Needs you 决策卡。', instance.profile.id)
+      }
+    }
+  }
+
+  /** Bounded store of sent decision cards that may receive one urgent attempt. */
+  private recordUrgentCard(instance: AppInstance, card: UrgentDecisionCard): void {
+    if (!card.messageId) return
+    if (!instance.urgentCards.has(card.messageId) && instance.urgentCards.size >= 100) {
+      const oldest = instance.urgentCards.keys().next()
+      if (!oldest.done) instance.urgentCards.delete(oldest.value)
+    }
+    instance.urgentCards.set(card.messageId, card)
+  }
+
+  private markUrgentAttempted(instance: AppInstance, messageId: string): void {
+    if (instance.urgentAttempted.has(messageId)) return
+    instance.urgentAttempted.add(messageId)
+    while (instance.urgentAttempted.size > 200) {
+      const oldest = instance.urgentAttempted.values().next()
+      if (oldest.done) break
+      instance.urgentAttempted.delete(oldest.value)
+    }
+  }
+
+  /**
+   * `always` attempts immediately after each card send; `on-timeout` checks
+   * elapsed time and re-reads the item to confirm the same round is still
+   * unanswered. `off` makes zero urgent API calls.
+   */
+  private async processUrgentCards(
+    instance: AppInstance,
+    immediate: readonly UrgentDecisionCard[]
+  ): Promise<void> {
+    const mode = instance.profile.needsYouUrgentMode ?? 'off'
+    if (mode === 'off') return
+    const tasks: Array<Promise<void>> = []
+    if (mode === 'always') {
+      for (const card of immediate) tasks.push(this.attemptUrgent(instance, card))
+    } else {
+      const now = this.nowMs()
+      const afterMs = normalizeNeedsYouUrgentAfterMinutes(instance.profile.needsYouUrgentAfterMinutes) * 60_000
+      for (const card of instance.urgentCards.values()) {
+        if (instance.urgentAttempted.has(card.messageId)) {
+          instance.urgentCards.delete(card.messageId)
+          continue
+        }
+        if (now - card.sentAt < afterMs) continue
+        if (instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)) {
+          instance.urgentCards.delete(card.messageId)
+          continue
+        }
+        let detail
+        try {
+          detail = await this.cli.showItem(card.itemNumber)
+        } catch {
+          continue
+        }
+        if (!this.isCurrentInstance(instance) || instance.channel === null) break
+        const stillPending =
+          !!detail &&
+          isNeedsYou(detail.item) &&
+          detail.item.number === card.itemNumber &&
+          !!detail.ask &&
+          detail.ask.askEventId === card.askEventId &&
+          !instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)
+        if (!stillPending) {
+          instance.urgentCards.delete(card.messageId)
+          continue
+        }
+        tasks.push(this.attemptUrgent(instance, card))
+      }
+    }
+    if (tasks.length > 0) await Promise.allSettled(tasks)
+  }
+
+  /**
+   * One in-app urgent attempt per sent card. Failures and missing permission
+   * never block cards/answers and are never retried; a missing scope downgrades
+   * with one warn per connection. Only `urgent_app` is ever called.
+   */
+  private async attemptUrgent(instance: AppInstance, card: UrgentDecisionCard): Promise<void> {
+    if (instance.urgentAttempted.has(card.messageId)) return
+    instance.urgentCards.delete(card.messageId)
+    if (instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)) return
+    this.markUrgentAttempted(instance, card.messageId)
+    if ((instance.profile.needsYouUrgentMode ?? 'off') === 'off') return
+    if (instance.urgentUnavailable) return
+    const channel = instance.channel
+    if (!channel || !this.isCurrentInstance(instance)) return
+    const raw = channel.rawClient as unknown
+    let messageApi: Record<string, unknown> | null = null
+    if (raw && typeof raw === 'object') {
+      const im = (raw as Record<string, unknown>).im
+      if (im && typeof im === 'object') {
+        const v1 = (im as Record<string, unknown>).v1
+        if (v1 && typeof v1 === 'object') {
+          const message = (v1 as Record<string, unknown>).message
+          if (message && typeof message === 'object') {
+            messageApi = message as Record<string, unknown>
+          }
+        }
+      }
+    }
+    const urgentApp = messageApi && typeof messageApi.urgentApp === 'function' ? messageApi.urgentApp : null
+    if (!urgentApp) {
+      this.markUrgentUnavailable(instance)
+      return
+    }
+    try {
+      const response = await urgentApp.call(messageApi, urgentAppRequest(card.messageId, card.openId))
+      const responseRecord =
+        response && typeof response === 'object' ? (response as Record<string, unknown>) : null
+      const data = responseRecord?.data
+      const code =
+        responseRecord?.code ??
+        (data && typeof data === 'object' ? (data as Record<string, unknown>).code : undefined)
+      if (code !== undefined && code !== null && code !== 0 && code !== '0') {
+        const message = typeof responseRecord?.msg === 'string' ? responseRecord.msg : ''
+        const error = new Error(message || 'urgent_app failed') as Error & { code?: unknown }
+        error.code = code
+        throw error
+      }
+    } catch (error) {
+      if (isUrgentScopeError(error)) {
+        this.markUrgentUnavailable(instance)
+      } else {
+        this.logEvent('warn', 'items', '发送应用内加急失败，已忽略且不会重试。', instance.profile.id)
+      }
+    }
+  }
+
+  /** Logs the missing-permission downgrade once per connection. */
+  private markUrgentUnavailable(instance: AppInstance): void {
+    if (instance.urgentUnavailable) return
+    instance.urgentUnavailable = true
+    this.logEvent(
+      'warn',
+      'items',
+      '缺少 im:message.urgent 权限或接口不可用，已降级为不发送应用内加急；决策卡发送与答复不受影响。',
+      instance.profile.id
+    )
+  }
+
+  /** Memory-only counters for `/usage`; never reads files, SQLite or CLI data. */
+  private usageCounters(instance: AppInstance): UsageCounters {
+    const asyncWatches = instance.bridge?.asyncWatcher.size ?? 0
+    const refusedHistory = instance.refusedRecorder.entries
+    const refusedCount = refusedHistory.reduce(
+      (sum, entry) => sum + (Number.isFinite(entry.count) && entry.count > 0 ? entry.count : 0),
+      0
+    )
+    const snapshot = instance.observability.metrics.snapshot({ asyncWatches, refusedCount })
+    const activeCount = snapshot.metrics.activeCount
+    return {
+      messagesToday: snapshot.metrics.messagesToday,
+      activeBindings: snapshot.metrics.activeBindings,
+      foregroundInFlight: Math.max(0, activeCount - asyncWatches),
+      asyncWatches,
+      recoveredRuns: instance.recoveredRuns ?? 0,
+      recentTasks: snapshot.recentTasks.map((task) => ({
+        status: task.status,
+        durationMs: task.durationMs
+      }))
+    }
   }
 
   /** Records one item's list fingerprint; bounded so a long run cannot grow. */
@@ -1502,6 +1990,13 @@ class FeishuBridgeRuntime {
    * that reason alone. A *tracked* card whose item/round no longer matches is
    * stale, so it is refused.
    */
+  private cardActionBudgetMs(): number {
+    const budgetOverride = runtimeOverrides.cardActionBudgetMs
+    return typeof budgetOverride === 'number' && Number.isFinite(budgetOverride) && budgetOverride > 0
+      ? budgetOverride
+      : CARD_ACTION_IMMEDIATE_BUDGET_MS
+  }
+
   private async onCardAction(
     instance: AppInstance,
     event: CardActionEvent
@@ -1546,47 +2041,101 @@ class FeishuBridgeRuntime {
         card: { type: 'raw', data: confirmed.card }
       }
     }
-    const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
-      profileId: config.id,
-      dmAllowlist: config.dmAllowlist,
-      itemCardsEnabled: config.itemCardsEnabled,
-      allowedBots: configuredBots(config)
-    })
-    if (parsed.kind === 'ignore') return
-    if (parsed.kind === 'reject') {
-      if (parsed.log) this.logEvent('warn', 'items', parsed.log, instance.profile.id)
-      return { toast: { type: parsed.toast, content: parsed.message } }
-    }
-    const messageId = event?.messageId
-    if (!messageId) return { toast: { type: 'error', content: '卡片参数无效。' } }
-    const record = instance.decisionCards.get(messageId)
-    if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
-      return { toast: { type: 'info', content: '该事项已处理。' } }
-    }
     const operatorOpenId =
       typeof event?.operator?.openId === 'string' ? event.operator.openId : ''
-    const channel = instance.channel
-    const budgetOverride = runtimeOverrides.cardActionBudgetMs
-    const budgetMs =
-      typeof budgetOverride === 'number' && Number.isFinite(budgetOverride) && budgetOverride > 0
-        ? budgetOverride
-        : CARD_ACTION_IMMEDIATE_BUDGET_MS
-    // Attach handlers immediately: a timed-out request leaves the answer
-    // running in the background, and an eventual rejection must be observed.
-    let timedOut = false
-    const answer: Promise<Exclude<CardActionOutcome, { kind: 'timeout' }>> = Promise.resolve()
-      .then(() =>
+    const rawAction =
+      event && typeof event === 'object'
+        ? (event as unknown as { raw?: { action?: { name?: unknown; form_value?: unknown } } })
+            .raw?.action
+        : undefined
+    const directFormValue =
+      event?.action && typeof event.action === 'object'
+        ? (event.action as unknown as { form_value?: unknown }).form_value
+        : undefined
+    const actionName = event?.action?.name ?? rawAction?.name
+
+    // Stop buttons carry only an opaque turn reference; authorization is
+    // checked against the original trigger sender or explicit DM allowlist.
+    const stopValue =
+      event?.action?.value && typeof event.action.value === 'object' && !Array.isArray(event.action.value)
+        ? (event.action.value as Record<string, unknown>)
+        : null
+    if (stopValue && stopValue.kind === 'orca_turn_stop') {
+      return this.onStopCardAction(instance, event, stopValue)
+    }
+
+    const messageId = event?.messageId
+    let answerByMessageId: string | null = null
+    let runAnswer: ((defer: () => boolean) => Promise<ItemAnswerResult>) | null = null
+
+    if (actionName === 'fb_ask_submit') {
+      const parsed = parseMultiSelectAction({
+        actionName,
+        formValue: event?.action?.formValue ?? directFormValue ?? rawAction?.form_value,
+        messageId,
+        operatorOpenId,
+        config: {
+          profileId: config.id,
+          dmAllowlist: config.dmAllowlist,
+          itemCardsEnabled: config.itemCardsEnabled,
+          allowedBots: configuredBots(config)
+        },
+        registry: instance.decisionCards
+      })
+      if (parsed.kind === 'ignore') return
+      if (parsed.kind === 'reject') {
+        if (parsed.log) this.logEvent('warn', 'items', parsed.log, instance.profile.id)
+        return { toast: { type: parsed.toast, content: parsed.message } }
+      }
+      answerByMessageId = parsed.cardMessageId
+      const multi = parsed
+      runAnswer = (defer) =>
+        instance.itemAnswers.answerByOptions({
+          itemNumber: multi.itemNumber,
+          askEventId: multi.askEventId,
+          optionIndices: multi.optionIndices,
+          cardMessageId: multi.cardMessageId,
+          deferClickedCardUpdate: defer
+        })
+    } else {
+      const parsed = parseCardAnswerAction(event?.action?.value, operatorOpenId, {
+        profileId: config.id,
+        dmAllowlist: config.dmAllowlist,
+        itemCardsEnabled: config.itemCardsEnabled,
+        allowedBots: configuredBots(config)
+      })
+      if (parsed.kind === 'ignore') return
+      if (parsed.kind === 'reject') {
+        if (parsed.log) this.logEvent('warn', 'items', parsed.log, instance.profile.id)
+        return { toast: { type: parsed.toast, content: parsed.message } }
+      }
+      if (!messageId) return { toast: { type: 'error', content: '卡片参数无效。' } }
+      const record = instance.decisionCards.get(messageId)
+      if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
+        return { toast: { type: 'info', content: '该事项已处理。' } }
+      }
+      answerByMessageId = messageId
+      const single = parsed
+      runAnswer = (defer) =>
         instance.itemAnswers.answerByOption({
-          itemNumber: parsed.itemNumber,
-          askEventId: parsed.askEventId,
-          optionIndex: parsed.optionIndex,
+          itemNumber: single.itemNumber,
+          askEventId: single.askEventId,
+          optionIndex: single.optionIndex,
           cardMessageId: messageId,
           // The clicked card is only handed back raw while the callback is
           // still inside the immediate budget. After the timeout, deliver must
           // update it (and other same-round cards) in the background as usual.
-          deferClickedCardUpdate: () => !timedOut
+          deferClickedCardUpdate: defer
         })
-      )
+    }
+    if (!answerByMessageId || !runAnswer) return
+    const channel = instance.channel
+    const budgetMs = this.cardActionBudgetMs()
+    // Attach handlers immediately: a timed-out request leaves the answer
+    // running in the background, and an eventual rejection must be observed.
+    let timedOut = false
+    const answer: Promise<Exclude<CardActionOutcome, { kind: 'timeout' }>> = Promise.resolve()
+      .then(() => runAnswer(() => !timedOut))
       .then(
         (result) => ({ kind: 'result' as const, result }),
         (error) => ({ kind: 'error' as const, error })
@@ -1606,7 +2155,7 @@ class FeishuBridgeRuntime {
       if (timer !== undefined) clearTimeout(timer)
     }
     if (outcome.kind === 'timeout') {
-      // Feishu aborts callbacks after 3 s. Acknowledge with a loading toast so
+      // Feishu aborts callbacks after 3s. Acknowledge with a loading toast so
       // the click is not reported as failed; handoff and card updates continue
       // in the background, and a failure privately notifies the operator only
       // while this exact instance is still live.
@@ -1632,6 +2181,74 @@ class FeishuBridgeRuntime {
         ? { card: { type: 'raw', data: result.answeredCard } }
         : {})
     }
+  }
+
+  /** Card callback for the `停止等待` button on progress/streaming cards. */
+  private async onStopCardAction(
+    instance: AppInstance,
+    event: CardActionEvent,
+    value: Record<string, unknown>
+  ): Promise<CardActionResponse | void> {
+    const config = instance.profile
+    const operatorOpenId =
+      typeof event?.operator?.openId === 'string' ? event.operator.openId : ''
+    const profileId = typeof value.profileId === 'string' ? value.profileId.trim() : ''
+    const targetMessageId = typeof value.messageId === 'string' ? value.messageId.trim() : ''
+    if (profileId !== config.id) {
+      this.logEvent('warn', 'bridge', '已拒绝停止卡片操作：应用不匹配。', instance.profile.id)
+      return { toast: { type: 'error', content: '应用不匹配，已拒绝。' } }
+    }
+    const bridge = instance.bridge
+    if (!bridge || !targetMessageId) {
+      return { toast: { type: 'info', content: '任务已结束。' } }
+    }
+    const budgetMs = this.cardActionBudgetMs()
+    type StopOutcome =
+      | { kind: 'result'; result: Awaited<ReturnType<Bridge['stopTurnByMessage']>> }
+      | { kind: 'error'; error: unknown }
+      | { kind: 'timeout' }
+    const action: Promise<Exclude<StopOutcome, { kind: 'timeout' }>> = bridge
+      .stopTurnByMessage({ messageId: targetMessageId, profileId, operatorOpenId })
+      .then(
+        (result) => ({ kind: 'result' as const, result }),
+        (error) => ({ kind: 'error' as const, error })
+      )
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<StopOutcome>((resolve) => {
+      timer = setTimeout(() => {
+        resolve({ kind: 'timeout' })
+      }, budgetMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    let outcome: StopOutcome
+    try {
+      outcome = await Promise.race([action, timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+    if (outcome.kind === 'timeout') {
+      void action.then((settled) => {
+        if (!this.isCurrentInstance(instance)) return
+        if (settled.kind === 'error') {
+          this.logEvent('error', 'bridge', `停止任务异常：${describeError(settled.error)}`, instance.profile.id)
+        } else if (!settled.result.ok && settled.result.reason === 'forbidden') {
+          this.logEvent('warn', 'bridge', '已拒绝停止操作：操作者无权停止该任务。', instance.profile.id)
+        }
+      })
+      return { toast: { type: 'loading', content: '正在停止任务…' } }
+    }
+    if (outcome.kind === 'error') {
+      this.logEvent('error', 'bridge', `停止任务异常：${describeError(outcome.error)}`, instance.profile.id)
+      return { toast: { type: 'error', content: '停止失败，请稍后重试。' } }
+    }
+    if (!outcome.result.ok) {
+      if (outcome.result.reason === 'forbidden') {
+        this.logEvent('warn', 'bridge', '已拒绝停止操作：操作者无权停止该任务。', instance.profile.id)
+        return { toast: { type: 'error', content: '无权停止此任务' } }
+      }
+      return { toast: { type: 'info', content: '任务已结束。' } }
+    }
+    return { toast: { type: 'success', content: '已停止等待。' } }
   }
 
   /** Background completion of a card answer that exceeded the immediate budget. */
@@ -1816,7 +2433,13 @@ class FeishuBridgeRuntime {
             payload.groupRecentContextMessages ?? target?.groupRecentContextMessages,
           groupRecentContextOverrides:
             payload.groupRecentContextOverrides ?? target?.groupRecentContextOverrides,
-          groupContextMode: payload.groupContextMode ?? target?.groupContextMode
+          groupContextMode: payload.groupContextMode ?? target?.groupContextMode,
+          needsYouHoldWhenActive: payload.needsYouHoldWhenActive ?? target?.needsYouHoldWhenActive,
+          needsYouIdleMinutes: payload.needsYouIdleMinutes ?? target?.needsYouIdleMinutes,
+          needsYouHoldMaxMinutes: payload.needsYouHoldMaxMinutes ?? target?.needsYouHoldMaxMinutes,
+          needsYouUrgentMode: payload.needsYouUrgentMode ?? target?.needsYouUrgentMode,
+          needsYouUrgentAfterMinutes:
+            payload.needsYouUrgentAfterMinutes ?? target?.needsYouUrgentAfterMinutes
         },
         id
       )
@@ -2738,6 +3361,7 @@ class FeishuBridgeRuntime {
         // A rebind starts a fresh Orca session, so the next turn reads a full
         // bounded group-context window instead of continuing the old cursor.
         instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot)
+        instance.bridge?.forgetStickyKey(mappingKey)
       }
     } catch (error) {
       this.logEvent('error', 'mapping', `改绑会话失败：${describeError(error)}`, instance.profile.id)
@@ -2803,7 +3427,8 @@ class FeishuBridgeRuntime {
       }
       await this.clearOpenRunsForKey(instance, mappingKey)
       // A reset starts a new Orca session on the next message: drop the
-      // group-context cursor for this `(chat, bot)` so it reads a full window.
+      // group-context cursor and any sticky topic cache for this key.
+      instance.bridge?.forgetStickyKey(mappingKey)
       if (bot) instance.bridge?.resetGroupContextCursor(parsed.chatId, bot)
       else instance.bridge?.resetGroupContextCursor(parsed.chatId)
       void this.syncActiveBindings(instance)
@@ -3213,6 +3838,11 @@ class FeishuBridgeRuntime {
       if (this.disposed) return { ok: false, error: '插件正在停止。' }
       this.setInstanceState(instance, 'connecting')
       instance.recoveredRuns = undefined
+      try {
+        await this.flushPresenceHolds(instance)
+      } catch (error) {
+        this.logEvent('warn', 'items', `连接切换前补发暂缓决策卡失败：${describeError(error)}`, instance.profile.id)
+      }
       this.selfCheck.clear(instance.profile.id)
       instance.bridge?.stop()
       instance.bridge = null
@@ -3321,6 +3951,9 @@ class FeishuBridgeRuntime {
       // New connection generation: work started for the previous channel (or
       // for an earlier attempt on this attempt's channel) is now stale.
       instance.connectionEpoch += 1
+      instance.urgentUnavailable = false
+      instance.urgentCards.clear()
+      instance.urgentAttempted.clear()
       instance.connectedAppId = appId
       const port: ChannelPort = {
         send: (chatId, input, options) => channel!.send(chatId, input, options),
@@ -3486,6 +4119,8 @@ class FeishuBridgeRuntime {
         onPair: (message) => this.attemptPair(instance, message),
         openRuns: instance.openRuns,
         deliveredRefs: instance.deliveredRefs,
+        profileId: instance.profile.id,
+        usage: () => this.usageCounters(instance),
         ...(runtimeOverrides.now ? { now: runtimeOverrides.now } : {})
       })
       this.setInstanceState(instance, 'connected')
@@ -3578,12 +4213,19 @@ class FeishuBridgeRuntime {
       let failure: string | null = instance.cleanupFailure
       instance.cleanupFailure = null
       try {
+        await this.flushPresenceHolds(instance)
+      } catch (error) {
+        this.logEvent('warn', 'items', `断开前补发暂缓决策卡失败：${describeError(error)}`, instance.profile.id)
+      }
+      try {
         instance.bridge?.stop()
       } catch (error) {
         this.logEvent('error', 'bridge', `停止 Bridge 失败：${describeError(error)}`, instance.profile.id)
         failure ??= '停止 Bridge 失败。'
       }
       instance.bridge = null
+      instance.urgentCards.clear()
+      instance.urgentAttempted.clear()
       instance.ownMessages.clear()
       instance.chatAvatars.clear()
       instance.panelSendDedup.clear()
@@ -3676,6 +4318,7 @@ class FeishuBridgeRuntime {
     })
     channel.on('reconnected', () => {
       if (this.disposed || !this.isCurrentInstance(instance)) return
+      instance.urgentUnavailable = false
       this.setInstanceState(instance, 'connected')
       // Reconnected channel gets a fresh avatar sync; the epoch gate discards
       // any refresh started on the previous connection.

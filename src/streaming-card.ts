@@ -77,6 +77,10 @@ export interface StreamingReplyOptions {
   isCancelled?: () => boolean
   onUnsupported?: () => void
   log?: (message: string, level?: LogLevel) => void
+  /** When present, the in-progress card shows the callback stop button. */
+  stop?: { profileId: string; messageId: string }
+  /** Owner-active gate for the stopped-card write during cancel/stop. */
+  isOwnerActive?: () => boolean
 }
 
 export interface StreamingFinalizeOptions {
@@ -393,8 +397,36 @@ function streamingSummary(text: string): string {
 }
 
 /** Builds the initial CardKit 2.0 streaming card JSON. */
-export function buildStreamingCard(content: string, summary?: string): object {
+export function buildStreamingCard(
+  content: string,
+  summary?: string,
+  stop?: { profileId: string; messageId: string }
+): object {
   const preview = summary?.trim() || streamingSummary(content)
+  const elements: object[] = [
+    {
+      tag: 'markdown',
+      element_id: STREAMING_ELEMENT_ID,
+      content
+    }
+  ]
+  if (stop) {
+    elements.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: '停止等待' },
+      type: 'default',
+      behaviors: [
+        {
+          type: 'callback',
+          value: {
+            kind: 'orca_turn_stop',
+            profileId: stop.profileId,
+            messageId: stop.messageId
+          }
+        }
+      ]
+    })
+  }
   return {
     schema: '2.0',
     config: {
@@ -411,11 +443,96 @@ export function buildStreamingCard(content: string, summary?: string): object {
     body: {
       direction: 'vertical',
       padding: '12px 12px 12px 12px',
+      elements
+    }
+  }
+}
+
+/** The terminal Card 2.0 card shown after a user stop; no stop button remains. */
+export function buildStoppedStreamingCard(content: string): object {
+  const body = content.trim() || '（已停止）'
+  return {
+    schema: '2.0',
+    config: {
+      width_mode: 'fill',
+      update_multi: true,
+      summary: { content: '⏹ 已停止' }
+    },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: '⏹ 已停止' }
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 12px 12px',
       elements: [
         {
           tag: 'markdown',
           element_id: STREAMING_ELEMENT_ID,
-          content
+          content: body
+        }
+      ]
+    }
+  }
+}
+
+/**
+ * Gentle terminal card for a non-user stop (timeout to async, failure, recall,
+ * delivered-ref fallback): it keeps the streamed content, drops the now-stale
+ * stop button, and never claims the task was stopped by the owner.
+ */
+export function buildCancelledStreamingCard(content: string): object {
+  const body = content.trim() || '（回复已更新）'
+  return {
+    schema: '2.0',
+    config: {
+      width_mode: 'fill',
+      update_multi: true,
+      summary: { content: '💬 回复' }
+    },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: '💬 回复' }
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 12px 12px',
+      elements: [
+        {
+          tag: 'markdown',
+          element_id: STREAMING_ELEMENT_ID,
+          content: body
+        }
+      ]
+    }
+  }
+}
+
+/**
+ * Card shown when a streaming turn completes with no final text: it keeps
+ * any streamed content but drops the in-progress stop button.
+ */
+export function buildCompletedEmptyStreamingCard(content: string): object {
+  const body = content.trim() || '（无文字回复）'
+  return {
+    schema: '2.0',
+    config: {
+      width_mode: 'fill',
+      update_multi: true,
+      summary: { content: '✅ 已完成' }
+    },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: '✅ 已完成' }
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 12px 12px',
+      elements: [
+        {
+          tag: 'markdown',
+          element_id: STREAMING_ELEMENT_ID,
+          content: body
         }
       ]
     }
@@ -441,6 +558,12 @@ export class StreamingReplyController {
   private readonly isCancelled: () => boolean
   private readonly onUnsupported: (() => void) | undefined
   private readonly log: (message: string, level?: LogLevel) => void
+  private readonly stopIdentity: { profileId: string; messageId: string } | undefined
+  private readonly isOwnerActive: () => boolean
+  private finalized = false
+  private stoppedWritten = false
+  private cancelledWritten = false
+  private userStopped = false
 
   private cardId: string | null = null
   private messageId: string | null = null
@@ -471,9 +594,11 @@ export class StreamingReplyController {
         ? Math.trunc(options.maxBytes)
         : STREAMING_MAX_BYTES
     this.now = options.now ?? Date.now
-    this.isCancelled = options.isCancelled ?? (() => false)
     this.onUnsupported = options.onUnsupported
     this.log = options.log ?? (() => undefined)
+    this.stopIdentity = options.stop
+    this.isCancelled = options.isCancelled ?? (() => false)
+    this.isOwnerActive = options.isOwnerActive ?? (() => true)
   }
 
   /** True once a Feishu message referencing this streaming card has been sent. */
@@ -537,7 +662,7 @@ export class StreamingReplyController {
       if (this.cardId === null) {
         let createdId: string
         try {
-          createdId = await this.client.createCard(buildStreamingCard(content))
+          createdId = await this.client.createCard(buildStreamingCard(content, undefined, this.stopIdentity))
         } catch (error) {
           this.handleCardKitError(error, '创建流式回复卡片失败')
           return
@@ -594,13 +719,83 @@ export class StreamingReplyController {
 
   /**
    * Stops further streaming updates immediately and best-effort turns off
-   * `streaming_mode` on any card entity already created.
+   * `streaming_mode` on any card entity already created. Non-user stops keep
+   * any streamed content, remove a stale stop button, and never write `已停止`.
    */
   cancel(): Promise<void> {
     this.cancelled = true
     return this.enqueue(async () => {
       await this.bestEffortCloseStreaming()
+      await this.writeCancelledCard()
     })
+  }
+
+  /**
+   * Explicit user stop: same as cancel, and marks an already-sent card as
+   * `⏹ 已停止` with the stop button removed. Safe to call more than once.
+   */
+  stop(): Promise<void> {
+    this.cancelled = true
+    this.userStopped = true
+    return this.enqueue(async () => {
+      await this.bestEffortCloseStreaming()
+      await this.writeStoppedCard()
+    })
+  }
+
+  /**
+   * An empty final reply still has to remove the stop button from a card that
+   * was already sent. Only cards with a stop identity show that button.
+   */
+  private async writeCompletedEmptyCard(): Promise<void> {
+    if (!this.stopIdentity || !this.sent || !this.cardId) return
+    if (this.finalized || this.stoppedWritten) return
+    if (!this.isOwnerActive()) return
+    this.stoppedWritten = true
+    try {
+      await this.client.updateCard(
+        this.cardId,
+        buildCompletedEmptyStreamingCard(this.lastSentContent),
+        this.nextSequence()
+      )
+    } catch (error) {
+      this.log('收尾空回复流式卡片失败。', 'warn')
+      if (isCardKitUnsupportedError(error)) this.onUnsupported?.()
+    }
+  }
+
+  private async writeStoppedCard(): Promise<void> {
+    if (!this.stopIdentity || !this.sent || !this.cardId) return
+    if (this.finalized || this.stoppedWritten) return
+    if (!this.isOwnerActive()) return
+    this.stoppedWritten = true
+    try {
+      await this.client.updateCard(
+        this.cardId,
+        buildStoppedStreamingCard(this.lastSentContent),
+        this.nextSequence()
+      )
+    } catch (error) {
+      this.log('标记流式回复为已停止失败。', 'warn')
+      if (isCardKitUnsupportedError(error)) this.onUnsupported?.()
+    }
+  }
+
+  private async writeCancelledCard(): Promise<void> {
+    if (!this.stopIdentity || !this.sent || !this.cardId) return
+    if (this.userStopped || this.stoppedWritten || this.cancelledWritten || this.finalized) return
+    if (!this.isOwnerActive()) return
+    this.cancelledWritten = true
+    try {
+      await this.client.updateCard(
+        this.cardId,
+        buildCancelledStreamingCard(this.lastSentContent),
+        this.nextSequence()
+      )
+    } catch (error) {
+      this.log('更新流式回复收尾卡片失败。', 'warn')
+      if (isCardKitUnsupportedError(error)) this.onUnsupported?.()
+    }
   }
 
   /**
@@ -622,12 +817,16 @@ export class StreamingReplyController {
       }
       if (this.stopped()) {
         await this.bestEffortCloseStreaming()
+        if (this.userStopped) await this.writeStoppedCard()
+        else await this.writeCancelledCard()
         return { handled: true, delivered: false }
       }
 
       const trimmed = finalText.trim()
       if (!trimmed) {
         await this.bestEffortCloseStreaming()
+        await this.writeCompletedEmptyCard()
+        this.finalized = true
         return { handled: true, delivered: true }
       }
 
@@ -665,6 +864,7 @@ export class StreamingReplyController {
 
       try {
         await this.client.updateCard(this.cardId, plan.cards[0]!, this.nextSequence())
+        this.finalized = true
       } catch (error) {
         if (isCardKitUnsupportedError(error)) this.onUnsupported?.()
         this.log('更新流式回复最终卡片失败。', 'error')

@@ -9,6 +9,7 @@ import type { JsonStorage } from './mapping'
 import {
   buildAnsweredDecisionCard,
   buildLegacyAnsweredDecisionCard,
+  MAX_DECISION_OPTIONS,
   type DecisionCardRegistry,
   type TrackedDecisionCard
 } from './decision-card'
@@ -180,6 +181,132 @@ export function parseCardAnswerAction(
     return { kind: 'reject', toast: 'error', message: '卡片参数无效。' }
   }
   return { kind: 'accept', itemNumber, askEventId, optionIndex }
+}
+
+/** A Card 2.0 form value is an object of named checkers; only checked `fb_opt_*` count. */
+export function parseMultiSelectFormValue(formValue: unknown): number[] | null {
+  if (formValue === null || formValue === undefined) return []
+  if (typeof formValue !== 'object' || Array.isArray(formValue)) return null
+  const record = formValue as Record<string, unknown>
+  const selected = new Set<number>()
+  for (const [key, raw] of Object.entries(record)) {
+    const match = /^fb_opt_(\d+)$/.exec(key)
+    if (!match) continue
+    const index = Number(match[1])
+    if (!Number.isInteger(index) || index < 0 || index > MAX_DECISION_OPTIONS - 1) continue
+    let checked = false
+    if (raw === true || raw === 1) checked = true
+    else if (typeof raw === 'string' && /^(true|1|on|yes|checked)$/i.test(raw.trim())) checked = true
+    else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      checked = (raw as Record<string, unknown>).checked === true
+    }
+    if (checked) selected.add(index)
+  }
+  return [...selected].sort((a, b) => a - b)
+}
+
+export type CardMultiSelectParse =
+  | { kind: 'ignore' }
+  | { kind: 'reject'; toast: 'error' | 'info'; message: string; log?: string }
+  | {
+      kind: 'accept'
+      itemNumber: number
+      askEventId: string
+      optionIndices: number[]
+      cardMessageId: string
+    }
+
+/**
+ * Validates a multi-select Card 2.0 form submit. The card registry supplies the
+ * item/ask identity by message id, so the callback never trusts client text or
+ * an item number. Selected indexes are re-resolved against Orca on submit.
+ */
+export function parseMultiSelectAction(input: {
+  actionName: unknown
+  formValue: unknown
+  messageId: unknown
+  operatorOpenId: unknown
+  config: CardAnswerConfig
+  registry: DecisionCardRegistry
+}): CardMultiSelectParse {
+  if (input.actionName !== 'fb_ask_submit') return { kind: 'ignore' }
+  if (!isExplicitDmTarget(input.config.dmAllowlist, input.operatorOpenId)) {
+    return {
+      kind: 'reject',
+      toast: 'error',
+      message: '无权答复此卡片。',
+      log: '已拒绝决策卡多选操作：操作者不在显式 DM 白名单。'
+    }
+  }
+  if (!input.config.itemCardsEnabled) {
+    return { kind: 'reject', toast: 'info', message: '该应用未开启事项卡片。' }
+  }
+  const messageId = typeof input.messageId === 'string' ? input.messageId.trim() : ''
+  const record = messageId ? input.registry.get(messageId) : null
+  if (!record) {
+    return {
+      kind: 'reject',
+      toast: 'info',
+      message: '这张卡片已处理或已过期，请重新打开最新卡片。',
+      log: '已拒绝决策卡多选操作：未找到卡片记录。'
+    }
+  }
+  if ((record.profileId ?? input.registry.profileId) !== input.config.profileId) {
+    return { kind: 'reject', toast: 'error', message: '应用不匹配，已拒绝。' }
+  }
+  if (!matchesConfiguredBot(input.config.allowedBots, record.botName)) {
+    return { kind: 'reject', toast: 'error', message: 'Bot 未在本应用配置中。' }
+  }
+  const parsed = parseMultiSelectFormValue(input.formValue)
+  if (parsed === null) {
+    return { kind: 'reject', toast: 'error', message: '卡片参数无效。' }
+  }
+  if (parsed.length === 0) {
+    return { kind: 'reject', toast: 'info', message: '请至少选择一个选项' }
+  }
+  return {
+    kind: 'accept',
+    itemNumber: record.itemNumber,
+    askEventId: record.askEventId,
+    optionIndices: parsed,
+    cardMessageId: messageId
+  }
+}
+
+/** Feishu in-app urgent request path/params/body for only `urgent_app`. */
+export function urgentAppRequest(messageId: string, openId: string): {
+  path: { message_id: string }
+  params: { user_id_type: 'open_id' }
+  data: { user_id_list: string[] }
+} {
+  return {
+    path: { message_id: messageId },
+    params: { user_id_type: 'open_id' },
+    data: { user_id_list: [openId] }
+  }
+}
+
+/** Classifies an urgent failure that means the optional urgent scope is unavailable. */
+export function isUrgentScopeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const record = error as Record<string, unknown>
+  const code = Number(record.code ?? (record.response as Record<string, unknown> | undefined)?.code)
+  if (code === 99991672 || code === 99991679 || code === 99991663) return true
+  const message = [
+    typeof record.message === 'string' ? record.message : '',
+    typeof (record.response as Record<string, unknown> | undefined)?.message === 'string'
+      ? String((record.response as Record<string, unknown>).message)
+      : ''
+  ].join(' ')
+  if (/im:message\.urgent/i.test(message)) return true
+  if (/\b(?:no permission|permission denied|missing scope|access denied|forbidden|unauthorized)\b/i.test(message)) return true
+  if (/权限|未授权/.test(message)) return true
+  const data = (record.response as Record<string, unknown> | undefined)?.data
+  if (data && typeof data === 'object') {
+    const codeText = String((data as Record<string, unknown>).code ?? '')
+    if (codeText === '99991672' || codeText === '99991679') return true
+  }
+  return false
 }
 
 /** Keeps only well-formed, unique keys and the newest `PUSHED_ITEMS_MAX`. */
@@ -368,6 +495,16 @@ export class ItemAnswerService {
     this.answered.clear()
   }
 
+  /**
+   * True once this question round has an answer being sent or answered by this
+   * app. Used to suppress timeout reminders for a round the owner already
+   * answered through any card/text channel.
+   */
+  hasAnswerAttempt(itemNumber: number, askEventId: string): boolean {
+    const key = itemPushKey(itemNumber, askEventId)
+    return this.inFlight.has(key) || this.answered.has(key)
+  }
+
   /** `/answer <n> <text>` and the quoted-card fallback. `1..N` maps to options. */
   async answerByNumber(itemNumber: number, rawText: string): Promise<ItemAnswerResult> {
     return this.answer(itemNumber, { kind: 'text', text: rawText })
@@ -410,6 +547,28 @@ export class ItemAnswerService {
     })
   }
 
+  /**
+   * A multi-select form submit: selected indexes are re-read from Orca and the
+   * real option labels are joined with `、`; client labels are never trusted.
+   */
+  async answerByOptions(input: {
+    itemNumber: number
+    askEventId: string
+    optionIndices: number[]
+    cardMessageId: string
+    deferClickedCardUpdate?: () => boolean
+  }): Promise<ItemAnswerResult> {
+    return this.answer(input.itemNumber, {
+      kind: 'options',
+      optionIndices: input.optionIndices,
+      askEventId: input.askEventId,
+      cardMessageId: input.cardMessageId,
+      ...(input.deferClickedCardUpdate
+        ? { deferClickedCardUpdate: input.deferClickedCardUpdate }
+        : {})
+    })
+  }
+
   private async answer(
     itemNumber: number,
     input:
@@ -417,6 +576,13 @@ export class ItemAnswerService {
       | {
           kind: 'option'
           optionIndex: number
+          askEventId: string
+          cardMessageId: string
+          deferClickedCardUpdate?: () => boolean
+        }
+      | {
+          kind: 'options'
+          optionIndices: number[]
           askEventId: string
           cardMessageId: string
           deferClickedCardUpdate?: () => boolean
@@ -457,6 +623,21 @@ export class ItemAnswerService {
         return { ok: false, message: '选项无效，请刷新卡片后重试。' }
       }
       label = ask.options[input.optionIndex].label
+    } else if (input.kind === 'options') {
+      if (ask.multiSelect !== true) {
+        return { ok: false, message: '该问题当前不支持多选，请刷新卡片后重试。' }
+      }
+      const indices = Array.isArray(input.optionIndices) ? input.optionIndices : []
+      if (indices.length === 0) return { ok: false, message: '请至少选择一个选项' }
+      const unique = [...new Set(indices)].sort((a, b) => a - b)
+      if (
+        unique.some(
+          (index) => !Number.isInteger(index) || index < 0 || index >= ask.options.length
+        )
+      ) {
+        return { ok: false, message: '选项无效，请刷新卡片后重试。' }
+      }
+      label = unique.map((index) => ask.options[index].label).join('、')
     } else {
       const value = clean(input.text, 1500)
       if (!value) return { ok: false, message: '答复内容不能为空。' }
@@ -481,7 +662,9 @@ export class ItemAnswerService {
         label,
         bot,
         'cardMessageId' in input ? input.cardMessageId : undefined,
-        input.kind === 'option' ? input.deferClickedCardUpdate : undefined
+        input.kind === 'option' || input.kind === 'options'
+          ? input.deferClickedCardUpdate
+          : undefined
       )
     } finally {
       this.inFlight.delete(key)
@@ -655,7 +838,7 @@ export class ItemAnswerService {
 export async function sendDecisionCard(
   targets: readonly string[],
   send: (target: string) => Promise<unknown>,
-  remember: (messageId: string) => unknown,
+  remember: (messageId: string, target: string) => unknown,
   log: (message: string, level?: LogLevel) => void,
   shouldStop?: () => boolean
 ): Promise<boolean> {
@@ -674,7 +857,7 @@ export async function sendDecisionCard(
           : undefined
       if (typeof messageId === 'string' && messageId) {
         try {
-          await remember(messageId)
+          await remember(messageId, target)
         } catch (error) {
           log(error instanceof Error ? error.message : String(error), 'error')
         }

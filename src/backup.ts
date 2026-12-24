@@ -76,6 +76,11 @@ const APP_FIELDS = [
   'groupRecentContextMessages',
   'groupRecentContextOverrides',
   'groupContextMode',
+  'needsYouHoldWhenActive',
+  'needsYouIdleMinutes',
+  'needsYouHoldMaxMinutes',
+  'needsYouUrgentMode',
+  'needsYouUrgentAfterMinutes',
   'groupReadOnlyAllowlist',
   'groupThreadSticky'
 ] as const
@@ -148,6 +153,11 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides],
     groupContextMode: app.groupContextMode ?? 'incremental',
+    needsYouHoldWhenActive: app.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: app.needsYouIdleMinutes ?? 5,
+    needsYouHoldMaxMinutes: app.needsYouHoldMaxMinutes ?? 10,
+    needsYouUrgentMode: app.needsYouUrgentMode ?? 'off',
+    needsYouUrgentAfterMinutes: app.needsYouUrgentAfterMinutes ?? 10,
     groupReadOnlyAllowlist: [...(app.groupReadOnlyAllowlist ?? [])],
     groupThreadSticky: app.groupThreadSticky === true
   }

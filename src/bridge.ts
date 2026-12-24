@@ -91,6 +91,7 @@ import {
 } from './open-runs'
 import {
   configuredBots,
+  isExplicitDmTarget,
   normalizeItemStatus,
   owningConfiguredBot,
   type ItemAnswerResult,
@@ -98,6 +99,12 @@ import {
   type OrcaItemDetail
 } from './items'
 import type { TrackedDecisionCard } from './decision-card'
+import {
+  formatStopReport,
+  formatUsageReport,
+  isReadOnlyAccess,
+  type UsageCounters
+} from './commands'
 import {
   commandKindOfRoute,
   taskScopeOf,
@@ -562,10 +569,21 @@ interface TurnControl {
   cancelled: boolean
   /** Set only by an explicit recall so a stop can still retain recovery metadata. */
   recalled?: boolean
+  /** Set by an explicit `/stop` or stop button so recovery is not resurrected. */
+  stoppedByUser?: boolean
+  senderId?: string
+  chatId?: string
+  key?: string | null
   reaction: ReactionHandle | null
   progress: ProgressCards | null
   streaming: StreamingReplyController | null
+  lastBasic: ProgressView
+  lastDetail: ProgressView | null
 }
+
+export type StopTurnResult =
+  | { ok: true }
+  | { ok: false; reason: 'forbidden' | 'not_found' }
 
 export interface BridgeDeps {
   gateway: BridgeGateway
@@ -642,6 +660,10 @@ export interface BridgeDeps {
   openRuns?: OpenRunStore
   /** Optional bounded delivered-ref ring used for restart idempotency. */
   deliveredRefs?: DeliveredRefStore
+  /** Owning profile id embedded in the stop callback and validated on stop. */
+  profileId?: string
+  /** Memory-only `/usage` counters; never reads external files or Orca data. */
+  usage?: () => UsageCounters
 }
 
 /** One foreground wait's classified terminal/pending result. */
@@ -734,6 +756,10 @@ export class Bridge {
   private readonly delivery: Delivery
   private readonly asyncWatches: AsyncWatchRegistry
   private readonly openRuns: OpenRunStore | null
+  private readonly profileId: string | undefined
+  private readonly usage: (() => UsageCounters) | null
+  /** Bounded messageId -> original trigger sender for stop-button auth. */
+  private readonly stopOwners = new Map<string, string>()
   private readonly deliveredRefs: DeliveredRefStore | null
   private recoveryInFlight: Promise<number> | null = null
   private readonly docReader: DocReaderPort | null
@@ -816,6 +842,11 @@ export class Bridge {
     })
     this.journal = deps.journal ?? null
     this.openRuns = deps.openRuns ?? null
+    this.profileId =
+      typeof deps.profileId === 'string' && deps.profileId.trim() !== ''
+        ? deps.profileId.trim()
+        : undefined
+    this.usage = deps.usage ?? null
     this.deliveredRefs = deps.deliveredRefs ?? null
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
@@ -1031,6 +1062,21 @@ export class Bridge {
       decision.accessLevel === 'read-only'
         ? { ...message, accessLevel: 'read-only' }
         : { ...message, accessLevel: 'full' }
+    // `/stop` must preempt the per-chat queue: a running long turn would
+    // otherwise execute the queued stop only after the work it must cancel.
+    if (routeIsStop(admitted)) {
+      if (!this.takeSenderToken(admitted.senderId || admitted.chatId, now)) {
+        await this.noticeDrop(admitted, NOTIFY.senderRateLimited)
+        return { allowed: false, reason: 'rate_limited' }
+      }
+      try {
+        this.observer.admitted?.()
+      } catch {
+        // Observability must never affect admission.
+      }
+      await this.handleStopCommand(admitted)
+      return decision
+    }
     const admission = this.enqueue(admitted, sticky)
     if (admission === 'queued') {
       // Only policy-admitted messages that actually entered a queue count
@@ -1095,13 +1141,20 @@ export class Bridge {
     const control = this.controls.get(id)
     let reaction: ReactionHandle | null = null
     let streaming: StreamingReplyController | null = null
+    let stopProgress: Promise<boolean> | null = null
     if (control) {
       cancelledTurn = !control.cancelled
       control.cancelled = true
       control.recalled = true
       const progress = control.progress
       control.progress = null
-      progress?.dispose()
+      if (progress) {
+        if (this.stopIdentityFor(id)) {
+          stopProgress = progress.stop(control.lastBasic, control.lastDetail)
+        } else {
+          progress.dispose()
+        }
+      }
       streaming = control.streaming
       control.streaming = null
       reaction = control.reaction
@@ -1114,6 +1167,7 @@ export class Bridge {
     const cancelStreaming = streaming ? streaming.cancel() : null
     const cancelledWatch = this.asyncWatches.cancelMessage(id)
     try {
+      if (stopProgress) await stopProgress
       if (cancelStreaming) await cancelStreaming
       // Re-check after the synchronous cancellation: a stop/retire committed
       // before this point must not issue a reaction request.
@@ -1151,7 +1205,11 @@ export class Bridge {
    * restart. `control.recalled` preserves the recall marker across that clear.
    */
   private explicitlyRecalled(item: { messageId: string }, control?: TurnControl | null): boolean {
-    return control?.recalled === true || this.recalls.has(item.messageId)
+    return (
+      control?.recalled === true ||
+      control?.stoppedByUser === true ||
+      this.recalls.has(item.messageId)
+    )
   }
 
   /** Best-effort reaction removal by the exact reaction id (no reads). */
@@ -1235,6 +1293,7 @@ export class Bridge {
     this.queues.clear()
     this.pendingKeys.clear()
     this.activeKeys.clear()
+    this.stopOwners.clear()
     this.senderBuckets.clear()
     this.lastDropNoticeAt.clear()
     this.stickyTopics.clear()
@@ -1438,9 +1497,14 @@ export class Bridge {
         const control: TurnControl = {
           messageId: queued.message.messageId,
           cancelled: false,
+          senderId: queued.message.senderId,
+          chatId: queued.message.chatId,
+          key: queued.key,
           reaction: null,
           progress: null,
-          streaming: null
+          streaming: null,
+          lastBasic: { steps: [] },
+          lastDetail: null
         }
         this.controls.set(control.messageId, control)
         try {
@@ -1510,6 +1574,10 @@ export class Bridge {
       : targetBot !== ''
         ? this.sessionKey(item, targetBot, primaryBot, config)
         : null
+    control.senderId = item.senderId
+    control.chatId = item.chatId
+    control.key = actualKey
+    this.rememberStopOwner(item.messageId, item.senderId)
 
     if (actualKey && this.switchGate.isSwitching(actualKey)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
@@ -1578,6 +1646,14 @@ export class Bridge {
       }
       if (route.kind === 'answer') {
         await this.handleAnswer(item, route.text)
+        return
+      }
+      if (route.kind === 'stop') {
+        await this.handleStopCommand(item)
+        return
+      }
+      if (route.kind === 'usage') {
+        await this.reportUsage(item)
         return
       }
 
@@ -2165,6 +2241,7 @@ export class Bridge {
     let lastBasic: ProgressView = { steps: [] }
     let lastDetail: ProgressView | null = null
     const streamingTarget = this.replyTarget(item, config)
+    const stopIdentity = this.stopIdentityFor(item.messageId)
     const streamingMode = normalizeReplyCardMode(config.replyCardMode)
     const streaming =
       !readOnly &&
@@ -2183,7 +2260,9 @@ export class Bridge {
             now: this.now,
             isCancelled: () => this.turnCancelled(item, control),
             onUnsupported: () => this.markCardKitUnsupported(),
-            log: (message, level) => this.logActive(message, level)
+            log: (message, level) => this.logActive(message, level),
+            ...(stopIdentity ? { stop: stopIdentity } : {}),
+            isOwnerActive: () => this.active()
           })
         : null
     control.streaming = streaming
@@ -2202,6 +2281,8 @@ export class Bridge {
               if (this.turnCancelled(item, control)) return
               lastBasic = basic
               lastDetail = detail
+              control.lastBasic = basic
+              control.lastDetail = detail
               void progress.update(basic, detail, 'working')
             }
           : undefined,
@@ -2490,8 +2571,11 @@ export class Bridge {
     this.stickyTopics.set(topicKey, { bot: safeBot, key, at: this.now() })
   }
 
-  /** Drops topic bindings that pointed at one exact session key (e.g. `/new`). */
-  private forgetStickyKey(key: string): void {
+  /**
+   * Drops topic bindings that pointed at one exact session key (e.g. `/new` or
+   * a panel reset/rebind) so the next un-mentioned topic message re-resolves.
+   */
+  forgetStickyKey(key: string): void {
     if (!key) return
     for (const [topicKey, entry] of this.stickyTopics) {
       if (entry.key === key) this.stickyTopics.delete(topicKey)
@@ -3059,6 +3143,188 @@ export class Bridge {
     this.groupContextCursors.clear(chatId)
   }
 
+  private rememberStopOwner(messageId: string, senderId: unknown): void {
+    if (!messageId || typeof senderId !== 'string' || !senderId.trim()) return
+    if (!this.stopOwners.has(messageId)) {
+      if (this.stopOwners.size >= 200) {
+        const oldest = this.stopOwners.keys().next()
+        if (!oldest.done) this.stopOwners.delete(oldest.value)
+      }
+    }
+    this.stopOwners.delete(messageId)
+    this.stopOwners.set(messageId, senderId.trim())
+  }
+
+  private stopIdentityFor(messageId: string): { profileId: string; messageId: string } | undefined {
+    if (!this.profileId || !messageId) return undefined
+    return { profileId: this.profileId, messageId }
+  }
+
+  /**
+   * User stop from a card button. Only the original trigger sender or an
+   * explicit DM allowlist member may stop; a mismatch is refused before any
+   * card, watch or recovery cleanup. The callback `profileId` is re-checked.
+   */
+  async stopTurnByMessage(input: {
+    messageId: string
+    profileId: string
+    operatorOpenId: string
+  }): Promise<StopTurnResult> {
+    if (!this.active()) return { ok: false, reason: 'not_found' }
+    const id = typeof input.messageId === 'string' ? input.messageId.trim() : ''
+    if (!id) return { ok: false, reason: 'not_found' }
+    if (this.profileId !== undefined && input.profileId !== this.profileId) {
+      return { ok: false, reason: 'forbidden' }
+    }
+    const control = this.controls.get(id) ?? null
+    const watch = this.asyncWatches.findByMessageId(id)
+    const sender = control?.senderId ?? watch?.item.senderId ?? this.stopOwners.get(id)
+    const operator = typeof input.operatorOpenId === 'string' ? input.operatorOpenId.trim() : ''
+    const senderId = typeof sender === 'string' ? sender.trim() : ''
+    const allowed =
+      operator !== '' &&
+      ((senderId !== '' && operator === senderId) ||
+        isExplicitDmTarget(this.getConfig().dmAllowlist, operator))
+    if (!allowed) return { ok: false, reason: 'forbidden' }
+    if (!control && !watch) return { ok: false, reason: 'not_found' }
+    if (control) await this.terminateControl(control)
+    if (watch) {
+      this.asyncWatches.cancelMessage(id)
+      void this.forgetOpenRunMessage(id)
+    }
+    return { ok: true }
+  }
+
+  /**
+   * Synchronous cancellation boundary for an explicit stop: flips `cancelled`
+   * first, removes watches/recovery immediately, and only then awaits card
+   * rewrites that remove the button and mark `已停止`.
+   */
+  private terminateControl(control: TurnControl): Promise<void> {
+    control.cancelled = true
+    control.stoppedByUser = true
+    const progress = control.progress
+    control.progress = null
+    const streaming = control.streaming
+    control.streaming = null
+    const reaction = control.reaction
+    control.reaction = null
+    const tasks: Promise<unknown>[] = []
+    if (progress) tasks.push(progress.stop(control.lastBasic, control.lastDetail))
+    if (streaming) tasks.push(streaming.stop())
+    if (reaction && this.active()) {
+      tasks.push(this.endReaction({ messageId: control.messageId }, reaction))
+    }
+    this.asyncWatches.cancelMessage(control.messageId)
+    void this.forgetOpenRunMessage(control.messageId)
+    return Promise.all(tasks).then(() => undefined)
+  }
+
+  /** Zero-token `/stop`: cancels this session's running/queued/async tasks. */
+  private async handleStopCommand(item: IncomingMessage): Promise<void> {
+    if (!this.active()) return
+    if (isReadOnlyAccess(item)) {
+      await this.notify(item, '只读访客无权停止任务。', false)
+      return
+    }
+    const config = this.getConfig()
+    const stopped = await this.cancelSessionTasks(item, config)
+    if (!this.active()) return
+    await this.notify(item, formatStopReport(stopped), false)
+    if (stopped > 0) this.logActive(`已通过 /stop 停止 ${stopped} 个任务。`)
+  }
+
+  /** Cancels matching queued messages, running controls and async watches. */
+  private async cancelSessionTasks(item: IncomingMessage, config: BridgeConfig): Promise<number> {
+    const primary = config.botName.trim()
+    if (!primary) return 0
+    const threadMode = item.chatType === 'group' && config.groupThreadMode === true
+    const explicitThread = threadMode ? threadSessionKey(item.rootId, '', item.threadId) : ''
+    const requester = typeof item.senderId === 'string' ? item.senderId.trim() : ''
+    const requesterIsOwner =
+      requester !== '' && isExplicitDmTarget(config.dmAllowlist, requester)
+    // Same authorization as the stop button: only the original trigger sender
+    // or an explicit DM allowlist owner may cancel a task, so one group member
+    // cannot stop another member's task or a read-only member's turn.
+    const mayCancel = (senderId: unknown): boolean => {
+      if (requester === '') return false
+      if (requesterIsOwner) return true
+      return typeof senderId === 'string' && senderId.trim() === requester
+    }
+    // Match the whole Feishu chat (primary and every routable bot), narrowed to
+    // the current topic when `/stop` itself carries one. A malformed key falls
+    // back to the recorded chat id; a topic-mode stop without an explicit
+    // thread broadcasts to all topics in that group.
+    const matches = (key: string | null | undefined, chatId?: string): boolean => {
+      const parsed = typeof key === 'string' ? parseMappingKey(key) : null
+      if (!parsed) return chatId === item.chatId
+      if (parsed.chatId !== item.chatId) return false
+      return !threadMode || explicitThread === '' || parsed.threadKey === explicitThread
+    }
+    const stoppedIds = new Set<string>()
+    const tasks: Promise<void>[] = []
+    for (const control of this.controls.values()) {
+      if (!mayCancel(control.senderId)) continue
+      if (!matches(control.key, control.chatId)) continue
+      stoppedIds.add(control.messageId)
+      tasks.push(this.terminateControl(control))
+    }
+    // eslint-disable-next-line unicorn/no-useless-spread
+    for (const [queueChatId, queue] of [...this.queues]) {
+      const kept: QueuedTurn[] = []
+      for (const queued of queue.items) {
+        if (mayCancel(queued.message.senderId) && matches(queued.key, queued.message.chatId)) {
+          stoppedIds.add(queued.message.messageId)
+          this.releasePending(queued.key)
+        } else {
+          kept.push(queued)
+        }
+      }
+      queue.items = kept
+      if (!queue.running && queue.items.length === 0) this.queues.delete(queueChatId)
+    }
+    for (const watch of this.asyncWatches.list()) {
+      if (!mayCancel(watch.item.senderId)) continue
+      if (!matches(watch.key, watch.item.chatId)) continue
+      stoppedIds.add(watch.item.messageId)
+      this.asyncWatches.cancel(watch.key)
+      void this.forgetOpenRunForWatch(watch)
+    }
+    if (stoppedIds.size > 0) this.settleIdle()
+    await Promise.all(tasks)
+    return stoppedIds.size
+  }
+
+  /** Zero-token `/usage`: strictly in-memory counters, no file or DB reads. */
+  private async reportUsage(item: IncomingMessage): Promise<void> {
+    if (!this.active()) return
+    if (isReadOnlyAccess(item)) {
+      await this.notify(item, '只读访客无权查看用量。', false)
+      return
+    }
+    let counters: UsageCounters
+    try {
+      counters = this.usage?.() ?? {
+        messagesToday: 0,
+        activeBindings: 0,
+        foregroundInFlight: 0,
+        asyncWatches: 0,
+        recoveredRuns: 0,
+        recentTasks: []
+      }
+    } catch {
+      counters = {
+        messagesToday: 0,
+        activeBindings: 0,
+        foregroundInFlight: 0,
+        asyncWatches: 0,
+        recoveredRuns: 0,
+        recentTasks: []
+      }
+    }
+    await this.notify(item, formatUsageReport(counters), false)
+  }
+
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
   private async reportHelp(item: IncomingMessage, config: BridgeConfig): Promise<void> {
     if (item.accessLevel === 'read-only') {
@@ -3080,6 +3346,8 @@ export class Bridge {
       '/bots  本应用的 Bot 与状态',
       '/items [Bot]  未关闭事项（仅私聊）',
       '/answer <编号> <内容>  回答待确认事项（仅私聊）',
+      '/stop  停止当前会话正在运行或排队的任务',
+      '/usage  查看本插件内存用量统计',
       '/new [Bot] [内容]  新建 Orca 会话映射',
       '/status [Bot]  查看连接与绑定状态',
       `本应用 Bot：${bots.length > 0 ? bots.join('、') : '未配置'}`
@@ -3324,6 +3592,7 @@ export class Bridge {
     if (typeof this.channel.updateCard !== 'function') return null
 
     const bindings: ProgressCardBinding[] = []
+    const stop = this.stopIdentityFor(item.messageId)
     const target = this.replyTarget(item, config)
     if (target.privateMode) {
       // owner-dm: the group sees neither a card nor a reply; the detail card
@@ -3337,7 +3606,8 @@ export class Bridge {
         context: detailContext(item),
         label: '私聊细节卡',
         dedupeKey: `progress:${item.messageId}:private`,
-        isCancelled
+        isCancelled,
+        ...(stop ? { stop } : {})
       })
       if (detail) bindings.push({ card: detail, level: 'detail', primary: true })
       return bindings.length > 0 ? new ProgressCards(bindings) : null
@@ -3348,7 +3618,8 @@ export class Bridge {
         detail: true,
         replyTo: item.messageId,
         dedupeKey: `progress:${item.messageId}:dm`,
-        isCancelled
+        isCancelled,
+        ...(stop ? { stop } : {})
       })
       if (card) bindings.push({ card, level: 'detail', primary: true })
       return bindings.length > 0 ? new ProgressCards(bindings) : null
@@ -3360,7 +3631,8 @@ export class Bridge {
       replyTo: item.messageId,
       replyInThread: config.groupThreadMode === true,
       dedupeKey: `progress:${item.messageId}:group`,
-      isCancelled
+      isCancelled,
+      ...(stop ? { stop } : {})
     })
     if (base) bindings.push({ card: base, level: 'basic', primary: true })
 
@@ -3372,7 +3644,8 @@ export class Bridge {
         context: detailContext(item),
         label: '私聊细节卡',
         dedupeKey: `progress:${item.messageId}:detail`,
-        isCancelled
+        isCancelled,
+        ...(stop ? { stop } : {})
       })
       if (detail) bindings.push({ card: detail, level: 'detail' })
     }
@@ -3393,6 +3666,7 @@ export class Bridge {
       label?: string
       dedupeKey?: string
       isCancelled?: () => boolean
+      stop?: { profileId: string; messageId: string }
     }
   ): Promise<ProgressCard | null> {
     // Each card of a group turn is posted in sequence; the stop/recall may land
@@ -3409,7 +3683,8 @@ export class Bridge {
             now: this.now(),
             view: { steps: [] },
             detail: options.detail,
-            context: options.context
+            context: options.context,
+            ...(options.stop ? { stop: options.stop } : {})
           })
         },
         {
@@ -3441,7 +3716,9 @@ export class Bridge {
         context: options.context,
         // Queued updates and the late async `complete` reach `updateCard`
         // through this card, so it owns the same synchronous bridge gate.
-        isActive: () => this.active() && !options.isCancelled?.()
+        isActive: () => this.active() && !options.isCancelled?.(),
+        ...(options.stop ? { stop: options.stop } : {}),
+        isOwnerActive: () => this.active()
       })
     } catch (error) {
       const label = options.label ?? '进度卡片'
@@ -4064,4 +4341,9 @@ export function stripLocalResourceMarkers(text: string): string {
 export function describeError(error: unknown): string {
   if (error instanceof Error) return sanitizeCliText(error.message)
   return sanitizeCliText(String(error))
+}
+
+/** True for the bare built-in `/stop` route only. */
+function routeIsStop(message: { content?: string }): boolean {
+  return resolveRoute(message.content ?? '', '', []).kind === 'stop'
 }

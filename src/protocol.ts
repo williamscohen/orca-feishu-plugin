@@ -158,6 +158,11 @@ export interface AppProfileView {
    * `incremental` sends only new messages; `window` re-sends the recent window.
    */
   groupContextMode: GroupContextMode
+  needsYouHoldWhenActive?: boolean
+  needsYouIdleMinutes?: number
+  needsYouHoldMaxMinutes?: number
+  needsYouUrgentMode?: 'off' | 'on-timeout' | 'always'
+  needsYouUrgentAfterMinutes?: number
   hasSecret: boolean
   /**
    * Monotonic per-profile revision. It is assigned once per id and survives a
@@ -212,6 +217,11 @@ export interface ConfigInput {
   groupRecentContextMessages?: number
   groupRecentContextOverrides?: string[]
   groupContextMode?: GroupContextMode
+  needsYouHoldWhenActive?: boolean
+  needsYouIdleMinutes?: number
+  needsYouHoldMaxMinutes?: number
+  needsYouUrgentMode?: 'off' | 'on-timeout' | 'always'
+  needsYouUrgentAfterMinutes?: number
   /**
    * Request-only: the panel saves the form and then connects itself, so the
    * save must not also reconnect on an App ID change. Never persisted.
@@ -264,6 +274,8 @@ export type TaskCommandKind =
   | '/pair'
   | '/new'
   | '/status'
+  | '/stop'
+  | '/usage'
 
 /** One recent-task summary. Metadata only: never message text, reply or credentials. */
 export interface RecentTaskView {

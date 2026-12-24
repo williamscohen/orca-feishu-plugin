@@ -542,3 +542,85 @@ test('forget before load removes a persisted card and writes the deletion', asyn
   assert.ok(restarted.get('om_keep'))
   assert.equal(restarted.size, 1)
 })
+
+
+test('multi-select decision cards render a Card 2.0 checker form with no callback value', () => {
+  const card = buildDecisionCard(
+    input({
+      itemNumber: 8,
+      askEventId: 'e8',
+      title: 'Choose',
+      prompt: 'Which?',
+      options: [{ label: 'Alpha' }, { label: 'Beta' }, { label: 'Gamma' }],
+      recommended: 1,
+      multiSelect: true
+    })
+  )
+  const elements = bodyElements(card)
+  assert.equal(elements.some((element) => element.tag === 'action'), false)
+  const form = elements.find((element) => element.tag === 'form')
+  assert.ok(form, 'a multi-select ask uses a form')
+  assert.equal(form!.name, 'fb_ask_form')
+  const formElements = form!.elements ?? []
+  assert.equal(formElements.length, 4)
+  for (const [index, checker] of formElements.slice(0, 3).entries()) {
+    assert.equal(checker.tag, 'checker')
+    assert.equal(checker.name, `fb_opt_${index}`)
+    assert.equal(checker.checked, false)
+    assert.equal(checker.text?.tag, 'plain_text')
+    assert.equal(checker.value, undefined)
+    assert.equal(checker.behaviors, undefined)
+  }
+  assert.equal(formElements[0]!.text?.content, 'Alpha')
+  assert.equal(formElements[1]!.text?.content, 'Beta（推荐）')
+  assert.equal(formElements[2]!.text?.content, 'Gamma')
+
+  const submit = formElements[3]!
+  assert.equal(submit.tag, 'button')
+  assert.equal(submit.name, 'fb_ask_submit')
+  assert.equal(submit.text?.content, '提交所选')
+  assert.equal(submit.type, 'primary')
+  assert.equal(submit.form_action_type, 'submit')
+  assert.equal(submit.behaviors, undefined)
+  assert.equal(submit.value, undefined)
+
+  // No per-option callback buttons remain outside the form.
+  assert.equal(buttons(card).length, 0)
+  // Existing user-facing multi-select explanation is preserved.
+  assert.match(allText(card), /支持多选/)
+  assert.match(allText(card), /顿号/)
+})
+
+test('multi-select form labels stay plain text and fall back for blank labels', () => {
+  const card = buildDecisionCard(
+    input({
+      itemNumber: 9,
+      askEventId: 'e9',
+      options: [
+        { label: '<at id="all"></at> [bad](url) sk-secret-123456' },
+        { label: '   ' }
+      ],
+      recommended: null,
+      multiSelect: true
+    })
+  )
+  const form = bodyElements(card).find((element) => element.tag === 'form')!
+  const checkers = (form.elements ?? []).slice(0, 2)
+  assert.equal(checkers[0]!.text?.tag, 'plain_text')
+  assert.doesNotMatch(String(checkers[0]!.text?.content), /sk-secret-123456/)
+  assert.match(String(checkers[0]!.text?.content), /\[已隐藏\]/)
+  assert.equal(checkers[1]!.text?.content, '选项 2')
+})
+
+test('single-select cards keep option callback buttons and no form', () => {
+  const card = buildDecisionCard(
+    input({ itemNumber: 10, askEventId: 'e10', options: [{ label: 'Yes' }, { label: 'No' }] })
+  )
+  assert.equal(bodyElements(card).some((element) => element.tag === 'form'), false)
+  const optionButtons = buttons(card)
+  assert.equal(optionButtons.length, 2)
+  assert.equal(
+    optionButtons.every((button) => button.behaviors?.[0]?.value.kind === 'orca_item_answer'),
+    true
+  )
+})

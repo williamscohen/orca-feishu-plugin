@@ -138812,6 +138812,8 @@ function resolveRoute(content, primaryBot, routableBots) {
     return { kind: "items", bot: requested ? knownBot(requested, primary, routableBots) : null, requested: requested || null };
   }
   if (sameName(name, "answer")) return { kind: "answer", text: rest };
+  if (sameName(name, "stop") && !rest) return { kind: "stop" };
+  if (sameName(name, "usage") && !rest) return { kind: "usage" };
   const bot = knownBot(name, primary, routableBots);
   if (!bot) return { kind: "message", text: text2 };
   if (rest.startsWith("/")) {
@@ -138953,6 +138955,30 @@ function normalizeAsyncReplyTitleCustom(value) {
     MAX_ASYNC_REPLY_TITLE_LENGTH
   );
   return text2.trimEnd();
+}
+function normalizeNeedsYouUrgentMode(value) {
+  return value === "on-timeout" || value === "always" ? value : "off";
+}
+var NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 };
+var NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 };
+var NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 };
+function normalizeBoundedMinutes(value, spec) {
+  let parsed;
+  if (typeof value === "number") parsed = value;
+  else if (typeof value === "string" && value.trim() !== "") parsed = Number(value);
+  else return spec.default;
+  if (!Number.isFinite(parsed)) return spec.default;
+  const whole = Math.trunc(parsed);
+  return Math.min(spec.max, Math.max(spec.min, whole));
+}
+function normalizeNeedsYouIdleMinutes(value) {
+  return normalizeBoundedMinutes(value, NEEDS_YOU_IDLE_MINUTES);
+}
+function normalizeNeedsYouHoldMaxMinutes(value) {
+  return normalizeBoundedMinutes(value, NEEDS_YOU_HOLD_MAX_MINUTES);
+}
+function normalizeNeedsYouUrgentAfterMinutes(value) {
+  return normalizeBoundedMinutes(value, NEEDS_YOU_URGENT_AFTER_MINUTES);
 }
 function normalizeGroupContextMode(value) {
   return value === "window" ? "window" : "incremental";
@@ -139123,6 +139149,11 @@ function cloneDefaultConfig() {
     routableBots: [...DEFAULT_CONFIG.routableBots],
     groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides],
     groupContextMode: "incremental",
+    needsYouHoldWhenActive: false,
+    needsYouIdleMinutes: NEEDS_YOU_IDLE_MINUTES.default,
+    needsYouHoldMaxMinutes: NEEDS_YOU_HOLD_MAX_MINUTES.default,
+    needsYouUrgentMode: "off",
+    needsYouUrgentAfterMinutes: NEEDS_YOU_URGENT_AFTER_MINUTES.default,
     groupReadOnlyAllowlist: [],
     groupThreadSticky: false
   };
@@ -139215,6 +139246,15 @@ function normalizeConfig(raw) {
     // Incremental by default: an older config (field absent) gets the bounded
     // cursor behavior without any migration; `window` restores the old window.
     groupContextMode: normalizeGroupContextMode(value.groupContextMode),
+    // Opt-in only: hold cards only when explicitly enabled; absent/damaged is off.
+    needsYouHoldWhenActive: value.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(value.needsYouIdleMinutes),
+    needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(value.needsYouHoldMaxMinutes),
+    // Off unless explicitly chosen: never pre-request urgent scopes or send reminders.
+    needsYouUrgentMode: normalizeNeedsYouUrgentMode(value.needsYouUrgentMode),
+    needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+      value.needsYouUrgentAfterMinutes
+    ),
     // Phase 1 optional fields: normalization always materializes the safe
     // defaults even though DEFAULT_CONFIG stays unchanged until the next phase.
     groupReadOnlyAllowlist: normalizeGroupReadOnlyAllowlist(value.groupReadOnlyAllowlist),
@@ -139361,6 +139401,11 @@ var APP_FIELDS = [
   "groupRecentContextMessages",
   "groupRecentContextOverrides",
   "groupContextMode",
+  "needsYouHoldWhenActive",
+  "needsYouIdleMinutes",
+  "needsYouHoldMaxMinutes",
+  "needsYouUrgentMode",
+  "needsYouUrgentAfterMinutes",
   "groupReadOnlyAllowlist",
   "groupThreadSticky"
 ];
@@ -139426,6 +139471,11 @@ function exportApp(app) {
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides],
     groupContextMode: app.groupContextMode ?? "incremental",
+    needsYouHoldWhenActive: app.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: app.needsYouIdleMinutes ?? 5,
+    needsYouHoldMaxMinutes: app.needsYouHoldMaxMinutes ?? 10,
+    needsYouUrgentMode: app.needsYouUrgentMode ?? "off",
+    needsYouUrgentAfterMinutes: app.needsYouUrgentAfterMinutes ?? 10,
     groupReadOnlyAllowlist: [...app.groupReadOnlyAllowlist ?? []],
     groupThreadSticky: app.groupThreadSticky === true
   };
@@ -143832,6 +143882,17 @@ var AsyncWatchRegistry = class {
   isDelivering(key) {
     return (this.delivering.get(key) ?? 0) > 0;
   }
+  /** Snapshot of active watches (newest registration order); used by `/stop`. */
+  list() {
+    return [...this.watches.values()];
+  }
+  /** The active watch started by one Feishu message id, when any. */
+  findByMessageId(messageId) {
+    for (const watch of this.watches.values()) {
+      if (watch.item.messageId === messageId) return watch;
+    }
+    return null;
+  }
   /**
    * Registers (or replaces) one watch. Replacing the same conversation+bot
    * watch is the dedupe rule: a new turn or `/new` must never produce two
@@ -144521,7 +144582,8 @@ var STATUS = {
   working: { title: "Orca Bot \u5904\u7406\u4E2D\u2026", template: "blue", label: "\u5904\u7406\u4E2D" },
   done: { title: "\u2705 \u5DF2\u5B8C\u6210", template: "green", label: "\u5B8C\u6210" },
   timeout: { title: "\u23F1 \u7B49\u5F85\u8D85\u65F6", template: "orange", label: "\u8D85\u65F6" },
-  failed: { title: "\u274C \u56DE\u590D\u8F6C\u53D1\u5931\u8D25", template: "red", label: "\u5931\u8D25" }
+  failed: { title: "\u274C \u56DE\u590D\u8F6C\u53D1\u5931\u8D25", template: "red", label: "\u5931\u8D25" },
+  stopped: { title: "\u23F9 \u5DF2\u505C\u6B62", template: "grey", label: "\u5DF2\u505C\u6B62" }
 };
 var DEFAULTS2 = {
   maxSteps: 8,
@@ -144644,6 +144706,23 @@ function buildProgressCard(input) {
       text: { tag: "plain_text", content: `\u26A0\uFE0F ${cardText(input.view.error, 200)}` }
     });
   }
+  if (input.status === "working" && input.stop) {
+    elements.push({
+      tag: "action",
+      actions: [
+        {
+          tag: "button",
+          text: { tag: "plain_text", content: "\u505C\u6B62\u7B49\u5F85" },
+          type: "default",
+          value: {
+            kind: "orca_turn_stop",
+            profileId: input.stop.profileId,
+            messageId: input.stop.messageId
+          }
+        }
+      ]
+    });
+  }
   elements.push({
     tag: "note",
     elements: [{ tag: "plain_text", content: detail ? FOOTER_DETAIL : FOOTER_BASIC }]
@@ -144668,6 +144747,8 @@ var ProgressCard = class {
   detail;
   context;
   isActive;
+  stopIdentity;
+  isOwnerActive;
   lastSummary = null;
   lastAttemptAt = Number.NEGATIVE_INFINITY;
   failures = 0;
@@ -144688,6 +144769,8 @@ var ProgressCard = class {
     this.detail = options.detail !== false;
     this.context = options.context;
     this.isActive = options.isActive ?? (() => true);
+    this.stopIdentity = options.stop;
+    this.isOwnerActive = options.isOwnerActive ?? this.isActive;
   }
   /** A throttled update; a no-op when disabled, throttled or unchanged. */
   update(view, status = "working") {
@@ -144717,6 +144800,17 @@ var ProgressCard = class {
     this.stopped = true;
     return written;
   }
+  /**
+   * Explicit user stop: bypasses the local working gate so a recalled or
+   * cancelled turn can turn its card into `stopped` and remove the button,
+   * while still respecting the owner-active gate.
+   */
+  async markStopped(view) {
+    if (this.stopped || this.recalled) return false;
+    const written = await this.enqueue("stopped", view, this.summary("stopped", view), false, true);
+    this.stopped = true;
+    return written;
+  }
   dispose() {
     this.stopped = true;
   }
@@ -144737,10 +144831,10 @@ var ProgressCard = class {
       bucket
     ]);
   }
-  enqueue(status, view, summary, force) {
+  enqueue(status, view, summary, force, bypassLocalStop = false) {
     const run = this.chain.then(
-      () => this.apply(status, view, summary, force),
-      () => this.apply(status, view, summary, force)
+      () => this.apply(status, view, summary, force, bypassLocalStop),
+      () => this.apply(status, view, summary, force, bypassLocalStop)
     );
     this.chain = run.then(
       () => void 0,
@@ -144748,10 +144842,10 @@ var ProgressCard = class {
     );
     return run;
   }
-  async apply(status, view, summary, force) {
-    if (this.stopped && !force) return false;
+  async apply(status, view, summary, force, bypassLocalStop = false) {
+    if (this.stopped && !force && !bypassLocalStop) return false;
     if (this.recalled) return false;
-    if (!this.isActive()) return false;
+    if (!(bypassLocalStop ? this.isOwnerActive() : this.isActive())) return false;
     const updateCard = this.channel.updateCard;
     if (typeof updateCard !== "function") {
       this.stopped = true;
@@ -144769,7 +144863,8 @@ var ProgressCard = class {
           view,
           maxSteps: this.maxSteps,
           detail: this.detail,
-          context: this.context
+          context: this.context,
+          ...this.stopIdentity && status === "working" ? { stop: this.stopIdentity } : {}
         })
       );
       this.lastSummary = summary;
@@ -144834,6 +144929,17 @@ var ProgressCards = class {
       this.bindings.map(async (binding) => ({
         primary: binding.primary === true,
         written: await binding.card.complete(this.viewFor(binding, basic, detail))
+      }))
+    );
+    const primary = results.find((result) => result.primary);
+    return primary ? primary.written : false;
+  }
+  /** Marks every card `⏹ 已停止` and removes its stop button; returns primary written. */
+  async stop(basic, detail) {
+    const results = await Promise.all(
+      this.bindings.map(async (binding) => ({
+        primary: binding.primary === true,
+        written: await binding.card.markStopped(this.viewFor(binding, basic, detail))
       }))
     );
     const primary = results.find((result) => result.primary);
@@ -144995,7 +145101,8 @@ var DecisionCardRegistry = class {
       askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
       title: sanitizePersistedTitle(record.title),
       createdAt: record.createdAt,
-      ...record.options ? { options: record.options } : {}
+      ...record.options ? { options: record.options } : {},
+      ...typeof record.profileId === "string" && record.profileId !== "" ? { profileId: record.profileId } : {}
     };
     this.rememberInMemory(messageId, entry);
     return this.enqueuePersist();
@@ -145067,6 +145174,31 @@ function contextPanel(context, chars) {
     elements: [plainDiv(`\u4E0A\u4E0B\u6587\uFF1A${context}`)]
   };
 }
+function multiSelectForm(input, options) {
+  const elements = [];
+  for (const [index, option] of options.entries()) {
+    const label = cardText2(option.label, 60) || `\u9009\u9879 ${index + 1}`;
+    const text2 = input.recommended === index ? `${label}\uFF08\u63A8\u8350\uFF09` : label;
+    elements.push({
+      tag: "checker",
+      name: `fb_opt_${index}`,
+      checked: false,
+      text: { tag: "plain_text", content: text2 }
+    });
+  }
+  elements.push({
+    tag: "button",
+    name: "fb_ask_submit",
+    text: { tag: "plain_text", content: "\u63D0\u4EA4\u6240\u9009" },
+    type: "primary",
+    form_action_type: "submit"
+  });
+  return {
+    tag: "form",
+    name: "fb_ask_form",
+    elements
+  };
+}
 function answerButton(input, askEventId, option, index) {
   return {
     tag: "button",
@@ -145132,8 +145264,12 @@ Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
     );
   }
   const options = input.options.slice(0, MAX_DECISION_OPTIONS);
-  for (const [index, option] of options.entries()) {
-    elements.push(answerButton(input, input.askEventId, option, index));
+  if (input.multiSelect === true && options.length >= 1 && options.length <= MAX_DECISION_OPTIONS) {
+    elements.push(multiSelectForm(input, options));
+  } else {
+    for (const [index, option] of options.entries()) {
+      elements.push(answerButton(input, input.askEventId, option, index));
+    }
   }
   if (input.options.length > options.length) {
     elements.push(
@@ -145277,6 +145413,96 @@ function parseCardAnswerAction(value, operatorOpenId, config) {
   }
   return { kind: "accept", itemNumber, askEventId, optionIndex };
 }
+function parseMultiSelectFormValue(formValue) {
+  if (formValue === null || formValue === void 0) return [];
+  if (typeof formValue !== "object" || Array.isArray(formValue)) return null;
+  const record = formValue;
+  const selected = /* @__PURE__ */ new Set();
+  for (const [key, raw] of Object.entries(record)) {
+    const match = /^fb_opt_(\d+)$/.exec(key);
+    if (!match) continue;
+    const index = Number(match[1]);
+    if (!Number.isInteger(index) || index < 0 || index > MAX_DECISION_OPTIONS - 1) continue;
+    let checked = false;
+    if (raw === true || raw === 1) checked = true;
+    else if (typeof raw === "string" && /^(true|1|on|yes|checked)$/i.test(raw.trim())) checked = true;
+    else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      checked = raw.checked === true;
+    }
+    if (checked) selected.add(index);
+  }
+  return [...selected].sort((a, b) => a - b);
+}
+function parseMultiSelectAction(input) {
+  if (input.actionName !== "fb_ask_submit") return { kind: "ignore" };
+  if (!isExplicitDmTarget(input.config.dmAllowlist, input.operatorOpenId)) {
+    return {
+      kind: "reject",
+      toast: "error",
+      message: "\u65E0\u6743\u7B54\u590D\u6B64\u5361\u7247\u3002",
+      log: "\u5DF2\u62D2\u7EDD\u51B3\u7B56\u5361\u591A\u9009\u64CD\u4F5C\uFF1A\u64CD\u4F5C\u8005\u4E0D\u5728\u663E\u5F0F DM \u767D\u540D\u5355\u3002"
+    };
+  }
+  if (!input.config.itemCardsEnabled) {
+    return { kind: "reject", toast: "info", message: "\u8BE5\u5E94\u7528\u672A\u5F00\u542F\u4E8B\u9879\u5361\u7247\u3002" };
+  }
+  const messageId = typeof input.messageId === "string" ? input.messageId.trim() : "";
+  const record = messageId ? input.registry.get(messageId) : null;
+  if (!record) {
+    return {
+      kind: "reject",
+      toast: "info",
+      message: "\u8FD9\u5F20\u5361\u7247\u5DF2\u5904\u7406\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u6700\u65B0\u5361\u7247\u3002",
+      log: "\u5DF2\u62D2\u7EDD\u51B3\u7B56\u5361\u591A\u9009\u64CD\u4F5C\uFF1A\u672A\u627E\u5230\u5361\u7247\u8BB0\u5F55\u3002"
+    };
+  }
+  if ((record.profileId ?? input.registry.profileId) !== input.config.profileId) {
+    return { kind: "reject", toast: "error", message: "\u5E94\u7528\u4E0D\u5339\u914D\uFF0C\u5DF2\u62D2\u7EDD\u3002" };
+  }
+  if (!matchesConfiguredBot(input.config.allowedBots, record.botName)) {
+    return { kind: "reject", toast: "error", message: "Bot \u672A\u5728\u672C\u5E94\u7528\u914D\u7F6E\u4E2D\u3002" };
+  }
+  const parsed = parseMultiSelectFormValue(input.formValue);
+  if (parsed === null) {
+    return { kind: "reject", toast: "error", message: "\u5361\u7247\u53C2\u6570\u65E0\u6548\u3002" };
+  }
+  if (parsed.length === 0) {
+    return { kind: "reject", toast: "info", message: "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u4E2A\u9009\u9879" };
+  }
+  return {
+    kind: "accept",
+    itemNumber: record.itemNumber,
+    askEventId: record.askEventId,
+    optionIndices: parsed,
+    cardMessageId: messageId
+  };
+}
+function urgentAppRequest(messageId, openId) {
+  return {
+    path: { message_id: messageId },
+    params: { user_id_type: "open_id" },
+    data: { user_id_list: [openId] }
+  };
+}
+function isUrgentScopeError(error) {
+  if (!error || typeof error !== "object") return false;
+  const record = error;
+  const code = Number(record.code ?? record.response?.code);
+  if (code === 99991672 || code === 99991679 || code === 99991663) return true;
+  const message = [
+    typeof record.message === "string" ? record.message : "",
+    typeof record.response?.message === "string" ? String(record.response.message) : ""
+  ].join(" ");
+  if (/im:message\.urgent/i.test(message)) return true;
+  if (/\b(?:no permission|permission denied|missing scope|access denied|forbidden|unauthorized)\b/i.test(message)) return true;
+  if (/权限|未授权/.test(message)) return true;
+  const data = record.response?.data;
+  if (data && typeof data === "object") {
+    const codeText = String(data.code ?? "");
+    if (codeText === "99991672" || codeText === "99991679") return true;
+  }
+  return false;
+}
 function normalizePushedItems(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -145404,6 +145630,15 @@ var ItemAnswerService = class {
     this.inFlight.clear();
     this.answered.clear();
   }
+  /**
+   * True once this question round has an answer being sent or answered by this
+   * app. Used to suppress timeout reminders for a round the owner already
+   * answered through any card/text channel.
+   */
+  hasAnswerAttempt(itemNumber, askEventId) {
+    const key = itemPushKey(itemNumber, askEventId);
+    return this.inFlight.has(key) || this.answered.has(key);
+  }
   /** `/answer <n> <text>` and the quoted-card fallback. `1..N` maps to options. */
   async answerByNumber(itemNumber, rawText) {
     return this.answer(itemNumber, { kind: "text", text: rawText });
@@ -145430,6 +145665,19 @@ var ItemAnswerService = class {
     return this.answer(input.itemNumber, {
       kind: "option",
       optionIndex: input.optionIndex,
+      askEventId: input.askEventId,
+      cardMessageId: input.cardMessageId,
+      ...input.deferClickedCardUpdate ? { deferClickedCardUpdate: input.deferClickedCardUpdate } : {}
+    });
+  }
+  /**
+   * A multi-select form submit: selected indexes are re-read from Orca and the
+   * real option labels are joined with `、`; client labels are never trusted.
+   */
+  async answerByOptions(input) {
+    return this.answer(input.itemNumber, {
+      kind: "options",
+      optionIndices: input.optionIndices,
       askEventId: input.askEventId,
       cardMessageId: input.cardMessageId,
       ...input.deferClickedCardUpdate ? { deferClickedCardUpdate: input.deferClickedCardUpdate } : {}
@@ -145469,6 +145717,19 @@ var ItemAnswerService = class {
         return { ok: false, message: "\u9009\u9879\u65E0\u6548\uFF0C\u8BF7\u5237\u65B0\u5361\u7247\u540E\u91CD\u8BD5\u3002" };
       }
       label = ask.options[input.optionIndex].label;
+    } else if (input.kind === "options") {
+      if (ask.multiSelect !== true) {
+        return { ok: false, message: "\u8BE5\u95EE\u9898\u5F53\u524D\u4E0D\u652F\u6301\u591A\u9009\uFF0C\u8BF7\u5237\u65B0\u5361\u7247\u540E\u91CD\u8BD5\u3002" };
+      }
+      const indices = Array.isArray(input.optionIndices) ? input.optionIndices : [];
+      if (indices.length === 0) return { ok: false, message: "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u4E2A\u9009\u9879" };
+      const unique = [...new Set(indices)].sort((a, b) => a - b);
+      if (unique.some(
+        (index) => !Number.isInteger(index) || index < 0 || index >= ask.options.length
+      )) {
+        return { ok: false, message: "\u9009\u9879\u65E0\u6548\uFF0C\u8BF7\u5237\u65B0\u5361\u7247\u540E\u91CD\u8BD5\u3002" };
+      }
+      label = unique.map((index) => ask.options[index].label).join("\u3001");
     } else {
       const value = clean(input.text, 1500);
       if (!value) return { ok: false, message: "\u7B54\u590D\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002" };
@@ -145490,7 +145751,7 @@ var ItemAnswerService = class {
         label,
         bot,
         "cardMessageId" in input ? input.cardMessageId : void 0,
-        input.kind === "option" ? input.deferClickedCardUpdate : void 0
+        input.kind === "option" || input.kind === "options" ? input.deferClickedCardUpdate : void 0
       );
     } finally {
       this.inFlight.delete(key);
@@ -145627,7 +145888,7 @@ async function sendDecisionCard(targets, send, remember, log, shouldStop) {
       const messageId = result && typeof result === "object" && "messageId" in result ? result.messageId : void 0;
       if (typeof messageId === "string" && messageId) {
         try {
-          await remember(messageId);
+          await remember(messageId, target);
         } catch (error) {
           log(error instanceof Error ? error.message : String(error), "error");
         }
@@ -145637,6 +145898,62 @@ async function sendDecisionCard(targets, send, remember, log, shouldStop) {
     }
   }
   return delivered;
+}
+
+// src/commands.ts
+function isReadOnlyAccess(message) {
+  return message?.accessLevel === "read-only";
+}
+function formatDurationMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  const seconds = ms / 1e3;
+  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rem = Math.round(seconds % 60);
+  return rem > 0 ? `${minutes}m${rem}s` : `${minutes}m`;
+}
+function recentUsage(tasks) {
+  let done = 0;
+  let failed = 0;
+  const durations = [];
+  for (const task of tasks) {
+    if (task.status === "done") done += 1;
+    if (task.status === "error") failed += 1;
+    if ((task.status === "done" || task.status === "error" || task.status === "timeout") && typeof task.durationMs === "number" && Number.isFinite(task.durationMs) && task.durationMs >= 0) {
+      durations.push(task.durationMs);
+    }
+  }
+  if (durations.length === 0) {
+    return { done, failed, finished: done + failed, avgMs: null, p50Ms: null };
+  }
+  durations.sort((a, b) => a - b);
+  const sum = durations.reduce((total, value) => total + value, 0);
+  const mid = Math.floor(durations.length / 2);
+  const p50 = durations.length % 2 === 0 ? Math.round((durations[mid - 1] + durations[mid]) / 2) : durations[mid];
+  return {
+    done,
+    failed,
+    finished: done + failed,
+    avgMs: Math.round(sum / durations.length),
+    p50Ms: Math.round(p50)
+  };
+}
+function formatUsageReport(counters) {
+  const recent = recentUsage(counters.recentTasks);
+  const avg = recent.avgMs === null ? "\u2014" : formatDurationMs(recent.avgMs);
+  const p50 = recent.p50Ms === null ? "\u2014" : formatDurationMs(recent.p50Ms);
+  return [
+    "\u{1F4CA} \u7528\u91CF\u7EDF\u8BA1\uFF08\u4EC5\u672C\u63D2\u4EF6\u8FD0\u884C\u5185\u5B58\uFF09",
+    `\u4ECA\u65E5\u6D88\u606F\uFF1A${Math.max(0, Math.trunc(counters.messagesToday))}`,
+    `\u6D3B\u8DC3\u4F1A\u8BDD\u7ED1\u5B9A\uFF1A${Math.max(0, Math.trunc(counters.activeBindings))}`,
+    `\u8FDB\u884C\u4E2D\uFF1A\u524D\u53F0 ${Math.max(0, Math.trunc(counters.foregroundInFlight))} \xB7 \u5F02\u6B65 ${Math.max(0, Math.trunc(counters.asyncWatches))} \xB7 \u6062\u590D ${Math.max(0, Math.trunc(counters.recoveredRuns))}`,
+    `\u8FD1\u671F\u4EFB\u52A1\uFF1A\u5B8C\u6210 ${recent.done} \xB7 \u5931\u8D25 ${recent.failed}`,
+    `\u8FD1\u671F\u7528\u65F6\uFF1A\u5E73\u5747 ${avg} \xB7 P50 ${p50}`
+  ].join("\n");
+}
+function formatStopReport(stopped) {
+  if (stopped <= 0) return "\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u6B63\u5728\u8FD0\u884C\u6216\u6392\u961F\u7684\u4EFB\u52A1\u3002";
+  return `\u5DF2\u505C\u6B62\u5F53\u524D\u4F1A\u8BDD\u7684 ${stopped} \u4E2A\u4EFB\u52A1\u3002`;
 }
 
 // src/panel-metrics.ts
@@ -145676,6 +145993,10 @@ function commandKindOfRoute(route) {
       return "/new";
     case "status":
       return "/status";
+    case "stop":
+      return "/stop";
+    case "usage":
+      return "/usage";
     default:
       return "message";
   }
@@ -146867,8 +147188,32 @@ function streamingSummary(text2) {
   }
   return "\u6B63\u5728\u56DE\u590D\u2026";
 }
-function buildStreamingCard2(content, summary) {
+function buildStreamingCard2(content, summary, stop) {
   const preview = summary?.trim() || streamingSummary(content);
+  const elements = [
+    {
+      tag: "markdown",
+      element_id: STREAMING_ELEMENT_ID,
+      content
+    }
+  ];
+  if (stop) {
+    elements.push({
+      tag: "button",
+      text: { tag: "plain_text", content: "\u505C\u6B62\u7B49\u5F85" },
+      type: "default",
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            kind: "orca_turn_stop",
+            profileId: stop.profileId,
+            messageId: stop.messageId
+          }
+        }
+      ]
+    });
+  }
   return {
     schema: "2.0",
     config: {
@@ -146885,11 +147230,83 @@ function buildStreamingCard2(content, summary) {
     body: {
       direction: "vertical",
       padding: "12px 12px 12px 12px",
+      elements
+    }
+  };
+}
+function buildStoppedStreamingCard(content) {
+  const body = content.trim() || "\uFF08\u5DF2\u505C\u6B62\uFF09";
+  return {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      update_multi: true,
+      summary: { content: "\u23F9 \u5DF2\u505C\u6B62" }
+    },
+    header: {
+      template: "grey",
+      title: { tag: "plain_text", content: "\u23F9 \u5DF2\u505C\u6B62" }
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 12px 12px",
       elements: [
         {
           tag: "markdown",
           element_id: STREAMING_ELEMENT_ID,
-          content
+          content: body
+        }
+      ]
+    }
+  };
+}
+function buildCancelledStreamingCard(content) {
+  const body = content.trim() || "\uFF08\u56DE\u590D\u5DF2\u66F4\u65B0\uFF09";
+  return {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      update_multi: true,
+      summary: { content: "\u{1F4AC} \u56DE\u590D" }
+    },
+    header: {
+      template: "grey",
+      title: { tag: "plain_text", content: "\u{1F4AC} \u56DE\u590D" }
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 12px 12px",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: STREAMING_ELEMENT_ID,
+          content: body
+        }
+      ]
+    }
+  };
+}
+function buildCompletedEmptyStreamingCard(content) {
+  const body = content.trim() || "\uFF08\u65E0\u6587\u5B57\u56DE\u590D\uFF09";
+  return {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      update_multi: true,
+      summary: { content: "\u2705 \u5DF2\u5B8C\u6210" }
+    },
+    header: {
+      template: "blue",
+      title: { tag: "plain_text", content: "\u2705 \u5DF2\u5B8C\u6210" }
+    },
+    body: {
+      direction: "vertical",
+      padding: "12px 12px 12px 12px",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: STREAMING_ELEMENT_ID,
+          content: body
         }
       ]
     }
@@ -146908,6 +147325,12 @@ var StreamingReplyController = class {
   isCancelled;
   onUnsupported;
   log;
+  stopIdentity;
+  isOwnerActive;
+  finalized = false;
+  stoppedWritten = false;
+  cancelledWritten = false;
+  userStopped = false;
   cardId = null;
   messageId = null;
   sent = false;
@@ -146928,9 +147351,11 @@ var StreamingReplyController = class {
     this.throttleMs = typeof options.throttleMs === "number" && Number.isFinite(options.throttleMs) && options.throttleMs >= 0 ? options.throttleMs : STREAMING_THROTTLE_MS;
     this.maxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? Math.trunc(options.maxBytes) : STREAMING_MAX_BYTES;
     this.now = options.now ?? Date.now;
-    this.isCancelled = options.isCancelled ?? (() => false);
     this.onUnsupported = options.onUnsupported;
     this.log = options.log ?? (() => void 0);
+    this.stopIdentity = options.stop;
+    this.isCancelled = options.isCancelled ?? (() => false);
+    this.isOwnerActive = options.isOwnerActive ?? (() => true);
   }
   /** True once a Feishu message referencing this streaming card has been sent. */
   hasSentMessage() {
@@ -146986,7 +147411,7 @@ var StreamingReplyController = class {
       if (this.cardId === null) {
         let createdId;
         try {
-          createdId = await this.client.createCard(buildStreamingCard2(content));
+          createdId = await this.client.createCard(buildStreamingCard2(content, void 0, this.stopIdentity));
         } catch (error) {
           this.handleCardKitError(error, "\u521B\u5EFA\u6D41\u5F0F\u56DE\u590D\u5361\u7247\u5931\u8D25");
           return;
@@ -147041,13 +147466,79 @@ var StreamingReplyController = class {
   }
   /**
    * Stops further streaming updates immediately and best-effort turns off
-   * `streaming_mode` on any card entity already created.
+   * `streaming_mode` on any card entity already created. Non-user stops keep
+   * any streamed content, remove a stale stop button, and never write `已停止`.
    */
   cancel() {
     this.cancelled = true;
     return this.enqueue(async () => {
       await this.bestEffortCloseStreaming();
+      await this.writeCancelledCard();
     });
+  }
+  /**
+   * Explicit user stop: same as cancel, and marks an already-sent card as
+   * `⏹ 已停止` with the stop button removed. Safe to call more than once.
+   */
+  stop() {
+    this.cancelled = true;
+    this.userStopped = true;
+    return this.enqueue(async () => {
+      await this.bestEffortCloseStreaming();
+      await this.writeStoppedCard();
+    });
+  }
+  /**
+   * An empty final reply still has to remove the stop button from a card that
+   * was already sent. Only cards with a stop identity show that button.
+   */
+  async writeCompletedEmptyCard() {
+    if (!this.stopIdentity || !this.sent || !this.cardId) return;
+    if (this.finalized || this.stoppedWritten) return;
+    if (!this.isOwnerActive()) return;
+    this.stoppedWritten = true;
+    try {
+      await this.client.updateCard(
+        this.cardId,
+        buildCompletedEmptyStreamingCard(this.lastSentContent),
+        this.nextSequence()
+      );
+    } catch (error) {
+      this.log("\u6536\u5C3E\u7A7A\u56DE\u590D\u6D41\u5F0F\u5361\u7247\u5931\u8D25\u3002", "warn");
+      if (isCardKitUnsupportedError(error)) this.onUnsupported?.();
+    }
+  }
+  async writeStoppedCard() {
+    if (!this.stopIdentity || !this.sent || !this.cardId) return;
+    if (this.finalized || this.stoppedWritten) return;
+    if (!this.isOwnerActive()) return;
+    this.stoppedWritten = true;
+    try {
+      await this.client.updateCard(
+        this.cardId,
+        buildStoppedStreamingCard(this.lastSentContent),
+        this.nextSequence()
+      );
+    } catch (error) {
+      this.log("\u6807\u8BB0\u6D41\u5F0F\u56DE\u590D\u4E3A\u5DF2\u505C\u6B62\u5931\u8D25\u3002", "warn");
+      if (isCardKitUnsupportedError(error)) this.onUnsupported?.();
+    }
+  }
+  async writeCancelledCard() {
+    if (!this.stopIdentity || !this.sent || !this.cardId) return;
+    if (this.userStopped || this.stoppedWritten || this.cancelledWritten || this.finalized) return;
+    if (!this.isOwnerActive()) return;
+    this.cancelledWritten = true;
+    try {
+      await this.client.updateCard(
+        this.cardId,
+        buildCancelledStreamingCard(this.lastSentContent),
+        this.nextSequence()
+      );
+    } catch (error) {
+      this.log("\u66F4\u65B0\u6D41\u5F0F\u56DE\u590D\u6536\u5C3E\u5361\u7247\u5931\u8D25\u3002", "warn");
+      if (isCardKitUnsupportedError(error)) this.onUnsupported?.();
+    }
   }
   /**
    * Closes streaming mode and upgrades the streaming card in place to the final
@@ -147068,11 +147559,15 @@ var StreamingReplyController = class {
       }
       if (this.stopped()) {
         await this.bestEffortCloseStreaming();
+        if (this.userStopped) await this.writeStoppedCard();
+        else await this.writeCancelledCard();
         return { handled: true, delivered: false };
       }
       const trimmed2 = finalText.trim();
       if (!trimmed2) {
         await this.bestEffortCloseStreaming();
+        await this.writeCompletedEmptyCard();
+        this.finalized = true;
         return { handled: true, delivered: true };
       }
       const summary = options.summary?.trim() || streamingSummary(finalText);
@@ -147104,6 +147599,7 @@ var StreamingReplyController = class {
       if (this.stopped()) return { handled: true, delivered: false };
       try {
         await this.client.updateCard(this.cardId, plan.cards[0], this.nextSequence());
+        this.finalized = true;
       } catch (error) {
         if (isCardKitUnsupportedError(error)) this.onUnsupported?.();
         this.log("\u66F4\u65B0\u6D41\u5F0F\u56DE\u590D\u6700\u7EC8\u5361\u7247\u5931\u8D25\u3002", "error");
@@ -147321,6 +147817,10 @@ var Bridge = class {
   delivery;
   asyncWatches;
   openRuns;
+  profileId;
+  usage;
+  /** Bounded messageId -> original trigger sender for stop-button auth. */
+  stopOwners = /* @__PURE__ */ new Map();
   deliveredRefs;
   recoveryInFlight = null;
   docReader;
@@ -147395,6 +147895,8 @@ var Bridge = class {
     });
     this.journal = deps.journal ?? null;
     this.openRuns = deps.openRuns ?? null;
+    this.profileId = typeof deps.profileId === "string" && deps.profileId.trim() !== "" ? deps.profileId.trim() : void 0;
+    this.usage = deps.usage ?? null;
     this.deliveredRefs = deps.deliveredRefs ?? null;
     this.asyncWatches = new AsyncWatchRegistry({
       readReply: (chatId) => this.gateway.readReply(chatId),
@@ -147553,6 +148055,18 @@ var Bridge = class {
       return { allowed: false, reason: "duplicate" };
     }
     const admitted = decision.accessLevel === "read-only" ? { ...message, accessLevel: "read-only" } : { ...message, accessLevel: "full" };
+    if (routeIsStop(admitted)) {
+      if (!this.takeSenderToken(admitted.senderId || admitted.chatId, now)) {
+        await this.noticeDrop(admitted, NOTIFY.senderRateLimited);
+        return { allowed: false, reason: "rate_limited" };
+      }
+      try {
+        this.observer.admitted?.();
+      } catch {
+      }
+      await this.handleStopCommand(admitted);
+      return decision;
+    }
     const admission = this.enqueue(admitted, sticky);
     if (admission === "queued") {
       try {
@@ -147605,13 +148119,20 @@ var Bridge = class {
     const control = this.controls.get(id);
     let reaction = null;
     let streaming = null;
+    let stopProgress = null;
     if (control) {
       cancelledTurn = !control.cancelled;
       control.cancelled = true;
       control.recalled = true;
       const progress = control.progress;
       control.progress = null;
-      progress?.dispose();
+      if (progress) {
+        if (this.stopIdentityFor(id)) {
+          stopProgress = progress.stop(control.lastBasic, control.lastDetail);
+        } else {
+          progress.dispose();
+        }
+      }
       streaming = control.streaming;
       control.streaming = null;
       reaction = control.reaction;
@@ -147620,6 +148141,7 @@ var Bridge = class {
     const cancelStreaming = streaming ? streaming.cancel() : null;
     const cancelledWatch = this.asyncWatches.cancelMessage(id);
     try {
+      if (stopProgress) await stopProgress;
       if (cancelStreaming) await cancelStreaming;
       if (reaction && this.active()) {
         await this.endReaction({ messageId: id }, reaction);
@@ -147645,7 +148167,7 @@ var Bridge = class {
    * restart. `control.recalled` preserves the recall marker across that clear.
    */
   explicitlyRecalled(item, control) {
-    return control?.recalled === true || this.recalls.has(item.messageId);
+    return control?.recalled === true || control?.stoppedByUser === true || this.recalls.has(item.messageId);
   }
   /** Best-effort reaction removal by the exact reaction id (no reads). */
   async endReaction(item, reaction) {
@@ -147709,6 +148231,7 @@ var Bridge = class {
     this.queues.clear();
     this.pendingKeys.clear();
     this.activeKeys.clear();
+    this.stopOwners.clear();
     this.senderBuckets.clear();
     this.lastDropNoticeAt.clear();
     this.stickyTopics.clear();
@@ -147872,9 +148395,14 @@ var Bridge = class {
         const control = {
           messageId: queued.message.messageId,
           cancelled: false,
+          senderId: queued.message.senderId,
+          chatId: queued.message.chatId,
+          key: queued.key,
           reaction: null,
           progress: null,
-          streaming: null
+          streaming: null,
+          lastBasic: { steps: [] },
+          lastDetail: null
         };
         this.controls.set(control.messageId, control);
         try {
@@ -147923,6 +148451,10 @@ var Bridge = class {
     else if (route.kind === "status") targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot);
     else if (route.kind === "message") targetBot = sticky ? sticky.bot : primaryBot;
     const actualKey = stickyApplies ? sticky.key : targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
+    control.senderId = item.senderId;
+    control.chatId = item.chatId;
+    control.key = actualKey;
+    this.rememberStopOwner(item.messageId, item.senderId);
     if (actualKey && this.switchGate.isSwitching(actualKey)) {
       await this.notify(item, NOTIFY.bindingSwitching, true);
       return;
@@ -147978,6 +148510,14 @@ var Bridge = class {
       }
       if (route.kind === "answer") {
         await this.handleAnswer(item, route.text);
+        return;
+      }
+      if (route.kind === "stop") {
+        await this.handleStopCommand(item);
+        return;
+      }
+      if (route.kind === "usage") {
+        await this.reportUsage(item);
         return;
       }
       if (route.kind === "message" && item.chatType === "p2p" && item.parentId && this.items && !textStartsWithSlash(route.text)) {
@@ -148351,6 +148891,7 @@ var Bridge = class {
     let lastBasic = { steps: [] };
     let lastDetail = null;
     const streamingTarget = this.replyTarget(item, config);
+    const stopIdentity = this.stopIdentityFor(item.messageId);
     const streamingMode = normalizeReplyCardMode(config.replyCardMode);
     const streaming = !readOnly && config.streamingReplyEnabled === true && streamingMode !== "classic" && !this.cardkitUnsupported && this.cardKitClient !== null && streamingTarget.chatId !== "" ? new StreamingReplyController({
       client: this.cardKitClient,
@@ -148362,7 +148903,9 @@ var Bridge = class {
       now: this.now,
       isCancelled: () => this.turnCancelled(item, control),
       onUnsupported: () => this.markCardKitUnsupported(),
-      log: (message, level) => this.logActive(message, level)
+      log: (message, level) => this.logActive(message, level),
+      ...stopIdentity ? { stop: stopIdentity } : {},
+      isOwnerActive: () => this.active()
     }) : null;
     control.streaming = streaming;
     let waitResult = null;
@@ -148377,6 +148920,8 @@ var Bridge = class {
           if (this.turnCancelled(item, control)) return;
           lastBasic = basic;
           lastDetail = detail;
+          control.lastBasic = basic;
+          control.lastDetail = detail;
           void progress.update(basic, detail, "working");
         } : void 0,
         progress ? progress.needsDetail : false,
@@ -148597,7 +149142,10 @@ var Bridge = class {
     }
     this.stickyTopics.set(topicKey, { bot: safeBot, key, at: this.now() });
   }
-  /** Drops topic bindings that pointed at one exact session key (e.g. `/new`). */
+  /**
+   * Drops topic bindings that pointed at one exact session key (e.g. `/new` or
+   * a panel reset/rebind) so the next un-mentioned topic message re-resolves.
+   */
   forgetStickyKey(key) {
     if (!key) return;
     for (const [topicKey, entry] of this.stickyTopics) {
@@ -149043,6 +149591,165 @@ ${cleanBody}` : cleanBody;
     }
     this.groupContextCursors.clear(chatId);
   }
+  rememberStopOwner(messageId, senderId) {
+    if (!messageId || typeof senderId !== "string" || !senderId.trim()) return;
+    if (!this.stopOwners.has(messageId)) {
+      if (this.stopOwners.size >= 200) {
+        const oldest = this.stopOwners.keys().next();
+        if (!oldest.done) this.stopOwners.delete(oldest.value);
+      }
+    }
+    this.stopOwners.delete(messageId);
+    this.stopOwners.set(messageId, senderId.trim());
+  }
+  stopIdentityFor(messageId) {
+    if (!this.profileId || !messageId) return void 0;
+    return { profileId: this.profileId, messageId };
+  }
+  /**
+   * User stop from a card button. Only the original trigger sender or an
+   * explicit DM allowlist member may stop; a mismatch is refused before any
+   * card, watch or recovery cleanup. The callback `profileId` is re-checked.
+   */
+  async stopTurnByMessage(input) {
+    if (!this.active()) return { ok: false, reason: "not_found" };
+    const id = typeof input.messageId === "string" ? input.messageId.trim() : "";
+    if (!id) return { ok: false, reason: "not_found" };
+    if (this.profileId !== void 0 && input.profileId !== this.profileId) {
+      return { ok: false, reason: "forbidden" };
+    }
+    const control = this.controls.get(id) ?? null;
+    const watch = this.asyncWatches.findByMessageId(id);
+    const sender = control?.senderId ?? watch?.item.senderId ?? this.stopOwners.get(id);
+    const operator = typeof input.operatorOpenId === "string" ? input.operatorOpenId.trim() : "";
+    const senderId = typeof sender === "string" ? sender.trim() : "";
+    const allowed = operator !== "" && (senderId !== "" && operator === senderId || isExplicitDmTarget(this.getConfig().dmAllowlist, operator));
+    if (!allowed) return { ok: false, reason: "forbidden" };
+    if (!control && !watch) return { ok: false, reason: "not_found" };
+    if (control) await this.terminateControl(control);
+    if (watch) {
+      this.asyncWatches.cancelMessage(id);
+      void this.forgetOpenRunMessage(id);
+    }
+    return { ok: true };
+  }
+  /**
+   * Synchronous cancellation boundary for an explicit stop: flips `cancelled`
+   * first, removes watches/recovery immediately, and only then awaits card
+   * rewrites that remove the button and mark `已停止`.
+   */
+  terminateControl(control) {
+    control.cancelled = true;
+    control.stoppedByUser = true;
+    const progress = control.progress;
+    control.progress = null;
+    const streaming = control.streaming;
+    control.streaming = null;
+    const reaction = control.reaction;
+    control.reaction = null;
+    const tasks = [];
+    if (progress) tasks.push(progress.stop(control.lastBasic, control.lastDetail));
+    if (streaming) tasks.push(streaming.stop());
+    if (reaction && this.active()) {
+      tasks.push(this.endReaction({ messageId: control.messageId }, reaction));
+    }
+    this.asyncWatches.cancelMessage(control.messageId);
+    void this.forgetOpenRunMessage(control.messageId);
+    return Promise.all(tasks).then(() => void 0);
+  }
+  /** Zero-token `/stop`: cancels this session's running/queued/async tasks. */
+  async handleStopCommand(item) {
+    if (!this.active()) return;
+    if (isReadOnlyAccess(item)) {
+      await this.notify(item, "\u53EA\u8BFB\u8BBF\u5BA2\u65E0\u6743\u505C\u6B62\u4EFB\u52A1\u3002", false);
+      return;
+    }
+    const config = this.getConfig();
+    const stopped = await this.cancelSessionTasks(item, config);
+    if (!this.active()) return;
+    await this.notify(item, formatStopReport(stopped), false);
+    if (stopped > 0) this.logActive(`\u5DF2\u901A\u8FC7 /stop \u505C\u6B62 ${stopped} \u4E2A\u4EFB\u52A1\u3002`);
+  }
+  /** Cancels matching queued messages, running controls and async watches. */
+  async cancelSessionTasks(item, config) {
+    const primary = config.botName.trim();
+    if (!primary) return 0;
+    const threadMode = item.chatType === "group" && config.groupThreadMode === true;
+    const explicitThread = threadMode ? threadSessionKey(item.rootId, "", item.threadId) : "";
+    const requester = typeof item.senderId === "string" ? item.senderId.trim() : "";
+    const requesterIsOwner = requester !== "" && isExplicitDmTarget(config.dmAllowlist, requester);
+    const mayCancel = (senderId) => {
+      if (requester === "") return false;
+      if (requesterIsOwner) return true;
+      return typeof senderId === "string" && senderId.trim() === requester;
+    };
+    const matches = (key, chatId) => {
+      const parsed = typeof key === "string" ? parseMappingKey(key) : null;
+      if (!parsed) return chatId === item.chatId;
+      if (parsed.chatId !== item.chatId) return false;
+      return !threadMode || explicitThread === "" || parsed.threadKey === explicitThread;
+    };
+    const stoppedIds = /* @__PURE__ */ new Set();
+    const tasks = [];
+    for (const control of this.controls.values()) {
+      if (!mayCancel(control.senderId)) continue;
+      if (!matches(control.key, control.chatId)) continue;
+      stoppedIds.add(control.messageId);
+      tasks.push(this.terminateControl(control));
+    }
+    for (const [queueChatId, queue] of [...this.queues]) {
+      const kept = [];
+      for (const queued of queue.items) {
+        if (mayCancel(queued.message.senderId) && matches(queued.key, queued.message.chatId)) {
+          stoppedIds.add(queued.message.messageId);
+          this.releasePending(queued.key);
+        } else {
+          kept.push(queued);
+        }
+      }
+      queue.items = kept;
+      if (!queue.running && queue.items.length === 0) this.queues.delete(queueChatId);
+    }
+    for (const watch of this.asyncWatches.list()) {
+      if (!mayCancel(watch.item.senderId)) continue;
+      if (!matches(watch.key, watch.item.chatId)) continue;
+      stoppedIds.add(watch.item.messageId);
+      this.asyncWatches.cancel(watch.key);
+      void this.forgetOpenRunForWatch(watch);
+    }
+    if (stoppedIds.size > 0) this.settleIdle();
+    await Promise.all(tasks);
+    return stoppedIds.size;
+  }
+  /** Zero-token `/usage`: strictly in-memory counters, no file or DB reads. */
+  async reportUsage(item) {
+    if (!this.active()) return;
+    if (isReadOnlyAccess(item)) {
+      await this.notify(item, "\u53EA\u8BFB\u8BBF\u5BA2\u65E0\u6743\u67E5\u770B\u7528\u91CF\u3002", false);
+      return;
+    }
+    let counters;
+    try {
+      counters = this.usage?.() ?? {
+        messagesToday: 0,
+        activeBindings: 0,
+        foregroundInFlight: 0,
+        asyncWatches: 0,
+        recoveredRuns: 0,
+        recentTasks: []
+      };
+    } catch {
+      counters = {
+        messagesToday: 0,
+        activeBindings: 0,
+        foregroundInFlight: 0,
+        asyncWatches: 0,
+        recoveredRuns: 0,
+        recentTasks: []
+      };
+    }
+    await this.notify(item, formatUsageReport(counters), false);
+  }
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
   async reportHelp(item, config) {
     if (item.accessLevel === "read-only") {
@@ -149064,6 +149771,8 @@ ${cleanBody}` : cleanBody;
       "/bots  \u672C\u5E94\u7528\u7684 Bot \u4E0E\u72B6\u6001",
       "/items [Bot]  \u672A\u5173\u95ED\u4E8B\u9879\uFF08\u4EC5\u79C1\u804A\uFF09",
       "/answer <\u7F16\u53F7> <\u5185\u5BB9>  \u56DE\u7B54\u5F85\u786E\u8BA4\u4E8B\u9879\uFF08\u4EC5\u79C1\u804A\uFF09",
+      "/stop  \u505C\u6B62\u5F53\u524D\u4F1A\u8BDD\u6B63\u5728\u8FD0\u884C\u6216\u6392\u961F\u7684\u4EFB\u52A1",
+      "/usage  \u67E5\u770B\u672C\u63D2\u4EF6\u5185\u5B58\u7528\u91CF\u7EDF\u8BA1",
       "/new [Bot] [\u5185\u5BB9]  \u65B0\u5EFA Orca \u4F1A\u8BDD\u6620\u5C04",
       "/status [Bot]  \u67E5\u770B\u8FDE\u63A5\u4E0E\u7ED1\u5B9A\u72B6\u6001",
       `\u672C\u5E94\u7528 Bot\uFF1A${bots.length > 0 ? bots.join("\u3001") : "\u672A\u914D\u7F6E"}`
@@ -149265,6 +149974,7 @@ ${cleanBody}` : cleanBody;
     if (!config.showProgress) return null;
     if (typeof this.channel.updateCard !== "function") return null;
     const bindings = [];
+    const stop = this.stopIdentityFor(item.messageId);
     const target = this.replyTarget(item, config);
     if (target.privateMode) {
       if (!target.chatId) {
@@ -149276,7 +149986,8 @@ ${cleanBody}` : cleanBody;
         context: detailContext(item),
         label: "\u79C1\u804A\u7EC6\u8282\u5361",
         dedupeKey: `progress:${item.messageId}:private`,
-        isCancelled
+        isCancelled,
+        ...stop ? { stop } : {}
       });
       if (detail) bindings.push({ card: detail, level: "detail", primary: true });
       return bindings.length > 0 ? new ProgressCards(bindings) : null;
@@ -149286,7 +149997,8 @@ ${cleanBody}` : cleanBody;
         detail: true,
         replyTo: item.messageId,
         dedupeKey: `progress:${item.messageId}:dm`,
-        isCancelled
+        isCancelled,
+        ...stop ? { stop } : {}
       });
       if (card) bindings.push({ card, level: "detail", primary: true });
       return bindings.length > 0 ? new ProgressCards(bindings) : null;
@@ -149296,7 +150008,8 @@ ${cleanBody}` : cleanBody;
       replyTo: item.messageId,
       replyInThread: config.groupThreadMode === true,
       dedupeKey: `progress:${item.messageId}:group`,
-      isCancelled
+      isCancelled,
+      ...stop ? { stop } : {}
     });
     if (base) bindings.push({ card: base, level: "basic", primary: true });
     if (isTrustedDetailSender(item, config) && !isCancelled?.()) {
@@ -149305,7 +150018,8 @@ ${cleanBody}` : cleanBody;
         context: detailContext(item),
         label: "\u79C1\u804A\u7EC6\u8282\u5361",
         dedupeKey: `progress:${item.messageId}:detail`,
-        isCancelled
+        isCancelled,
+        ...stop ? { stop } : {}
       });
       if (detail) bindings.push({ card: detail, level: "detail" });
     }
@@ -149325,7 +150039,8 @@ ${cleanBody}` : cleanBody;
             now: this.now(),
             view: { steps: [] },
             detail: options.detail,
-            context: options.context
+            context: options.context,
+            ...options.stop ? { stop: options.stop } : {}
           })
         },
         {
@@ -149355,7 +150070,9 @@ ${cleanBody}` : cleanBody;
         context: options.context,
         // Queued updates and the late async `complete` reach `updateCard`
         // through this card, so it owns the same synchronous bridge gate.
-        isActive: () => this.active() && !options.isCancelled?.()
+        isActive: () => this.active() && !options.isCancelled?.(),
+        ...options.stop ? { stop: options.stop } : {},
+        isOwnerActive: () => this.active()
       });
     } catch (error) {
       const label = options.label ?? "\u8FDB\u5EA6\u5361\u7247";
@@ -149823,6 +150540,206 @@ function describeError3(error) {
   if (error instanceof Error) return sanitizeCliText(error.message);
   return sanitizeCliText(String(error));
 }
+function routeIsStop(message) {
+  return resolveRoute(message.content ?? "", "", []).kind === "stop";
+}
+
+// src/presence.ts
+import { execFile as execFile2 } from "node:child_process";
+var PRESENCE_CACHE_TTL_MS = 15e3;
+var PRESENCE_COMMAND_TIMEOUT_MS = 2e3;
+var PRESENCE_WIN32_TIMEOUT_MS = 7e3;
+var WIN32_PRESENCE_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -TypeDefinition @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class FeishuBridgePresenceProbe {",
+  "  [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }",
+  '  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);',
+  '  [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);',
+  '  [DllImport("user32.dll", SetLastError=true)] public static extern bool CloseDesktop(IntPtr hDesktop);',
+  '  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, System.Text.StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);',
+  '  [DllImport("kernel32.dll")] public static extern uint GetTickCount();',
+  "  public static string Read() {",
+  "    uint idle = 0;",
+  "    LASTINPUTINFO info = new LASTINPUTINFO();",
+  "    info.cbSize = (uint)Marshal.SizeOf(info);",
+  "    if (GetLastInputInfo(ref info)) idle = unchecked(GetTickCount() - info.dwTime);",
+  "    bool locked = true;",
+  "    IntPtr desktop = OpenInputDesktop(0, false, 0x0001);",
+  "    if (desktop != IntPtr.Zero) {",
+  "      try {",
+  "        System.Text.StringBuilder name = new System.Text.StringBuilder(256);",
+  "        uint needed = 0;",
+  "        if (GetUserObjectInformation(desktop, 2, name, 512, out needed)) {",
+  "          string value = name.ToString();",
+  '          locked = value.Equals("Winlogon", StringComparison.OrdinalIgnoreCase);',
+  "        }",
+  "      } finally { CloseDesktop(desktop); }",
+  "    }",
+  '    return "idle_ms=" + idle + " locked=" + (locked ? "true" : "false");',
+  "  }",
+  "}",
+  "'@",
+  "[FeishuBridgePresenceProbe]::Read()"
+].join("\n");
+function defaultPresenceRunner(file, args, options) {
+  return new Promise((resolve2, reject) => {
+    execFile2(
+      file,
+      [...args],
+      { timeout: options.timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolve2(typeof stdout === "string" ? stdout : String(stdout));
+      }
+    );
+  });
+}
+function parseDarwinIdleOutput(output) {
+  const match = /["']?HIDIdleTime["']?\s*=\s*(\d+)/.exec(output);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+function parseDarwinLockedOutput(output) {
+  return /["']?CGSSessionScreenIsLocked["']?\s*=\s*(Yes|true|1)\b/i.test(output);
+}
+function parseWin32PresenceOutput(output) {
+  const idle = /idle_ms\s*=\s*(\d+)/i.exec(output);
+  const locked = /locked\s*=\s*(true|false|1|0|yes|no)/i.exec(output);
+  if (!idle || !locked) return null;
+  const idleMs = Number(idle[1]);
+  if (!Number.isFinite(idleMs) || idleMs < 0) return null;
+  return { idleMs, locked: /^(true|1|yes)$/i.test(locked[1]) };
+}
+function resolvePresenceStatus(sample, idleThresholdMs) {
+  if (sample.kind === "unknown") return "unknown";
+  if (sample.locked) return "locked";
+  if (sample.idleMs >= Math.max(0, idleThresholdMs)) return "away";
+  return "active";
+}
+function resolveHoldAction(input) {
+  if (input.status !== "active") return "send";
+  if (input.now - input.heldSince >= input.holdMaxMs) return "send";
+  return "hold";
+}
+var PresenceProbe = class {
+  platform;
+  runner;
+  now;
+  cacheTtlMs;
+  timeoutMs;
+  cached = null;
+  constructor(options = {}) {
+    this.platform = options.platform ?? (() => process.platform);
+    this.runner = options.runner ?? defaultPresenceRunner;
+    this.now = options.now ?? Date.now;
+    this.cacheTtlMs = typeof options.cacheTtlMs === "number" && options.cacheTtlMs >= 0 ? options.cacheTtlMs : PRESENCE_CACHE_TTL_MS;
+    this.timeoutMs = options.timeoutMs;
+  }
+  run(file, args, timeoutMs) {
+    return new Promise((resolve2, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error("presence probe timeout"));
+      }, timeoutMs);
+      timer.unref?.();
+      this.runner(file, args, { timeoutMs }).then(
+        (output) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve2(output);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+    });
+  }
+  async sample() {
+    const at = this.now();
+    if (this.cached && at >= this.cached.at && at - this.cached.at < this.cacheTtlMs) {
+      return this.cached.sample;
+    }
+    const sample = await this.readSample();
+    this.cached = { at, sample };
+    return sample;
+  }
+  async readSample() {
+    const platform = this.platform();
+    try {
+      if (platform === "darwin") {
+        const timeoutMs = this.timeoutMs ?? PRESENCE_COMMAND_TIMEOUT_MS;
+        const [idleOut, lockOut] = await Promise.all([
+          this.run("ioreg", ["-c", "IOHIDSystem", "-d", "4"], timeoutMs),
+          this.run("ioreg", ["-n", "Root", "-d", "1"], timeoutMs)
+        ]);
+        const idleNs = parseDarwinIdleOutput(idleOut);
+        if (idleNs === null) return { kind: "unknown", reason: "unparsed_idle" };
+        return { kind: "ok", idleMs: Math.floor(idleNs / 1e6), locked: parseDarwinLockedOutput(lockOut) };
+      }
+      if (platform === "win32") {
+        const timeoutMs = this.timeoutMs ?? PRESENCE_WIN32_TIMEOUT_MS;
+        const output = await this.run(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", WIN32_PRESENCE_SCRIPT],
+          timeoutMs
+        );
+        const parsed = parseWin32PresenceOutput(output);
+        if (!parsed) return { kind: "unknown", reason: "unparsed_output" };
+        return { kind: "ok", idleMs: parsed.idleMs, locked: parsed.locked };
+      }
+      return { kind: "unknown", reason: "unsupported_platform" };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return { kind: "unknown", reason: reason || "probe_failed" };
+    }
+  }
+  clearCache() {
+    this.cached = null;
+  }
+};
+var MAX_PRESENCE_HOLDS = 100;
+var PresenceHoldTable = class {
+  holds = /* @__PURE__ */ new Map();
+  get(key) {
+    return this.holds.get(key) ?? null;
+  }
+  hold(entry) {
+    if (!entry.key || this.holds.has(entry.key)) return;
+    this.holds.set(entry.key, entry);
+    while (this.holds.size > MAX_PRESENCE_HOLDS) {
+      const oldest = this.holds.keys().next();
+      if (oldest.done) break;
+      this.holds.delete(oldest.value);
+    }
+  }
+  release(key) {
+    this.holds.delete(key);
+  }
+  prune(activeKeys) {
+    for (const key of this.holds.keys()) {
+      if (!activeKeys.has(key)) this.holds.delete(key);
+    }
+  }
+  drain() {
+    return [...this.holds.values()];
+  }
+  clear() {
+    this.holds.clear();
+  }
+  get size() {
+    return this.holds.size;
+  }
+};
 
 // src/chat-error.ts
 function describeChatListError(error, _secrets = []) {
@@ -151609,7 +152526,7 @@ async function dispatchCardActionForTest(profileId, event) {
   return runtime?.dispatchCardAction(profileId, event);
 }
 function isBlankWorkerProfile(app) {
-  return isBlankAppProfile(app) && (app.groupReadOnlyAllowlist?.length ?? 0) === 0 && (app.groupThreadSticky ?? false) === false;
+  return isBlankAppProfile(app) && (app.needsYouHoldWhenActive ?? false) === false && normalizeNeedsYouIdleMinutes(app.needsYouIdleMinutes) === 5 && normalizeNeedsYouHoldMaxMinutes(app.needsYouHoldMaxMinutes) === 10 && normalizeNeedsYouUrgentMode(app.needsYouUrgentMode) === "off" && normalizeNeedsYouUrgentAfterMinutes(app.needsYouUrgentAfterMinutes) === 10 && (app.groupReadOnlyAllowlist?.length ?? 0) === 0 && (app.groupThreadSticky ?? false) === false;
 }
 function aggregateState(states) {
   if (states.length === 0) return "disconnected";
@@ -151869,8 +152786,15 @@ var FeishuBridgeRuntime = class {
     this.qrAuth.cancelAll();
     this.updateCheckerInstance?.clearCache();
     for (const instance of this.instances.values()) {
+      try {
+        await this.flushPresenceHolds(instance);
+      } catch (error) {
+        this.logEvent("warn", "items", `\u505C\u7528\u524D\u8865\u53D1\u6682\u7F13\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
+      }
       instance.bridge?.stop();
       instance.bridge = null;
+      instance.urgentCards.clear();
+      instance.urgentAttempted.clear();
       instance.itemAnswers.dispose();
       instance.ownMessages.clear();
       instance.chatAvatars.clear();
@@ -152061,6 +152985,18 @@ var FeishuBridgeRuntime = class {
       ownMessages: new OwnMessageIds(),
       itemSnapshots: /* @__PURE__ */ new Map(),
       observability: new ProfileObservability(),
+      presenceProbe: new PresenceProbe({
+        // Resolve test seams at call time: an instance is materialized at
+        // activation, before worker tests can install their overrides.
+        now: () => runtimeOverrides.now ? runtimeOverrides.now() : Date.now(),
+        platform: () => runtimeOverrides.presencePlatform ? runtimeOverrides.presencePlatform() : process.platform,
+        runner: (file, args, options) => (runtimeOverrides.presenceRunner ?? defaultPresenceRunner)(file, args, options)
+      }),
+      presenceHolds: new PresenceHoldTable(),
+      flushingPresenceHolds: false,
+      urgentCards: /* @__PURE__ */ new Map(),
+      urgentAttempted: /* @__PURE__ */ new Set(),
+      urgentUnavailable: false,
       ...cachedAvatar ? { avatarDataUri: cachedAvatar.dataUri } : {},
       ...cachedAvatar?.botDisplayName ? { botDisplayName: cachedAvatar.botDisplayName } : {},
       avatarSyncSeq: 0,
@@ -152422,23 +153358,34 @@ var FeishuBridgeRuntime = class {
    * A wildcard or a non-`ou_` entry never receives card text, so a misconfigured
    * DM allowlist cannot send item content to a stranger.
    */
+  nowMs() {
+    try {
+      return runtimeOverrides.now ? runtimeOverrides.now() : Date.now();
+    } catch {
+      return Date.now();
+    }
+  }
   async pollInstanceItems(instance) {
     const config = instance.profile;
     if (!config.itemCardsEnabled) {
+      instance.presenceHolds.clear();
       this.setPendingItemsCount(instance, void 0);
       return;
     }
     if (instance.state !== "connected" || !instance.channel) {
+      instance.presenceHolds.clear();
       this.setPendingItemsCount(instance, void 0);
       return;
     }
     const targets = explicitDmTargets(config.dmAllowlist);
     if (targets.length === 0) {
+      instance.presenceHolds.clear();
       this.setPendingItemsCount(instance, void 0);
       return;
     }
     const bots = configuredBots(config);
     if (bots.length === 0) {
+      instance.presenceHolds.clear();
       this.setPendingItemsCount(instance, void 0);
       return;
     }
@@ -152450,8 +153397,12 @@ var FeishuBridgeRuntime = class {
       return;
     }
     if (!this.isCurrentChannel(instance, channel)) return;
+    const holdEnabled = config.needsYouHoldWhenActive === true;
+    if (!holdEnabled) instance.presenceHolds.clear();
     let pendingCount = 0;
     let scanIncomplete = false;
+    const seenHoldKeys = /* @__PURE__ */ new Set();
+    const immediateUrgent = [];
     for (const bot of bots) {
       if (this.disposed || !this.isCurrentChannel(instance, channel)) return;
       let items;
@@ -152465,7 +153416,10 @@ var FeishuBridgeRuntime = class {
       if (!this.isCurrentChannel(instance, channel)) return;
       for (const listed of items) {
         if (!this.isCurrentChannel(instance, channel)) return;
-        if (!isNeedsYou(listed)) continue;
+        if (!isNeedsYou(listed)) {
+          this.releasePresenceHoldsForItem(instance, listed.number);
+          continue;
+        }
         if (!owningConfiguredBot(listed, bots)) continue;
         pendingCount += 1;
         const snapshot = itemSnapshotKey(listed);
@@ -152480,46 +153434,81 @@ var FeishuBridgeRuntime = class {
           continue;
         }
         if (!this.isCurrentChannel(instance, channel)) return;
-        if (!detail?.ask) {
-          this.rememberItemSnapshot(instance, listed.number, snapshot);
+        if (!detail?.ask || !isNeedsYou(detail.item)) {
+          if (holdEnabled) this.releasePresenceHoldsForItem(instance, listed.number);
+          if (detail) this.rememberItemSnapshot(instance, listed.number, snapshot);
           continue;
         }
-        const key = itemPushKey(detail.item.number, detail.ask.askEventId);
+        const ask = detail.ask;
+        const key = itemPushKey(detail.item.number, ask.askEventId);
         if (instance.pushedItems.has(key)) {
+          instance.presenceHolds.release(key);
           this.rememberItemSnapshot(instance, detail.item.number, snapshot);
           continue;
         }
         if (!this.isCurrentChannel(instance, channel)) return;
+        if (holdEnabled) {
+          this.releasePresenceHoldsForItem(instance, detail.item.number, key);
+          const holdDecision = await this.presenceHoldDecision(
+            instance,
+            channel,
+            detail.item.number,
+            ask.askEventId,
+            key,
+            this.nowMs()
+          );
+          if (holdDecision === null) return;
+          if (holdDecision === "hold") {
+            seenHoldKeys.add(key);
+            continue;
+          }
+          if (holdDecision === "send") {
+            if (instance.flushingPresenceHolds) continue;
+            if (instance.pushedItems.has(key)) continue;
+            if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue;
+          }
+        }
+        const sentAt = this.nowMs();
         const botName = detail.item.owner?.name || bot;
         const card = buildDecisionCard({
           profileId: config.id,
           itemNumber: detail.item.number,
           botName,
           title: detail.item.title,
-          context: detail.ask.context,
-          prompt: detail.ask.prompt,
-          options: detail.ask.options,
-          recommended: detail.ask.recommended,
-          questionCount: detail.ask.questionCount,
-          multiSelect: detail.ask.multiSelect,
-          askEventId: detail.ask.askEventId
+          context: ask.context,
+          prompt: ask.prompt,
+          options: ask.options,
+          recommended: ask.recommended,
+          questionCount: ask.questionCount,
+          multiSelect: ask.multiSelect,
+          askEventId: ask.askEventId
         });
         const record = {
           itemNumber: detail.item.number,
           botName,
           chatId: detail.item.chat?.id || "",
-          askEventId: detail.ask.askEventId,
-          options: detail.ask.options,
+          askEventId: ask.askEventId,
+          options: ask.options,
+          profileId: config.id,
           title: detail.item.title
         };
         const stillCurrent = () => this.isCurrentChannel(instance, channel);
         const delivered = await sendDecisionCard(
           targets,
           (target) => channel.send(target, { card }),
-          (messageId) => {
+          (messageId, target) => {
             if (!stillCurrent()) return;
             instance.ownMessages.add(messageId);
-            return instance.decisionCards.remember(messageId, { ...record, createdAt: Date.now() }).catch((error) => {
+            const urgent = {
+              messageId,
+              openId: target,
+              itemNumber: detail.item.number,
+              askEventId: ask.askEventId,
+              sentAt
+            };
+            this.recordUrgentCard(instance, urgent);
+            if (instance.profile.needsYouUrgentMode === "always") immediateUrgent.push(urgent);
+            return instance.decisionCards.remember(messageId, { ...record, createdAt: this.nowMs() }).catch((error) => {
               this.logEvent(
                 "warn",
                 "items",
@@ -152533,6 +153522,7 @@ var FeishuBridgeRuntime = class {
         );
         if (!stillCurrent()) return;
         if (delivered) {
+          instance.presenceHolds.release(key);
           this.rememberItemSnapshot(instance, detail.item.number, snapshot);
           try {
             await instance.pushedItems.remember([key]);
@@ -152544,6 +153534,318 @@ var FeishuBridgeRuntime = class {
       }
     }
     if (!scanIncomplete) this.setPendingItemsCount(instance, pendingCount);
+    if (holdEnabled) await this.pruneUnseenPresenceHolds(instance, channel, seenHoldKeys);
+    await this.processUrgentCards(instance, immediateUrgent);
+  }
+  /** One `Needs you` card's presence hold decision; `null` means the instance changed. */
+  async presenceHoldDecision(instance, channel, _itemNumber, _askEventId, key, now) {
+    if (instance.profile.needsYouHoldWhenActive !== true) return "send";
+    const entry = instance.presenceHolds.get(key);
+    const heldSince = entry?.heldSince ?? now;
+    const sample = await instance.presenceProbe.sample();
+    if (!this.isCurrentChannel(instance, channel)) return null;
+    if (instance.profile.needsYouHoldWhenActive !== true) {
+      instance.presenceHolds.release(key);
+      return "send";
+    }
+    const idleThresholdMs = normalizeNeedsYouIdleMinutes(instance.profile.needsYouIdleMinutes) * 6e4;
+    const holdMaxMs = normalizeNeedsYouHoldMaxMinutes(instance.profile.needsYouHoldMaxMinutes) * 6e4;
+    const status = resolvePresenceStatus(sample, idleThresholdMs);
+    const action = resolveHoldAction({ now, heldSince, status, holdMaxMs });
+    if (action === "hold") {
+      if (!entry) {
+        instance.presenceHolds.hold({
+          key,
+          itemNumber: _itemNumber,
+          askEventId: _askEventId,
+          heldSince: now
+        });
+      }
+      return "hold";
+    }
+    instance.presenceHolds.release(key);
+    return "send";
+  }
+  /** Releases every hold for one item, except an optional current-round key. */
+  releasePresenceHoldsForItem(instance, itemNumber, keepKey) {
+    for (const hold of instance.presenceHolds.drain()) {
+      if (hold.itemNumber === itemNumber && hold.key !== keepKey) {
+        instance.presenceHolds.release(hold.key);
+      }
+    }
+  }
+  /**
+   * Holds not seen as pending in this scan are confirmed with `showItem`: a
+   * closed/answered item or a changed askEventId silently cancels its hold.
+   */
+  async pruneUnseenPresenceHolds(instance, channel, seenHoldKeys) {
+    const unseen = instance.presenceHolds.drain().filter((hold) => !seenHoldKeys.has(hold.key));
+    for (const hold of unseen) {
+      if (!this.isCurrentChannel(instance, channel)) return;
+      let detail;
+      try {
+        detail = await this.cli.showItem(hold.itemNumber);
+      } catch {
+        continue;
+      }
+      if (!this.isCurrentChannel(instance, channel)) return;
+      if (!detail || !isNeedsYou(detail.item) || !detail.ask || detail.item.number !== hold.itemNumber || detail.ask.askEventId !== hold.askEventId) {
+        instance.presenceHolds.release(hold.key);
+      }
+    }
+  }
+  /**
+   * Flushes every still-held card before a stop/disconnect/reconnect. Each
+   * held item is re-read with `showItem`; only an unchanged `needs_you` round
+   * is sent, so a closed item or changed askEventId is silently cancelled.
+   */
+  async flushPresenceHolds(instance) {
+    if (instance.flushingPresenceHolds) return;
+    instance.flushingPresenceHolds = true;
+    try {
+      await this.flushPresenceHoldsInner(instance);
+    } finally {
+      instance.flushingPresenceHolds = false;
+    }
+  }
+  async flushPresenceHoldsInner(instance) {
+    const holds = instance.presenceHolds.drain();
+    instance.presenceHolds.clear();
+    if (holds.length === 0) return;
+    const config = instance.profile;
+    const channel = instance.channel;
+    if (!channel || !this.isCurrentChannel(instance, channel) || !config.itemCardsEnabled) return;
+    const targets = explicitDmTargets(config.dmAllowlist);
+    if (targets.length === 0) return;
+    const bots = configuredBots(config);
+    if (bots.length === 0) return;
+    try {
+      await instance.pushedItems.load();
+    } catch {
+      return;
+    }
+    for (const hold of holds) {
+      if (!this.isCurrentChannel(instance, channel)) return;
+      let detail;
+      try {
+        detail = await this.cli.showItem(hold.itemNumber);
+      } catch (error) {
+        this.logEvent(
+          "warn",
+          "items",
+          `\u505C\u7528\u524D\u8865\u53D1\u6682\u7F13\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(error)}`,
+          instance.profile.id
+        );
+        continue;
+      }
+      if (!this.isCurrentChannel(instance, channel)) return;
+      if (!detail || !isNeedsYou(detail.item) || !detail.ask || detail.item.number !== hold.itemNumber || detail.ask.askEventId !== hold.askEventId) {
+        continue;
+      }
+      const ask = detail.ask;
+      if (!owningConfiguredBot(detail.item, bots)) continue;
+      const key = itemPushKey(detail.item.number, ask.askEventId);
+      if (instance.pushedItems.has(key)) continue;
+      if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue;
+      const snapshot = itemSnapshotKey(detail.item);
+      const botName = detail.item.owner?.name || bots[0];
+      const card = buildDecisionCard({
+        profileId: config.id,
+        itemNumber: detail.item.number,
+        botName,
+        title: detail.item.title,
+        context: ask.context,
+        prompt: ask.prompt,
+        options: ask.options,
+        recommended: ask.recommended,
+        questionCount: ask.questionCount,
+        multiSelect: ask.multiSelect,
+        askEventId: ask.askEventId
+      });
+      const record = {
+        itemNumber: detail.item.number,
+        botName,
+        chatId: detail.item.chat?.id || "",
+        askEventId: ask.askEventId,
+        options: ask.options,
+        profileId: config.id,
+        title: detail.item.title
+      };
+      const stillCurrent = () => this.isCurrentChannel(instance, channel);
+      const delivered = await sendDecisionCard(
+        targets,
+        (target) => channel.send(target, { card }),
+        (messageId) => {
+          if (!stillCurrent()) return;
+          instance.ownMessages.add(messageId);
+          return instance.decisionCards.remember(messageId, { ...record, createdAt: this.nowMs() }).catch((error) => {
+            this.logEvent(
+              "warn",
+              "items",
+              `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${describeError3(error)}`,
+              instance.profile.id
+            );
+          });
+        },
+        (message, level = "error") => this.logEvent(level, "items", `\u8865\u53D1\u6682\u7F13\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(message)}`, instance.profile.id),
+        () => !stillCurrent()
+      );
+      if (!stillCurrent()) return;
+      if (delivered) {
+        this.rememberItemSnapshot(instance, detail.item.number, snapshot);
+        try {
+          await instance.pushedItems.remember([key]);
+        } catch (error) {
+          this.logEvent("warn", "items", `\u4FDD\u5B58\u4E8B\u9879\u63A8\u9001\u8BB0\u5F55\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
+        }
+        if (!stillCurrent()) return;
+        this.logEvent("info", "items", "\u505C\u7528\u524D\u5DF2\u8865\u53D1\u6682\u7F13\u7684 Needs you \u51B3\u7B56\u5361\u3002", instance.profile.id);
+      }
+    }
+  }
+  /** Bounded store of sent decision cards that may receive one urgent attempt. */
+  recordUrgentCard(instance, card) {
+    if (!card.messageId) return;
+    if (!instance.urgentCards.has(card.messageId) && instance.urgentCards.size >= 100) {
+      const oldest = instance.urgentCards.keys().next();
+      if (!oldest.done) instance.urgentCards.delete(oldest.value);
+    }
+    instance.urgentCards.set(card.messageId, card);
+  }
+  markUrgentAttempted(instance, messageId) {
+    if (instance.urgentAttempted.has(messageId)) return;
+    instance.urgentAttempted.add(messageId);
+    while (instance.urgentAttempted.size > 200) {
+      const oldest = instance.urgentAttempted.values().next();
+      if (oldest.done) break;
+      instance.urgentAttempted.delete(oldest.value);
+    }
+  }
+  /**
+   * `always` attempts immediately after each card send; `on-timeout` checks
+   * elapsed time and re-reads the item to confirm the same round is still
+   * unanswered. `off` makes zero urgent API calls.
+   */
+  async processUrgentCards(instance, immediate) {
+    const mode = instance.profile.needsYouUrgentMode ?? "off";
+    if (mode === "off") return;
+    const tasks = [];
+    if (mode === "always") {
+      for (const card of immediate) tasks.push(this.attemptUrgent(instance, card));
+    } else {
+      const now = this.nowMs();
+      const afterMs = normalizeNeedsYouUrgentAfterMinutes(instance.profile.needsYouUrgentAfterMinutes) * 6e4;
+      for (const card of instance.urgentCards.values()) {
+        if (instance.urgentAttempted.has(card.messageId)) {
+          instance.urgentCards.delete(card.messageId);
+          continue;
+        }
+        if (now - card.sentAt < afterMs) continue;
+        if (instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)) {
+          instance.urgentCards.delete(card.messageId);
+          continue;
+        }
+        let detail;
+        try {
+          detail = await this.cli.showItem(card.itemNumber);
+        } catch {
+          continue;
+        }
+        if (!this.isCurrentInstance(instance) || instance.channel === null) break;
+        const stillPending = !!detail && isNeedsYou(detail.item) && detail.item.number === card.itemNumber && !!detail.ask && detail.ask.askEventId === card.askEventId && !instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId);
+        if (!stillPending) {
+          instance.urgentCards.delete(card.messageId);
+          continue;
+        }
+        tasks.push(this.attemptUrgent(instance, card));
+      }
+    }
+    if (tasks.length > 0) await Promise.allSettled(tasks);
+  }
+  /**
+   * One in-app urgent attempt per sent card. Failures and missing permission
+   * never block cards/answers and are never retried; a missing scope downgrades
+   * with one warn per connection. Only `urgent_app` is ever called.
+   */
+  async attemptUrgent(instance, card) {
+    if (instance.urgentAttempted.has(card.messageId)) return;
+    instance.urgentCards.delete(card.messageId);
+    if (instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)) return;
+    this.markUrgentAttempted(instance, card.messageId);
+    if ((instance.profile.needsYouUrgentMode ?? "off") === "off") return;
+    if (instance.urgentUnavailable) return;
+    const channel = instance.channel;
+    if (!channel || !this.isCurrentInstance(instance)) return;
+    const raw = channel.rawClient;
+    let messageApi = null;
+    if (raw && typeof raw === "object") {
+      const im = raw.im;
+      if (im && typeof im === "object") {
+        const v1 = im.v1;
+        if (v1 && typeof v1 === "object") {
+          const message = v1.message;
+          if (message && typeof message === "object") {
+            messageApi = message;
+          }
+        }
+      }
+    }
+    const urgentApp = messageApi && typeof messageApi.urgentApp === "function" ? messageApi.urgentApp : null;
+    if (!urgentApp) {
+      this.markUrgentUnavailable(instance);
+      return;
+    }
+    try {
+      const response = await urgentApp.call(messageApi, urgentAppRequest(card.messageId, card.openId));
+      const responseRecord = response && typeof response === "object" ? response : null;
+      const data = responseRecord?.data;
+      const code = responseRecord?.code ?? (data && typeof data === "object" ? data.code : void 0);
+      if (code !== void 0 && code !== null && code !== 0 && code !== "0") {
+        const message = typeof responseRecord?.msg === "string" ? responseRecord.msg : "";
+        const error = new Error(message || "urgent_app failed");
+        error.code = code;
+        throw error;
+      }
+    } catch (error) {
+      if (isUrgentScopeError(error)) {
+        this.markUrgentUnavailable(instance);
+      } else {
+        this.logEvent("warn", "items", "\u53D1\u9001\u5E94\u7528\u5185\u52A0\u6025\u5931\u8D25\uFF0C\u5DF2\u5FFD\u7565\u4E14\u4E0D\u4F1A\u91CD\u8BD5\u3002", instance.profile.id);
+      }
+    }
+  }
+  /** Logs the missing-permission downgrade once per connection. */
+  markUrgentUnavailable(instance) {
+    if (instance.urgentUnavailable) return;
+    instance.urgentUnavailable = true;
+    this.logEvent(
+      "warn",
+      "items",
+      "\u7F3A\u5C11 im:message.urgent \u6743\u9650\u6216\u63A5\u53E3\u4E0D\u53EF\u7528\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u4E0D\u53D1\u9001\u5E94\u7528\u5185\u52A0\u6025\uFF1B\u51B3\u7B56\u5361\u53D1\u9001\u4E0E\u7B54\u590D\u4E0D\u53D7\u5F71\u54CD\u3002",
+      instance.profile.id
+    );
+  }
+  /** Memory-only counters for `/usage`; never reads files, SQLite or CLI data. */
+  usageCounters(instance) {
+    const asyncWatches = instance.bridge?.asyncWatcher.size ?? 0;
+    const refusedHistory = instance.refusedRecorder.entries;
+    const refusedCount = refusedHistory.reduce(
+      (sum, entry) => sum + (Number.isFinite(entry.count) && entry.count > 0 ? entry.count : 0),
+      0
+    );
+    const snapshot = instance.observability.metrics.snapshot({ asyncWatches, refusedCount });
+    const activeCount = snapshot.metrics.activeCount;
+    return {
+      messagesToday: snapshot.metrics.messagesToday,
+      activeBindings: snapshot.metrics.activeBindings,
+      foregroundInFlight: Math.max(0, activeCount - asyncWatches),
+      asyncWatches,
+      recoveredRuns: instance.recoveredRuns ?? 0,
+      recentTasks: snapshot.recentTasks.map((task) => ({
+        status: task.status,
+        durationMs: task.durationMs
+      }))
+    };
   }
   /** Records one item's list fingerprint; bounded so a long run cannot grow. */
   rememberItemSnapshot(instance, itemNumber, snapshot) {
@@ -152564,6 +153866,10 @@ var FeishuBridgeRuntime = class {
    * that reason alone. A *tracked* card whose item/round no longer matches is
    * stale, so it is refused.
    */
+  cardActionBudgetMs() {
+    const budgetOverride = runtimeOverrides.cardActionBudgetMs;
+    return typeof budgetOverride === "number" && Number.isFinite(budgetOverride) && budgetOverride > 0 ? budgetOverride : CARD_ACTION_IMMEDIATE_BUDGET_MS;
+  }
   async onCardAction(instance, event) {
     if (!this.isCurrentInstance(instance)) return;
     const config = instance.profile;
@@ -152594,40 +153900,80 @@ var FeishuBridgeRuntime = class {
         card: { type: "raw", data: confirmed.card }
       };
     }
-    const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
-      profileId: config.id,
-      dmAllowlist: config.dmAllowlist,
-      itemCardsEnabled: config.itemCardsEnabled,
-      allowedBots: configuredBots(config)
-    });
-    if (parsed.kind === "ignore") return;
-    if (parsed.kind === "reject") {
-      if (parsed.log) this.logEvent("warn", "items", parsed.log, instance.profile.id);
-      return { toast: { type: parsed.toast, content: parsed.message } };
+    const operatorOpenId = typeof event?.operator?.openId === "string" ? event.operator.openId : "";
+    const rawAction = event && typeof event === "object" ? event.raw?.action : void 0;
+    const directFormValue = event?.action && typeof event.action === "object" ? event.action.form_value : void 0;
+    const actionName = event?.action?.name ?? rawAction?.name;
+    const stopValue = event?.action?.value && typeof event.action.value === "object" && !Array.isArray(event.action.value) ? event.action.value : null;
+    if (stopValue && stopValue.kind === "orca_turn_stop") {
+      return this.onStopCardAction(instance, event, stopValue);
     }
     const messageId = event?.messageId;
-    if (!messageId) return { toast: { type: "error", content: "\u5361\u7247\u53C2\u6570\u65E0\u6548\u3002" } };
-    const record = instance.decisionCards.get(messageId);
-    if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
-      return { toast: { type: "info", content: "\u8BE5\u4E8B\u9879\u5DF2\u5904\u7406\u3002" } };
-    }
-    const operatorOpenId = typeof event?.operator?.openId === "string" ? event.operator.openId : "";
-    const channel = instance.channel;
-    const budgetOverride = runtimeOverrides.cardActionBudgetMs;
-    const budgetMs = typeof budgetOverride === "number" && Number.isFinite(budgetOverride) && budgetOverride > 0 ? budgetOverride : CARD_ACTION_IMMEDIATE_BUDGET_MS;
-    let timedOut = false;
-    const answer = Promise.resolve().then(
-      () => instance.itemAnswers.answerByOption({
-        itemNumber: parsed.itemNumber,
-        askEventId: parsed.askEventId,
-        optionIndex: parsed.optionIndex,
+    let answerByMessageId = null;
+    let runAnswer = null;
+    if (actionName === "fb_ask_submit") {
+      const parsed = parseMultiSelectAction({
+        actionName,
+        formValue: event?.action?.formValue ?? directFormValue ?? rawAction?.form_value,
+        messageId,
+        operatorOpenId,
+        config: {
+          profileId: config.id,
+          dmAllowlist: config.dmAllowlist,
+          itemCardsEnabled: config.itemCardsEnabled,
+          allowedBots: configuredBots(config)
+        },
+        registry: instance.decisionCards
+      });
+      if (parsed.kind === "ignore") return;
+      if (parsed.kind === "reject") {
+        if (parsed.log) this.logEvent("warn", "items", parsed.log, instance.profile.id);
+        return { toast: { type: parsed.toast, content: parsed.message } };
+      }
+      answerByMessageId = parsed.cardMessageId;
+      const multi = parsed;
+      runAnswer = (defer) => instance.itemAnswers.answerByOptions({
+        itemNumber: multi.itemNumber,
+        askEventId: multi.askEventId,
+        optionIndices: multi.optionIndices,
+        cardMessageId: multi.cardMessageId,
+        deferClickedCardUpdate: defer
+      });
+    } else {
+      const parsed = parseCardAnswerAction(event?.action?.value, operatorOpenId, {
+        profileId: config.id,
+        dmAllowlist: config.dmAllowlist,
+        itemCardsEnabled: config.itemCardsEnabled,
+        allowedBots: configuredBots(config)
+      });
+      if (parsed.kind === "ignore") return;
+      if (parsed.kind === "reject") {
+        if (parsed.log) this.logEvent("warn", "items", parsed.log, instance.profile.id);
+        return { toast: { type: parsed.toast, content: parsed.message } };
+      }
+      if (!messageId) return { toast: { type: "error", content: "\u5361\u7247\u53C2\u6570\u65E0\u6548\u3002" } };
+      const record = instance.decisionCards.get(messageId);
+      if (record && (record.itemNumber !== parsed.itemNumber || record.askEventId !== parsed.askEventId)) {
+        return { toast: { type: "info", content: "\u8BE5\u4E8B\u9879\u5DF2\u5904\u7406\u3002" } };
+      }
+      answerByMessageId = messageId;
+      const single = parsed;
+      runAnswer = (defer) => instance.itemAnswers.answerByOption({
+        itemNumber: single.itemNumber,
+        askEventId: single.askEventId,
+        optionIndex: single.optionIndex,
         cardMessageId: messageId,
         // The clicked card is only handed back raw while the callback is
         // still inside the immediate budget. After the timeout, deliver must
         // update it (and other same-round cards) in the background as usual.
-        deferClickedCardUpdate: () => !timedOut
-      })
-    ).then(
+        deferClickedCardUpdate: defer
+      });
+    }
+    if (!answerByMessageId || !runAnswer) return;
+    const channel = instance.channel;
+    const budgetMs = this.cardActionBudgetMs();
+    let timedOut = false;
+    const answer = Promise.resolve().then(() => runAnswer(() => !timedOut)).then(
       (result2) => ({ kind: "result", result: result2 }),
       (error) => ({ kind: "error", error })
     );
@@ -152664,6 +154010,62 @@ var FeishuBridgeRuntime = class {
       toast: { type: "success", content: result.message },
       ...result.answeredCard ? { card: { type: "raw", data: result.answeredCard } } : {}
     };
+  }
+  /** Card callback for the `停止等待` button on progress/streaming cards. */
+  async onStopCardAction(instance, event, value) {
+    const config = instance.profile;
+    const operatorOpenId = typeof event?.operator?.openId === "string" ? event.operator.openId : "";
+    const profileId = typeof value.profileId === "string" ? value.profileId.trim() : "";
+    const targetMessageId = typeof value.messageId === "string" ? value.messageId.trim() : "";
+    if (profileId !== config.id) {
+      this.logEvent("warn", "bridge", "\u5DF2\u62D2\u7EDD\u505C\u6B62\u5361\u7247\u64CD\u4F5C\uFF1A\u5E94\u7528\u4E0D\u5339\u914D\u3002", instance.profile.id);
+      return { toast: { type: "error", content: "\u5E94\u7528\u4E0D\u5339\u914D\uFF0C\u5DF2\u62D2\u7EDD\u3002" } };
+    }
+    const bridge = instance.bridge;
+    if (!bridge || !targetMessageId) {
+      return { toast: { type: "info", content: "\u4EFB\u52A1\u5DF2\u7ED3\u675F\u3002" } };
+    }
+    const budgetMs = this.cardActionBudgetMs();
+    const action = bridge.stopTurnByMessage({ messageId: targetMessageId, profileId, operatorOpenId }).then(
+      (result) => ({ kind: "result", result }),
+      (error) => ({ kind: "error", error })
+    );
+    let timer;
+    const timeout = new Promise((resolve2) => {
+      timer = setTimeout(() => {
+        resolve2({ kind: "timeout" });
+      }, budgetMs);
+      timer.unref?.();
+    });
+    let outcome;
+    try {
+      outcome = await Promise.race([action, timeout]);
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+    }
+    if (outcome.kind === "timeout") {
+      void action.then((settled) => {
+        if (!this.isCurrentInstance(instance)) return;
+        if (settled.kind === "error") {
+          this.logEvent("error", "bridge", `\u505C\u6B62\u4EFB\u52A1\u5F02\u5E38\uFF1A${describeError3(settled.error)}`, instance.profile.id);
+        } else if (!settled.result.ok && settled.result.reason === "forbidden") {
+          this.logEvent("warn", "bridge", "\u5DF2\u62D2\u7EDD\u505C\u6B62\u64CD\u4F5C\uFF1A\u64CD\u4F5C\u8005\u65E0\u6743\u505C\u6B62\u8BE5\u4EFB\u52A1\u3002", instance.profile.id);
+        }
+      });
+      return { toast: { type: "loading", content: "\u6B63\u5728\u505C\u6B62\u4EFB\u52A1\u2026" } };
+    }
+    if (outcome.kind === "error") {
+      this.logEvent("error", "bridge", `\u505C\u6B62\u4EFB\u52A1\u5F02\u5E38\uFF1A${describeError3(outcome.error)}`, instance.profile.id);
+      return { toast: { type: "error", content: "\u505C\u6B62\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" } };
+    }
+    if (!outcome.result.ok) {
+      if (outcome.result.reason === "forbidden") {
+        this.logEvent("warn", "bridge", "\u5DF2\u62D2\u7EDD\u505C\u6B62\u64CD\u4F5C\uFF1A\u64CD\u4F5C\u8005\u65E0\u6743\u505C\u6B62\u8BE5\u4EFB\u52A1\u3002", instance.profile.id);
+        return { toast: { type: "error", content: "\u65E0\u6743\u505C\u6B62\u6B64\u4EFB\u52A1" } };
+      }
+      return { toast: { type: "info", content: "\u4EFB\u52A1\u5DF2\u7ED3\u675F\u3002" } };
+    }
+    return { toast: { type: "success", content: "\u5DF2\u505C\u6B62\u7B49\u5F85\u3002" } };
   }
   /** Background completion of a card answer that exceeded the immediate budget. */
   finishLateCardAction(instance, channel, operatorOpenId, outcome) {
@@ -152787,7 +154189,12 @@ var FeishuBridgeRuntime = class {
           replyCardMetaFooter: payload.replyCardMetaFooter ?? target2?.replyCardMetaFooter,
           groupRecentContextMessages: payload.groupRecentContextMessages ?? target2?.groupRecentContextMessages,
           groupRecentContextOverrides: payload.groupRecentContextOverrides ?? target2?.groupRecentContextOverrides,
-          groupContextMode: payload.groupContextMode ?? target2?.groupContextMode
+          groupContextMode: payload.groupContextMode ?? target2?.groupContextMode,
+          needsYouHoldWhenActive: payload.needsYouHoldWhenActive ?? target2?.needsYouHoldWhenActive,
+          needsYouIdleMinutes: payload.needsYouIdleMinutes ?? target2?.needsYouIdleMinutes,
+          needsYouHoldMaxMinutes: payload.needsYouHoldMaxMinutes ?? target2?.needsYouHoldMaxMinutes,
+          needsYouUrgentMode: payload.needsYouUrgentMode ?? target2?.needsYouUrgentMode,
+          needsYouUrgentAfterMinutes: payload.needsYouUrgentAfterMinutes ?? target2?.needsYouUrgentAfterMinutes
         },
         id
       );
@@ -153481,6 +154888,7 @@ var FeishuBridgeRuntime = class {
       if (this.isCurrentInstance(instance) && updatedMapping) {
         await this.clearOpenRunsForKey(instance, mappingKey2);
         instance.bridge?.resetGroupContextCursor(resolved.parsed.chatId, resolved.bot);
+        instance.bridge?.forgetStickyKey(mappingKey2);
       }
     } catch (error) {
       this.logEvent("error", "mapping", `\u6539\u7ED1\u4F1A\u8BDD\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
@@ -153531,6 +154939,7 @@ var FeishuBridgeRuntime = class {
         return { ok: false, error: "\u5E94\u7528\u5DF2\u5220\u9664\uFF0C\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002" };
       }
       await this.clearOpenRunsForKey(instance, mappingKey2);
+      instance.bridge?.forgetStickyKey(mappingKey2);
       if (bot) instance.bridge?.resetGroupContextCursor(parsed.chatId, bot);
       else instance.bridge?.resetGroupContextCursor(parsed.chatId);
       void this.syncActiveBindings(instance);
@@ -153855,6 +155264,11 @@ var FeishuBridgeRuntime = class {
       if (this.disposed) return { ok: false, error: "\u63D2\u4EF6\u6B63\u5728\u505C\u6B62\u3002" };
       this.setInstanceState(instance, "connecting");
       instance.recoveredRuns = void 0;
+      try {
+        await this.flushPresenceHolds(instance);
+      } catch (error) {
+        this.logEvent("warn", "items", `\u8FDE\u63A5\u5207\u6362\u524D\u8865\u53D1\u6682\u7F13\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
+      }
       this.selfCheck.clear(instance.profile.id);
       instance.bridge?.stop();
       instance.bridge = null;
@@ -153952,6 +155366,9 @@ var FeishuBridgeRuntime = class {
       }
       instance.channel = channel;
       instance.connectionEpoch += 1;
+      instance.urgentUnavailable = false;
+      instance.urgentCards.clear();
+      instance.urgentAttempted.clear();
       instance.connectedAppId = appId;
       const port = {
         send: (chatId, input, options) => channel.send(chatId, input, options),
@@ -154093,6 +155510,8 @@ var FeishuBridgeRuntime = class {
         onPair: (message) => this.attemptPair(instance, message),
         openRuns: instance.openRuns,
         deliveredRefs: instance.deliveredRefs,
+        profileId: instance.profile.id,
+        usage: () => this.usageCounters(instance),
         ...runtimeOverrides.now ? { now: runtimeOverrides.now } : {}
       });
       this.setInstanceState(instance, "connected");
@@ -154157,12 +155576,19 @@ var FeishuBridgeRuntime = class {
       let failure = instance.cleanupFailure;
       instance.cleanupFailure = null;
       try {
+        await this.flushPresenceHolds(instance);
+      } catch (error) {
+        this.logEvent("warn", "items", `\u65AD\u5F00\u524D\u8865\u53D1\u6682\u7F13\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
+      }
+      try {
         instance.bridge?.stop();
       } catch (error) {
         this.logEvent("error", "bridge", `\u505C\u6B62 Bridge \u5931\u8D25\uFF1A${describeError3(error)}`, instance.profile.id);
         failure ??= "\u505C\u6B62 Bridge \u5931\u8D25\u3002";
       }
       instance.bridge = null;
+      instance.urgentCards.clear();
+      instance.urgentAttempted.clear();
       instance.ownMessages.clear();
       instance.chatAvatars.clear();
       instance.panelSendDedup.clear();
@@ -154238,6 +155664,7 @@ var FeishuBridgeRuntime = class {
     });
     channel.on("reconnected", () => {
       if (this.disposed || !this.isCurrentInstance(instance)) return;
+      instance.urgentUnavailable = false;
       this.setInstanceState(instance, "connected");
       this.triggerAvatarRefresh(instance);
       void this.recoverOpenRuns(instance, channel, true).catch(() => {

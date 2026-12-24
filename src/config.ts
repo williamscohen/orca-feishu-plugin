@@ -214,6 +214,16 @@ export interface BridgeConfig {
    * Topic mode still skips group history entirely.
    */
   groupContextMode: GroupContextMode
+  /** Hold `Needs you` cards while the owner is actively using the desktop. */
+  needsYouHoldWhenActive?: boolean
+  /** Desktop idle threshold before a held card may be sent (minutes, 1–60). */
+  needsYouIdleMinutes?: number
+  /** Maximum hold time while the desktop stays active (minutes, 1–240). */
+  needsYouHoldMaxMinutes?: number
+  /** Optional Feishu in-app urgent reminder for sent decision cards. */
+  needsYouUrgentMode?: NeedsYouUrgentMode
+  /** Elapsed time before an `on-timeout` reminder fires (minutes, 1–120). */
+  needsYouUrgentAfterMinutes?: number
   /**
    * Read-only group member allowlist, as canonical `"<chat_id>=<open_id>"`
    * entries. A matching member may trigger the bot only with a direct
@@ -236,11 +246,52 @@ export interface BridgeConfig {
  * keeps them optional until the next phase.
  */
 export type NormalizedBridgeConfig = BridgeConfig & {
+  needsYouHoldWhenActive: boolean
+  needsYouIdleMinutes: number
+  needsYouHoldMaxMinutes: number
+  needsYouUrgentMode: NeedsYouUrgentMode
+  needsYouUrgentAfterMinutes: number
   groupReadOnlyAllowlist: string[]
   groupThreadSticky: boolean
 }
 
 export type GroupContextMode = 'incremental' | 'window'
+
+/** Optional in-app urgent delivery for a sent decision card. */
+export type NeedsYouUrgentMode = 'off' | 'on-timeout' | 'always'
+export const NEEDS_YOU_URGENT_MODES: readonly NeedsYouUrgentMode[] = ['off', 'on-timeout', 'always']
+export function normalizeNeedsYouUrgentMode(value: unknown): NeedsYouUrgentMode {
+  return value === 'on-timeout' || value === 'always' ? value : 'off'
+}
+
+const NEEDS_YOU_IDLE_MINUTES = { default: 5, min: 1, max: 60 }
+const NEEDS_YOU_HOLD_MAX_MINUTES = { default: 10, min: 1, max: 240 }
+const NEEDS_YOU_URGENT_AFTER_MINUTES = { default: 10, min: 1, max: 120 }
+
+function normalizeBoundedMinutes(value: unknown, spec: { default: number; min: number; max: number }): number {
+  let parsed: number
+  if (typeof value === 'number') parsed = value
+  else if (typeof value === 'string' && value.trim() !== '') parsed = Number(value)
+  else return spec.default
+  if (!Number.isFinite(parsed)) return spec.default
+  const whole = Math.trunc(parsed)
+  return Math.min(spec.max, Math.max(spec.min, whole))
+}
+
+/** Idle threshold for holding a "Needs you" card on an active desktop (minutes, 1–60). */
+export function normalizeNeedsYouIdleMinutes(value: unknown): number {
+  return normalizeBoundedMinutes(value, NEEDS_YOU_IDLE_MINUTES)
+}
+
+/** Maximum time a "Needs you" card may be held while the desktop stays active (minutes, 1–240). */
+export function normalizeNeedsYouHoldMaxMinutes(value: unknown): number {
+  return normalizeBoundedMinutes(value, NEEDS_YOU_HOLD_MAX_MINUTES)
+}
+
+/** Elapsed time before an `on-timeout` in-app urgent reminder fires (minutes, 1–120). */
+export function normalizeNeedsYouUrgentAfterMinutes(value: unknown): number {
+  return normalizeBoundedMinutes(value, NEEDS_YOU_URGENT_AFTER_MINUTES)
+}
 
 /** Only the explicit `window` mode is distinct; absent or damaged means incremental. */
 export function normalizeGroupContextMode(value: unknown): GroupContextMode {
@@ -540,6 +591,11 @@ export function cloneDefaultConfig(): NormalizedBridgeConfig {
     routableBots: [...DEFAULT_CONFIG.routableBots],
     groupRecentContextOverrides: [...DEFAULT_CONFIG.groupRecentContextOverrides],
     groupContextMode: 'incremental',
+    needsYouHoldWhenActive: false,
+    needsYouIdleMinutes: NEEDS_YOU_IDLE_MINUTES.default,
+    needsYouHoldMaxMinutes: NEEDS_YOU_HOLD_MAX_MINUTES.default,
+    needsYouUrgentMode: 'off',
+    needsYouUrgentAfterMinutes: NEEDS_YOU_URGENT_AFTER_MINUTES.default,
     groupReadOnlyAllowlist: [],
     groupThreadSticky: false
   }
@@ -639,6 +695,15 @@ export function normalizeConfig(raw: unknown): NormalizedBridgeConfig {
     // Incremental by default: an older config (field absent) gets the bounded
     // cursor behavior without any migration; `window` restores the old window.
     groupContextMode: normalizeGroupContextMode(value.groupContextMode),
+    // Opt-in only: hold cards only when explicitly enabled; absent/damaged is off.
+    needsYouHoldWhenActive: value.needsYouHoldWhenActive === true,
+    needsYouIdleMinutes: normalizeNeedsYouIdleMinutes(value.needsYouIdleMinutes),
+    needsYouHoldMaxMinutes: normalizeNeedsYouHoldMaxMinutes(value.needsYouHoldMaxMinutes),
+    // Off unless explicitly chosen: never pre-request urgent scopes or send reminders.
+    needsYouUrgentMode: normalizeNeedsYouUrgentMode(value.needsYouUrgentMode),
+    needsYouUrgentAfterMinutes: normalizeNeedsYouUrgentAfterMinutes(
+      value.needsYouUrgentAfterMinutes
+    ),
     // Phase 1 optional fields: normalization always materializes the safe
     // defaults even though DEFAULT_CONFIG stays unchanged until the next phase.
     groupReadOnlyAllowlist: normalizeGroupReadOnlyAllowlist(value.groupReadOnlyAllowlist),

@@ -348,3 +348,24 @@ test('deeply nested /pair is consistently consumed by resolveRoute and isPairCon
   assert.equal(isPairControlText('please /pair 123456'), false)
   assert.equal(resolveRoute('please /pair 123456', 'Primary', ROUTABLE).kind, 'message')
 })
+
+
+test('/stop and /usage are bare built-ins only and never routed to a bot', () => {
+  assert.deepEqual(resolveRoute('/stop', 'Primary', ROUTABLE), { kind: 'stop' })
+  assert.deepEqual(resolveRoute('/STOP', 'Primary', ROUTABLE), { kind: 'stop' })
+  assert.deepEqual(resolveRoute('/usage', 'Primary', ROUTABLE), { kind: 'usage' })
+  assert.deepEqual(resolveRoute('/Usage', 'Primary', ROUTABLE), { kind: 'usage' })
+  assert.deepEqual(resolveRoute('/stop now', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: '/stop now'
+  })
+  assert.deepEqual(resolveRoute('/usage today', 'Primary', ROUTABLE), {
+    kind: 'message',
+    text: '/usage today'
+  })
+  // A bot literally named stop cannot shadow the built-in.
+  assert.deepEqual(resolveRoute('/stop', 'Primary', ['stop']), { kind: 'stop' })
+  assert.deepEqual(resolveRoute('/usage', 'Primary', ['usage']), { kind: 'usage' })
+  assert.equal(isBuiltInCommand('/stop'), true)
+  assert.equal(isBuiltInCommand('/usage'), true)
+})
