@@ -300,7 +300,6 @@ test('v1.0.0 copy covers needs-you rules, task controls and console tools in bot
     'discoveredGroupsCount',
     'discoveredGroupsEmptyTitle',
     'discoveredGroupsEmptyHint',
-    'discoveredGroupsEmptyTitle',
     'discoveredUnknownName',
     'discoveredTimes',
     'discoveredAddAllowlist',

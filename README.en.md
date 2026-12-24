@@ -64,7 +64,7 @@ Key points: `--from plugin:feishu-bridge` is required (the CLI rejects handoffs 
 | `src/doc-reader.ts`, `src/group-context.ts`, `src/reference.ts` | Bounded cloud-doc reading, optional group context, untrusted reference expansion |
 | `src/open-runs.ts`, `src/async-watch.ts`, `src/delivery.ts` | Restart recovery, async watches, four terminal classes, delivery idempotency |
 | `src/bot-avatar.ts`, `src/panel-metrics.ts`, `src/logger.ts` | Avatar SSRF guard/cache, in-memory metrics, redacted log rings |
-| `src/config.ts`, `src/backup.ts`, `src/policy.ts` | Config normalization/bounds (9 v1.0 optional fields), backup round-trip, default-deny policy |
+| `src/config.ts`, `src/backup.ts`, `src/policy.ts` | Config normalization/bounds (7 v1.0 optional fields), backup round-trip, default-deny policy |
 | `src/panel/` | Preact HTML panel: onboarding + 5-tab console, bilingual `i18n.ts`, pure `state.ts`, tab components, `styles.css` |
 | `dist/main.mjs`, `dist/panel.{html,js,css}` | Committed esbuild outputs (minify: false) |
 | `test/` | Unit/integration tests + fake `orca` CLI (temp dirs and in-memory mocks only) |
