@@ -1323,7 +1323,6 @@ export class Bridge {
     message: IncomingMessage,
     sticky: { bot: string; key: string } | null = null
   ): string | null {
-    if (sticky) return sticky.key
     const config = this.getConfig()
     const primary = config.botName.trim()
     if (message.accessLevel === 'read-only') {
@@ -1336,6 +1335,15 @@ export class Bridge {
       return this.sessionKey(message, primary, primary, config)
     }
     const route = resolveRoute(message.content ?? '', primary, config.routableBots)
+    // A sticky topic binding only supplies the key for a plain message, or for
+    // a built-in command that did not explicitly name a bot. An explicit
+    // `/<Bot>` (including `/new <Bot>` and `/status <Bot>`) must use that
+    // bot's own key so a busy/gated bound topic cannot block or misroute it.
+    const stickyApplies =
+      sticky !== null &&
+      (route.kind === 'message' ||
+        ((route.kind === 'new' || route.kind === 'status') && !route.bot))
+    if (stickyApplies) return sticky.key
     let bot = ''
     if (route.kind === 'route') bot = route.bot
     else if (route.kind === 'new') bot = route.bot ?? primary
@@ -1488,17 +1496,20 @@ export class Bridge {
     // claim its busy/gate state in this same synchronous segment - before any
     // await (including `/new` reset, reaction, state or notice paths). A
     // queued message whose route/config changed while waiting is re-keyed here.
+    const stickyApplies =
+      sticky !== null &&
+      (route.kind === 'message' ||
+        ((route.kind === 'new' || route.kind === 'status') && !route.bot))
     let targetBot = ''
     if (route.kind === 'route') targetBot = route.bot
-    else if (route.kind === 'new') targetBot = route.bot ?? primaryBot
-    else if (route.kind === 'status') targetBot = route.bot ?? primaryBot
+    else if (route.kind === 'new') targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot)
+    else if (route.kind === 'status') targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot)
     else if (route.kind === 'message') targetBot = sticky ? sticky.bot : primaryBot
-    const actualKey =
-      sticky && route.kind === 'message'
-        ? sticky.key
-        : targetBot !== ''
-          ? this.sessionKey(item, targetBot, primaryBot, config)
-          : null
+    const actualKey = stickyApplies
+      ? (sticky as { bot: string; key: string }).key
+      : targetBot !== ''
+        ? this.sessionKey(item, targetBot, primaryBot, config)
+        : null
 
     if (actualKey && this.switchGate.isSwitching(actualKey)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
@@ -1550,7 +1561,7 @@ export class Bridge {
 
       // Commands are answered directly and never reach a bot turn.
       if (route.kind === 'status') {
-        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey)
+        await this.reportStatus(item, targetBot, config, actualKey)
         return
       }
       if (route.kind === 'help') {
@@ -1595,8 +1606,9 @@ export class Bridge {
       }
       if (route.kind === 'new') {
         // `/new` targets the primary by default, or the routable bot it names.
+        // In a sticky topic with no explicit bot it keeps the bound bot/key.
         // The reset is scoped to that bot's own frozen mapping key.
-        bot = route.bot ?? primaryBot
+        bot = targetBot
         if (!bot) {
           await this.notify(item, NOTIFY.noBot, false)
           return
@@ -2155,6 +2167,7 @@ export class Bridge {
     const streamingTarget = this.replyTarget(item, config)
     const streamingMode = normalizeReplyCardMode(config.replyCardMode)
     const streaming =
+      !readOnly &&
       config.streamingReplyEnabled === true &&
       streamingMode !== 'classic' &&
       !this.cardkitUnsupported &&

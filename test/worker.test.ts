@@ -12071,6 +12071,7 @@ test('v1 B4 probe.send confirms in place for the owner and rejects other operato
     assert.equal(value!.kind, 'orca_self_check')
     assert.equal(value!.profileId, 'default')
     assert.match(String(value!.probeId), /^sc_/)
+    assert.deepEqual(Object.keys(value!), ['kind', 'probeId', 'profileId'])
 
     const statusPending = (await worker.request('status.get')) as {
       profiles: Array<{
@@ -12091,6 +12092,21 @@ test('v1 B4 probe.send confirms in place for the owner and rejects other operato
     })) as { toast?: { type: string; content: string } } | undefined
     assert.equal(stranger?.toast?.type, 'error')
     assert.match(stranger?.toast?.content ?? '', /仅 Owner 私聊白名单/)
+
+    // An unauthorized caller with a mismatched callback profile still only
+    // learns the authorization failure, never the profile mismatch.
+    const strangerMismatch = (await main.dispatchCardActionForTest('default', {
+      messageId: probeSend!.messageId,
+      operator: { openId: 'ou_stranger' },
+      action: { value: { ...value, profileId: 'other-profile' } }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(strangerMismatch?.toast?.type, 'error')
+    assert.match(strangerMismatch?.toast?.content ?? '', /仅 Owner 私聊白名单/)
+    assert.equal(
+      (strangerMismatch?.toast?.content ?? '').includes('不匹配'),
+      false,
+      'unauthorized callers must not learn the profile mismatch'
+    )
 
     const mismatch = (await main.dispatchCardActionForTest('default', {
       messageId: probeSend!.messageId,
@@ -12492,6 +12508,79 @@ test('v1 B5 worker records refused @-mentioned groups silently, dismisses and cl
       undefined
     )
     assert.deepEqual(host.data().storage.discoveredGroups, [])
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('v1 B5/B2 backup import cleans discovered groups and syncs SDK requireMention', async () => {
+  const policyStates: Array<Record<string, unknown>> = []
+  const channel = fakeChannel([])
+  channel.channel.updatePolicy = (policy: unknown) => {
+    policyStates.push(policy as Record<string, unknown>)
+  }
+  const cli = fakeCli(V1_ROW)
+  const { worker, host } = await connectedWorker({
+    channel,
+    cli,
+    itemCards: false,
+    config: { groupsEnabled: false, groupAllowlist: [], groupSenderAllowlist: ['ou_user'] }
+  })
+  try {
+    channel.emit('message', {
+      messageId: 'imp-d1',
+      chatId: 'oc_imported_alpha',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'Owner',
+      senderType: 'user',
+      rawContentType: 'text',
+      content: 'secret body text for discovery',
+      mentionedBot: true,
+      createTime: Date.now()
+    })
+    await waitFor(() => {
+      const raw = host.data().storage.discoveredGroups
+      return Array.isArray(raw) && raw.length === 1
+    })
+    await flushAsyncWork()
+    assert.equal(
+      ((await worker.request('status.get')) as any).profiles[0]?.discoveredGroups?.[0]?.chatId,
+      'oc_imported_alpha'
+    )
+
+    const incoming = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      apps: [
+        {
+          id: 'default',
+          name: 'Feishu App',
+          enabled: true,
+          appId: 'cli_worker_test',
+          domain: 'feishu',
+          botName: 'TestBot',
+          dmAllowlist: ['ou_user'],
+          groupsEnabled: true,
+          groupAllowlist: ['oc_imported_alpha'],
+          groupSenderAllowlist: ['ou_user'],
+          groupThreadMode: true,
+          groupThreadSticky: true
+        }
+      ]
+    })
+    const applied = (await worker.request('backup.import', { json: incoming })) as {
+      ok: boolean
+      error?: string
+    }
+    assert.equal(applied.ok, true, applied.error)
+    assert.equal(
+      ((await worker.request('status.get')) as any).profiles[0]?.discoveredGroups,
+      undefined
+    )
+    assert.deepEqual(host.data().storage.discoveredGroups, [])
+    assert.deepEqual(policyStates.at(-1), { requireMention: false })
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()

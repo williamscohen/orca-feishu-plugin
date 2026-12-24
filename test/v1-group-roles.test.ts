@@ -272,37 +272,46 @@ test('v1 qr B3: upgrade links encode preset addons and validate inputs', () => {
   assert.equal(url.origin, 'https://open.feishu.cn')
   assert.equal(url.pathname, '/page/launcher')
   assert.equal(url.searchParams.get('clientID'), 'cli_123456')
+  type UpgradeAddons = {
+    preset?: boolean
+    scopes: { tenant: string[]; user?: string[] }
+    events?: { items: { tenant: string[]; user?: string[] } }
+    callbacks?: { items: string[] }
+  }
   const decoded = JSON.parse(
     gunzipSync(Buffer.from(url.searchParams.get('addons')!, 'base64url')).toString('utf8')
-  ) as {
-    preset: boolean
-    scopes: { tenant: string[] }
-    events: { items: { tenant: string[] } }
-    callbacks: { items: string[] }
-  }
-  assert.equal(decoded.preset, false)
+  ) as UpgradeAddons
+  // Existing-app incremental upgrades must not remove the app template; the
+  // `preset: false` switch belongs only to new-app creation.
+  assert.equal(Object.hasOwn(decoded, 'preset'), false)
   assert.equal(decoded.scopes.tenant.length, 9)
-  assert.deepEqual(decoded.events.items.tenant, ['im.message.receive_v1', 'im.message.recalled_v1'])
-  assert.deepEqual(decoded.callbacks.items, ['card.action.trigger'])
+  assert.deepEqual(decoded.scopes.user, [])
+  assert.deepEqual(decoded.events?.items.tenant, ['im.message.receive_v1', 'im.message.recalled_v1'])
+  assert.deepEqual(decoded.events?.items.user, [])
+  assert.deepEqual(decoded.callbacks?.items, ['card.action.trigger'])
 
   const history = buildAppUpgradeUrl('lark', 'cli_abcdef', 'group-history')
   const historyUrl = new URL(history.url!)
   assert.equal(historyUrl.origin, 'https://open.larksuite.com')
   const historyAddons = JSON.parse(
     gunzipSync(Buffer.from(historyUrl.searchParams.get('addons')!, 'base64url')).toString('utf8')
-  ) as { scopes: { tenant: string[] } }
+  ) as UpgradeAddons
+  assert.equal(Object.hasOwn(historyAddons, 'preset'), false)
   assert.deepEqual(historyAddons.scopes.tenant, [
     'im:message.group_msg',
     'im:chat:readonly',
     'im:chat.members:read'
   ])
+  assert.deepEqual(historyAddons.scopes.user, [])
   const urgent = buildAppUpgradeUrl('feishu', 'cli_abcdef', 'urgent')
   const urgentAddons = JSON.parse(
     gunzipSync(
       Buffer.from(new URL(urgent.url!).searchParams.get('addons')!, 'base64url')
     ).toString('utf8')
-  ) as { scopes: { tenant: string[] } }
+  ) as UpgradeAddons
+  assert.equal(Object.hasOwn(urgentAddons, 'preset'), false)
   assert.deepEqual(urgentAddons.scopes.tenant, ['im:message.urgent'])
+  assert.deepEqual(urgentAddons.scopes.user, [])
 
   assert.equal(buildAppUpgradeUrl('feishu', 'not-an-app', 'standard').ok, false)
   assert.equal(buildAppUpgradeUrl('feishu', 'cli_1', 'wrong' as never).ok, false)
@@ -318,9 +327,12 @@ test('v1 self-check B4: cards, confirm, operator gate, TTL and bounded cleanup',
   const button = prompt.body.elements.find((element) => element.tag === 'button')!
   assert.deepEqual(button.behaviors[0].value, {
     kind: 'orca_self_check',
-    profileId: 'default',
-    probeId: 'p1'
+    probeId: 'p1',
+    profileId: 'default'
   })
+  // probeId precedes the potentially long profileId so a 128-char platform
+  // value truncation cannot cut off the probe id.
+  assert.deepEqual(Object.keys(button.behaviors[0].value), ['kind', 'probeId', 'profileId'])
   const passed = buildSelfCheckPassedCard(3456) as {
     header: { template: string; title: { content: string } }
     body: { elements: Array<Record<string, unknown>> }
@@ -343,15 +355,23 @@ test('v1 self-check B4: cards, confirm, operator gate, TTL and bounded cleanup',
     }).ok,
     false
   )
-  assert.equal(
-    manager.confirm({
-      profileId: 'other',
-      probeId: probe.probeId,
-      operatorOpenId: 'ou_owner',
-      dmAllowlist: ['ou_owner']
-    }).ok,
-    false
-  )
+  const mismatch = manager.confirm({
+    profileId: 'other',
+    probeId: probe.probeId,
+    operatorOpenId: 'ou_owner',
+    dmAllowlist: ['ou_owner']
+  })
+  assert.equal(mismatch.ok, false)
+  if (!mismatch.ok) assert.equal(mismatch.reason, 'profile_mismatch')
+  // An unauthorized operator must not learn that the profile mismatches.
+  const unauthorizedMismatch = manager.confirm({
+    profileId: 'other',
+    probeId: probe.probeId,
+    operatorOpenId: 'ou_stranger',
+    dmAllowlist: ['ou_owner']
+  })
+  assert.equal(unauthorizedMismatch.ok, false)
+  if (!unauthorizedMismatch.ok) assert.equal(unauthorizedMismatch.reason, 'unauthorized')
   now += 3456
   const confirmed = manager.confirm({
     profileId: 'default',
@@ -453,4 +473,24 @@ test('v1 discovered B5: records metadata with throttle, bound, dismiss and allow
 
   store.retire()
   assert.equal(await store.record({ chatId: 'oc_retired' }), false)
+})
+
+
+test('v1 discovered B5: dismiss and allowlist cleanup reset the per-chat throttle', async () => {
+  let now = NOW
+  const store = new DiscoveredGroupStore({
+    initial: [],
+    write: async () => {},
+    now: () => now
+  })
+  assert.equal(await store.record({ chatId: 'oc_a' }), true)
+  assert.equal(await store.record({ chatId: 'oc_a' }), false)
+  await store.dismiss('oc_a')
+  assert.equal(await store.record({ chatId: 'oc_a' }), true)
+
+  assert.equal(await store.record({ chatId: 'oc_b' }), true)
+  assert.equal(await store.record({ chatId: 'oc_b' }), false)
+  assert.equal(await store.cleanupAllowed(['oc_b']), true)
+  assert.equal(await store.record({ chatId: 'oc_b' }), true)
+  assert.equal(await store.record({ chatId: 'oc_b' }), false)
 })

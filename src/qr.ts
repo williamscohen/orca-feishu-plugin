@@ -148,20 +148,21 @@ const APP_ID_PATTERN = /^cli_[a-zA-Z0-9_-]{4,64}$/
 const GROUP_HISTORY_SCOPES = ['im:message.group_msg', 'im:chat:readonly', 'im:chat.members:read'] as const
 const URGENT_SCOPES = ['im:message.urgent'] as const
 
-/** The addon sections encoded into an upgrade link. Never includes user scopes. */
+// Existing-app upgrade links incrementally add permissions to an app that
+// already exists, so they must not carry `preset: false` (that switch is only
+// for creating a new PersonalAgent-template app). User scopes stay empty.
 function upgradeAddonSections(preset: AppUpgradePreset): Record<string, unknown> {
   if (preset === 'standard') {
     return {
-      preset: false,
-      scopes: { tenant: [...TENANT_SCOPES] },
-      events: { items: { tenant: [...TENANT_EVENTS] } },
+      scopes: { tenant: [...TENANT_SCOPES], user: [] },
+      events: { items: { tenant: [...TENANT_EVENTS], user: [] } },
       callbacks: { items: [...CALLBACK_EVENTS] }
     }
   }
   if (preset === 'group-history') {
-    return { preset: false, scopes: { tenant: [...GROUP_HISTORY_SCOPES] } }
+    return { scopes: { tenant: [...GROUP_HISTORY_SCOPES], user: [] } }
   }
-  return { preset: false, scopes: { tenant: [...URGENT_SCOPES] } }
+  return { scopes: { tenant: [...URGENT_SCOPES], user: [] } }
 }
 
 /**

@@ -207,6 +207,37 @@ test('the delayed authorization check follows the current allowlists', () => {
   assert.equal(asyncPushStillAllowed(item, { ...config, dmAllowlist: [] }, 10), false)
 })
 
+test('the delayed authorization check refuses a full task downgraded to read-only', () => {
+  const item = {
+    chatType: 'group' as const,
+    chatId: 'oc_group',
+    senderId: 'ou_user',
+    mentionedBot: true,
+    senderType: 'user' as const,
+    rawContentType: 'text',
+    content: 'hello',
+    accessLevel: 'full' as const
+  }
+  const config: BridgeConfig = {
+    ...DEFAULT_CONFIG,
+    groupsEnabled: true,
+    groupAllowlist: ['oc_group'],
+    groupSenderAllowlist: ['ou_user'],
+    groupReadOnlyAllowlist: [],
+    groupReplyMode: 'in-place'
+  }
+  assert.equal(asyncPushStillAllowed(item, config, 10), true)
+  const downgraded = {
+    ...config,
+    groupSenderAllowlist: [],
+    groupReadOnlyAllowlist: ['oc_group=ou_user']
+  }
+  assert.equal(asyncPushStillAllowed(item, downgraded, 10), false)
+  // An originally read-only task keeps its allowed decision and its narrowed
+  // outbound path rather than being treated like a downgraded full task.
+  assert.equal(asyncPushStillAllowed({ ...item, accessLevel: 'read-only' }, downgraded, 10), true)
+})
+
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void
   const promise = new Promise<void>((done) => {
@@ -522,6 +553,57 @@ test('owner-dm async push goes to the sender and appends the group link', async 
     assert.ok(push && 'markdown' in push.input)
     assert.equal(push.chatId, 'ou_user')
     assert.match(push.input.markdown, /回到原群：https:\/\/applink\.feishu\.cn/)
+  } finally {
+    ctx.bridge.stop()
+  }
+})
+
+test('a full-access group async task downgraded to read-only pushes nothing', async () => {
+  const ctx = setupBridge()
+  try {
+    await ctx.bridge.handleMessage({
+      messageId: 'm1',
+      chatId: 'oc_group',
+      chatType: 'group',
+      senderId: 'ou_user',
+      senderName: 'user-1',
+      content: 'hello',
+      senderType: 'user',
+      rawContentType: 'text',
+      mentionedBot: true,
+      createTime: Date.now()
+    })
+    await settle(ctx.bridge)
+    assert.equal(ctx.bridge.asyncWatcher.size, 1)
+    const sentBefore = ctx.sent.length
+
+    // While the task runs, the owner removes full trust but adds the same
+    // sender to the read-only tier. The late push must be cancelled entirely.
+    ctx.config.groupSenderAllowlist = []
+    ctx.config.groupReadOnlyAllowlist = ['oc_group=ou_user']
+    ctx.setReply({
+      entries: [
+        ...OLD,
+        handoffEntry(
+          'user-1',
+          'hello',
+          'm1',
+          `${HANDOFF_STATIC_PREFIX}[Feishu group] 群聊 / user-1: hello\n[ref: m1]`
+        ),
+        {
+          kind: 'message',
+          role: 'assistant',
+          text: 'late answer ![pic](/tmp/pic.png) [report](/tmp/report.txt)'
+        }
+      ]
+    })
+    await ctx.bridge.asyncWatcher.pollOnce()
+    assert.equal(ctx.bridge.asyncWatcher.size, 0)
+    assert.equal(ctx.sent.length, sentBefore, 'no text, image or file may be pushed')
+    assert.equal(
+      ctx.sent.some((record) => JSON.stringify(record.input).includes('late answer')),
+      false
+    )
   } finally {
     ctx.bridge.stop()
   }

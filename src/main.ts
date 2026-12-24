@@ -46,6 +46,7 @@ import {
   PushedItemsTracker,
   configuredBots,
   explicitDmTargets,
+  isExplicitDmTarget,
   isNeedsYou,
   itemPushKey,
   itemSnapshotKey,
@@ -87,7 +88,11 @@ import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { shouldRetryWithoutThread } from './delivery'
 import { isValidDiscoveredChatId, DiscoveredGroupStore } from './discovered-groups'
-import { SelfCheckManager, SELF_CHECK_CALLBACK_KIND } from './self-check'
+import {
+  SelfCheckManager,
+  SELF_CHECK_CALLBACK_KIND,
+  SELF_CHECK_UNAUTHORIZED_TOAST
+} from './self-check'
 import { parseRecallPayload } from './recall'
 import { createRedactingLogger, redactLogLine } from './logger'
 import {
@@ -1518,6 +1523,11 @@ class FeishuBridgeRuntime {
       const probeId = typeof value.probeId === 'string' ? value.probeId : ''
       const callbackOperator =
         typeof event?.operator?.openId === 'string' ? event.operator.openId : ''
+      // Authorize the operator before comparing profile ids so an unauthorized
+      // caller never learns whether the callback targets another profile.
+      if (!isExplicitDmTarget(config.dmAllowlist, callbackOperator)) {
+        return { toast: { type: 'error', content: SELF_CHECK_UNAUTHORIZED_TOAST } }
+      }
       if (callbackProfileId !== config.id) {
         return { toast: { type: 'error', content: '自检与当前应用不匹配。' } }
       }
@@ -4245,6 +4255,27 @@ class FeishuBridgeRuntime {
     for (const app of committed.apps) {
       const instance = this.instances.get(app.id)
       if (!instance) continue
+      // v1.0 B5: allowlisted groups imported in a backup leave the discovered
+      // list as soon as the import commits. Best effort; never blocks import.
+      try {
+        await instance.discoveredGroups.cleanupAllowed(app.groupAllowlist)
+      } catch {
+        // Best effort cleanup.
+      }
+      // v1.0 B2: keep the live channel's SDK-level mention filter in sync with
+      // the imported sticky switch, just like a committed config save.
+      try {
+        const liveChannel = instance.channel
+        if (
+          liveChannel &&
+          this.isCurrentChannel(instance, liveChannel) &&
+          typeof liveChannel.updatePolicy === 'function'
+        ) {
+          liveChannel.updatePolicy({ requireMention: !isGroupThreadStickyEnabled(app) })
+        }
+      } catch {
+        // Some test/fake channels do not implement updatePolicy.
+      }
       // New profiles have no secret yet and stay disconnected.
       if (!app.enabled) {
         await this.disconnectInstance(instance)

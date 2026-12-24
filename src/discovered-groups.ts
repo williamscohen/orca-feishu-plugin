@@ -155,6 +155,9 @@ export class DiscoveredGroupStore {
     )
     const next = this.groups.filter((entry) => !allowed.has(entry.chatId))
     if (next.length === this.groups.length) return false
+    for (const entry of this.groups) {
+      if (allowed.has(entry.chatId)) this.lastWriteAt.delete(entry.chatId)
+    }
     this.groups = next
     await this.persist()
     return true
@@ -166,6 +169,7 @@ export class DiscoveredGroupStore {
     if (!isValidDiscoveredChatId(chatId)) return this.entries
     const next = this.groups.filter((entry) => entry.chatId !== chatId)
     if (next.length === this.groups.length) return this.entries
+    this.lastWriteAt.delete(chatId)
     this.groups = next
     return this.persist()
   }

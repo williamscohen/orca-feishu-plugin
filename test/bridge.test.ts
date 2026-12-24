@@ -9790,6 +9790,40 @@ test('v1 B1 read-only member runs an isolated pure-text turn without side effect
   }
 })
 
+test('v1 B1 read-only member never gets a streaming card even when CardKit is available', async () => {
+  const kit = mockCardKitRawClient()
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'answer ![pic](/tmp/pic.png)' },
+    {
+      config: {
+        groupReadOnlyAllowlist: ['oc_group=ou_readonly'],
+        replyCardMode: 'smart',
+        streamingReplyEnabled: true,
+        showProgress: true
+      },
+      progress: true,
+      channelOverrides: { rawClient: kit.rawClient }
+    }
+  )
+  try {
+    const decision = await ctx.bridge.handleMessage(
+      group('m-ro-stream', 'ou_readonly', 'hello')
+    )
+    assert.deepEqual(decision, { allowed: true, accessLevel: 'read-only' })
+    await settle(ctx.bridge)
+    // CardKit streaming would create/update a card and expose a stop button;
+    // none of those raw calls may happen for a read-only member.
+    assert.equal(kit.calls.length, 0, 'read-only turns must not create a streaming card')
+    const cards = ctx.sent.filter((record) => 'card' in record.input)
+    assert.equal(cards.length, 1)
+    const cardJson = JSON.stringify(cards[0]!.input)
+    assert.match(cardJson, /answer/)
+    assert.equal(cardJson.includes('/tmp/pic.png'), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
 test('v1 B1 read-only members cannot run control commands or switch bots', async () => {
   const ctx = setup(
     { bots: [], chats: [], autoReply: 'routed answer' },
@@ -10035,6 +10069,112 @@ test('v1 B2 sticky topics require the switches and use an existing topic mapping
     assert.deepEqual(refused, { allowed: false, reason: 'no_mention' })
     await settle(ctx.bridge)
     assert.equal(ctx.stateFile.read<{ sent?: unknown[] }>().sent?.length, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B2 sticky routing does not use the bound topic key for an explicit routed bot', async () => {
+  const scripted = scriptedGateway()
+  const bots: string[] = []
+  const gateway: BridgeGateway = {
+    ...scripted.gateway,
+    async sendHandoff(input) {
+      bots.push(input.bot)
+      await scripted.gateway.sendHandoff(input)
+    }
+  }
+  const gate = new SessionSwitchGate()
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      switchGate: gate,
+      mappings: {
+        'oc_group\u0000thread:m1': { orcaChatId: 'chat-primary', updatedAt: 10 }
+      },
+      config: {
+        groupThreadMode: true,
+        groupThreadSticky: true,
+        routableBots: ['OtherBot']
+      }
+    }
+  )
+  const primaryKey = 'oc_group\u0000thread:m1'
+  const lease = gate.tryBegin(primaryKey)
+  try {
+    assert.ok(lease, 'the test must own the primary topic switch gate')
+    const decision = await ctx.bridge.handleMessage({
+      ...groupMsg('m-route', 'omt_a', 'm1', '/OtherBot explicit route'),
+      mentionedBot: false
+    })
+    // The explicit route must use OtherBot's key and must not hit the primary
+    // topic key that is currently switching.
+    assert.deepEqual(decision, { allowed: true, accessLevel: 'full' })
+    lease!.release()
+    await settle(ctx.bridge)
+    assert.deepEqual(bots, ['OtherBot'])
+    assert.ok(await ctx.mappings.get('oc_group\u0000OtherBot\u0000thread:m1'))
+    const primary = await ctx.mappings.get('oc_group\u0000thread:m1')
+    assert.equal(primary?.orcaChatId, 'chat-primary')
+  } finally {
+    lease?.release()
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B2 sticky /status and /new without an explicit bot keep the bound bot and key', async () => {
+  const scripted = scriptedGateway()
+  const bots: string[] = []
+  const gateway: BridgeGateway = {
+    ...scripted.gateway,
+    async sendHandoff(input) {
+      bots.push(input.bot)
+      await scripted.gateway.sendHandoff(input)
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      mappings: {
+        'oc_group\u0000OtherBot\u0000thread:m-root': {
+          orcaChatId: 'chat-existing',
+          updatedAt: 10
+        }
+      },
+      config: {
+        groupThreadMode: true,
+        groupThreadSticky: true,
+        routableBots: ['OtherBot']
+      }
+    }
+  )
+  try {
+    const status = await ctx.bridge.handleMessage({
+      ...groupMsg('m-status', 'omt_a', 'm-root', '/status'),
+      mentionedBot: false
+    })
+    assert.deepEqual(status, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    const statusText = ctx.sent.map(textOf).find((text): text is string => text !== null)
+    assert.ok(statusText)
+    assert.match(statusText!, /Bot：OtherBot/)
+    assert.match(statusText!, /会话：已绑定/)
+
+    const reset = await ctx.bridge.handleMessage({
+      ...groupMsg('m-new', 'omt_a', 'm-root', '/new continue'),
+      mentionedBot: false
+    })
+    assert.deepEqual(reset, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    assert.deepEqual(bots, ['OtherBot'])
+    assert.equal(scripted.handoffs.length, 1)
+    assert.match(scripted.handoffs[0]!, /continue/)
+    const routed = await ctx.mappings.get('oc_group\u0000OtherBot\u0000thread:m-root')
+    assert.ok(routed)
+    assert.notEqual(routed?.orcaChatId, 'chat-existing')
+    assert.equal(await ctx.mappings.get('oc_group\u0000thread:m-root'), null)
   } finally {
     ctx.stateFile.cleanup()
   }

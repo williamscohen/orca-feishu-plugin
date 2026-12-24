@@ -144056,7 +144056,9 @@ var AsyncWatchRegistry = class {
 };
 function asyncPushStillAllowed(item, config, now) {
   const decision = evaluatePolicy(item, config, { now, staleMs: Number.POSITIVE_INFINITY });
-  return decision.allowed;
+  if (!decision.allowed) return false;
+  if (item.accessLevel === "read-only") return true;
+  return decision.accessLevel === "full";
 }
 
 // src/open-runs.ts
@@ -147772,7 +147774,6 @@ var Bridge = class {
    * key from the config it reads when it starts.
    */
   admissionKey(message, sticky = null) {
-    if (sticky) return sticky.key;
     const config = this.getConfig();
     const primary = config.botName.trim();
     if (message.accessLevel === "read-only") {
@@ -147785,6 +147786,8 @@ var Bridge = class {
       return this.sessionKey(message, primary, primary, config);
     }
     const route = resolveRoute(message.content ?? "", primary, config.routableBots);
+    const stickyApplies = sticky !== null && (route.kind === "message" || (route.kind === "new" || route.kind === "status") && !route.bot);
+    if (stickyApplies) return sticky.key;
     let bot = "";
     if (route.kind === "route") bot = route.bot;
     else if (route.kind === "new") bot = route.bot ?? primary;
@@ -147913,12 +147916,13 @@ var Bridge = class {
       if (this.turnCancelled(item, control)) return;
     }
     const route = readOnly ? resolveReadOnlyRoute(item.content ?? "", primaryBot, config.routableBots) : resolveRoute(item.content ?? "", primaryBot, config.routableBots);
+    const stickyApplies = sticky !== null && (route.kind === "message" || (route.kind === "new" || route.kind === "status") && !route.bot);
     let targetBot = "";
     if (route.kind === "route") targetBot = route.bot;
-    else if (route.kind === "new") targetBot = route.bot ?? primaryBot;
-    else if (route.kind === "status") targetBot = route.bot ?? primaryBot;
+    else if (route.kind === "new") targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot);
+    else if (route.kind === "status") targetBot = route.bot ?? (sticky ? sticky.bot : primaryBot);
     else if (route.kind === "message") targetBot = sticky ? sticky.bot : primaryBot;
-    const actualKey = sticky && route.kind === "message" ? sticky.key : targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
+    const actualKey = stickyApplies ? sticky.key : targetBot !== "" ? this.sessionKey(item, targetBot, primaryBot, config) : null;
     if (actualKey && this.switchGate.isSwitching(actualKey)) {
       await this.notify(item, NOTIFY.bindingSwitching, true);
       return;
@@ -147957,7 +147961,7 @@ var Bridge = class {
         return;
       }
       if (route.kind === "status") {
-        await this.reportStatus(item, route.bot ?? primaryBot, config, actualKey);
+        await this.reportStatus(item, targetBot, config, actualKey);
         return;
       }
       if (route.kind === "help") {
@@ -147991,7 +147995,7 @@ var Bridge = class {
         requestText = route.text;
       }
       if (route.kind === "new") {
-        bot = route.bot ?? primaryBot;
+        bot = targetBot;
         if (!bot) {
           await this.notify(item, NOTIFY.noBot, false);
           return;
@@ -148348,7 +148352,7 @@ var Bridge = class {
     let lastDetail = null;
     const streamingTarget = this.replyTarget(item, config);
     const streamingMode = normalizeReplyCardMode(config.replyCardMode);
-    const streaming = config.streamingReplyEnabled === true && streamingMode !== "classic" && !this.cardkitUnsupported && this.cardKitClient !== null && streamingTarget.chatId !== "" ? new StreamingReplyController({
+    const streaming = !readOnly && config.streamingReplyEnabled === true && streamingMode !== "classic" && !this.cardkitUnsupported && this.cardKitClient !== null && streamingTarget.chatId !== "" ? new StreamingReplyController({
       client: this.cardKitClient,
       delivery: this.delivery,
       target: streamingTarget,
@@ -149954,6 +149958,9 @@ var DiscoveredGroupStore = class {
     );
     const next = this.groups.filter((entry) => !allowed.has(entry.chatId));
     if (next.length === this.groups.length) return false;
+    for (const entry of this.groups) {
+      if (allowed.has(entry.chatId)) this.lastWriteAt.delete(entry.chatId);
+    }
     this.groups = next;
     await this.persist();
     return true;
@@ -149964,6 +149971,7 @@ var DiscoveredGroupStore = class {
     if (!isValidDiscoveredChatId(chatId)) return this.entries;
     const next = this.groups.filter((entry) => entry.chatId !== chatId);
     if (next.length === this.groups.length) return this.entries;
+    this.lastWriteAt.delete(chatId);
     this.groups = next;
     return this.persist();
   }
@@ -150007,7 +150015,7 @@ var SELF_CHECK_CALLBACK_KIND = "orca_self_check";
 var EXPIRED_ERROR = "\u81EA\u68C0\u8D85\u65F6\u672A\u786E\u8BA4\u3002";
 var EXPIRED_TOAST = "\u81EA\u68C0\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u53D1\u8D77\u3002";
 var NOT_FOUND_TOAST = "\u81EA\u68C0\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u8D77\u3002";
-var UNAUTHORIZED_TOAST = "\u4EC5 Owner \u79C1\u804A\u767D\u540D\u5355\u53EF\u786E\u8BA4\u81EA\u68C0\u3002";
+var SELF_CHECK_UNAUTHORIZED_TOAST = "\u4EC5 Owner \u79C1\u804A\u767D\u540D\u5355\u53EF\u786E\u8BA4\u81EA\u68C0\u3002";
 var MISMATCH_TOAST = "\u81EA\u68C0\u4E0E\u5F53\u524D\u5E94\u7528\u4E0D\u5339\u914D\u3002";
 function makeCard22(template, title, elements) {
   return {
@@ -150035,8 +150043,8 @@ function buildSelfCheckPromptCard(input) {
           type: "callback",
           value: {
             kind: SELF_CHECK_CALLBACK_KIND,
-            profileId: input.profileId,
-            probeId: input.probeId
+            probeId: input.probeId,
+            profileId: input.profileId
           }
         }
       ]
@@ -150114,7 +150122,7 @@ var SelfCheckManager = class {
       return {
         ok: false,
         reason: "unauthorized",
-        toast: { type: "error", content: UNAUTHORIZED_TOAST }
+        toast: { type: "error", content: SELF_CHECK_UNAUTHORIZED_TOAST }
       };
     }
     if (typeof input.probeId !== "string" || !input.probeId) {
@@ -150692,16 +150700,15 @@ var URGENT_SCOPES = ["im:message.urgent"];
 function upgradeAddonSections(preset) {
   if (preset === "standard") {
     return {
-      preset: false,
-      scopes: { tenant: [...TENANT_SCOPES] },
-      events: { items: { tenant: [...TENANT_EVENTS] } },
+      scopes: { tenant: [...TENANT_SCOPES], user: [] },
+      events: { items: { tenant: [...TENANT_EVENTS], user: [] } },
       callbacks: { items: [...CALLBACK_EVENTS] }
     };
   }
   if (preset === "group-history") {
-    return { preset: false, scopes: { tenant: [...GROUP_HISTORY_SCOPES] } };
+    return { scopes: { tenant: [...GROUP_HISTORY_SCOPES], user: [] } };
   }
-  return { preset: false, scopes: { tenant: [...URGENT_SCOPES] } };
+  return { scopes: { tenant: [...URGENT_SCOPES], user: [] } };
 }
 function buildAppUpgradeUrl(domain, appId, preset) {
   if (typeof appId !== "string" || !APP_ID_PATTERN.test(appId)) {
@@ -152566,6 +152573,9 @@ var FeishuBridgeRuntime = class {
       const callbackProfileId = typeof value.profileId === "string" ? value.profileId : "";
       const probeId = typeof value.probeId === "string" ? value.probeId : "";
       const callbackOperator = typeof event?.operator?.openId === "string" ? event.operator.openId : "";
+      if (!isExplicitDmTarget(config.dmAllowlist, callbackOperator)) {
+        return { toast: { type: "error", content: SELF_CHECK_UNAUTHORIZED_TOAST } };
+      }
       if (callbackProfileId !== config.id) {
         return { toast: { type: "error", content: "\u81EA\u68C0\u4E0E\u5F53\u524D\u5E94\u7528\u4E0D\u5339\u914D\u3002" } };
       }
@@ -154678,6 +154688,17 @@ var FeishuBridgeRuntime = class {
     for (const app of committed.apps) {
       const instance = this.instances.get(app.id);
       if (!instance) continue;
+      try {
+        await instance.discoveredGroups.cleanupAllowed(app.groupAllowlist);
+      } catch {
+      }
+      try {
+        const liveChannel = instance.channel;
+        if (liveChannel && this.isCurrentChannel(instance, liveChannel) && typeof liveChannel.updatePolicy === "function") {
+          liveChannel.updatePolicy({ requireMention: !isGroupThreadStickyEnabled(app) });
+        }
+      } catch {
+      }
       if (!app.enabled) {
         await this.disconnectInstance(instance);
         continue;

@@ -18,7 +18,7 @@ export const SELF_CHECK_CALLBACK_KIND = 'orca_self_check'
 const EXPIRED_ERROR = '自检超时未确认。'
 const EXPIRED_TOAST = '自检已过期，请重新发起。'
 const NOT_FOUND_TOAST = '自检已失效，请重新发起。'
-const UNAUTHORIZED_TOAST = '仅 Owner 私聊白名单可确认自检。'
+export const SELF_CHECK_UNAUTHORIZED_TOAST = '仅 Owner 私聊白名单可确认自检。'
 const MISMATCH_TOAST = '自检与当前应用不匹配。'
 
 export interface SelfCheckProbe {
@@ -65,8 +65,8 @@ export function buildSelfCheckPromptCard(input: SelfCheckPromptCardInput): objec
           type: 'callback',
           value: {
             kind: SELF_CHECK_CALLBACK_KIND,
-            profileId: input.profileId,
-            probeId: input.probeId
+            probeId: input.probeId,
+            profileId: input.profileId
           }
         }
       ]
@@ -179,7 +179,7 @@ export class SelfCheckManager {
       return {
         ok: false,
         reason: 'unauthorized',
-        toast: { type: 'error', content: UNAUTHORIZED_TOAST }
+        toast: { type: 'error', content: SELF_CHECK_UNAUTHORIZED_TOAST }
       }
     }
     if (typeof input.probeId !== 'string' || !input.probeId) {
