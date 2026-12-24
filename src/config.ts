@@ -230,6 +230,16 @@ export interface BridgeConfig {
   groupThreadSticky?: boolean
 }
 
+/**
+ * Normalized config: the optional Phase 1 fields are always materialized by
+ * `normalizeConfig`/`cloneDefaultConfig`, while the panel-visible base type
+ * keeps them optional until the next phase.
+ */
+export type NormalizedBridgeConfig = BridgeConfig & {
+  groupReadOnlyAllowlist: string[]
+  groupThreadSticky: boolean
+}
+
 export type GroupContextMode = 'incremental' | 'window'
 
 /** Only the explicit `window` mode is distinct; absent or damaged means incremental. */
@@ -521,7 +531,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
 }
 
 /** A copy of the defaults with fresh arrays, so callers never share `DEFAULT_CONFIG` state. */
-export function cloneDefaultConfig(): BridgeConfig {
+export function cloneDefaultConfig(): NormalizedBridgeConfig {
   return {
     ...DEFAULT_CONFIG,
     dmAllowlist: [...DEFAULT_CONFIG.dmAllowlist],
@@ -559,7 +569,7 @@ function asString(value: unknown): string {
 }
 
 /** Reads a stored config value defensively: unknown or damaged shapes fall back to defaults. */
-export function normalizeConfig(raw: unknown): BridgeConfig {
+export function normalizeConfig(raw: unknown): NormalizedBridgeConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cloneDefaultConfig()
   const value = raw as Record<string, unknown>
   return {
@@ -646,6 +656,15 @@ export interface AppProfileConfig extends BridgeConfig {
   enabled: boolean
 }
 
+/**
+ * Normalized app profile: always carries the Phase 1 fields as concrete
+ * values after `normalizeAppProfile`/`emptyAppProfile`.
+ */
+export type NormalizedAppProfileConfig = AppProfileConfig & {
+  groupReadOnlyAllowlist: string[]
+  groupThreadSticky: boolean
+}
+
 export const DEFAULT_APP_NAME = 'Feishu App'
 
 /** A display name is panel/log text: one line, no controls, at most 80 units. */
@@ -706,7 +725,7 @@ export function isBlankAppProfile(app: AppProfileConfig): boolean {
 }
 
 /** A new profile with the given id and otherwise default configuration. */
-export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
+export function emptyAppProfile(id: string, name = ''): NormalizedAppProfileConfig {
   return {
     id,
     name: sanitizeAppName(name) || DEFAULT_APP_NAME,
@@ -722,7 +741,7 @@ export function emptyAppProfile(id: string, name = ''): AppProfileConfig {
 export function normalizeAppProfile(
   raw: unknown,
   fallbackId: string = DEFAULT_PROFILE_ID
-): AppProfileConfig {
+): NormalizedAppProfileConfig {
   const value =
     raw && typeof raw === 'object' && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)

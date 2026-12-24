@@ -11998,7 +11998,7 @@ test('v1 B3 app.upgradeUrl builds all presets for a connected app and rejects in
 
     const invalid = (await worker.request('app.upgradeUrl', {
       profileId: 'default',
-      preset: 'not-a-preset'
+      preset: 'not-a-preset' as never
     })) as { ok: boolean; error?: string; url?: string }
     assert.equal(invalid.ok, false)
     assert.match(invalid.error ?? '', /预设无效/)
