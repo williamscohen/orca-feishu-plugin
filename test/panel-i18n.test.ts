@@ -242,6 +242,7 @@ test('v1.0.0 copy covers needs-you rules, task controls and console tools in bot
     'taskUsageHint',
     'groupReadOnlyLabel',
     'groupReadOnlyCount',
+    'groupReadOnlyPlaceholder',
     'groupReadOnlyHint',
     'groupReadOnlyBoundaryNote',
     'groupThreadStickyLabel',
@@ -329,6 +330,14 @@ test('v1.0.0 copy covers needs-you rules, task controls and console tools in bot
   assert.ok(I18N.zh.taskUsageHint.includes('/usage'))
   assert.ok(I18N.en.taskStopHint.includes('/stop'))
   assert.ok(I18N.en.taskUsageHint.includes('/usage'))
+  assert.ok(I18N.zh.groupReadOnlyPlaceholder.includes('# 注释'))
+  assert.ok(I18N.en.groupReadOnlyPlaceholder.includes('# comment'))
+  assert.equal(I18N.zh.groupReadOnlyPlaceholder.includes(','), false)
+  assert.equal(I18N.en.groupReadOnlyPlaceholder.includes(','), false)
+  assert.ok(I18N.zh.groupReadOnlyHint.includes('每行一条'))
+  assert.ok(I18N.zh.groupReadOnlyHint.includes('逗号不是分隔符'))
+  assert.ok(I18N.en.groupReadOnlyHint.includes('per line'))
+  assert.ok(I18N.en.groupReadOnlyHint.includes('commas are not separators'))
   assert.ok(I18N.zh.capItemCardsHint.includes('多选'))
   assert.ok(I18N.zh.capItemCardsHint.includes('2.2'))
   assert.ok(I18N.zh.capItemCardsHint.includes('orca bot item show'))

@@ -591,6 +591,41 @@ test('multi-select decision cards render a Card 2.0 checker form with no callbac
   assert.match(allText(card), /顿号/)
 })
 
+test('multi-select form accepts any non-empty option count, caps at six and notes the overflow', () => {
+  const single = buildDecisionCard(
+    input({
+      itemNumber: 10,
+      askEventId: 'e10',
+      options: [{ label: 'Only choice' }],
+      multiSelect: true
+    })
+  )
+  assert.ok(bodyElements(single).find((element) => element.tag === 'form'))
+
+  const many = buildDecisionCard(
+    input({
+      itemNumber: 11,
+      askEventId: 'e11',
+      options: Array.from({ length: MAX_DECISION_OPTIONS + 2 }, (_, index) => ({
+        label: `Choice ${index + 1}`
+      })),
+      multiSelect: true
+    })
+  )
+  const form = bodyElements(many).find((element) => element.tag === 'form')!
+  const formElements = form.elements ?? []
+  assert.equal(formElements.length, MAX_DECISION_OPTIONS + 1)
+  assert.equal(
+    formElements
+      .slice(0, MAX_DECISION_OPTIONS)
+      .every((element, index) => element.tag === 'checker' && element.name === `fb_opt_${index}`),
+    true
+  )
+  assert.equal(formElements[MAX_DECISION_OPTIONS]!.name, 'fb_ask_submit')
+  assert.match(allText(many), /还有 2 个选项，未在卡片中显示/)
+  assert.equal(buttons(many).length, 0)
+})
+
 test('multi-select form labels stay plain text and fall back for blank labels', () => {
   const card = buildDecisionCard(
     input({

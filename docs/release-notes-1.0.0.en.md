@@ -6,7 +6,7 @@
 
 ### A1 — Needs-you presence hold
 - New optional config: `needsYouHoldWhenActive` (default off, opt-in), `needsYouIdleMinutes` (1–60, default 5), `needsYouHoldMaxMinutes` (1–240, default 10).
-- Once enabled (default off), while the desktop is active pending `Needs you` decision cards enter a bounded in-memory hold table and are released once idle reaches the threshold; when disabled, cards are sent directly. macOS uses read-only `ioreg`; Windows uses fixed read-only PowerShell/CIM; results are cached 15 s and no user input is executed.
+- Once enabled (default off), while the desktop is active pending `Needs you` decision cards enter a bounded in-memory hold table and are released once idle reaches the threshold; when disabled, cards are sent directly. macOS uses read-only `ioreg`; Windows uses fixed read-only PowerShell (`GetLastInputInfo` / `OpenInputDesktop`); results are cached 15 s and no user input is executed.
 - Probe unavailable, failed or unknown sends **immediately**; reaching max hold force-sends even if continuously active; concurrent scan/flush and release never double-send; disabling, disconnecting or deleting clears holds and skips invalid/answered/non-owned cards. Manual `/items` queries are unaffected.
 
 ### A2 — In-app urgent
@@ -15,7 +15,7 @@
 - Missing `im:message.urgent` scope or endpoint failure degrades per connection with one log entry and never blocks card delivery or answers. `TENANT_SCOPES` stays at 9 entries and never pre-requests `im:message.urgent`.
 
 ### A3 — Multi-select decision cards
-- A Card 2.0 decision card renders a multi-select form (`fb_ask_submit` + `fb_opt_0..N`) when the question has 2–6 options, retaining Card 2.0 → Card 1.0 fallback.
+- A Card 2.0 decision card renders a multi-select form (`fb_ask_submit` + `fb_opt_0..N`) when the question is marked multiSelect and has at least one option, showing up to 6 options; options beyond 6 are truncated with a "N more options not shown on the card" notice, retaining Card 2.0 → Card 1.0 fallback.
 - Submission checks operator DM allowlist, app and Bot ownership, item and card registry, then re-runs `orca bot item show` server-side to resolve real options and write back selected labels; empty selection rejected; valid submit turns the clicked card green in place in ~2.2 s (timed-out callbacks still update the clicked card in the background).
 - Callback classes run in fixed order: self-check → stop → multi form → single answer; conflicting payloads cannot bypass authorization.
 
@@ -26,7 +26,7 @@
 - `/help` lists `/stop` and `/usage`.
 
 ### B1 — Read-only group member layer (bridge-layer hard isolation, NOT an Agent tool sandbox)
-- New `groupReadOnlyAllowlist` (newline/comma `oc_<chatId>=<ou_openId>`, deduped, capped at 500).
+- New `groupReadOnlyAllowlist` (one `oc_<chatId>=<ou_openId>` per line, commas are not separators; deduped, capped at 500).
 - **Explicit boundary**: this is a **bridge-layer hard isolation plus a `[FEISHU_READ_ONLY_GROUP_MEMBER]` declaration, NOT an Orca Agent tool sandbox**. The bridge refuses capabilities beyond plain text, but the Agent still runs under Orca's own permission model.
 - Applies only to read-only members in allowlisted groups who directly @-mention the bot, and never in `owner-dm` mode; a sender also in the full group sender allowlist remains full-access (**full trust takes precedence**).
 - Read-only members may only do plain-text Q&A and `/help`; they use an isolated `ro` mapping namespace; `/<BotName>` never switches bots (prefix stripped, primary bot targeted); replies are always in-place pure text in the group, never DM/AppLink.
@@ -45,7 +45,7 @@
 
 ### Console integration, follow-ups and release prep
 - **Bilingual 5-tab console**: Overview adds the v1.0 capability card, `/stop` `/usage` recent tasks and cancelled state; Routing adds the Needs-you / urgent / task-control card, sticky switch and disabled hints; Access & security adds read-only member textarea + boundary alert, discovered groups, self-check and upgrade link cards; zh/en key and placeholder parity verified.
-- **E1 recall wording**: recall of a waiting decision card uses `ProgressCards.cancel` to show grey "💬 reply · cancelled", distinct from `/stop` / stop button "⏹ stopped", while keeping owner authorization and idempotency.
+- **E1 recall wording**: when the source message is recalled, that round's progress card uses `ProgressCards.cancel` to end with grey "💬 reply" + "cancelled", distinct from `/stop` / stop button "⏹ stopped"; decision cards do not use this path. Owner authorization and idempotency are kept.
 - **E2 hold pruning**: `pruneUnseenPresenceHolds` now also checks `owningConfiguredBot`, retaining a hold only when the item is still `needs_you`, ask identity matches and a configured bot owns it, preventing stale holds on transferred/expired items.
 - **E3 callback-order tests**: worker tests cover fixed class order (self-check, stop, multi form, single answer), auth first and conflicting payloads.
 - **Version and docs**: `package.json`, `package-lock.json` (version fields only) and `orca-plugin.json` bumped to `1.0.0`; 6 store screenshots refreshed (1440×960 RGB PNG, 998,118 bytes total); added `README.en.md`, `CHANGELOG.md`, `docs/release-notes-1.0.0.en.md`; updated `README.md`, `docs/listing-materials.md` and manifest screenshot metadata. **Release notes stay draft/pending; no tag or Release created.**

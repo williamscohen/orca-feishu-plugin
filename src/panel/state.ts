@@ -770,8 +770,17 @@ export function mergeConfigIntoDraft(
       if (!sameList(draftList, previousList)) merged[key] = draft[key]
       continue
     }
-    if (key === 'groupReadOnlyAllowlist' && sameList(draftList, nextList)) {
-      // Canonicalized read-only pairs adopt the server text once they match.
+    if (key === 'groupReadOnlyAllowlist') {
+      const canonicalNext = nextList.join('\n')
+      // A canonical draft is already the server text, so it never stays dirty.
+      if (draft.groupReadOnlyAllowlist === canonicalNext) continue
+      // A noncanonical draft (half-typed invalid line, comment, spacing) with
+      // an unchanged server list is still the user's in-progress text: keep it
+      // rather than letting a same-value refresh overwrite what they typed.
+      if (sameList(nextList, previousList)) {
+        merged[key] = draft[key]
+      }
+      // When the server value really changed, adopt the new canonical text.
       continue
     }
     if (!sameList(draftList, previousList)) merged[key] = draft[key]
@@ -1274,26 +1283,34 @@ export function isSafeExternalUrl(url: unknown): boolean {
 export const SAFE_UPGRADE_HOSTS: readonly string[] = ['open.feishu.cn', 'open.larksuite.com']
 const UPGRADE_CLIENT_ID_RE = /^cli_[a-zA-Z0-9_-]{4,64}$/
 const UPGRADE_ADDONS_RE = /^[A-Za-z0-9_-]{1,4096}$/
+const CANONICAL_UPGRADE_URL_RE =
+  /^https:\/\/(?:open\.feishu\.cn|open\.larksuite\.com)\/page\/launcher\?clientID=(cli_[A-Za-z0-9_-]{4,64})&addons=([A-Za-z0-9_-]{1,4096})$/
 
 /**
  * B3 upgrade links are opened only through the frame's `shell.openExternal`.
- * Unlike the broader auth allowlist, this validator accepts strictly an
- * `open.feishu.cn` / `open.larksuite.com` launcher URL with `clientID` and
- * `addons` as its only query parameters, no credentials, port, fragment or
- * control characters. Any other HTTPS URL is refused.
+ * Unlike the broader auth allowlist, this validator accepts strictly a
+ * canonical raw `open.feishu.cn` / `open.larksuite.com` launcher URL with
+ * `clientID` and `addons` as its only query parameters, no credentials, port,
+ * fragment, percent-encoding, path normalization, backslashes or control
+ * characters. The raw string must itself match the canonical form, so a
+ * browser-normalized variant (backslashes, `/x/../page/launcher`, explicit
+ * `:443`, uppercase host or `%5F` / `%2F` escapes) is refused, not silently
+ * repaired. Any other HTTPS URL is refused.
  */
 export function isSafeUpgradeUrl(url: unknown): boolean {
   if (typeof url !== 'string') return false
   if (/[\u0000-\u001f\u007f]/.test(url)) return false
   const trimmed = url.trim()
   if (!trimmed || /\s/.test(trimmed) || trimmed.includes('#')) return false
+  if (!CANONICAL_UPGRADE_URL_RE.test(trimmed)) return false
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'https:') return false
+    if (parsed.href !== trimmed) return false
     if (parsed.port !== '') return false
     if (parsed.username !== '' || parsed.password !== '') return false
     if (parsed.hash !== '') return false
-    if (!SAFE_UPGRADE_HOSTS.includes(parsed.hostname.toLowerCase())) return false
+    if (!SAFE_UPGRADE_HOSTS.includes(parsed.hostname)) return false
     if (parsed.pathname !== '/page/launcher') return false
     const keys = [...parsed.searchParams.keys()]
     if (keys.length !== 2 || keys[0] !== 'clientID' || keys[1] !== 'addons') return false

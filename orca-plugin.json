@@ -97,13 +97,13 @@
     },
     {
       "path": "assets/screenshots/routing-light.png",
-      "alt": "Feishu Bridge v1.0.0 浅色路由与回复：Needs you 在场暂缓、应用内加急三选一、/stop 与 /usage、群话题粘性绑定、群历史读取方式与只读群成员提示（合成数据）。",
+      "alt": "Feishu Bridge v1.0.0 浅色路由与回复：Needs you 在场暂缓、应用内加急三选一、/stop 与 /usage、群话题粘性绑定与群历史读取方式（合成数据）。",
       "caption": "路由与回复 v1.0.0：在场暂缓、应用内加急与群聊设置",
       "theme": "light"
     },
     {
       "path": "assets/screenshots/routing-dark.png",
-      "alt": "Feishu Bridge v1.0.0 深色路由与回复：Needs you 在场暂缓、应用内加急三选一、/stop 与 /usage、群话题粘性绑定、群历史读取方式与只读群成员提示（合成数据）。",
+      "alt": "Feishu Bridge v1.0.0 深色路由与回复：Needs you 在场暂缓、应用内加急三选一、/stop 与 /usage、群话题粘性绑定与群历史读取方式（合成数据）。",
       "caption": "路由与回复 v1.0.0（深色）：在场暂缓、应用内加急与群聊设置",
       "theme": "dark"
     },

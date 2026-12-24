@@ -52,8 +52,9 @@ export async function openExternal(url: string): Promise<boolean> {
 }
 
 /**
- * Opens a verified GitHub release tag URL in the OS browser; false when the
- * URL fails the strict release allowlist or the frame shell is unavailable.
+ * Opens a verified B3 app permission upgrade launcher URL in the OS browser;
+ * false when the URL fails the strict canonical launcher allowlist or the
+ * frame shell is unavailable.
  */
 export async function openUpgradeUrl(url: string): Promise<boolean> {
   const trimmed = typeof url === 'string' ? url.trim() : ''
@@ -68,6 +69,10 @@ export async function openUpgradeUrl(url: string): Promise<boolean> {
   }
 }
 
+/**
+ * Opens a verified GitHub release tag URL in the OS browser; false when the
+ * URL fails the strict release allowlist or the frame shell is unavailable.
+ */
 export async function openReleaseUrl(url: string): Promise<boolean> {
   const trimmed = typeof url === 'string' ? url.trim() : ''
   if (!isSafeReleaseUrl(trimmed)) return false

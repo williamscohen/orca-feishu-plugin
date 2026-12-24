@@ -528,7 +528,7 @@
     return [...seen.entries()].slice(0, GROUP_RECENT_CONTEXT_MAX).map(([chatId, count]) => `${chatId}=${count}`);
   }
   var MAX_GROUP_READ_ONLY_ALLOWLIST = 500;
-  var GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=]{1,200})=(ou_[^\s=]{1,200})$/;
+  var GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=,]{1,200})=(ou_[^\s=,]{1,200})$/;
   function normalizeGroupReadOnlyAllowlist(raw) {
     if (typeof raw === "string") return normalizeGroupReadOnlyAllowlist([raw]);
     if (!Array.isArray(raw)) return [];
@@ -987,7 +987,12 @@ ${value}` : value;
         if (!sameList(draftList, previousList)) merged[key] = draft[key];
         continue;
       }
-      if (key === "groupReadOnlyAllowlist" && sameList(draftList, nextList)) {
+      if (key === "groupReadOnlyAllowlist") {
+        const canonicalNext = nextList.join("\n");
+        if (draft.groupReadOnlyAllowlist === canonicalNext) continue;
+        if (sameList(nextList, previousList)) {
+          merged[key] = draft[key];
+        }
         continue;
       }
       if (!sameList(draftList, previousList)) merged[key] = draft[key];
@@ -1360,18 +1365,21 @@ ${value}` : value;
   var SAFE_UPGRADE_HOSTS = ["open.feishu.cn", "open.larksuite.com"];
   var UPGRADE_CLIENT_ID_RE = /^cli_[a-zA-Z0-9_-]{4,64}$/;
   var UPGRADE_ADDONS_RE = /^[A-Za-z0-9_-]{1,4096}$/;
+  var CANONICAL_UPGRADE_URL_RE = /^https:\/\/(?:open\.feishu\.cn|open\.larksuite\.com)\/page\/launcher\?clientID=(cli_[A-Za-z0-9_-]{4,64})&addons=([A-Za-z0-9_-]{1,4096})$/;
   function isSafeUpgradeUrl(url) {
     if (typeof url !== "string") return false;
     if (/[\u0000-\u001f\u007f]/.test(url)) return false;
     const trimmed = url.trim();
     if (!trimmed || /\s/.test(trimmed) || trimmed.includes("#")) return false;
+    if (!CANONICAL_UPGRADE_URL_RE.test(trimmed)) return false;
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol !== "https:") return false;
+      if (parsed.href !== trimmed) return false;
       if (parsed.port !== "") return false;
       if (parsed.username !== "" || parsed.password !== "") return false;
       if (parsed.hash !== "") return false;
-      if (!SAFE_UPGRADE_HOSTS.includes(parsed.hostname.toLowerCase())) return false;
+      if (!SAFE_UPGRADE_HOSTS.includes(parsed.hostname)) return false;
       if (parsed.pathname !== "/page/launcher") return false;
       const keys = [...parsed.searchParams.keys()];
       if (keys.length !== 2 || keys[0] !== "clientID" || keys[1] !== "addons") return false;
@@ -2430,7 +2438,7 @@ ${value}` : value;
       needsYouRulesTitle: "Needs you \u51B3\u7B56\u5361\u4E0E\u4EFB\u52A1\u63A7\u5236",
       needsYouRulesDesc: "\u51B3\u7B56\u5361\u7684\u5728\u573A\u6682\u7F13\u3001\u53EF\u9009\u7684\u5E94\u7528\u5185\u52A0\u6025\u63D0\u9192\u3001\u591A\u9009\u7B54\u590D\uFF0C\u4EE5\u53CA\u4EFB\u52A1\u505C\u6B62\u4E0E\u7528\u91CF\u6307\u4EE4\u3002\u65B0\u589E\u9879\u5747\u4E3A\u53EF\u9009\uFF0C\u9ED8\u8BA4\u4FDD\u6301\u5B89\u9759\u3002",
       needsYouHoldLabel: "\u684C\u9762\u6D3B\u8DC3\u65F6\u6682\u7F13\u53D1\u9001 Needs you \u51B3\u7B56\u5361",
-      needsYouHoldHint: "\u9ED8\u8BA4\u5173\u95ED\u3002\u5F00\u542F\u540E\u4EC5\u5728\u684C\u9762\u6D3B\u8DC3\u63A2\u9488\u786E\u8BA4\u4F60\u6B63\u5728\u4F7F\u7528\u7535\u8111\u65F6\u6682\u7F13\u53D1\u9001\uFF1B\u63A2\u9488\u5728 macOS \u4F7F\u7528\u53EA\u8BFB ioreg\uFF0C\u5728 Windows \u4F7F\u7528\u53EA\u8BFB PowerShell/CIM \u67E5\u8BE2\uFF0C\u7ED3\u679C\u7F13\u5B58 15 \u79D2\u3002\u63A2\u9488\u4E0D\u53EF\u7528\u3001\u5931\u8D25\u6216\u72B6\u6001\u672A\u77E5\u65F6\u7ACB\u5373\u53D1\u9001\uFF0C\u4E0D\u963B\u585E\u4EFB\u52A1\uFF1B\u8FBE\u5230\u6700\u957F\u6682\u7F13\u65F6\u95F4\u540E\u4E5F\u4F1A\u53D1\u9001\u3002",
+      needsYouHoldHint: "\u9ED8\u8BA4\u5173\u95ED\u3002\u5F00\u542F\u540E\u4EC5\u5728\u684C\u9762\u6D3B\u8DC3\u63A2\u9488\u786E\u8BA4\u4F60\u6B63\u5728\u4F7F\u7528\u7535\u8111\u65F6\u6682\u7F13\u53D1\u9001\uFF1B\u63A2\u9488\u5728 macOS \u4F7F\u7528\u53EA\u8BFB ioreg\uFF0C\u5728 Windows \u4F7F\u7528\u56FA\u5B9A\u53EA\u8BFB PowerShell\uFF08GetLastInputInfo / OpenInputDesktop\uFF09\u67E5\u8BE2\uFF0C\u7ED3\u679C\u7F13\u5B58 15 \u79D2\u3002\u63A2\u9488\u4E0D\u53EF\u7528\u3001\u5931\u8D25\u6216\u72B6\u6001\u672A\u77E5\u65F6\u7ACB\u5373\u53D1\u9001\uFF0C\u4E0D\u963B\u585E\u4EFB\u52A1\uFF1B\u8FBE\u5230\u6700\u957F\u6682\u7F13\u65F6\u95F4\u540E\u4E5F\u4F1A\u53D1\u9001\u3002",
       needsYouIdleLabel: "\u684C\u9762\u7A7A\u95F2\u9608\u503C\uFF08\u6682\u7F13\u540E\u53D1\u9001\uFF09",
       needsYouIdleHint: "\u9ED8\u8BA4 5 \u5206\u949F\uFF0C\u53EF\u8C03 1\u201360 \u5206\u949F\uFF1B\u684C\u9762\u8FDE\u7EED\u7A7A\u95F2\u8FBE\u5230\u8BE5\u9608\u503C\u540E\uFF0C\u6682\u7F13\u7684\u5361\u7247\u624D\u4F1A\u53D1\u9001\u3002",
       needsYouHoldMaxLabel: "\u6700\u957F\u6682\u7F13\u65F6\u95F4",
@@ -2453,7 +2461,8 @@ ${value}` : value;
       taskUsageHint: "/usage \u53EA\u8BFB\u53D6\u5185\u5B58\u4E2D\u7684\u4E25\u683C\u8BA1\u6570\u5668\uFF0C\u4E0D\u505A\u78C1\u76D8\u626B\u63CF\uFF1B\u53EA\u8BFB\u8BBF\u5BA2\u4E0D\u53EF\u67E5\u770B\u7528\u91CF\uFF0C\u8BA1\u6570\u5668\u5C1A\u672A\u5C31\u7EEA\u65F6\u663E\u793A\u201C\u6682\u4E0D\u53EF\u7528\u201D\u800C\u4E0D\u4F1A\u4E2D\u65AD\u3002",
       groupReadOnlyLabel: "\u53EA\u8BFB\u7FA4\u6210\u5458\u767D\u540D\u5355\uFF08oc_\u7FA4=ou_\u6210\u5458\uFF09",
       groupReadOnlyCount: "{count} \u4E2A\u53EA\u8BFB\u5BF9",
-      groupReadOnlyHint: "\u6BCF\u884C\u4E00\u6761\u89C4\u8303\u683C\u5F0F oc_\u7FA4chat_id=ou_\u6210\u5458open_id\uFF0C\u652F\u6301 # \u6CE8\u91CA\uFF1B\u7A7A\u884C\u4E0E\u65E0\u6548\u884C\u5FFD\u7565\uFF0C\u91CD\u590D\u5BF9\u53BB\u91CD\uFF0C\u6700\u591A\u4FDD\u7559 500 \u6761\uFF0C\u4FDD\u5B58\u65F6\u7EDF\u4E00\u4E3A\u89C4\u8303\u5F62\u5F0F\u3002\u4ECD\u8981\u6C42\u8BE5\u7FA4\u5728\u7FA4\u767D\u540D\u5355\u5185\uFF0C\u4E14\u8BE5\u6210\u5458\u76F4\u63A5 @\u673A\u5668\u4EBA\u3002",
+      groupReadOnlyPlaceholder: "oc_xxxxxxxxxxxxxxxx=ou_xxxxxxxxxxxxxxxx\n# \u6CE8\u91CA",
+      groupReadOnlyHint: "\u6BCF\u884C\u4E00\u6761\u89C4\u8303\u683C\u5F0F oc_\u7FA4chat_id=ou_\u6210\u5458open_id\uFF08\u9017\u53F7\u4E0D\u662F\u5206\u9694\u7B26\uFF09\uFF0C\u652F\u6301 # \u6CE8\u91CA\uFF1B\u7A7A\u884C\u4E0E\u65E0\u6548\u884C\u5FFD\u7565\uFF0C\u91CD\u590D\u5BF9\u53BB\u91CD\uFF0C\u6700\u591A\u4FDD\u7559 500 \u6761\uFF0C\u4FDD\u5B58\u65F6\u7EDF\u4E00\u4E3A\u89C4\u8303\u5F62\u5F0F\u3002\u4ECD\u8981\u6C42\u8BE5\u7FA4\u5728\u7FA4\u767D\u540D\u5355\u5185\uFF0C\u4E14\u8BE5\u6210\u5458\u76F4\u63A5 @\u673A\u5668\u4EBA\u3002\u53EA\u8BFB\u6210\u5458\u65E0\u9700\u52A0\u5165\u7FA4\u53D1\u9001\u8005\u767D\u540D\u5355\uFF1B\u540C\u4E00\u8D26\u53F7\u82E5\u5728\u7FA4\u53D1\u9001\u8005\u767D\u540D\u5355\u5185\u5219\u6309\u5168\u6743\u5904\u7406\u3002",
       groupReadOnlyBoundaryNote: "\u5B89\u5168\u8FB9\u754C\uFF1A[FEISHU_READ_ONLY_GROUP_MEMBER] \u53EA\u8BFB\u7FA4\u6210\u5458\u662F\u6865\u63A5\u5C42\u786C\u9694\u79BB + \u58F0\u660E\u6807\u8BB0\uFF0C\u4E0D\u662F Orca Agent \u5DE5\u5177\u6C99\u7BB1\u3002\u540C\u4E00\u6210\u5458\u540C\u65F6\u5728\u666E\u901A\u7FA4\u6210\u5458\u767D\u540D\u5355\u4E2D\u65F6\uFF0C\u4EE5\u5168\u6743\u53D1\u9001\u8005\u8EAB\u4EFD\u4F18\u5148\uFF1B\u53EA\u8BFB\u6210\u5458\u53EA\u80FD\u8FDB\u884C\u7EAF\u6587\u672C\u95EE\u7B54\u4E0E /help\uFF0C\u63A7\u5236\u6307\u4EE4\u3001\u4E91\u6587\u6863\u76F4\u8BFB\u3001\u6587\u6863\u56DE\u4F20\u3001\u672C\u5730\u6587\u4EF6/\u56FE\u7247\u56DE\u4F20\u4E0E\u51B3\u7B56\u5361\uFF08Needs you\uFF09\u5747\u7531\u6865\u63A5\u5C42\u62D2\u7EDD\u3002",
       groupThreadStickyLabel: "\u5168\u6743\u53D1\u9001\u8005\u5728\u5DF2\u7ED1\u5B9A\u8BDD\u9898\u5185\u514D @ \u7EED\u804A",
       groupThreadStickyHint: "\u9ED8\u8BA4\u5173\u95ED\uFF1B\u4EC5\u5728\u201C\u5141\u8BB8\u7FA4\u804A\u201D\u4E0E\u201C\u6309\u8BDD\u9898\u9694\u79BB\u4F1A\u8BDD\u201D\u90FD\u5F00\u542F\u65F6\u53EF\u7528\u3002\u5F00\u542F\u540E\uFF0C\u5DF2\u5728\u7FA4\u6210\u5458\u767D\u540D\u5355\u4E2D\u7684\u5168\u6743\u53D1\u9001\u8005\u53EF\u5728\u673A\u5668\u4EBA\u5DF2\u53C2\u4E0E\u4E14\u5DF2\u7ED1\u5B9A\u7684\u540C\u4E00\u8BDD\u9898\u5185\u7EE7\u7EED\u53D1\u6D88\u606F\uFF08\u65E0\u9700\u518D\u6B21 @\u673A\u5668\u4EBA\uFF09\uFF0C\u5E76\u6CBF\u7528\u8BE5\u8BDD\u9898\u65E2\u6709 Orca \u4F1A\u8BDD\u3002\u672A\u7ED1\u5B9A\u8BDD\u9898\u3001\u7FA4\u4E3B\u65F6\u95F4\u7EBF\u6216\u53EA\u8BFB\u6210\u5458\u6D88\u606F\u4F1A\u88AB\u9759\u9ED8\u4E22\u5F03\uFF0C\u4E0D\u4F1A\u65B0\u5EFA\u4F1A\u8BDD\u3002",
@@ -3079,7 +3088,7 @@ ${value}` : value;
       needsYouRulesTitle: "Needs you Decision Cards & Task Controls",
       needsYouRulesDesc: "Presence-aware hold for decision cards, optional in-app urgent reminders, multi-select answers, and task stop/usage commands. Every addition is optional and quiet by default.",
       needsYouHoldLabel: "Hold Needs you decision cards while the desktop is active",
-      needsYouHoldHint: "Off by default. When on, a card is held only while the read-only desktop presence probe confirms active use; macOS uses read-only ioreg and Windows uses a fixed read-only PowerShell/CIM query, cached for 15 seconds. If the probe is unsupported, fails or returns unknown, the card is sent immediately without blocking the task; the maximum hold cap also releases it.",
+      needsYouHoldHint: "Off by default. When on, a card is held only while the read-only desktop presence probe confirms active use; macOS uses read-only ioreg and Windows uses a fixed read-only PowerShell query (GetLastInputInfo / OpenInputDesktop), cached for 15 seconds. If the probe is unsupported, fails or returns unknown, the card is sent immediately without blocking the task; the maximum hold cap also releases it.",
       needsYouIdleLabel: "Desktop idle threshold (release held cards)",
       needsYouIdleHint: "Default 5 minutes, range 1\u201360; a held card is sent once the desktop stays idle for this threshold.",
       needsYouHoldMaxLabel: "Maximum hold time",
@@ -3102,7 +3111,8 @@ ${value}` : value;
       taskUsageHint: "/usage reads strictly in-memory worker counters without scanning disk; read-only members cannot view usage, and counters not ready yet show \u201Cunavailable\u201D without failing.",
       groupReadOnlyLabel: "Read-only group member allowlist (oc_group=ou_member)",
       groupReadOnlyCount: "{count} read-only pair(s)",
-      groupReadOnlyHint: "One canonical oc_group_chat_id=ou_member_open_id per line; # comments supported. Blank and invalid lines are ignored, duplicates collapse, at most 500 entries, and saving canonicalizes the text. The group must still be in the group allowlist and the member must directly @mention the bot.",
+      groupReadOnlyPlaceholder: "oc_xxxxxxxxxxxxxxxx=ou_xxxxxxxxxxxxxxxx\n# comment",
+      groupReadOnlyHint: "One canonical oc_group_chat_id=ou_member_open_id per line (commas are not separators); # comments supported. Blank and invalid lines are ignored, duplicates collapse, at most 500 entries, and saving canonicalizes the text. The group must still be in the group allowlist and the member must directly @mention the bot. Read-only members do not need to be in the group sender allowlist; the same account in that allowlist is treated as full-trust.",
       groupReadOnlyBoundaryNote: "Security boundary: [FEISHU_READ_ONLY_GROUP_MEMBER] marks bridge-layer hard isolation plus a declaration tag \u2014 it is not an Orca Agent tool sandbox. If the same member is also in the normal group member allowlist, the full-trust sender identity takes precedence; read-only members may only use pure-text Q&A and /help, while control commands, cloud document reading/return, local file/image return and decision cards (Needs you) are refused by the bridge.",
       groupThreadStickyLabel: "Full-trust senders continue a bound topic without @mention",
       groupThreadStickyHint: "Off by default; available only when both \u201CAllow group chats\u201D and \u201CIsolate Orca session per topic thread\u201D are on. When on, a full-trust sender in the group member allowlist may continue messaging inside the same topic the bot already participates in and is bound to, without @mentioning again, reusing that topic\u2019s existing Orca session. Unbound topics, the group main timeline and read-only member messages are silently dropped and never create a new session.",
@@ -3930,7 +3940,7 @@ ${value}` : value;
     const [upgradeError, setUpgradeError] = d2(null);
     const [probeBusy, setProbeBusy] = d2(false);
     const [probeError, setProbeError] = d2(null);
-    const [dismissingChatId, setDismissingChatId] = d2(null);
+    const [dismissingChatIds, setDismissingChatIds] = d2(() => /* @__PURE__ */ new Set());
     h2(() => {
       setUpgradePreset("standard");
       setUpgradeResult(null);
@@ -3938,7 +3948,7 @@ ${value}` : value;
       setUpgradeBusy(false);
       setProbeBusy(false);
       setProbeError(null);
-      setDismissingChatId(null);
+      setDismissingChatIds(/* @__PURE__ */ new Set());
     }, [config.id]);
     const history = profileStatus?.refusedHistory ?? [];
     const readOnlyCount = parseGroupReadOnlyAllowlistText(draft.groupReadOnlyAllowlist).length;
@@ -4018,7 +4028,7 @@ ${value}` : value;
     };
     const dismissDiscovered = async (chatId) => {
       const requested = config.id;
-      setDismissingChatId(chatId);
+      setDismissingChatIds((current) => new Set(current).add(chatId));
       try {
         const result = await request("groups.discovered.dismiss", {
           ...requested ? { profileId: requested } : {},
@@ -4034,7 +4044,13 @@ ${value}` : value;
         if (profileIdRef.current !== requested) return;
         props.notify(describeError(error, tr("discoveredDismissFailed")), "danger");
       } finally {
-        if (profileIdRef.current === requested) setDismissingChatId(null);
+        if (profileIdRef.current === requested) {
+          setDismissingChatIds((current) => {
+            const next = new Set(current);
+            next.delete(chatId);
+            return next;
+          });
+        }
       }
     };
     const visibleUpgrade = upgradeResult && upgradeResult.profileId === config.id ? upgradeResult : null;
@@ -4124,7 +4140,7 @@ ${value}` : value;
               class: "textarea",
               rows: 3,
               value: draft.groupReadOnlyAllowlist,
-              placeholder: "oc_xxxxxxxxxxxxxxxx=ou_xxxxxxxxxxxxxxxx\n# \u6CE8\u91CA",
+              placeholder: tr("groupReadOnlyPlaceholder"),
               disabled: !draft.groupsEnabled,
               onInput: (event) => props.onDraftChange({ groupReadOnlyAllowlist: event.currentTarget.value })
             }
@@ -4164,7 +4180,7 @@ ${value}` : value;
           discoveredGroups.slice(0, 20).map((group) => {
             const alreadySaved = config.groupAllowlist.includes(group.chatId);
             const inDraft = draftGroupIds.has(group.chatId);
-            const dismissing = dismissingChatId === group.chatId;
+            const dismissing = dismissingChatIds.has(group.chatId);
             return /* @__PURE__ */ u3("div", { class: "discovered-row", children: [
               /* @__PURE__ */ u3("div", { class: "audit-info", children: [
                 /* @__PURE__ */ u3("div", { class: "audit-head", children: [

@@ -12,12 +12,12 @@ Based on `main @ cd510ab35685c9ce3137498a762396f947b3a4a2`, integrating Phase 1 
 
 ### 新增 / Added
 
-- **A1 Needs you 在场暂缓**：开启后，桌面活跃时暂缓决策卡，空闲达到阈值后补发（macOS 只读 `ioreg`、Windows 固定只读 PowerShell/CIM、15 秒缓存、未知即发、最长暂缓到点强制发送）。`needsYouHoldWhenActive`（默认关闭，需手动开启）、`needsYouIdleMinutes`（1–60，默认 5）、`needsYouHoldMaxMinutes`（1–240，默认 10）。
-  - **A1 needs-you presence hold**: `needsYouHoldWhenActive` is off by default (opt-in); when enabled, holds decision cards while the desktop is active and releases them after an idle threshold (macOS read-only `ioreg`, fixed Windows PowerShell/CIM, 15 s cache, unknown sends immediately, max hold force-sends). Config fields as above.
+- **A1 Needs you 在场暂缓**：开启后，桌面活跃时暂缓决策卡，空闲达到阈值后补发（macOS 只读 `ioreg`、Windows 固定只读 PowerShell（`GetLastInputInfo` / `OpenInputDesktop`）、15 秒缓存、未知即发、最长暂缓到点强制发送）。`needsYouHoldWhenActive`（默认关闭，需手动开启）、`needsYouIdleMinutes`（1–60，默认 5）、`needsYouHoldMaxMinutes`（1–240，默认 10）。
+  - **A1 needs-you presence hold**: `needsYouHoldWhenActive` is off by default (opt-in); when enabled, holds decision cards while the desktop is active and releases them after an idle threshold (macOS read-only `ioreg`, fixed Windows PowerShell (`GetLastInputInfo` / `OpenInputDesktop`), 15 s cache, unknown sends immediately, max hold force-sends). Config fields as above.
 - **A2 应用内加急**：`needsYouUrgentMode`（`off` 默认 / `on-timeout` / `always`）与 `needsYouUrgentAfterMinutes`（1–120，默认 10）；每轮次最多一次、不重试、缺 `im:message.urgent` 时优雅降级，绝不预申请该 scope。
   - **A2 in-app urgent**: modes `off` (default) / `on-timeout` / `always` with delay 1–120 (default 10); at most once per round, never retried, graceful degradation when `im:message.urgent` is missing, never pre-requested.
-- **A3 多选决策卡**：Card 2.0 多选表单（2–6 项），约 2.2 秒原地变绿，服务端重新 `orca bot item show` 复核，空选择拒绝，固定回调类顺序（self-check → stop → 多选 → 单选）。
-  - **A3 multi-select decision cards**: Card 2.0 form (2–6 options), ~2.2 s in-place green, server-side `orca bot item show` recheck, empty rejection and fixed callback class order.
+- **A3 多选决策卡**：问题标记为多选（`multiSelect`）时渲染 Card 2.0 多选表单（最多显示 6 个选项，超过 6 个截断并提示未显示数量），约 2.2 秒原地变绿，服务端重新 `orca bot item show` 复核，空选择拒绝，固定回调类顺序（self-check → stop → 多选 → 单选）。
+  - **A3 multi-select decision cards**: when the question is marked multiSelect, Card 2.0 renders a form with up to 6 options (more than 6 are truncated with a notice), ~2.2 s in-place green, server-side `orca bot item show` recheck, empty rejection and fixed callback class order.
 - **A4 任务控制**：`/stop` 零 token 抢占队列并按原触发者/DM 白名单 Owner 授权停止；`/usage` 仅输出内存严格计数、零磁盘扫描；只读成员不可用。
   - **A4 task control**: `/stop` zero-token queue preemption with sender/owner authorization; `/usage` strict memory-only counters with zero disk scan; read-only members refused.
 - **B1 只读群成员层**：`groupReadOnlyAllowlist`（`oc_<chatId>=<ou_openId>`，最多 500 条）；**桥接层硬隔离 + `[FEISHU_READ_ONLY_GROUP_MEMBER]` 声明，不是 Orca Agent 工具沙盒**；只读成员仅纯文本问答与 `/help`，控制指令/云文档/本地图片与文件回传/引用/群历史/决策卡均由桥接层拒绝，全权发送者优先。
@@ -26,8 +26,8 @@ Based on `main @ cd510ab35685c9ce3137498a762396f947b3a4a2`, integrating Phase 1 
   - **B2 sticky topic binding**: off by default; full-trust senders only, existing bound topic only; read-only/unbound/main timeline silently dropped; no new chats.
 - **B3/B4/B5 接入工具**：`app.upgradeUrl` 权限升级预设（`standard` / `group-history` / `urgent`，仅官方 `open.feishu.cn` / `open.larksuite.com` `/page/launcher`）、`probe.send` 决策卡往返自检、候选群发现元数据（`groups.discovered.dismiss`）。
   - **B3/B4/B5 onboarding tools**: upgrade presets (official launcher URLs only), round-trip self-check, discovered group metadata and dismiss.
-- **E1 撤回取消文案**：撤回等待中的决策卡使用更温和的「已取消」（`cancelled`），与 `/stop` / 停止按钮的「已停止」区分。
-  - **E1 recall wording**: recall of a waiting decision card shows gentler `cancelled`, distinct from `/stop` / stop button.
+- **E1 撤回取消文案**：源消息撤回时，将该轮已发送的进度卡片收尾为灰色「💬 回复 / 已取消」（`cancelled`），与 `/stop` / 停止按钮的「⏹ 已停止」区分；决策卡不走该路径。
+  - **E1 recall wording**: when the source message is recalled, that round's progress card ends with grey "💬 reply / cancelled", distinct from `/stop` / stop button "⏹ stopped"; decision cards do not use this path.
 - **E2 暂缓表清理收紧**：`pruneUnseenPresenceHolds` 仅在事项仍为 `needs_you`、ask 身份匹配且由本应用配置 Bot 拥有时才保留暂缓项，避免已转交/易主事项被旧暂缓项误拦。
   - **E2 hold pruning**: unseen presence holds are retained only when the item is still `needs_you`, the ask identity matches and a configured bot owns it.
 - **E3 回调顺序测试**：worker 测试覆盖 self-check、stop、多选表单与单选的固定分流顺序及冲突 payload 授权校验。

@@ -139067,7 +139067,7 @@ function groupRecentContextLimit(config, chatId) {
 }
 var MAX_ROUTABLE_BOTS = 20;
 var MAX_GROUP_READ_ONLY_ALLOWLIST = 500;
-var GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=]{1,200})=(ou_[^\s=]{1,200})$/;
+var GROUP_READ_ONLY_PATTERN = /^(oc_[^\s=,]{1,200})=(ou_[^\s=,]{1,200})$/;
 function normalizeGroupReadOnlyAllowlist(raw) {
   if (typeof raw === "string") return normalizeGroupReadOnlyAllowlist([raw]);
   if (!Array.isArray(raw)) return [];
@@ -145635,7 +145635,9 @@ function clean(value, maxLength) {
   ).trim();
 }
 function owningConfiguredBot(item, allowedBots) {
-  const owner = item.owner?.name?.trim();
+  const rawOwner = item.owner?.name;
+  if (typeof rawOwner !== "string") return null;
+  const owner = rawOwner.trim();
   if (!owner) return null;
   return allowedBots.find((name) => name.toLowerCase() === owner.toLowerCase()) ?? null;
 }

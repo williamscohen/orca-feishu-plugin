@@ -98,7 +98,7 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
 
   const [probeBusy, setProbeBusy] = useState(false)
   const [probeError, setProbeError] = useState<string | null>(null)
-  const [dismissingChatId, setDismissingChatId] = useState<string | null>(null)
+  const [dismissingChatIds, setDismissingChatIds] = useState<Set<string>>(() => new Set())
 
   useEffect(() => {
     setUpgradePreset('standard')
@@ -107,7 +107,7 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
     setUpgradeBusy(false)
     setProbeBusy(false)
     setProbeError(null)
-    setDismissingChatId(null)
+    setDismissingChatIds(new Set())
   }, [config.id])
 
   const history = profileStatus?.refusedHistory ?? []
@@ -193,7 +193,7 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
 
   const dismissDiscovered = async (chatId: string): Promise<void> => {
     const requested = config.id
-    setDismissingChatId(chatId)
+    setDismissingChatIds((current) => new Set(current).add(chatId))
     try {
       const result = await request('groups.discovered.dismiss', {
         ...(requested ? { profileId: requested } : {}),
@@ -209,7 +209,13 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
       if (profileIdRef.current !== requested) return
       props.notify(describeError(error, tr('discoveredDismissFailed')), 'danger')
     } finally {
-      if (profileIdRef.current === requested) setDismissingChatId(null)
+      if (profileIdRef.current === requested) {
+        setDismissingChatIds((current) => {
+          const next = new Set(current)
+          next.delete(chatId)
+          return next
+        })
+      }
     }
   }
 
@@ -313,7 +319,7 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
             class="textarea"
             rows={3}
             value={draft.groupReadOnlyAllowlist}
-            placeholder={'oc_xxxxxxxxxxxxxxxx=ou_xxxxxxxxxxxxxxxx\n# 注释'}
+            placeholder={tr('groupReadOnlyPlaceholder')}
             disabled={!draft.groupsEnabled}
             onInput={(event) =>
               props.onDraftChange({ groupReadOnlyAllowlist: event.currentTarget.value })
@@ -361,7 +367,7 @@ export function AccessTab(props: ConsoleProps): JSX.Element {
             {discoveredGroups.slice(0, 20).map((group) => {
               const alreadySaved = config.groupAllowlist.includes(group.chatId)
               const inDraft = draftGroupIds.has(group.chatId)
-              const dismissing = dismissingChatId === group.chatId
+              const dismissing = dismissingChatIds.has(group.chatId)
               return (
                 <div class="discovered-row" key={group.chatId}>
                   <div class="audit-info">

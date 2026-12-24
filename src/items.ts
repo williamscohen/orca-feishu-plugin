@@ -464,7 +464,9 @@ export function owningConfiguredBot(
   item: Pick<OrcaItem, 'owner'>,
   allowedBots: readonly string[]
 ): string | null {
-  const owner = item.owner?.name?.trim()
+  const rawOwner = item.owner?.name
+  if (typeof rawOwner !== 'string') return null
+  const owner = rawOwner.trim()
   if (!owner) return null
   return allowedBots.find((name) => name.toLowerCase() === owner.toLowerCase()) ?? null
 }

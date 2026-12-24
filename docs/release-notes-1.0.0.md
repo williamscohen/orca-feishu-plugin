@@ -6,7 +6,7 @@
 
 ### A1 Needs you 在场暂缓
 - 新增可选配置：`needsYouHoldWhenActive`（默认关闭 / `false`，需手动开启）、`needsYouIdleMinutes`（1–60，默认 5）、`needsYouHoldMaxMinutes`（1–240，默认 10）。
-- 开启后，桌面活跃时先把待推送的 `Needs you` 决策卡放入内存暂缓表；桌面连续空闲达到阈值后补发；关闭时直接发送。macOS 使用只读 `ioreg`，Windows 使用固定只读 PowerShell/CIM，结果缓存 15 秒，不接受用户输入。
+- 开启后，桌面活跃时先把待推送的 `Needs you` 决策卡放入内存暂缓表；桌面连续空闲达到阈值后补发；关闭时直接发送。macOS 使用只读 `ioreg`，Windows 使用固定只读 PowerShell（`GetLastInputInfo` / `OpenInputDesktop`），结果缓存 15 秒，不接受用户输入。
 - 探针不可用、失败或状态未知时**立即发送**；达到最长暂缓时间即使持续活跃也强制发送；并发扫描/刷新与补发不会重复发送同一张卡片；关闭开关、断连或删除应用时清空暂缓表并跳过已失效/已答复/非本应用 Bot 的卡片。手动 `/items` 不受暂缓影响。
 
 ### A2 应用内加急
@@ -15,7 +15,7 @@
 - 缺少 `im:message.urgent` 权限或接口不可用时按连接静默降级并只记录一次告警，不阻塞决策卡发送或答复。`TENANT_SCOPES` 保持 9 项，**绝不预申请** `im:message.urgent`。
 
 ### A3 多选决策卡
-- Card 2.0 决策卡在问题有 2–6 个选项时渲染为多选表单（`fb_ask_submit` + `fb_opt_0..N`）；返回卡片保持 Card 2.0 → Card 1.0 降级能力。
+- Card 2.0 决策卡在问题标记为多选（`multiSelect`）且至少有 1 个选项时渲染为多选表单（`fb_ask_submit` + `fb_opt_0..N`），最多显示 6 个选项；超过 6 个选项会截断并提示「还有 N 个选项，未在卡片中显示」。返回卡片保持 Card 2.0 → Card 1.0 降级能力。
 - 提交后校验操作人 DM 白名单、应用与 Bot 归属、事项与卡片注册表，服务端重新执行 `orca bot item show` 复核真实选项并回写所选标签；空选择拒绝；成功时约 2.2 秒内原地变绿（即使回调预算超时，后台答复也会更新被点击卡片）。
 - 回调按固定类别顺序处理：self-check → stop → 多选表单 → 单选答复；冲突 payload 不能绕过授权。
 
@@ -26,7 +26,7 @@
 - `/help` 同步列出 `/stop`、`/usage`。
 
 ### B1 只读群成员层（桥接层硬隔离，非 Agent 工具沙盒）
-- 新增 `groupReadOnlyAllowlist`（逗号/换行分隔 `oc_<chatId>=<ou_openId>`，规范化去重，最多 500 条）。
+- 新增 `groupReadOnlyAllowlist`（每行一条 `oc_<chatId>=<ou_openId>`，逗号不是分隔符，规范化去重，最多 500 条）。
 - **明确边界**：这是**桥接层的硬隔离 + `[FEISHU_READ_ONLY_GROUP_MEMBER]` 声明，不是 Orca Agent 工具沙盒**。桥接层主动拒绝只读成员的超范围能力，但 Agent 仍运行在 Orca 自身权限模型内。
 - 仅接受群白名单内、直接 @机器人、非 `owner-dm` 模式下的只读成员消息；同一账号同时在完整群发送者白名单时按全权处理（**全权发送者优先**）。
 - 只读成员仅能做纯文本问答与 `/help`；使用独立 `ro` 映射命名空间；`/<BotName>` 不切换 Bot，只剥离前缀交给主 Bot；回复始终群内纯文本引用发送，不私聊、不附 AppLink。
@@ -45,7 +45,7 @@
 
 ### 控制台整合、随访项与发版准备
 - **双语 5 页签控制台**：概览新增 v1.0 能力概览卡片、`/stop` `/usage` 最近任务与「已取消」状态；路由页新增 Needs you / 加急 / 任务控制卡片、群话题粘性开关与禁用提示；安全与访问页新增只读群成员文本域与边界提示、候选群、自检与升级链接卡片；中英文词条键集合与占位符对等。
-- **E1 撤回取消文案**：撤回等待中的决策卡通过 `ProgressCards.cancel` 显示灰色「💬 回复」+「已取消」，与 `/stop`、停止按钮的「⏹ 已停止」区分；仍复用 Owner 授权门与幂等性。
+- **E1 撤回取消文案**：源消息撤回时，该轮已发送的进度卡片通过 `ProgressCards.cancel` 收尾为灰色「💬 回复」+「已取消」（`cancelled`），与 `/stop`、停止按钮的「⏹ 已停止」区分；决策卡不走该路径。仍复用 Owner 授权门与幂等性。
 - **E2 `pruneUnseenPresenceHolds` 收紧**：清理未见暂缓项时增加 `owningConfiguredBot` 判定，只有仍为 `needs_you`、ask 身份一致且由本应用配置 Bot 拥有的事项才保留，避免转交/易主事项被旧暂缓项误拦。
 - **E3 回调顺序测试**：worker 端新增/扩展测试覆盖 self-check、stop、多选表单与单选固定顺序、授权优先及冲突 payload。
 - **版本与文档**：`package.json`、`package-lock.json`（仅版本字段）、`orca-plugin.json` 升至 `1.0.0`；更新 `assets/screenshots/` 6 张截图（1440×960 RGB PNG，合计 998,118 字节）；新增 `README.en.md`、`CHANGELOG.md`、`docs/release-notes-1.0.0.en.md`，更新 `README.md`、`docs/listing-materials.md` 与 `orca-plugin.json` 截图元数据。**发布说明保持草稿/待发布，未打 tag、未创建 Release。**

@@ -70,6 +70,16 @@ test('v1 config: read-only allowlist normalizes, dedupes and caps at 500', () =>
     normalizeGroupReadOnlyAllowlist(['oc_b=ou_2', 'oc_b=ou_2', 42, 'oc_d=ou_4']),
     ['oc_b=ou_2', 'oc_d=ou_4']
   )
+  // One entry per line only: a comma is not a separator and never leaks into
+  // either id, so comma-joined or comma-containing lines are all rejected.
+  for (const bad of [
+    'oc_a=ou_1,oc_b',
+    'oc_a,oc_b=ou_1',
+    'oc_a=ou_1,oc_b=ou_2',
+    'oc_a=ou_1, ou_2=oc_c',
+  ]) {
+    assert.deepEqual(normalizeGroupReadOnlyAllowlist(bad), [], bad)
+  }
   const many = Array.from({ length: 520 }, (_, index) => `oc_${index}=ou_${index}`)
   const capped = normalizeGroupReadOnlyAllowlist(many)
   assert.equal(capped.length, MAX_GROUP_READ_ONLY_ALLOWLIST)

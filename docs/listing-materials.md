@@ -28,14 +28,16 @@ or Lark.
   while the desktop is active, decision cards are held in a bounded memory table
   and released after idle or max hold (`needsYouIdleMinutes` 1–60 default 5,
   `needsYouHoldMaxMinutes` 1–240 default 10). macOS uses read-only `ioreg`,
-  Windows a fixed read-only PowerShell/CIM command, cached 15 s; unknown or
-  unavailable sends immediately; max hold force-sends.
+  Windows a fixed read-only PowerShell probe (`GetLastInputInfo` /
+  `OpenInputDesktop`), cached 15 s; unknown or unavailable sends immediately;
+  max hold force-sends.
 - **In-app urgent (A2)**: `off` / `on-timeout` / `always`
   (`needsYouUrgentAfterMinutes` 1–120 default 10); at most once per round and
   never retried; missing `im:message.urgent` degrades per connection without
   blocking the card or resending answers. Never pre-requested by default QR.
-- **Multi-select decision cards (A3)**: Card 2.0 multi-select forms for 2–6
-  options; empty selections rejected; server re-resolves via
+- **Multi-select decision cards (A3)**: when the question is marked
+  multiSelect, Card 2.0 multi-select forms show up to 6 options (beyond 6 are
+  truncated with a notice); empty selections rejected; server re-resolves via
   `orca bot item show`; valid submit turns the clicked card green in place in
   ~2.2 s; fixed callback class order (self-check → stop → multi → single).
 - **Task control (A4)**: stop button on running progress/streaming cards;
@@ -71,7 +73,8 @@ or Lark.
 - **Restart recovery & recall**: persisted minimal open-run metadata recovers
   unexpired watches after restart with four terminal classes
   (`completed`/`failed`/`chat_closed`/`expired`), bounded `deliveredRefs`
-  idempotency, recall cancellation with gentler cancelled wording (E1).
+  idempotency, recall cancellation ending the round's progress card with
+  gentler cancelled wording (E1).
 - **Real bot avatar, observability and docs**: validated data-URI avatar,
   memory-only metrics, redacted in-memory diagnostic logs with filters, copy
   and clear, and bounded plain-text cloud doc/wiki reading.
@@ -150,7 +153,8 @@ characters. `orca plugin validate .` and `orca plugin check .` pass.
     card shows `已恢复 1 个任务`), Needs-you banner, v1.0 capability overview
     card (explicitly stating the read-only layer is not an Agent tool sandbox),
     Version & Updates (`v1.0.0`), recent tasks including `/stop` and a
-    cancelled row (`已取消`, `💬 回复`), and onboarding command chips.
+    cancelled row (command kind as title, amber `已取消` status badge), and
+    onboarding command chips.
   - **Routing & replies** (`routing-light.png`, `routing-dark.png`): the v1.0
     Needs-you & task-control card (`在场暂缓` switch, idle/max-hold sliders,
     urgent three-choice cards with `超时未答复提醒` selected, delay slider,

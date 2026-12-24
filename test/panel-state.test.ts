@@ -1679,13 +1679,81 @@ test('v1.0 optional fields are dirty, auto-saved and deserialized independently'
   assert.equal(settled.needsYouUrgentMode, 'off')
 
   const rolledBack = rollbackDiscreteDraft(
-    { ...draft, needsYouHoldWhenActive: true, needsYouUrgentMode: 'always' },
-    { needsYouHoldWhenActive: true, needsYouUrgentMode: 'always' },
+    {
+      ...draft,
+      needsYouHoldWhenActive: true,
+      needsYouIdleMinutes: 8,
+      needsYouHoldMaxMinutes: 20,
+      needsYouUrgentMode: 'always',
+      needsYouUrgentAfterMinutes: 15,
+      groupThreadSticky: true
+    },
+    {
+      needsYouHoldWhenActive: true,
+      needsYouIdleMinutes: 8,
+      needsYouHoldMaxMinutes: 20,
+      needsYouUrgentMode: 'always',
+      needsYouUrgentAfterMinutes: 15,
+      groupThreadSticky: true
+    },
     CONFIG,
-    ['needsYouHoldWhenActive', 'needsYouUrgentMode']
+    [
+      'needsYouHoldWhenActive',
+      'needsYouIdleMinutes',
+      'needsYouHoldMaxMinutes',
+      'needsYouUrgentMode',
+      'needsYouUrgentAfterMinutes',
+      'groupThreadSticky'
+    ]
   )
   assert.equal(rolledBack.needsYouHoldWhenActive, false)
+  assert.equal(rolledBack.needsYouIdleMinutes, 5)
+  assert.equal(rolledBack.needsYouHoldMaxMinutes, 10)
   assert.equal(rolledBack.needsYouUrgentMode, 'off')
+  assert.equal(rolledBack.needsYouUrgentAfterMinutes, 10)
+  assert.equal(rolledBack.groupThreadSticky, false)
+
+  // A newer edit to one of these fields is never undone by an older failure.
+  const newer = {
+    ...draft,
+    needsYouIdleMinutes: 9,
+    needsYouHoldMaxMinutes: 21,
+    needsYouUrgentAfterMinutes: 16
+  }
+  const newerRolledBack = rollbackDiscreteDraft(
+    newer,
+    { needsYouIdleMinutes: 8, needsYouHoldMaxMinutes: 20, needsYouUrgentAfterMinutes: 15 },
+    CONFIG,
+    ['needsYouIdleMinutes', 'needsYouHoldMaxMinutes', 'needsYouUrgentAfterMinutes']
+  )
+  assert.equal(newerRolledBack.needsYouIdleMinutes, 9)
+  assert.equal(newerRolledBack.needsYouHoldMaxMinutes, 21)
+  assert.equal(newerRolledBack.needsYouUrgentAfterMinutes, 16)
+})
+
+test('group read-only draft keeps noncanonical text on same-value refresh and adopts changed server text', () => {
+  const previous: AppProfileView = { ...CONFIG, groupReadOnlyAllowlist: ['oc_a=ou_1'] }
+  const noncanonical = {
+    ...draftFromConfig(previous),
+    groupReadOnlyAllowlist: 'oc_a=ou_1\n# note\noc_broken,line'
+  }
+  // Same server value (a read-only push triggered by an unrelated auto-save)
+  // must not overwrite the half-typed/comment-preserving draft text.
+  const kept = mergeConfigIntoDraft(previous, noncanonical, previous, new Set())
+  assert.equal(kept.groupReadOnlyAllowlist, noncanonical.groupReadOnlyAllowlist)
+  assert.equal(isConfigDirty(kept, previous), false)
+
+  // A canonical draft stays canonical and never sticks dirty.
+  const canonical = { ...draftFromConfig(previous), groupReadOnlyAllowlist: 'oc_a=ou_1' }
+  const stable = mergeConfigIntoDraft(previous, canonical, previous, new Set())
+  assert.equal(stable.groupReadOnlyAllowlist, 'oc_a=ou_1')
+  assert.equal(isConfigDirty(stable, previous), false)
+
+  // When the server list really changes, its canonical text wins.
+  const next: AppProfileView = { ...CONFIG, groupReadOnlyAllowlist: ['oc_b=ou_2'] }
+  const adopted = mergeConfigIntoDraft(next, noncanonical, previous, new Set())
+  assert.equal(adopted.groupReadOnlyAllowlist, 'oc_b=ou_2')
+  assert.equal(isConfigDirty(adopted, next), false)
 })
 
 test('group read-only parsing canonicalizes, dedupes and enforces the 500 cap', () => {
@@ -1699,6 +1767,9 @@ test('group read-only parsing canonicalizes, dedupes and enforces the 500 cap', 
     parseGroupReadOnlyAllowlistText('oc_b=ou_y\r\noc_a=ou_x\noc_b=ou_y').length,
     2
   )
+  for (const bad of ['oc_a=ou_1,oc_b', 'oc_a,oc_b=ou_1', 'oc_a=ou_1,oc_b=ou_2']) {
+    assert.deepEqual(parseGroupReadOnlyAllowlistText(bad), [], bad)
+  }
   const many = Array.from({ length: 520 }, (_, index) => `oc_g${index}=ou_u${index}`)
   assert.equal(parseGroupReadOnlyAllowlistText(many.join('\n')).length, 500)
 
@@ -1726,6 +1797,13 @@ test('upgrade links accept only official launcher URLs with clientID and addons'
     'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc#frag',
     'https://user:pass@open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc',
     'https://open.feishu.cn:8443/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn:443/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://OPEN.FEISHU.CN/page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn\\page\\launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn/x/../page/launcher?clientID=cli_abcdefgh&addons=abc',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc%5Fdef',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc%2Fdef',
+    'https://open.feishu.cn/page/launcher?clientID=cli_abc%5Fdef&addons=abc',
     'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=a%20b',
     'https://open.feishu.cn/page/launcher?clientID=cli_abcdefgh&addons=abc\n'
   ]) {
