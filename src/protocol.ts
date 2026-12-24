@@ -100,6 +100,16 @@ export interface RefusedEntry {
 /** Feishu (China) or Lark (international). Feishu is the default. */
 export type QrDomain = 'feishu' | 'lark'
 
+/** v1.0 B3 preset bundles for existing-app permission upgrade links. */
+export type AppUpgradePreset = 'standard' | 'group-history' | 'urgent'
+
+/** v1.0 B3 result of `app.upgradeUrl`. */
+export interface AppUpgradeUrlResult extends ActionResult {
+  url?: string
+  preset?: AppUpgradePreset
+  domain?: QrDomain
+}
+
 /** One app's non-secret configuration plus its display metadata. */
 export interface AppProfileView {
   id: string
@@ -114,6 +124,10 @@ export interface AppProfileView {
   groupSenderAllowlist: string[]
   groupReplyMode: 'in-place' | 'owner-dm'
   groupThreadMode: boolean
+  /** v1.0 B1: `oc_<chat_id>=ou_<open_id>` read-only group members. Optional in Phase 1. */
+  groupReadOnlyAllowlist?: string[]
+  /** v1.0 B2: topic threads of full-trust senders may skip @-mention. Optional in Phase 1. */
+  groupThreadSticky?: boolean
   routableBots: string[]
   onItReaction: boolean
   showProgress: boolean
@@ -181,6 +195,8 @@ export interface ConfigInput {
   groupSenderAllowlist: string[]
   groupReplyMode?: 'in-place' | 'owner-dm'
   groupThreadMode?: boolean
+  groupReadOnlyAllowlist?: string[]
+  groupThreadSticky?: boolean
   routableBots?: string[]
   onItReaction?: boolean
   showProgress: boolean
@@ -342,6 +358,44 @@ export interface ProfileStatusView {
    * recent connect/reconnect recovery; absent when none were recovered.
    */
   recoveredRuns?: number
+  /** v1.0 B4: latest live round-trip self-check state. Optional in Phase 1. */
+  selfCheck?: SelfCheckView
+  /** v1.0 B5: recent refused @-mentioned groups, bounded and storage only. */
+  discoveredGroups?: DiscoveredGroupView[]
+}
+
+export type SelfCheckStatus = 'pending' | 'passed' | 'failed'
+
+/** v1.0 B4 live self-check state for one profile. Memory only, never persisted. */
+export interface SelfCheckView {
+  status: SelfCheckStatus
+  /** Epoch ms when the probe card was sent. */
+  sentAt: number
+  /** Epoch ms when the probe card was confirmed by the operator. */
+  confirmedAt?: number
+  /** Round-trip latency from send to confirmation. */
+  latencyMs?: number
+  /** Sanitized failure reason, if any. */
+  error?: string
+}
+
+/** v1.0 B4 result of `probe.send`. */
+export interface ProbeSelfCheckResult extends ActionResult {
+  status?: SelfCheckStatus
+  sentAt?: number
+  error?: string
+}
+
+/** v1.0 B5 one discovered group. Never stores message bodies. */
+export interface DiscoveredGroupView {
+  chatId: string
+  chatName?: string
+  lastSeenAt: number
+  count: number
+}
+
+export interface DiscoveredGroupsResult extends ActionResult {
+  discoveredGroups: DiscoveredGroupView[]
 }
 
 export interface StatusView {
@@ -530,6 +584,18 @@ declare module 'orca' {
     'backup.import': {
       input: { json: string; dryRun?: boolean }
       output: BackupImportResult
+    }
+    'app.upgradeUrl': {
+      input: { profileId?: string; preset: AppUpgradePreset }
+      output: AppUpgradeUrlResult
+    }
+    'probe.send': {
+      input: { profileId?: string } | undefined
+      output: ProbeSelfCheckResult
+    }
+    'groups.discovered.dismiss': {
+      input: { profileId?: string; chatId: string }
+      output: DiscoveredGroupsResult
     }
     'avatar.refresh': {
       input: { profileId?: string } | undefined

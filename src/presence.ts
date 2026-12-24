@@ -33,7 +33,7 @@ export interface PresenceProbeOptions {
 
 export const PRESENCE_CACHE_TTL_MS = 15_000
 export const PRESENCE_COMMAND_TIMEOUT_MS = 2_000
-export const PRESENCE_WIN32_TIMEOUT_MS = 4_000
+export const PRESENCE_WIN32_TIMEOUT_MS = 7_000
 
 /** Fixed, read-only Windows probe. It contains no user input or write operations. */
 export const WIN32_PRESENCE_SCRIPT = [

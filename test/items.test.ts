@@ -1165,3 +1165,34 @@ test('urgent_app request is open_id in-app only and scope errors are classified'
   assert.equal(isUrgentScopeError(null), false)
   assert.equal(isUrgentScopeError({ code: 40003, message: 'invalid user' }), false)
 })
+
+test('multi-select action without a persisted profileId still checks the registry profile', () => {
+  const registry = new DecisionCardRegistry()
+  registry.remember('om_legacy_form', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: 'chat-1',
+    askEventId: 'e9',
+    options: [],
+    title: 'Legacy',
+    createdAt: 1
+  })
+  const base = {
+    actionName: 'fb_ask_submit',
+    formValue: { fb_opt_0: true },
+    messageId: 'om_legacy_form',
+    operatorOpenId: 'ou_owner',
+    config: multiConfig(),
+    registry
+  }
+  const accepted = parseMultiSelectAction(base)
+  assert.equal(accepted.kind, 'accept')
+  // The registry owns `default`, so a callback for another profile must fail
+  // even when the persisted record omitted its own profileId.
+  const wrong = parseMultiSelectAction({
+    ...base,
+    config: multiConfig({ profileId: 'other' })
+  })
+  assert.equal(wrong.kind, 'reject')
+  if (wrong.kind === 'reject') assert.equal(wrong.message, '应用不匹配，已拒绝。')
+})

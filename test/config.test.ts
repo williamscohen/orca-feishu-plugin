@@ -54,7 +54,9 @@ test('a damaged config falls back to defaults', () => {
     needsYouIdleMinutes: 5,
     needsYouHoldMaxMinutes: 10,
     needsYouUrgentMode: 'off',
-    needsYouUrgentAfterMinutes: 10
+    needsYouUrgentAfterMinutes: 10,
+    groupReadOnlyAllowlist: [],
+    groupThreadSticky: false
   }
   assert.deepEqual(normalizeConfig(null), expected)
   assert.deepEqual(normalizeConfig('nope'), expected)
@@ -81,6 +83,8 @@ test('a valid config is normalised, including string textareas', () => {
       groupSenderAllowlist: ['ou_trusted'],
       groupReplyMode: 'in-place',
       groupThreadMode: false,
+      groupReadOnlyAllowlist: [],
+      groupThreadSticky: false,
       routableBots: [],
       onItReaction: true,
       showProgress: false,
@@ -697,4 +701,22 @@ test('decision card metadata storage keys are profile-scoped', () => {
   assert.equal(STORAGE_KEYS.decisionCards, 'decisionCards')
   assert.equal(decisionCardsKeyForProfile(DEFAULT_PROFILE_ID), 'decisionCards')
   assert.equal(decisionCardsKeyForProfile('app_x'), 'decisionCards.app_x')
+})
+
+test('optional Phase 1 and v1 fields remain outside DEFAULT_CONFIG', () => {
+  for (const key of [
+    'needsYouHoldWhenActive',
+    'needsYouIdleMinutes',
+    'needsYouHoldMaxMinutes',
+    'needsYouUrgentMode',
+    'needsYouUrgentAfterMinutes',
+    'groupReadOnlyAllowlist',
+    'groupThreadSticky'
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, key),
+      false,
+      `${key} must stay optional and not become required in DEFAULT_CONFIG`
+    )
+  }
 })

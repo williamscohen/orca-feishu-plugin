@@ -108,6 +108,7 @@ test('darwin probe uses fixed ioreg commands with a short timeout and caches for
 })
 
 test('win32 probe runs the fixed script without a shell and passes the longer timeout', async () => {
+  assert.equal(PRESENCE_WIN32_TIMEOUT_MS, 7_000)
   const calls: Array<{ file: string; args: readonly string[]; timeoutMs: number }> = []
   const probe = new PresenceProbe({
     platform: () => 'win32',

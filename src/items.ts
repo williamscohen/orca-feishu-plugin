@@ -251,7 +251,7 @@ export function parseMultiSelectAction(input: {
       log: '已拒绝决策卡多选操作：未找到卡片记录。'
     }
   }
-  if (record.profileId !== undefined && record.profileId !== input.config.profileId) {
+  if ((record.profileId ?? input.registry.profileId) !== input.config.profileId) {
     return { kind: 'reject', toast: 'error', message: '应用不匹配，已拒绝。' }
   }
   if (!matchesConfiguredBot(input.config.allowedBots, record.botName)) {
