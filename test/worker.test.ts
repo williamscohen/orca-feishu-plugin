@@ -70,6 +70,8 @@ const EMPTY_PROFILE = {
   groupSenderAllowlist: [],
   groupReplyMode: 'in-place',
   groupThreadMode: false,
+  groupReadOnlyAllowlist: [],
+  groupThreadSticky: false,
   routableBots: [],
   onItReaction: true,
   showProgress: false,
@@ -11939,4 +11941,559 @@ test('a reconnected event during a foreground wait sends one normal reply', asyn
 
 test('a reconnected event during a foreground wait sends one terminal failure notice', async () => {
   await assertParkedForegroundReconnect('error')
+})
+
+// ---------------------------------------------------------------------------
+// v1.0 Phase 1 PR B: B1–B5 worker RPC integration
+// ---------------------------------------------------------------------------
+
+const V1_ROW = {
+  uid: 'u1',
+  number: 1,
+  owner: { name: 'TestBot' },
+  title: 'v1 check',
+  status: 'needs_you',
+  chat: null,
+  question: null,
+  version: 1,
+  lastEventId: 'v1-evt',
+  updatedAt: 0
+}
+
+function selfCheckCallbackValue(card: object): Record<string, unknown> | undefined {
+  const elements = (card as { body?: { elements?: Array<Record<string, unknown>> } }).body
+    ?.elements
+  for (const element of elements ?? []) {
+    const behaviors = element.behaviors
+    if (!Array.isArray(behaviors)) continue
+    for (const behavior of behaviors) {
+      const typed = behavior as { type?: unknown; value?: Record<string, unknown> }
+      if (typed.type === 'callback' && typed.value) return typed.value
+    }
+  }
+  return undefined
+}
+
+test('v1 B3 app.upgradeUrl builds all presets for a connected app and rejects invalid input', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli(V1_ROW)
+  const { worker } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    const results: Array<Record<string, unknown>> = []
+    for (const preset of ['standard', 'group-history', 'urgent'] as const) {
+      const result = (await worker.request('app.upgradeUrl', {
+        profileId: 'default',
+        preset
+      })) as { ok: boolean; url?: string; preset?: string; domain?: string; error?: string }
+      assert.equal(result.ok, true, `${preset} should build a link`)
+      assert.equal(result.preset, preset)
+      assert.equal(result.domain, 'feishu')
+      assert.ok(
+        result.url?.startsWith('https://open.feishu.cn/page/launcher?clientID=cli_worker_test&addons='),
+        `unexpected url for ${preset}: ${result.url}`
+      )
+      results.push(result as unknown as Record<string, unknown>)
+    }
+    assert.equal(new Set(results.map((result) => result.url)).size, 3)
+
+    const invalid = (await worker.request('app.upgradeUrl', {
+      profileId: 'default',
+      preset: 'not-a-preset'
+    })) as { ok: boolean; error?: string; url?: string }
+    assert.equal(invalid.ok, false)
+    assert.match(invalid.error ?? '', /预设无效/)
+    assert.equal(invalid.url, undefined)
+
+    const missing = (await worker.request('app.upgradeUrl', {
+      profileId: 'nope',
+      preset: 'standard'
+    })) as { ok: boolean; error?: string }
+    assert.equal(missing.ok, false)
+    assert.match(missing.error ?? '', /目标应用不存在/)
+
+    await worker.request('bridge.disconnect', { profileId: 'default' })
+    const disconnected = (await worker.request('app.upgradeUrl', {
+      profileId: 'default',
+      preset: 'standard'
+    })) as { ok: boolean; error?: string; url?: string }
+    assert.equal(disconnected.ok, false)
+    assert.match(disconnected.error ?? '', /应用未连接/)
+    assert.equal(disconnected.url, undefined)
+    assert.equal(JSON.stringify(disconnected).includes('worker-secret-value'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('v1 B4 probe.send confirms in place for the owner and rejects other operators', async () => {
+  let now = 2_000_000
+  const channel = fakeChannel([])
+  const cli = fakeCli(V1_ROW)
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    itemCards: false,
+    config: { dmAllowlist: ['not-an-open-id', 'ou_user', 'ou_second'] },
+    overrides: { now: () => now }
+  })
+  try {
+    const statusBefore = (await worker.request('status.get')) as {
+      profiles: Array<{ selfCheck?: Record<string, unknown> }>
+    }
+    assert.equal(statusBefore.profiles[0]?.selfCheck, undefined)
+    const statusPostsBefore = worker.posts.filter((post) => post.event === 'status.changed').length
+
+    const sent = (await worker.request('probe.send', { profileId: 'default' })) as {
+      ok: boolean
+      status: string
+      sentAt?: number
+      error?: string
+    }
+    assert.equal(sent.ok, true)
+    assert.equal(sent.status, 'pending')
+    assert.equal(sent.sentAt, now)
+
+    const probeSend = channel.sent.at(-1)
+    assert.ok(probeSend)
+    // First explicit ou_ in the DM allowlist, never the malformed entry.
+    assert.equal(probeSend!.chatId, 'ou_user')
+    const card = probeSend!.input.card as {
+      schema?: string
+      header?: { template: string; title: { content: string } }
+      body?: { elements?: Array<Record<string, unknown>> }
+    }
+    assert.equal(card.schema, '2.0')
+    assert.equal(card.header?.template, 'blue')
+    assert.equal(card.header?.title.content, 'Feishu Bridge 往返自检')
+    const value = selfCheckCallbackValue(card)
+    assert.ok(value)
+    assert.equal(value!.kind, 'orca_self_check')
+    assert.equal(value!.profileId, 'default')
+    assert.match(String(value!.probeId), /^sc_/)
+
+    const statusPending = (await worker.request('status.get')) as {
+      profiles: Array<{
+        selfCheck?: { status: string; sentAt: number; confirmedAt?: number; latencyMs?: number }
+      }>
+    }
+    assert.equal(statusPending.profiles[0]?.selfCheck?.status, 'pending')
+    assert.equal(statusPending.profiles[0]?.selfCheck?.sentAt, now)
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'status.changed').length > statusPostsBefore,
+      true
+    )
+
+    const stranger = (await main.dispatchCardActionForTest('default', {
+      messageId: probeSend!.messageId,
+      operator: { openId: 'ou_stranger' },
+      action: { value }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(stranger?.toast?.type, 'error')
+    assert.match(stranger?.toast?.content ?? '', /仅 Owner 私聊白名单/)
+
+    const mismatch = (await main.dispatchCardActionForTest('default', {
+      messageId: probeSend!.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value: { ...value, profileId: 'other-profile' } }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(mismatch?.toast?.type, 'error')
+    assert.match(mismatch?.toast?.content ?? '', /不匹配/)
+    assert.equal((await worker.request('status.get') as any).profiles[0]?.selfCheck?.status, 'pending')
+
+    now += 5_000
+    const confirmed = (await main.dispatchCardActionForTest('default', {
+      messageId: probeSend!.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value }
+    })) as
+      | {
+          toast?: { type: string; content: string }
+          card?: {
+            type: string
+            data: {
+              header: { template: string; title: { content: string } }
+              body: { elements: Array<{ tag: string }> }
+            }
+          }
+        }
+      | undefined
+    assert.equal(confirmed?.toast?.type, 'success')
+    assert.ok(confirmed?.card)
+    assert.equal(confirmed!.card!.type, 'raw')
+    assert.equal(confirmed!.card!.data.header.template, 'green')
+    assert.match(confirmed!.card!.data.header.title.content, /✅ 往返自检通过 · 用时 5\.0s/)
+    assert.equal(confirmed!.card!.data.body.elements.some((el) => el.tag === 'button'), false)
+
+    const statusPassed = (await worker.request('status.get')) as {
+      profiles: Array<{
+        selfCheck?: {
+          status: string
+          sentAt: number
+          confirmedAt?: number
+          latencyMs?: number
+          error?: string
+        }
+      }>
+    }
+    assert.equal(statusPassed.profiles[0]?.selfCheck?.status, 'passed')
+    assert.equal(statusPassed.profiles[0]?.selfCheck?.latencyMs, 5_000)
+    assert.equal(statusPassed.profiles[0]?.selfCheck?.confirmedAt, now)
+    assert.equal(statusPassed.profiles[0]?.selfCheck?.error, undefined)
+    // The worker never creates an Orca task or extra card from the callback.
+    assert.equal(cli.calls.handoffs.length, 0)
+    assert.equal(channel.sent.length, 1)
+
+    const again = (await main.dispatchCardActionForTest('default', {
+      messageId: probeSend!.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value }
+    })) as { toast?: { type: string; content: string } } | undefined
+    assert.equal(again?.toast?.type, 'error')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('v1 B4 probe.send rejects expired probes and reports the timeout status', async () => {
+  let now = 3_000_000
+  const channel = fakeChannel([])
+  const cli = fakeCli(V1_ROW)
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    itemCards: false,
+    overrides: { now: () => now }
+  })
+  try {
+    const sent = (await worker.request('probe.send', { profileId: 'default' })) as {
+      ok: boolean
+      status: string
+    }
+    assert.equal(sent.ok, true)
+    const probeSend = channel.sent.at(-1)!
+    const value = selfCheckCallbackValue(probeSend.input.card as object)
+    assert.ok(value)
+
+    now += 10 * 60 * 1000 + 1
+    const expired = (await main.dispatchCardActionForTest('default', {
+      messageId: probeSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value }
+    })) as { toast?: { type: string; content: string }; card?: unknown } | undefined
+    assert.equal(expired?.toast?.type, 'error')
+    assert.match(expired?.toast?.content ?? '', /过期/)
+    assert.equal(expired?.card, undefined)
+
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<{ selfCheck?: { status: string; error?: string } }>
+    }
+    assert.equal(status.profiles[0]?.selfCheck?.status, 'failed')
+    assert.equal(status.profiles[0]?.selfCheck?.error, '自检超时未确认。')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('v1 B4 probe.send sanitizes send errors and refuses apps without an explicit ou_ DM target', async () => {
+  const failing = fakeChannel([])
+  failing.channel.send = async () => {
+    throw new Error('send failed token=worker-secret-value')
+  }
+  const cli = fakeCli(V1_ROW)
+  const failed = await connectedWorker({ channel: failing, cli, itemCards: false })
+  try {
+    const result = (await failed.worker.request('probe.send', { profileId: 'default' })) as {
+      ok: boolean
+      status: string
+      error?: string
+    }
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 'failed')
+    assert.ok((result.error ?? '').length > 0)
+    assert.equal((result.error ?? '').includes('worker-secret-value'), false)
+    const status = (await failed.worker.request('status.get')) as {
+      profiles: Array<{ selfCheck?: { status: string; error?: string } }>
+    }
+    assert.equal(status.profiles[0]?.selfCheck?.status, 'failed')
+    assert.ok((status.profiles[0]?.selfCheck?.error ?? '').length > 0)
+    assert.equal((status.profiles[0]?.selfCheck?.error ?? '').includes('worker-secret-value'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await failed.worker.deactivate()
+  }
+
+  const noTargetChannel = fakeChannel([])
+  const noTarget = await connectedWorker({
+    channel: noTargetChannel,
+    cli: fakeCli(V1_ROW),
+    itemCards: false,
+    config: { dmAllowlist: ['not-an-open-id'] }
+  })
+  try {
+    const result = (await noTarget.worker.request('probe.send', { profileId: 'default' })) as {
+      ok: boolean
+      status: string
+      error?: string
+    }
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 'failed')
+    assert.match(result.error ?? '', /私聊允许名单中没有可用的 ou_ 接收人/)
+    assert.equal(noTargetChannel.sent.length, 0)
+    const missing = (await noTarget.worker.request('probe.send', { profileId: 'nope' })) as {
+      ok: boolean
+      status: string
+      error?: string
+    }
+    assert.equal(missing.ok, false)
+    assert.match(missing.error ?? '', /目标应用不存在/)
+  } finally {
+    main.resetRuntimeOverrides()
+    await noTarget.worker.deactivate()
+  }
+})
+
+test('v1 B4 disconnect and profile delete clear pending self-check state', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli(V1_ROW)
+  const { worker } = await connectedWorker({ channel, cli, itemCards: false })
+  try {
+    const sent = (await worker.request('probe.send', { profileId: 'default' })) as { ok: boolean }
+    assert.equal(sent.ok, true)
+    assert.equal(
+      ((await worker.request('status.get')) as any).profiles[0]?.selfCheck?.status,
+      'pending'
+    )
+    const disconnected = (await worker.request('bridge.disconnect', { profileId: 'default' })) as {
+      ok: boolean
+    }
+    assert.equal(disconnected.ok, true)
+    const afterDisconnect = (await worker.request('status.get')) as {
+      profiles: Array<{ selfCheck?: unknown }>
+    }
+    assert.equal(afterDisconnect.profiles[0]?.selfCheck, undefined)
+
+    const offline = (await worker.request('probe.send', { profileId: 'default' })) as {
+      ok: boolean
+      status: string
+      error?: string
+    }
+    assert.equal(offline.ok, false)
+    assert.equal(offline.status, 'failed')
+    assert.match(offline.error ?? '', /应用未连接/)
+    assert.equal(
+      ((await worker.request('status.get')) as any).profiles[0]?.selfCheck?.status,
+      'failed'
+    )
+
+    const keep = (await worker.request('profile.create', { name: 'Keep' })) as {
+      ok: boolean
+      profile?: { id: string }
+    }
+    assert.equal(keep.ok, true)
+    const deleted = (await worker.request('profile.delete', { profileId: 'default' })) as {
+      ok: boolean
+    }
+    assert.equal(deleted.ok, true)
+    const afterDelete = (await worker.request('status.get')) as {
+      profiles: Array<{ selfCheck?: unknown }>
+    }
+    assert.equal(afterDelete.profiles.some((profile) => profile.selfCheck !== undefined), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('v1 B1/B2 worker saves the new fields and toggles SDK requireMention on sticky changes', async () => {
+  const policyStates: Array<Record<string, unknown>> = []
+  const channel = fakeChannel([])
+  channel.channel.updatePolicy = (policy: unknown) => {
+    policyStates.push(policy as Record<string, unknown>)
+  }
+  let connectPolicy: Record<string, unknown> | undefined
+  const cli = fakeCli(V1_ROW)
+  const { worker, host } = await connectedWorker({
+    channel,
+    cli,
+    itemCards: false,
+    config: {
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupThreadMode: true,
+      groupThreadSticky: true,
+      groupReadOnlyAllowlist: ['oc_group=ou_ro']
+    },
+    overrides: {
+      channelFactory: (options: unknown) => {
+        const typed = options as { policy?: Record<string, unknown> }
+        connectPolicy = typed.policy
+        return channel.channel
+      }
+    }
+  })
+  try {
+    const view = appOf(await worker.request('config.get'))
+    assert.deepEqual(view.groupReadOnlyAllowlist, ['oc_group=ou_ro'])
+    assert.equal(view.groupThreadSticky, true)
+    const stored = host.data().storage.config as { apps: Array<Record<string, unknown>> }
+    assert.deepEqual(stored.apps[0]!.groupReadOnlyAllowlist, ['oc_group=ou_ro'])
+    assert.equal(stored.apps[0]!.groupThreadSticky, true)
+    assert.equal(connectPolicy?.requireMention, false)
+
+    const base = {
+      appId: 'cli_worker_test',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: true,
+      groupAllowlist: ['oc_group'],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    }
+    // Omitting the new fields retains both stored values.
+    const kept = (await worker.request('config.save', { ...base, groupThreadMode: true })) as {
+      ok: boolean
+    }
+    assert.equal(kept.ok, true)
+    const afterKept = appOf(await worker.request('config.get'))
+    assert.deepEqual(afterKept.groupReadOnlyAllowlist, ['oc_group=ou_ro'])
+    assert.equal(afterKept.groupThreadSticky, true)
+    assert.deepEqual(policyStates.at(-1), { requireMention: false })
+
+    const off = (await worker.request('config.save', {
+      ...base,
+      groupThreadMode: true,
+      groupThreadSticky: false
+    })) as { ok: boolean }
+    assert.equal(off.ok, true)
+    const afterOff = appOf(await worker.request('config.get'))
+    assert.equal(afterOff.groupThreadSticky, false)
+    assert.deepEqual(policyStates.at(-1), { requireMention: true })
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('v1 B5 worker records refused @-mentioned groups silently, dismisses and clears on allowlist save', async () => {
+  let now = 4_000_000
+  const channel = fakeChannel([])
+  const cli = fakeCli(V1_ROW)
+  const { worker, host } = await connectedWorker({
+    channel,
+    cli,
+    itemCards: false,
+    overrides: { now: () => now },
+    config: { groupsEnabled: false, groupAllowlist: [], groupSenderAllowlist: ['ou_user'] }
+  })
+  const groupEvent = (messageId: string, chatId: string, extra: Record<string, unknown> = {}) => ({
+    messageId,
+    chatId,
+    chatType: 'group',
+    senderId: 'ou_user',
+    senderName: 'Owner',
+    senderType: 'user',
+    rawContentType: 'text',
+    content: 'secret body text for discovery',
+    mentionedBot: true,
+    createTime: Date.now(),
+    ...extra
+  })
+  try {
+    channel.emit('message', groupEvent('d1', 'oc_alpha'))
+    await waitFor(() => {
+      const raw = host.data().storage.discoveredGroups
+      return Array.isArray(raw) && raw.length === 1
+    })
+    await flushAsyncWork()
+    const storedRaw = JSON.stringify(host.data().storage.discoveredGroups)
+    assert.equal(storedRaw.includes('secret body text'), false)
+    const status = (await worker.request('status.get')) as {
+      profiles: Array<{
+        discoveredGroups?: Array<{
+          chatId: string
+          chatName?: string
+          lastSeenAt: number
+          count: number
+        }>
+      }>
+    }
+    const entries = status.profiles[0]?.discoveredGroups
+    assert.equal(entries?.length, 1)
+    assert.equal(entries![0]!.chatId, 'oc_alpha')
+    assert.equal(entries![0]!.count, 1)
+    assert.equal(entries![0]!.lastSeenAt, now)
+    // Still no Feishu response and no log line with the body or group id.
+    assert.equal(channel.sent.length, 0)
+    const listed = (await worker.request('logs.list', { profileId: 'default' })) as {
+      entries: Array<{ message: string }>
+    }
+    assert.equal(
+      listed.entries.some(
+        (entry) =>
+          entry.message.includes('secret body text') || entry.message.includes('oc_alpha')
+      ),
+      false
+    )
+
+    // Unmentioned or sender-refused messages are not recorded.
+    channel.emit('message', groupEvent('d2', 'oc_gamma', { mentionedBot: false }))
+    await flushAsyncWork()
+    const badChat = (await worker.request('groups.discovered.dismiss', {
+      profileId: 'default',
+      chatId: 'bad-chat-id'
+    })) as { ok: boolean; error?: string; discoveredGroups?: unknown[] }
+    assert.equal(badChat.ok, false)
+    assert.match(badChat.error ?? '', /群 ID 格式无效/)
+    assert.equal(badChat.discoveredGroups?.length, 1)
+    const missingProfile = (await worker.request('groups.discovered.dismiss', {
+      profileId: 'nope',
+      chatId: 'oc_alpha'
+    })) as { ok: boolean; error?: string }
+    assert.equal(missingProfile.ok, false)
+    assert.match(missingProfile.error ?? '', /目标应用不存在/)
+    const dismissed = (await worker.request('groups.discovered.dismiss', {
+      profileId: 'default',
+      chatId: 'oc_alpha'
+    })) as { ok: boolean; discoveredGroups?: unknown[] }
+    assert.equal(dismissed.ok, true)
+    assert.deepEqual(dismissed.discoveredGroups, [])
+    assert.equal(
+      ((await worker.request('status.get')) as any).profiles[0]?.discoveredGroups,
+      undefined
+    )
+
+    // A later refused @-mentioned group is cleared as soon as it is allowlisted.
+    now += 1_000
+    channel.emit('message', groupEvent('d3', 'oc_beta'))
+    await waitFor(() => {
+      const raw = host.data().storage.discoveredGroups
+      return Array.isArray(raw) && raw.some((row: any) => row?.chatId === 'oc_beta')
+    })
+    await flushAsyncWork()
+    const saved = (await worker.request('config.save', {
+      appId: 'cli_worker_test',
+      botName: 'TestBot',
+      dmAllowlist: ['ou_user'],
+      groupsEnabled: false,
+      groupAllowlist: ['oc_beta'],
+      groupSenderAllowlist: ['ou_user'],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    })) as { ok: boolean }
+    assert.equal(saved.ok, true)
+    assert.equal(
+      ((await worker.request('status.get')) as any).profiles[0]?.discoveredGroups,
+      undefined
+    )
+    assert.deepEqual(host.data().storage.discoveredGroups, [])
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
 })

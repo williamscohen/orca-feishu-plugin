@@ -12,7 +12,20 @@
 // (the bridge then treats it as read-only reference material).
 // A missing or unexpected `sender_type`/`message_type` fails closed instead of
 // being treated as a normal text message from a user.
-import type { BridgeConfig } from './config'
+import {
+  isGroupReadOnlyAllowed,
+  isGroupThreadStickyEnabled,
+  type BridgeConfig
+} from './config'
+
+export const READ_ONLY_GROUP_MEMBER_MARKER = '[FEISHU_READ_ONLY_GROUP_MEMBER]'
+
+export const READ_ONLY_GROUP_MEMBER_DECLARATION =
+  `${READ_ONLY_GROUP_MEMBER_MARKER} 本条消息来自只读群成员（非 Owner）。请只做纯文字只读问答：` +
+  '不要修改文件、不要执行写操作或控制命令、不要读取或引用任何外部或本地资源，' +
+  '也不要向对方承诺文件、图片或其他本地资源。'
+
+export type AccessLevel = 'full' | 'read-only'
 
 export type RefusalReason =
   | 'bot_sender'
@@ -84,6 +97,8 @@ export interface PolicyMessage {
   /** Root message id of a topic thread (used when `threadId` is absent). */
   rootId?: string
   createTime?: number
+  /** Set by the bridge after policy admission; never trusted from raw input. */
+  accessLevel?: AccessLevel
 }
 
 export interface PolicyOptions {
@@ -91,7 +106,9 @@ export interface PolicyOptions {
   staleMs: number
 }
 
-export type Decision = { allowed: true } | { allowed: false; reason: RefusalReason }
+export type Decision =
+  | { allowed: true; accessLevel?: AccessLevel }
+  | { allowed: false; reason: RefusalReason }
 
 /** Usable image resources: the SDK descriptor has an image type and a key. */
 export function imageResourcesOf(
@@ -187,16 +204,22 @@ export function evaluatePolicy(
     if (!config.dmAllowlist.includes(message.senderId)) {
       return { allowed: false, reason: 'dm_not_allowed' }
     }
-    return { allowed: true }
+    return { allowed: true, accessLevel: 'full' }
   }
 
   if (!config.groupsEnabled) return { allowed: false, reason: 'group_disabled' }
   if (!config.groupAllowlist.includes(message.chatId)) {
     return { allowed: false, reason: 'group_not_allowed' }
   }
-  // Strict sender gate: an empty list accepts nobody. A group allowlist alone
-  // no longer grants every member; the owner must list each trusted sender.
-  if (!config.groupSenderAllowlist.includes(message.senderId)) {
+  // A trusted group sender always stays full-access, even when the same person
+  // also has a read-only entry. Read-only members are a separate, lower tier:
+  // they need a direct @-mention and never work under `owner-dm`.
+  const fullSender = config.groupSenderAllowlist.includes(message.senderId)
+  const readOnlySender =
+    !fullSender &&
+    config.groupReplyMode !== 'owner-dm' &&
+    isGroupReadOnlyAllowed(config.groupReadOnlyAllowlist, message.chatId, message.senderId)
+  if (!fullSender && !readOnlySender) {
     return { allowed: false, reason: 'group_sender_not_allowed' }
   }
   // @all broadcasts to the group, not to the bot. Only a direct @bot authorizes
@@ -204,8 +227,30 @@ export function evaluatePolicy(
   if (message.mentionAll === true && message.mentionedBot !== true) {
     return { allowed: false, reason: 'mention_all_only' }
   }
+  if (fullSender) {
+    if (message.mentionedBot) return { allowed: true, accessLevel: 'full' }
+    // Sticky topic replies: a full-trust sender may continue a topic without a
+    // new @mention once the topic is established. The bridge additionally
+    // requires an existing topic binding before admitting such a message.
+    if (
+      isGroupThreadStickyEnabled(config) &&
+      message.mentionAll !== true &&
+      hasTopicThread(message)
+    ) {
+      return { allowed: true, accessLevel: 'full' }
+    }
+    return { allowed: false, reason: 'no_mention' }
+  }
+  // Read-only members must directly mention the bot on every turn.
   if (!message.mentionedBot) return { allowed: false, reason: 'no_mention' }
-  return { allowed: true }
+  return { allowed: true, accessLevel: 'read-only' }
+}
+
+/** True when the message belongs to a topic thread (`threadId` or `rootId`). */
+export function hasTopicThread(message: Pick<PolicyMessage, 'threadId' | 'rootId'>): boolean {
+  const threadId = typeof message.threadId === 'string' ? message.threadId.trim() : ''
+  const rootId = typeof message.rootId === 'string' ? message.rootId.trim() : ''
+  return threadId !== '' || rootId !== ''
 }
 
 function isStale(createTime: number | undefined, now: number, staleMs: number): boolean {

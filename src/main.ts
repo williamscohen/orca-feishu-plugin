@@ -62,7 +62,9 @@ import {
   DEFAULT_APP_NAME,
   DEFAULT_PROFILE_ID,
   deliveredRefsKeyForProfile,
+  discoveredGroupsKeyForProfile,
   findDuplicateAppId,
+  isGroupThreadStickyEnabled,
   isBlankAppProfile,
   isValidProfileId,
   mappingKeyForProfile,
@@ -84,6 +86,8 @@ import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
 import { shouldRetryWithoutThread } from './delivery'
+import { isValidDiscoveredChatId, DiscoveredGroupStore } from './discovered-groups'
+import { SelfCheckManager, SELF_CHECK_CALLBACK_KIND } from './self-check'
 import { parseRecallPayload } from './recall'
 import { createRedactingLogger, redactLogLine } from './logger'
 import {
@@ -98,7 +102,13 @@ import { OutboundImageCollector } from './outbound-image'
 import { OutboundFileCollector } from './outbound-file'
 import { PairingStore } from './pairing'
 import { LogRing, ProfileObservability } from './panel-metrics'
-import { QrAuthManager, type QrAuthResult, type RegisterAppFn, type RenderQrFn } from './qr'
+import {
+  buildAppUpgradeUrl,
+  QrAuthManager,
+  type QrAuthResult,
+  type RegisterAppFn,
+  type RenderQrFn
+} from './qr'
 import { redactSecrets } from './redact'
 import {
   GroupNameResolver,
@@ -124,6 +134,7 @@ import { UpdateChecker, type UpdateCheckerOptions } from './update-checker'
 import type {
   ActionResult,
   AppProfileView,
+  AppUpgradeUrlResult,
   AvatarRefreshResult,
   BackupImportResult,
   BackupPreview,
@@ -131,12 +142,14 @@ import type {
   ChatListResult,
   ChatSummaryView,
   ConfigInput,
+  DiscoveredGroupsResult,
   ConfigView,
   ConnectionState,
   LastRefused,
   LogLevel,
   LogsListResult,
   PairingResult,
+  ProbeSelfCheckResult,
   ProfileStatusView,
   QrDomain,
   QrStartResult,
@@ -259,6 +272,19 @@ export async function dispatchCardActionForTest(
   return runtime?.dispatchCardAction(profileId, event)
 }
 
+/**
+ * Worker-side blank check: keeps the panel-shared `isBlankAppProfile` export
+ * byte-identical in Phase 1 while still treating the optional v1.0 fields as
+ * configuration that must not be discarded by a cleanup delete/rebuild.
+ */
+function isBlankWorkerProfile(app: AppProfileConfig): boolean {
+  return (
+    isBlankAppProfile(app) &&
+    (app.groupReadOnlyAllowlist?.length ?? 0) === 0 &&
+    (app.groupThreadSticky ?? false) === false
+  )
+}
+
 type PanelSendDedupEntry =
   | { state: 'inflight'; promise: Promise<ActionResult> }
   | { state: 'done'; expiresAt: number }
@@ -347,6 +373,8 @@ interface AppInstance {
   activeBindingsSeq: number
   /** Owned `needs-you` rows counted by the most recent completed item scan. */
   pendingItemsCount?: number
+  /** v1.0 B5: bounded metadata of refused @-mentioned groups. */
+  discoveredGroups: DiscoveredGroupStore
 }
 
 function aggregateState(states: readonly ConnectionState[]): ConnectionState {
@@ -385,6 +413,11 @@ class FeishuBridgeRuntime {
   private readonly outboundImages = new OutboundImageCollector()
   /** Same guard chain and allowed roots as images, for local file links. */
   private readonly outboundFiles = new OutboundFileCollector()
+  /** v1.0 B4: memory-only live round-trip probes (bounded, 10 min TTL). */
+  private readonly selfCheck = new SelfCheckManager({
+    // Resolve at call time so a test-injected clock set after activation wins.
+    now: () => (runtimeOverrides.now ?? Date.now)()
+  })
 
   private apps: AppProfileConfig[] = []
   private readonly instances = new Map<string, AppInstance>()
@@ -511,6 +544,15 @@ class FeishuBridgeRuntime {
     orca.panels.handle('pairing.revoke', async (input) => this.revokePairing(input?.profileId))
     orca.panels.handle('backup.export', async () => this.exportBackupRpc())
     orca.panels.handle('backup.import', async (input) => this.importBackupRpc(input))
+    orca.panels.handle('app.upgradeUrl', async (input) =>
+      this.appUpgradeUrlRpc(input)
+    )
+    orca.panels.handle('probe.send', async (input) =>
+      this.sendSelfCheckProbe(input?.profileId)
+    )
+    orca.panels.handle('groups.discovered.dismiss', async (input) =>
+      this.dismissDiscoveredGroup(input?.profileId, input?.chatId)
+    )
     orca.panels.handle('avatar.refresh', async (input) =>
       this.refreshAvatarRpc(input?.profileId)
     )
@@ -694,6 +736,14 @@ class FeishuBridgeRuntime {
       rawHistory = null
     }
 
+    let rawDiscovered: unknown = null
+    const discoveredKey = discoveredGroupsKeyForProfile(profile.id)
+    try {
+      rawDiscovered = await this.profileStorage.get(discoveredKey)
+    } catch {
+      rawDiscovered = null
+    }
+
     // Cached bot avatar (per-profile key; validated defensively on read). A
     // damaged or oversized record is treated as no cache, never thrown.
     let cachedAvatar: CachedAvatar | null = null
@@ -789,6 +839,19 @@ class FeishuBridgeRuntime {
           // later inherit.
           if (instance.retired || !this.isCurrentInstance(instance)) return
           await this.profileStorage.set(historyKey, entries as unknown as JsonValue)
+        },
+        notify: () => {
+          this.postStatus()
+          void this.applyStatusBar()
+        }
+      }),
+      discoveredGroups: new DiscoveredGroupStore({
+        initial: rawDiscovered,
+        // Resolve at call time so a test-injected clock set after activation wins.
+        now: () => (runtimeOverrides.now ?? Date.now)(),
+        write: async (entries) => {
+          if (instance.retired || !this.isCurrentInstance(instance)) return
+          await this.profileStorage.set(discoveredKey, entries as unknown as JsonValue)
         },
         notify: () => {
           this.postStatus()
@@ -905,6 +968,10 @@ class FeishuBridgeRuntime {
           : {}),
         ...(instance?.recoveredRuns !== undefined && instance.recoveredRuns > 0
           ? { recoveredRuns: instance.recoveredRuns }
+          : {}),
+        ...(this.selfCheck.current(app.id) ? { selfCheck: this.selfCheck.current(app.id) } : {}),
+        ...(instance && instance.discoveredGroups.entries.length > 0
+          ? { discoveredGroups: instance.discoveredGroups.entries }
           : {})
       }
     })
@@ -1438,6 +1505,37 @@ class FeishuBridgeRuntime {
     // queued by the SDK must not be answered with the old profile.
     if (!this.isCurrentInstance(instance)) return
     const config = instance.profile
+    const rawActionValue = event?.action?.value
+    if (
+      rawActionValue &&
+      typeof rawActionValue === 'object' &&
+      !Array.isArray(rawActionValue) &&
+      (rawActionValue as Record<string, unknown>).kind === SELF_CHECK_CALLBACK_KIND
+    ) {
+      const value = rawActionValue as Record<string, unknown>
+      const callbackProfileId =
+        typeof value.profileId === 'string' ? value.profileId : ''
+      const probeId = typeof value.probeId === 'string' ? value.probeId : ''
+      const callbackOperator =
+        typeof event?.operator?.openId === 'string' ? event.operator.openId : ''
+      if (callbackProfileId !== config.id) {
+        return { toast: { type: 'error', content: '自检与当前应用不匹配。' } }
+      }
+      const confirmed = this.selfCheck.confirm({
+        profileId: config.id,
+        probeId,
+        operatorOpenId: callbackOperator,
+        dmAllowlist: config.dmAllowlist
+      })
+      if (!confirmed.ok) {
+        return { toast: { type: 'error', content: confirmed.toast.content } }
+      }
+      this.postStatus()
+      return {
+        toast: { type: 'success', content: '往返自检通过。' },
+        card: { type: 'raw', data: confirmed.card }
+      }
+    }
     const parsed = parseCardAnswerAction(event?.action?.value, event?.operator?.openId, {
       profileId: config.id,
       dmAllowlist: config.dmAllowlist,
@@ -1685,6 +1783,9 @@ class FeishuBridgeRuntime {
           groupSenderAllowlist: normalizeStringList(payload.groupSenderAllowlist),
           groupReplyMode: payload.groupReplyMode ?? target?.groupReplyMode,
           groupThreadMode: payload.groupThreadMode ?? target?.groupThreadMode,
+          groupReadOnlyAllowlist:
+            payload.groupReadOnlyAllowlist ?? target?.groupReadOnlyAllowlist,
+          groupThreadSticky: payload.groupThreadSticky ?? target?.groupThreadSticky,
           routableBots: normalizeStringList(payload.routableBots),
           onItReaction: payload.onItReaction ?? target?.onItReaction,
           showProgress: payload.showProgress ?? target?.showProgress,
@@ -1765,6 +1866,27 @@ class FeishuBridgeRuntime {
 
     if (!committed.ok) return { ok: false, error: committed.error }
     const { next, target, instance } = committed
+    // v1.0 B5: a group added to the allowlist leaves the discovered list as
+    // soon as the save commits. Best effort; never blocks the config result.
+    try {
+      await instance.discoveredGroups.cleanupAllowed(next.groupAllowlist)
+    } catch {
+      // Best effort cleanup.
+    }
+    // v1.0 B2: the channel's SDK-level mention filter must follow the sticky
+    // switch as soon as the config commits.
+    try {
+      const liveChannel = instance.channel
+      if (
+        liveChannel &&
+        this.isCurrentChannel(instance, liveChannel) &&
+        typeof liveChannel.updatePolicy === 'function'
+      ) {
+        liveChannel.updatePolicy({ requireMention: !isGroupThreadStickyEnabled(next) })
+      }
+    } catch {
+      // Some test/fake channels do not implement updatePolicy.
+    }
     try {
       this.orca.panels.post('config.changed', this.configView())
     } catch {
@@ -1815,7 +1937,7 @@ class FeishuBridgeRuntime {
       // cannot both decide "nothing to reuse" and create two profiles.
       const reusable = this.apps.find(
         (app) =>
-          isBlankAppProfile(app) && this.instances.get(app.id)?.hasSecret !== true
+          isBlankWorkerProfile(app) && this.instances.get(app.id)?.hasSecret !== true
       )
       if (reusable) {
         const instance = await this.materializeInstance(reusable)
@@ -1883,7 +2005,7 @@ class FeishuBridgeRuntime {
       if (!target) return { ok: false as const, error: '目标应用不存在。' }
       if (onlyIfBlank) {
         const instance = this.instances.get(target.id)
-        if (!isBlankAppProfile(target) || instance?.hasSecret === true) {
+        if (!isBlankWorkerProfile(target) || instance?.hasSecret === true) {
           return { ok: false as const, error: '该应用已配置，未删除。' }
         }
       }
@@ -1923,6 +2045,8 @@ class FeishuBridgeRuntime {
         instance.openRuns.retire()
         instance.deliveredRefs.retire()
         instance.decisionCards.retire()
+        instance.discoveredGroups.retire()
+        this.selfCheck.clear(target.id)
         instance.chatAvatars.clear()
         instance.panelSendDedup.clear()
         try {
@@ -1967,6 +2091,7 @@ class FeishuBridgeRuntime {
           // Cached bot avatar is per-profile plugin storage; delete it with
           // the profile so a same-id rebuild never inherits a stale image.
           await this.profileStorage.delete(avatarKeyForProfile(target.id))
+          await this.profileStorage.delete(discoveredGroupsKeyForProfile(target.id))
           if (target.id === DEFAULT_PROFILE_ID) {
             await this.profileStorage.delete(STORAGE_KEYS.lastRefused)
           }
@@ -3078,6 +3203,7 @@ class FeishuBridgeRuntime {
       if (this.disposed) return { ok: false, error: '插件正在停止。' }
       this.setInstanceState(instance, 'connecting')
       instance.recoveredRuns = undefined
+      this.selfCheck.clear(instance.profile.id)
       instance.bridge?.stop()
       instance.bridge = null
       instance.chatNames.clear()
@@ -3126,7 +3252,13 @@ class FeishuBridgeRuntime {
           // @all-only ones. respondToMentionAll must stay true: turning it off
           // would also drop @all + @bot, so that combination reaches policy,
           // which refuses @all-only explicitly and allows a direct @bot.
-          policy: { dmMode: 'open', requireMention: true, respondToMentionAll: true },
+          policy: {
+            dmMode: 'open',
+            // v1.0 B2: the SDK must let un-mentioned topic replies through when
+            // sticky topics are on; policy then refuses every non-sticky use.
+            requireMention: !isGroupThreadStickyEnabled(profile),
+            respondToMentionAll: true
+          },
           // The SDK defaults to a 600 ms debounce and merges a burst into one
           // NormalizedMessage that keeps only the last messageId. Every resource
           // would then be downloaded with the wrong id. Keep the SDK's dedup and
@@ -3252,6 +3384,7 @@ class FeishuBridgeRuntime {
           asyncWatchChanged: () => this.postStatus()
         },
         onRefused: (refused) => this.recordRefused(instance, refused),
+        onDiscoveredGroup: (input) => this.recordDiscoveredGroup(instance, input),
         // Second gate next to `bridge.stop()`: a delete/retire that commits
         // while a turn is awaiting a mapping/handoff/poll stops every later
         // outbound side effect even if the stop call was missed.
@@ -3444,6 +3577,7 @@ class FeishuBridgeRuntime {
       instance.ownMessages.clear()
       instance.chatAvatars.clear()
       instance.panelSendDedup.clear()
+      this.selfCheck.clear(instance.profile.id)
       // A Needs-you count belongs to the live connection; never leave a stale
       // number in the Trust Strip after disconnecting.
       instance.pendingItemsCount = undefined
@@ -3605,7 +3739,7 @@ class FeishuBridgeRuntime {
     }
 
     void (async () => {
-      let chatName: string | undefined
+      let chatName: string | undefined = instance.chatNames.get(message.chatId)
       const config = instance.profile
       if (
         message.chatType === 'group' &&
@@ -3658,7 +3792,15 @@ class FeishuBridgeRuntime {
       // that window; never hand the old profile to the Bridge afterwards.
       if (!this.isCurrentInstance(instance) || !instance.bridge) return
       const decision = await instance.bridge.handleMessage(item)
-      if (decision && !decision.allowed && decision.reason !== 'duplicate') {
+      // v1.0 B2/B5: unmentioned/sticky-miss and refused @-mentioned groups are
+      // silent drops: no Feishu response AND no diagnostic log line.
+      const silentReason =
+        decision?.allowed === false &&
+        (decision.reason === 'no_mention' ||
+          decision.reason === 'mention_all_only' ||
+          decision.reason === 'group_disabled' ||
+          decision.reason === 'group_not_allowed')
+      if (decision && !decision.allowed && decision.reason !== 'duplicate' && !silentReason) {
         this.logDrop(decision.reason, instance.profile.id)
       }
     })().catch((error) =>
@@ -3733,6 +3875,113 @@ class FeishuBridgeRuntime {
       if (!this.isCurrentInstance(instance)) return
     }
     await instance.refusedRecorder.record(refused, name)
+  }
+
+  /**
+   * v1.0 B5: records a refused @-mentioned group silently, metadata only, using
+   * the existing cached group directory name when available. Never logs.
+   */
+  private async recordDiscoveredGroup(
+    instance: AppInstance,
+    input: { chatId: string; chatName?: string }
+  ): Promise<void> {
+    if (!this.isCurrentInstance(instance)) return
+    const cachedName = instance.chatNames.get(input.chatId)
+    const chatName = input.chatName ?? cachedName
+    await instance.discoveredGroups.record({
+      chatId: input.chatId,
+      ...(chatName ? { chatName } : {})
+    })
+  }
+
+  /** v1.0 B5 panel dismiss: validates profile, chatId format and ownership. */
+  private async dismissDiscoveredGroup(
+    profileId: string | undefined,
+    chatId: unknown
+  ): Promise<DiscoveredGroupsResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance) return { ok: false, error: '目标应用不存在。', discoveredGroups: [] }
+    if (!isValidDiscoveredChatId(chatId)) {
+      return {
+        ok: false,
+        error: '群 ID 格式无效。',
+        discoveredGroups: instance.discoveredGroups.entries
+      }
+    }
+    const entries = await instance.discoveredGroups.dismiss(chatId)
+    if (!this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。', discoveredGroups: [] }
+    }
+    return { ok: true, discoveredGroups: entries }
+  }
+
+  /** v1.0 B3: one-click existing-app permission upgrade link. No secrets. */
+  private appUpgradeUrlRpc(input: {
+    profileId?: string
+    preset?: unknown
+  } | undefined): AppUpgradeUrlResult {
+    const preset = input?.preset
+    if (preset !== 'standard' && preset !== 'group-history' && preset !== 'urgent') {
+      return { ok: false, error: '升级权限预设无效。' }
+    }
+    const pid =
+      typeof input?.profileId === 'string' && input.profileId ? input.profileId : undefined
+    const target = pid ? this.apps.find((app) => app.id === pid) : this.apps[0]
+    if (!target) return { ok: false, error: '目标应用不存在。' }
+    const instance = this.instances.get(target.id)
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。' }
+    }
+    if (instance.state !== 'connected' || !instance.channel) {
+      return { ok: false, error: '应用未连接，无法生成权限升级链接。' }
+    }
+    return buildAppUpgradeUrl(target.domain, target.appId, preset)
+  }
+
+  /**
+   * v1.0 B4: sends one live self-check card to the first explicit owner DM.
+   * State stays in worker memory; no task is created and no secret is logged.
+   */
+  private async sendSelfCheckProbe(profileId?: string): Promise<ProbeSelfCheckResult> {
+    const instance = this.instanceFor(profileId)
+    if (!instance || !this.isCurrentInstance(instance)) {
+      return { ok: false, error: '目标应用不存在。', status: 'failed' }
+    }
+    const config = instance.profile
+    const channel = instance.channel
+    const disconnectedText = '应用未连接，请先连接后再进行往返自检。'
+    if (instance.state !== 'connected' || !channel) {
+      const probe = this.selfCheck.begin(config.id)
+      this.selfCheck.fail(probe.probeId, disconnectedText)
+      this.postStatus()
+      return { ok: false, error: disconnectedText, status: 'failed', sentAt: probe.sentAt }
+    }
+    const target = explicitDmTargets(config.dmAllowlist, 1)[0]
+    if (!target) {
+      const noTargetText = '私聊允许名单中没有可用的 ou_ 接收人，无法发送自检。'
+      const probe = this.selfCheck.begin(config.id)
+      this.selfCheck.fail(probe.probeId, noTargetText)
+      this.postStatus()
+      return { ok: false, error: noTargetText, status: 'failed', sentAt: probe.sentAt }
+    }
+    const probe = this.selfCheck.begin(config.id)
+    try {
+      await channel.send(target, { card: probe.card })
+    } catch (error) {
+      const message =
+        this.redactSecrets(sanitizeCliText(describeError(error), 120)) || '自检消息发送失败。'
+      if (this.isCurrentInstance(instance)) {
+        this.selfCheck.fail(probe.probeId, message)
+        this.postStatus()
+      }
+      return { ok: false, error: message, status: 'failed', sentAt: probe.sentAt }
+    }
+    if (!this.isCurrentInstance(instance) || instance.channel !== channel) {
+      this.selfCheck.clear(config.id)
+      return { ok: false, error: '应用已断开或已删除。', status: 'failed', sentAt: probe.sentAt }
+    }
+    this.postStatus()
+    return { ok: true, status: 'pending', sentAt: probe.sentAt }
   }
 
   private refusedList(profileId?: string): RefusedListResult {

@@ -19,7 +19,14 @@
 // worker stores it in the OS keychain). `QrUpdateEvent` has no secret field and
 // neither the authorization URL nor the rendered QR is ever logged.
 import { randomUUID } from 'node:crypto'
-import type { QrDomain, QrStartResult, QrUpdateEvent } from './protocol'
+import { gzipSync } from 'node:zlib'
+import type {
+  AppUpgradePreset,
+  AppUpgradeUrlResult,
+  QrDomain,
+  QrStartResult,
+  QrUpdateEvent
+} from './protocol'
 
 /** The subset of `registerApp`'s options this module sets (its types are not exported). */
 export interface QrRegisterOptions {
@@ -131,6 +138,57 @@ const TENANT_EVENTS = ['im.message.receive_v1', 'im.message.recalled_v1'] as con
 // quoted message text, or `/answer <number> <content>`, which still answer the
 // same item round through the text paths.
 const CALLBACK_EVENTS = ['card.action.trigger'] as const
+
+/** v1.0 B3: public app console hosts for existing-app upgrade links. */
+export const APP_UPGRADE_DOMAINS = {
+  feishu: 'https://open.feishu.cn',
+  lark: 'https://open.larksuite.com'
+} as const
+const APP_ID_PATTERN = /^cli_[a-zA-Z0-9_-]{4,64}$/
+const GROUP_HISTORY_SCOPES = ['im:message.group_msg', 'im:chat:readonly', 'im:chat.members:read'] as const
+const URGENT_SCOPES = ['im:message.urgent'] as const
+
+/** The addon sections encoded into an upgrade link. Never includes user scopes. */
+function upgradeAddonSections(preset: AppUpgradePreset): Record<string, unknown> {
+  if (preset === 'standard') {
+    return {
+      preset: false,
+      scopes: { tenant: [...TENANT_SCOPES] },
+      events: { items: { tenant: [...TENANT_EVENTS] } },
+      callbacks: { items: [...CALLBACK_EVENTS] }
+    }
+  }
+  if (preset === 'group-history') {
+    return { preset: false, scopes: { tenant: [...GROUP_HISTORY_SCOPES] } }
+  }
+  return { preset: false, scopes: { tenant: [...URGENT_SCOPES] } }
+}
+
+/**
+ * v1.0 B3: builds a one-click existing-app permission upgrade link. The owner
+ * still confirms the additions on Feishu's page; nothing is pre-authorized
+ * here and no secrets are involved.
+ */
+export function buildAppUpgradeUrl(
+  domain: QrDomain,
+  appId: string,
+  preset: AppUpgradePreset
+): AppUpgradeUrlResult {
+  if (typeof appId !== 'string' || !APP_ID_PATTERN.test(appId)) {
+    return { ok: false, error: 'App ID 格式无效。' }
+  }
+  if (preset !== 'standard' && preset !== 'group-history' && preset !== 'urgent') {
+    return { ok: false, error: '升级权限预设无效。' }
+  }
+  const resolvedDomain: QrDomain = domain === 'lark' ? 'lark' : 'feishu'
+  const encoded = gzipSync(Buffer.from(JSON.stringify(upgradeAddonSections(preset)), 'utf8'))
+    .toString('base64url')
+    .replace(/=+$/, '')
+  const url = `${APP_UPGRADE_DOMAINS[resolvedDomain]}/page/launcher?clientID=${encodeURIComponent(
+    appId
+  )}&addons=${encoded}`
+  return { ok: true, url, preset, domain: resolvedDomain }
+}
 
 const CANCELLED_MESSAGE = '授权已取消。'
 const TIMEOUT_MESSAGE = '生成授权二维码超时，请重试。'

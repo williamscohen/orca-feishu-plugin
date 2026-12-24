@@ -7,6 +7,8 @@
 import { randomUUID } from 'node:crypto'
 import { chunkText, stripAnsi, stripAnsiSequences, truncateUtf16 } from './chunk'
 import { collapseInlineUnrenderable, sanitizeHandoffText } from './text'
+import { extractLocalImageRefs, tidyText } from './outbound-image'
+import { extractLocalFileRefs } from './outbound-file'
 import { Deduper } from './dedup'
 import { discoverNewChat } from './discovery'
 import { MappingStore, type ChatMapping, type MappingScope } from './mapping'
@@ -20,8 +22,11 @@ import {
 import {
   evaluatePolicy,
   fileResourcesOf,
+  hasTopicThread,
   imageResourcesOf,
   isAllowlistRefusal,
+  READ_ONLY_GROUP_MEMBER_DECLARATION,
+  type AccessLevel,
   type Decision,
   type MessageResource,
   type PolicyMessage
@@ -53,7 +58,13 @@ import {
 } from './config'
 import type { LastRefused, LogLevel } from './protocol'
 import { sanitizeCliText, type BotInfo, type ReadReplyResult } from './cli'
-import { mappingKey, resolveRoute, threadSessionKey } from './route'
+import {
+  mappingKey,
+  parseMappingKey,
+  resolveReadOnlyRoute,
+  resolveRoute,
+  threadSessionKey
+} from './route'
 import { Delivery } from './delivery'
 import {
   normalizeReplyCardMode,
@@ -289,6 +300,9 @@ export interface BridgeOptions {
   senderRateWindowMs?: number
 }
 
+/** B2: bounded in-memory topic bindings per connection. */
+const MAX_STICKY_TOPICS = 300
+
 const DEFAULTS = {
   pollIntervalMs: 2000,
   newChatTimeoutMs: 10_000,
@@ -328,7 +342,8 @@ export const NOTIFY = {
    * exists and never echoes the input.
    */
   pairFailed: '配对码无效或已过期，请在 Orca 面板重新生成后重试。',
-  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION
+  mergeForwardSummary: READ_ONLY_SUMMARY_INSTRUCTION,
+  readOnlyForbidden: '该指令在只读群成员模式下不可用，仅支持普通问答与 /help。'
 } as const
 
 /**
@@ -449,6 +464,8 @@ export function buildSubject(message: IncomingMessage): string {
  * chat, never an individual member.
  */
 export function isTrustedDetailSender(message: IncomingMessage, config: BridgeConfig): boolean {
+  // Read-only group members never receive the private detail card.
+  if (message.accessLevel === 'read-only') return false
   const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : ''
   if (!senderId.startsWith('ou_')) return false
   return config.dmAllowlist.includes(senderId)
@@ -474,6 +491,10 @@ export function buildBody(
   // part of the body so it is visible to the bot before the reference block.
   const readOnly =
     message.rawContentType === 'merge_forward' && text === '' ? `\n\n${NOTIFY.mergeForwardSummary}` : ''
+  // A read-only group member's handoff carries a fixed declaration right after
+  // the static prefix so the agent only produces pure-text read-only answers.
+  const readOnlyMember =
+    message.accessLevel === 'read-only' ? `${READ_ONLY_GROUP_MEMBER_DECLARATION}\n\n` : ''
   // The attachment block sits after the dynamic `[Feishu …]` line and before
   // the untrusted REFERENCE_CONTEXT, so the static prefix stays at byte 0.
   const attachments = attachment.trim()
@@ -489,7 +510,7 @@ export function buildBody(
   // notice and FEISHU_DOC boundary). Empty unless doc reading succeeded.
   const docs = docContext.trim() ? `\n\n${sanitizeHandoffText(docContext).trim()}` : ''
   const references = reference && reference.text ? `\n\n${reference.text}` : ''
-  return `${HANDOFF_STATIC_PREFIX}${headline}${readOnly}${attachments}${context}${docs}${references}`
+  return `${HANDOFF_STATIC_PREFIX}${readOnlyMember}${headline}${readOnly}${attachments}${context}${docs}${references}`
 }
 
 /**
@@ -521,6 +542,9 @@ export function detailContext(message: IncomingMessage): string {
 interface QueuedTurn {
   message: IncomingMessage
   key: string | null
+  /** Set for B2 sticky-topic messages: the topic's bound Bot and mapping key. */
+  stickyBot?: string
+  stickyKey?: string
 }
 
 interface QueueState {
@@ -551,6 +575,12 @@ export interface BridgeDeps {
   /** Diagnostic logs; `level` defaults to `'info'` when omitted. */
   log: (message: string, level?: LogLevel) => void
   onRefused?: (refused: LastRefused) => void | Promise<void>
+  /**
+   * v1.0 B5: called silently for a refused group message that directly
+   * @-mentioned the bot and failed with group_disabled / group_not_allowed.
+   * Metadata only; never message text or logs.
+   */
+  onDiscoveredGroup?: (input: { chatId: string; chatName?: string }) => void | Promise<void>
   dedup?: Deduper
   /**
    * Whether the owner (app instance/profile) that created this Bridge is still
@@ -664,6 +694,12 @@ export class Bridge {
   private readonly getConfig: () => BridgeConfig
   private readonly log: (message: string, level?: LogLevel) => void
   private readonly onRefused?: (refused: LastRefused) => void | Promise<void>
+  private readonly onDiscoveredGroup?: (input: {
+    chatId: string
+    chatName?: string
+  }) => void | Promise<void>
+  /** B2: bounded per-connection topic bindings (≤300), keyed chat + topic. */
+  private readonly stickyTopics = new Map<string, { bot: string; key: string; at: number }>()
   private readonly dedup: Deduper
   private readonly pollIntervalMs: number
   /** An explicit test/dev wait; when absent, the saved config decides. */
@@ -736,6 +772,7 @@ export class Bridge {
     this.getConfig = deps.getConfig
     this.log = deps.log
     this.onRefused = deps.onRefused
+    this.onDiscoveredGroup = deps.onDiscoveredGroup
     this.dedup = deps.dedup ?? new Deduper()
     this.pollIntervalMs = deps.options?.pollIntervalMs ?? DEFAULTS.pollIntervalMs
     this.replyTimeoutOverrideMs = deps.options?.replyTimeoutMs
@@ -907,8 +944,10 @@ export class Bridge {
     if (typeof message.messageId === 'string' && this.recalls.has(message.messageId)) {
       return { allowed: false, reason: 'recalled' }
     }
-    const decision = evaluatePolicy(message, this.getConfig(), {
-      now: this.now(),
+    const config = this.getConfig()
+    const now = this.now()
+    const decision = evaluatePolicy(message, config, {
+      now,
       staleMs: this.staleMs
     })
     if (!decision.allowed) {
@@ -920,10 +959,10 @@ export class Bridge {
         message.chatType === 'p2p' &&
         resolveRoute(message.content ?? '', '', []).kind === 'pair'
       ) {
-        if (!this.dedup.first(message.messageId, this.now())) {
+        if (!this.dedup.first(message.messageId, now)) {
           return { allowed: false, reason: 'duplicate' }
         }
-        if (!this.takeSenderToken(message.senderId || message.chatId, this.now())) {
+        if (!this.takeSenderToken(message.senderId || message.chatId, now)) {
           return { allowed: false, reason: 'rate_limited' }
         }
         await this.handlePairAttempt(message)
@@ -944,7 +983,7 @@ export class Bridge {
             message.chatType === 'p2p' || groupSenderRefused
               ? message.senderId
               : message.chatId,
-          at: this.now()
+          at: now
         }
         try {
           await this.onRefused?.(refused)
@@ -952,12 +991,47 @@ export class Bridge {
           // Recording the helper must never block message handling.
         }
       }
+      // v1.0 B5: a directly @-mentioned group refused only because it is
+      // disabled/unlisted is recorded silently as metadata. Still no Feishu
+      // response and no log entry.
+      if (
+        message.chatType === 'group' &&
+        message.mentionedBot === true &&
+        (decision.reason === 'group_disabled' || decision.reason === 'group_not_allowed')
+      ) {
+        try {
+          await this.onDiscoveredGroup?.({
+            chatId: message.chatId,
+            ...(message.chatName ? { chatName: message.chatName } : {})
+          })
+        } catch {
+          // Discovery metadata is best effort and never blocks handling.
+        }
+      }
       return decision
     }
-    if (!this.dedup.first(message.messageId, this.now())) {
+    let sticky: { bot: string; key: string } | null = null
+    // v1.0 B2: an un-mentioned topic message needs a real topic binding before
+    // it may continue; unbound topics drop silently with no notice or refusal.
+    if (
+      message.chatType === 'group' &&
+      message.mentionedBot !== true &&
+      message.mentionAll !== true &&
+      decision.accessLevel !== 'read-only' &&
+      this.stickyEligible(message, config) &&
+      hasTopicThread(message)
+    ) {
+      sticky = await this.findStickyTopic(message, config)
+      if (!sticky) return { allowed: false, reason: 'no_mention' }
+    }
+    if (!this.dedup.first(message.messageId, now)) {
       return { allowed: false, reason: 'duplicate' }
     }
-    const admission = this.enqueue(message)
+    const admitted: IncomingMessage =
+      decision.accessLevel === 'read-only'
+        ? { ...message, accessLevel: 'read-only' }
+        : { ...message, accessLevel: 'full' }
+    const admission = this.enqueue(admitted, sticky)
     if (admission === 'queued') {
       // Only policy-admitted messages that actually entered a queue count
       // toward today's message total.
@@ -1163,6 +1237,7 @@ export class Bridge {
     this.activeKeys.clear()
     this.senderBuckets.clear()
     this.lastDropNoticeAt.clear()
+    this.stickyTopics.clear()
     // A stopped bridge is about to be replaced (reconnect or shutdown); its
     // dedupe history must not make the next connection skip a fresh message.
     this.delivery.clear()
@@ -1207,9 +1282,10 @@ export class Bridge {
    * filling the queue instantly. A rejected message never reaches the queue.
    */
   private enqueue(
-    message: IncomingMessage
+    message: IncomingMessage,
+    sticky: { bot: string; key: string } | null = null
   ): 'queued' | 'queue_full' | 'rate_limited' | 'switching' {
-    const key = this.admissionKey(message)
+    const key = this.admissionKey(message, sticky)
     // Check the switch gate before any queue/bucket bookkeeping: a message
     // arriving after a panel switch claimed this key must be refused, not
     // queued to run against a stale mapping.
@@ -1228,7 +1304,11 @@ export class Bridge {
       this.queues.set(message.chatId, target)
     }
     if (key) this.pendingKeys.set(key, (this.pendingKeys.get(key) ?? 0) + 1)
-    target.items.push({ message, key })
+    target.items.push({
+      message,
+      key,
+      ...(sticky ? { stickyBot: sticky.bot, stickyKey: sticky.key } : {})
+    })
     if (!target.running) void this.drain(message.chatId)
     return 'queued'
   }
@@ -1239,9 +1319,22 @@ export class Bridge {
    * return null. This is only a busy marker; the actual turn recomputes the
    * key from the config it reads when it starts.
    */
-  private admissionKey(message: IncomingMessage): string | null {
+  private admissionKey(
+    message: IncomingMessage,
+    sticky: { bot: string; key: string } | null = null
+  ): string | null {
+    if (sticky) return sticky.key
     const config = this.getConfig()
     const primary = config.botName.trim()
+    if (message.accessLevel === 'read-only') {
+      const readOnlyRoute = resolveReadOnlyRoute(
+        message.content ?? '',
+        primary,
+        config.routableBots
+      )
+      if (readOnlyRoute.kind !== 'message' || !primary) return null
+      return this.sessionKey(message, primary, primary, config)
+    }
     const route = resolveRoute(message.content ?? '', primary, config.routableBots)
     let bot = ''
     if (route.kind === 'route') bot = route.bot
@@ -1365,7 +1458,31 @@ export class Bridge {
     if (this.turnCancelled(item, control)) return
     const config = this.getConfig()
     const primaryBot = config.botName.trim()
-    const route = resolveRoute(item.content ?? '', primaryBot, config.routableBots)
+    const readOnly = item.accessLevel === 'read-only'
+    // v1.0 B1: a read-only turn is re-checked against the current config so a
+    // sender removed from the lists, a new owner-dm mode or a missing group
+    // refuses the queued turn silently before any outbound side effect.
+    if (readOnly) {
+      const recheck = evaluatePolicy(item, config, {
+        now: this.now(),
+        staleMs: Number.POSITIVE_INFINITY
+      })
+      if (!recheck.allowed) return
+    }
+    // v1.0 B2: sticky topic messages re-check the current switches/list and the
+    // topic binding before running; a narrowed or unbound topic drops silently.
+    const stickyRequested =
+      typeof queued.stickyBot === 'string' && queued.stickyBot.trim() !== '' && !readOnly
+    let sticky: { bot: string; key: string } | null = null
+    if (stickyRequested) {
+      if (!this.stickyEligible(item, config) || !hasTopicThread(item)) return
+      sticky = await this.findStickyTopic(item, config)
+      if (!sticky || !this.botIsEnabledForSticky(config, sticky.bot)) return
+      if (this.turnCancelled(item, control)) return
+    }
+    const route = readOnly
+      ? resolveReadOnlyRoute(item.content ?? '', primaryBot, config.routableBots)
+      : resolveRoute(item.content ?? '', primaryBot, config.routableBots)
 
     // Resolve the ACTUAL session key with the config this turn will use, and
     // claim its busy/gate state in this same synchronous segment - before any
@@ -1375,9 +1492,13 @@ export class Bridge {
     if (route.kind === 'route') targetBot = route.bot
     else if (route.kind === 'new') targetBot = route.bot ?? primaryBot
     else if (route.kind === 'status') targetBot = route.bot ?? primaryBot
-    else if (route.kind === 'message') targetBot = primaryBot
+    else if (route.kind === 'message') targetBot = sticky ? sticky.bot : primaryBot
     const actualKey =
-      targetBot !== '' ? this.sessionKey(item, targetBot, primaryBot, config) : null
+      sticky && route.kind === 'message'
+        ? sticky.key
+        : targetBot !== ''
+          ? this.sessionKey(item, targetBot, primaryBot, config)
+          : null
 
     if (actualKey && this.switchGate.isSwitching(actualKey)) {
       await this.notify(item, NOTIFY.bindingSwitching, true)
@@ -1409,6 +1530,12 @@ export class Bridge {
 
     const task = this.beginObservedTask(item, route, config, targetBot || primaryBot)
     try {
+      // Read-only members may only use `/help` and ordinary text; every other
+      // slash token (current or future) is refused with one fixed notice.
+      if (route.kind === 'forbidden') {
+        await this.notify(item, NOTIFY.readOnlyForbidden, false)
+        return
+      }
       // `/pair` is always internal: a group trigger only learns it is DM-only,
       // and an already-authorized DM is told so without probing or consuming a
       // live code. Neither path touches a bot turn.
@@ -1462,6 +1589,10 @@ export class Bridge {
 
       let bot = primaryBot
       let requestText = route.kind === 'message' ? route.text : ''
+      if (sticky && route.kind === 'message') {
+        bot = sticky.bot
+        requestText = route.text
+      }
       if (route.kind === 'new') {
         // `/new` targets the primary by default, or the routable bot it names.
         // The reset is scoped to that bot's own frozen mapping key.
@@ -1631,6 +1762,7 @@ export class Bridge {
   ): Promise<void> {
     // A recalled turn stops before reading anything or sending anything.
     if (this.turnCancelled(item, control)) return
+    const readOnly = item.accessLevel === 'read-only'
     // The key must not be mid-switch. The active marker normally makes this
     // impossible, but a turn must never read or write a binding another
     // switch owns.
@@ -1703,7 +1835,7 @@ export class Bridge {
     // Quoted replies and forwarded records are expanded only as untrusted
     // reference data, with anonymized senders and hard budgets.
     let reference: ReferenceContext | null = null
-    if (this.references) {
+    if (!readOnly && this.references) {
       if (this.turnCancelled(item, control)) return
       try {
         reference = await this.references.expand({
@@ -1731,6 +1863,7 @@ export class Bridge {
     // attachment: downloading its child images/files would bypass the
     // anonymized reference boundary and could pull a stranger's content.
     if (
+      !readOnly &&
       config.imageTransferEnabled &&
       this.media &&
       item.rawContentType !== 'merge_forward' &&
@@ -1752,6 +1885,7 @@ export class Bridge {
     // Re-check before the file download starts, after the image await.
     if (this.turnCancelled(item, control)) return
     if (
+      !readOnly &&
       config.fileTransferEnabled &&
       this.media?.prepareFiles &&
       item.rawContentType !== 'merge_forward' &&
@@ -1789,6 +1923,7 @@ export class Bridge {
       fetchedGroupItems = null
     }
     if (
+      !readOnly &&
       item.chatType === 'group' &&
       this.groupHistory &&
       config.groupThreadMode
@@ -1797,7 +1932,7 @@ export class Bridge {
         this.threadContextSkipLogged = true
         this.logActive('群话题模式已跳过整群近期上下文，以避免跨话题泄漏（已知限制）。', 'warn')
       }
-    } else if (item.chatType === 'group' && this.groupHistory) {
+    } else if (!readOnly && item.chatType === 'group' && this.groupHistory) {
       const limit = groupRecentContextLimit(config, item.chatId)
       if (limit > 0) {
         // `incremental` (default) fetches one bounded page and injects only
@@ -1843,6 +1978,7 @@ export class Bridge {
       .filter(Boolean)
       .join('\n')
     if (
+      !readOnly &&
       config.docReadingEnabled === true &&
       this.docReader &&
       extractDocLinks(messageText, 1).length > 0
@@ -2002,6 +2138,9 @@ export class Bridge {
     // A mapped-chat handoff that completed without a recall commits the
     // fetched batch here (the new-chat path already committed after its send).
     commitGroupContextItems()
+    // v1.0 B2: the bot has now participated in this topic; keep a bounded
+    // per-connection binding so later no-@ replies can continue the topic.
+    this.rememberStickyTopic(item, bot, key, config)
     const progress = await this.startProgressCard(item, bot, sentAt, config, () =>
       this.turnCancelled(item, control)
     )
@@ -2026,8 +2165,8 @@ export class Bridge {
             delivery: this.delivery,
             target: streamingTarget,
             dedupeKey: `stream:${item.messageId}`,
-            stripLocalImages: config.imageTransferEnabled,
-            stripLocalFiles: config.fileTransferEnabled,
+            stripLocalImages: readOnly ? true : config.imageTransferEnabled,
+            stripLocalFiles: readOnly ? true : config.fileTransferEnabled,
             now: this.now,
             isCancelled: () => this.turnCancelled(item, control),
             onUnsupported: () => this.markCardKitUnsupported(),
@@ -2264,10 +2403,14 @@ export class Bridge {
   /**
    * The session key for one message. `groupThreadMode` adds the Feishu topic
    * dimension only for group messages; DMs and the default mode keep exactly
-   * the legacy per-chat key.
+   * the legacy per-chat key. Read-only group members always get their own
+   * isolated `\u0000ro` namespace, even in the same chat/topic as a full sender.
    */
   private sessionKey(
-    item: Pick<IncomingMessage, 'chatId' | 'chatType' | 'messageId' | 'threadId' | 'rootId'>,
+    item: Pick<
+      IncomingMessage,
+      'chatId' | 'chatType' | 'messageId' | 'threadId' | 'rootId'
+    > & { accessLevel?: AccessLevel },
     bot: string,
     primaryBot: string,
     config: BridgeConfig
@@ -2276,7 +2419,130 @@ export class Bridge {
       item.chatType === 'group' && config.groupThreadMode
         ? threadSessionKey(item.rootId, item.messageId, item.threadId)
         : ''
-    return mappingKey(item.chatId, bot, primaryBot, thread)
+    return mappingKey(item.chatId, bot, primaryBot, thread, item.accessLevel === 'read-only')
+  }
+
+  /** B2 config/trust/topic eligibility (policy already allowed the message). */
+  private stickyEligible(message: IncomingMessage, config: BridgeConfig): boolean {
+    if (config.groupsEnabled !== true) return false
+    if (!config.groupAllowlist.includes(message.chatId)) return false
+    if (config.groupThreadMode !== true) return false
+    if (config.groupThreadSticky !== true) return false
+    if (!config.groupSenderAllowlist.includes(message.senderId)) return false
+    if (message.accessLevel === 'read-only') return false
+    return hasTopicThread(message)
+  }
+
+  private stickyTopicKey(message: IncomingMessage, config: BridgeConfig): string {
+    if (message.chatType !== 'group' || config.groupThreadMode !== true) return ''
+    const thread = threadSessionKey(message.rootId, message.messageId, message.threadId)
+    return thread ? `${message.chatId}\u0000thread:${thread}` : ''
+  }
+
+  private botIsConfigured(config: BridgeConfig, bot: string): boolean {
+    const safe = typeof bot === 'string' ? bot.trim() : ''
+    if (!safe) return false
+    return configuredBots(config).some((name) => name.toLowerCase() === safe.toLowerCase())
+  }
+
+  private botIsEnabledForSticky(config: BridgeConfig, bot: string): boolean {
+    return this.botIsConfigured(config, bot) && config.botName.trim() !== ''
+  }
+
+  /** Records that one bot participated in a topic (bounded ≤300 per connection). */
+  private rememberStickyTopic(
+    message: IncomingMessage,
+    bot: string,
+    key: string,
+    config: BridgeConfig
+  ): void {
+    if (message.accessLevel === 'read-only') return
+    if (!this.stickyEligible(message, config)) return
+    const topicKey = this.stickyTopicKey(message, config)
+    const safeBot = typeof bot === 'string' ? bot.trim() : ''
+    if (!topicKey || !safeBot || !key || !this.botIsConfigured(config, safeBot)) return
+    this.stickyTopics.delete(topicKey)
+    while (this.stickyTopics.size >= MAX_STICKY_TOPICS) {
+      let oldestKey: string | null = null
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [candidate, entry] of this.stickyTopics) {
+        if (entry.at < oldestAt) {
+          oldestAt = entry.at
+          oldestKey = candidate
+        }
+      }
+      if (!oldestKey) break
+      this.stickyTopics.delete(oldestKey)
+    }
+    this.stickyTopics.set(topicKey, { bot: safeBot, key, at: this.now() })
+  }
+
+  /** Drops topic bindings that pointed at one exact session key (e.g. `/new`). */
+  private forgetStickyKey(key: string): void {
+    if (!key) return
+    for (const [topicKey, entry] of this.stickyTopics) {
+      if (entry.key === key) this.stickyTopics.delete(topicKey)
+    }
+  }
+
+  /**
+   * Finds the topic's bound Bot and mapping key from the bounded per-connection
+   * topic table or an existing non-read-only topic mapping. Returns null when
+   * no binding exists or if the bound Bot is no longer configured.
+   */
+  private async findStickyTopic(
+    message: IncomingMessage,
+    config: BridgeConfig
+  ): Promise<{ bot: string; key: string } | null> {
+    const topicKey = this.stickyTopicKey(message, config)
+    if (!topicKey) return null
+    const cached = this.stickyTopics.get(topicKey)
+    if (cached && this.botIsConfigured(config, cached.bot)) {
+      return { bot: cached.bot, key: cached.key }
+    }
+    if (cached) this.stickyTopics.delete(topicKey)
+    const primary = config.botName.trim()
+    const thread = threadSessionKey(message.rootId, message.messageId, message.threadId)
+    const threadId = typeof message.threadId === 'string' ? message.threadId.trim() : ''
+    const rootId = typeof message.rootId === 'string' ? message.rootId.trim() : ''
+    let all: Record<string, ChatMapping>
+    try {
+      all = await this.mappings.load()
+    } catch {
+      return null
+    }
+    let best: { bot: string; key: string; updatedAt: number } | null = null
+    for (const [key, mapping] of Object.entries(all)) {
+      if (!mapping || typeof mapping.orcaChatId !== 'string' || !mapping.orcaChatId) continue
+      const parsed = parseMappingKey(key)
+      if (!parsed || parsed.readOnly === true) continue
+      if (parsed.chatId !== message.chatId) continue
+      if (!parsed.threadKey) continue
+      if (
+        parsed.threadKey !== thread &&
+        parsed.threadKey !== threadId &&
+        parsed.threadKey !== rootId
+      ) {
+        continue
+      }
+      const bot = parsed.botName || primary
+      if (!bot || !this.botIsConfigured(config, bot)) continue
+      const updatedAt =
+        typeof mapping.updatedAt === 'number' && Number.isFinite(mapping.updatedAt)
+          ? mapping.updatedAt
+          : 0
+      if (!best || updatedAt > best.updatedAt) best = { bot, key, updatedAt }
+    }
+    if (!best) return null
+    const sticky = { bot: best.bot, key: best.key }
+    this.stickyTopics.delete(topicKey)
+    while (this.stickyTopics.size >= MAX_STICKY_TOPICS) {
+      const oldest = this.stickyTopics.keys().next()
+      if (oldest.done) break
+      this.stickyTopics.delete(oldest.value)
+    }
+    this.stickyTopics.set(topicKey, { bot: sticky.bot, key: sticky.key, at: this.now() })
+    return sticky
   }
 
   /** Cancels the background watch for one conversation (and topic) and bot. */
@@ -2392,12 +2658,13 @@ export class Bridge {
    * private chat may append a credential-redacted, CLI-sanitized summary.
    */
   private terminalFailureNotice(
-    item: Pick<IncomingMessage, 'chatType'>,
+    item: Pick<IncomingMessage, 'chatType' | 'accessLevel'>,
     outcome: AsyncTerminalFailure,
     summary: string
   ): string {
     const notice = outcome === 'chat_closed' ? NOTIFY.asyncChatClosed : NOTIFY.asyncFailed
-    if (item.chatType !== 'p2p') return notice
+    // Read-only members and groups never receive failure details.
+    if (item.chatType !== 'p2p' || item.accessLevel === 'read-only') return notice
     const detail = sanitizeCliText(redactSecrets(summary ?? ''), 200).trim()
     return detail ? `${notice}\n${detail}` : notice
   }
@@ -2613,13 +2880,22 @@ export class Bridge {
       await settleDone()
       return
     }
-    const prepared = config.imageTransferEnabled
-      ? await this.prepareOutboundImages(stripAnsi(reply))
-      : { text: stripAnsi(reply), images: [] as Buffer[] }
+    const readOnly = watch.item.accessLevel === 'read-only'
+    const baseReply = stripAnsi(reply)
+    // A read-only group member never receives local image/file uploads: local
+    // markers are stripped without touching the filesystem.
+    const prepared =
+      !readOnly && config.imageTransferEnabled
+        ? await this.prepareOutboundImages(baseReply)
+        : {
+            text: readOnly ? stripLocalResourceMarkers(baseReply) : baseReply,
+            images: [] as Buffer[]
+          }
     if (await bail()) return
-    const withFiles = config.fileTransferEnabled
-      ? await this.prepareOutboundFiles(prepared.text)
-      : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    const withFiles =
+      !readOnly && config.fileTransferEnabled
+        ? await this.prepareOutboundFiles(prepared.text)
+        : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
     if (await bail()) return
     const finalCheck = await this.checkDeliveredRef(ref)
     if (finalCheck === 'delivered') {
@@ -2744,6 +3020,7 @@ export class Bridge {
   ): Promise<void> {
     this.asyncWatches.cancel(key)
     void this.forgetOpenRunKey(key)
+    this.forgetStickyKey(key)
     if (!this.active()) return
     // A new Orca session starts from a fresh group-context window.
     this.groupContextCursors.clear(item.chatId, bot)
@@ -2771,6 +3048,18 @@ export class Bridge {
 
   /** Zero-token `/help`: the command cheatsheet plus this app's bots. */
   private async reportHelp(item: IncomingMessage, config: BridgeConfig): Promise<void> {
+    if (item.accessLevel === 'read-only') {
+      await this.notify(
+        item,
+        [
+          'Feishu Bridge 只读群成员模式',
+          '/help  查看本页说明',
+          '仅支持普通文字问答与 /help；管理指令不可用，回复只含纯文字。'
+        ].join('\n'),
+        false
+      )
+      return
+    }
     const bots = configuredBots(config)
     const lines = [
       'Feishu Bridge 指令',
@@ -2971,6 +3260,8 @@ export class Bridge {
     // Adding the reaction is an outbound platform call; after a stop it must
     // not start (removing an already-added reaction stays best-effort cleanup).
     if (!this.active() || isCancelled?.()) return null
+    // Read-only group members get no processing reaction (pure-text only).
+    if (item.accessLevel === 'read-only') return null
     if (!config.onItReaction) return null
     // `owner-dm` promises the group sees no reaction; respect it.
     if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') return null
@@ -3013,6 +3304,8 @@ export class Bridge {
   ): Promise<ProgressCards | null> {
     // A stop/recall during the preceding handoff/discovery must not post a card.
     if (!this.active() || isCancelled?.()) return null
+    // Read-only group members never receive progress/decision-style cards.
+    if (item.accessLevel === 'read-only') return null
     if (!config.showProgress) return null
     // Without updateCard the card could never leave "processing"; don't post it.
     if (typeof this.channel.updateCard !== 'function') return null
@@ -3374,16 +3667,23 @@ export class Bridge {
     // Outbound images are parsed only from the current assistant answer (the
     // caller passes that text, never untrusted reference material), and only
     // when the profile allows image transfer.
-    const prepared = config.imageTransferEnabled
-      ? await this.prepareOutboundImages(stripAnsi(reply))
-      : { text: stripAnsi(reply), images: [] as Buffer[] }
+    const readOnly = item.accessLevel === 'read-only'
+    const baseReply = stripAnsi(reply)
+    const prepared =
+      !readOnly && config.imageTransferEnabled
+        ? await this.prepareOutboundImages(baseReply)
+        : {
+            text: readOnly ? stripLocalResourceMarkers(baseReply) : baseReply,
+            images: [] as Buffer[]
+          }
     if (blocked()) {
       if (streaming) await streaming.cancel()
       return 'failed'
     }
-    const withFiles = config.fileTransferEnabled
-      ? await this.prepareOutboundFiles(prepared.text)
-      : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
+    const withFiles =
+      !readOnly && config.fileTransferEnabled
+        ? await this.prepareOutboundFiles(prepared.text)
+        : { text: prepared.text, files: [] as Array<{ source: Buffer; fileName: string }> }
     if (blocked()) {
       if (streaming) await streaming.cancel()
       return 'failed'
@@ -3682,6 +3982,17 @@ export class Bridge {
    * one, nothing is sent to the group (fail closed for privacy).
    */
   private replyTarget(item: IncomingMessage, config: BridgeConfig): ReplyTarget {
+    // Read-only members always get an in-place pure-text reply; never a DM or
+    // an AppLink, even if the config changes to owner-dm mid-turn.
+    if (item.accessLevel === 'read-only') {
+      return {
+        chatId: item.chatId,
+        replyTo: item.messageId,
+        replyInThread: item.chatType === 'group' && config.groupThreadMode === true,
+        appendLink: '',
+        privateMode: false
+      }
+    }
     if (item.chatType === 'group' && config.groupReplyMode === 'owner-dm') {
       const sender = typeof item.senderId === 'string' ? item.senderId.trim() : ''
       if (!sender.startsWith('ou_')) {
@@ -3715,6 +4026,26 @@ export class Bridge {
 
 function textStartsWithSlash(value: string): boolean {
   return value.trimStart().startsWith('/')
+}
+
+/**
+ * v1.0 B1: strips every local image/file Markdown marker (and a trailing
+ * unclosed marker) from an outbound answer without reading any local file.
+ * Used for read-only group members, whose replies must stay pure text.
+ */
+export function stripLocalResourceMarkers(text: string): string {
+  let out = stripAnsi(typeof text === 'string' ? text : '')
+  const refs = [...extractLocalImageRefs(out), ...extractLocalFileRefs(out)]
+  if (refs.length > 0) {
+    const sorted = [...refs].sort((left, right) => right.start - left.start)
+    for (const ref of sorted) out = out.slice(0, ref.start) + out.slice(ref.end)
+  }
+  out = out.replace(/!\[[^\n]*$/, '')
+  out = out.replace(
+    /(?<!!)\[[^\]\n]*\]\(\s*<?(?:(?:\/|[a-zA-Z]:[\\/]|file:|\\\\)[^)\n]*)?$/i,
+    ''
+  )
+  return tidyText(out)
 }
 
 export function describeError(error: unknown): string {

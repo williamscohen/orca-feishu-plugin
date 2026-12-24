@@ -75,7 +75,9 @@ const APP_FIELDS = [
   'replyCardMetaFooter',
   'groupRecentContextMessages',
   'groupRecentContextOverrides',
-  'groupContextMode'
+  'groupContextMode',
+  'groupReadOnlyAllowlist',
+  'groupThreadSticky'
 ] as const
 
 const TOP_LEVEL_FIELDS = ['schemaVersion', 'exportedAt', 'apps'] as const
@@ -98,7 +100,10 @@ const FORBIDDEN_FIELDS = [
   // Restart-recovery metadata and the delivered-reply dedupe ring are local
   // runtime state, never portable settings.
   'openRuns',
-  'deliveredRefs'
+  'deliveredRefs',
+  // Discovered-group metadata is local runtime state derived from messages;
+  // it must never round-trip through a portable backup.
+  'discoveredGroups'
 ] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -142,7 +147,9 @@ function exportApp(app: AppProfileConfig): AppProfileConfig {
     replyCardMetaFooter: app.replyCardMetaFooter,
     groupRecentContextMessages: app.groupRecentContextMessages,
     groupRecentContextOverrides: [...app.groupRecentContextOverrides],
-    groupContextMode: app.groupContextMode ?? 'incremental'
+    groupContextMode: app.groupContextMode ?? 'incremental',
+    groupReadOnlyAllowlist: [...(app.groupReadOnlyAllowlist ?? [])],
+    groupThreadSticky: app.groupThreadSticky === true
   }
 }
 
@@ -282,7 +289,8 @@ export function mergeBackupIntoProfiles(
     groupAllowlist: [...app.groupAllowlist],
     groupSenderAllowlist: [...app.groupSenderAllowlist],
     routableBots: [...app.routableBots],
-    groupRecentContextOverrides: [...app.groupRecentContextOverrides]
+    groupRecentContextOverrides: [...app.groupRecentContextOverrides],
+    groupReadOnlyAllowlist: [...(app.groupReadOnlyAllowlist ?? [])]
   }))
   const used = new Set(apps.map((app) => app.id))
   /** Local indexes already written by an earlier imported record. */

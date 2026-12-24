@@ -28,6 +28,7 @@ import {
 } from '../src/bridge'
 import { OrcaCli } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
+import { READ_ONLY_GROUP_MEMBER_DECLARATION } from '../src/policy'
 import { JournalProgressReader } from '../src/journal'
 import { MappingStore } from '../src/mapping'
 import { DeliveredRefStore, OpenRunStore } from '../src/open-runs'
@@ -132,6 +133,8 @@ interface SetupOverrides {
   groupHistory?: GroupHistorySource
   /** Redeems `/pair` attempts; the worker owns code verification. */
   onPair?: (message: IncomingMessage) => Promise<boolean>
+  /** v1.0 B5: silently records refused @-mentioned groups. */
+  onDiscoveredGroup?: (input: { chatId: string; chatName?: string }) => void | Promise<void>
   /** Owner-validity gate; returning false simulates a committed delete. */
   isActive?: () => boolean
   /** Optional cloud-document reader seam; absent disables doc reading. */
@@ -165,6 +168,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   const recalls: string[] = []
   const logs: string[] = []
   const refused: LastRefused[] = []
+  const discovered: Array<{ chatId: string; chatName?: string }> = []
   const reactionAdds: ReactionRecord[] = []
   const reactionRemoves: ReactionRecord[] = []
   let reactionSeq = 0
@@ -271,6 +275,10 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     onRefused: (value) => {
       refused.push(value)
     },
+    onDiscoveredGroup: (value) => {
+      discovered.push(value)
+      return overrides.onDiscoveredGroup?.(value)
+    },
     options: { ...FAST, ...overrides.options },
     journal,
     references: overrides.references,
@@ -293,6 +301,7 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
     bridge,
     sent,
     refused,
+    discovered,
     stateFile,
     storage,
     mappings,
@@ -522,7 +531,7 @@ test('a DM creates a Bot chat, sends a handoff, and forwards the full reply', as
   const ctx = setup({ bots: [], chats: [], autoReply: 'Reply **one**' })
   try {
     const decision = await ctx.bridge.handleMessage(dm('m1'))
-    assert.deepEqual(decision, { allowed: true })
+    assert.deepEqual(decision, { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -567,7 +576,7 @@ test('an image-only message puts the attachment block before the reference marke
       rawContentType: 'image',
       resources: [{ type: 'image', fileKey: 'img_v2_1' }]
     })
-    assert.deepEqual(decision, { allowed: true })
+    assert.deepEqual(decision, { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -597,7 +606,7 @@ test('outbound local images are uploaded after the text with the same reply targ
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     assert.deepEqual(collected, ['see ![pic](/tmp/pic.png)'])
@@ -630,7 +639,7 @@ test('an image-only message with transfer off becomes a [图片] placeholder', a
       rawContentType: 'image',
       resources: [{ type: 'image', fileKey: 'img_v2_1' }]
     })
-    assert.deepEqual(decision, { allowed: true })
+    assert.deepEqual(decision, { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -652,7 +661,7 @@ test('a smart-mode reply is sent as Card 2.0', async () => {
     { config: { replyCardMode: 'smart' } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const card = ctx.sent.find((record) => 'card' in record.input)
     assert.ok(card)
@@ -671,7 +680,7 @@ test('a rejected Card 2.0 reply falls back to markdown', async () => {
     { config: { replyCardMode: 'smart' }, failCardSend: true }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(ctx.sent[0]!.input, { markdown: 'Reply **one**' })
     assert.ok(ctx.logs.some((line) => line.includes('降级')))
@@ -731,7 +740,7 @@ test('a merge_forward never downloads its child images', async () => {
       rawContentType: 'merge_forward',
       resources: [{ type: 'image', fileKey: 'img_merge' }]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(mediaCalls, 0)
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -761,7 +770,7 @@ test('an image-only message whose download fails still gets a [图片] placehold
       rawContentType: 'image',
       resources: [{ type: 'image', fileKey: 'img_v2_1' }]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.match(after.sent[0]!.body, /\[图片\]/)
@@ -812,7 +821,7 @@ test('two timed-out turns in one chat each push their own image', async () => {
       text: string,
       reply: string
     ): Promise<void> => {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm(messageId, text)), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(messageId, text)), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       const dynamic = handoffBody
         .replace(HANDOFF_STATIC_PREFIX, '')
@@ -851,7 +860,7 @@ test('owner-dm pure-image replies still carry the AppLink back to the group', as
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     const imageSend = ctx.sent.find((record) => 'image' in record.input)
@@ -886,7 +895,7 @@ test('an image upload failure is reported to the Feishu user', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const notice = ctx.sent
       .map(textOf)
@@ -966,9 +975,7 @@ test('a very long DM sender name still creates, discovers and binds a new chat',
   const ctx = setup({ bots: [], chats: [], autoReply: 'long-name reply' })
   try {
     const senderName = `😀${'长'.repeat(200)}`
-    assert.deepEqual(await ctx.bridge.handleMessage({ ...dm('m1', 'hello'), senderName }), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage({ ...dm('m1', 'hello'), senderName }), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     const after = ctx.stateFile.read<{
@@ -997,7 +1004,7 @@ test('a long group name with no sender name still creates, discovers and binds a
     const chatName = '群'.repeat(200)
     assert.deepEqual(
       await ctx.bridge.handleMessage({ ...group('g1'), chatName, senderName: undefined }),
-      { allowed: true }
+      { allowed: true, accessLevel: 'full' }
     )
     await settle(ctx.bridge)
 
@@ -1378,9 +1385,7 @@ test('group messages need a direct @-mention and are not recorded when they lack
     })
     assert.equal(ctx.refused.length, 0)
 
-    assert.deepEqual(await ctx.bridge.handleMessage({ ...base, messageId: 'g2', mentionedBot: true }), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage({ ...base, messageId: 'g2', mentionedBot: true }), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 1)
     assert.deepEqual(ctx.sent[0].input, { markdown: 'group reply' })
@@ -1408,7 +1413,7 @@ test('an @all-only group message is dropped silently; @all plus the bot is forwa
 
     assert.deepEqual(
       await ctx.bridge.handleMessage({ ...allOnly, messageId: 'g2', mentionedBot: true }),
-      { allowed: true }
+      { allowed: true, accessLevel: 'full' }
     )
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 1)
@@ -1423,7 +1428,7 @@ test('the same Feishu message id is handled once', async () => {
   try {
     const first = await ctx.bridge.handleMessage(dm('same-id'))
     const second = await ctx.bridge.handleMessage(dm('same-id'))
-    assert.deepEqual(first, { allowed: true })
+    assert.deepEqual(first, { allowed: true, accessLevel: 'full' })
     assert.deepEqual(second, { allowed: false, reason: 'duplicate' })
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 1)
@@ -2354,10 +2359,10 @@ test('a full conversation queue drops messages and sends one notice', async () =
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     // m1 is in flight; m2 and m3 fill the two pending slots.
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true })
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true, accessLevel: 'full' })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3')), { allowed: true, accessLevel: 'full' })
     assert.deepEqual(await ctx.bridge.handleMessage(dm('m4')), {
       allowed: false,
       reason: 'queue_full'
@@ -2377,7 +2382,7 @@ test('a full conversation queue drops messages and sends one notice', async () =
     assert.equal(scripted.handoffs.length, 3)
 
     // Once the queue has drained, the same chat accepts messages again.
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m6')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m6')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(scripted.handoffs.length, 4)
     assert.equal(ctx.sent.filter((record) => textOf(record) !== null).length, 1)
@@ -2394,7 +2399,7 @@ test('a queue below its limit accepts every message', async () => {
   )
   try {
     for (const id of ['m1', 'm2', 'm3']) {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm(id)), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(id)), { allowed: true, accessLevel: 'full' })
     }
     await settle(ctx.bridge)
     assert.equal(scripted.handoffs.length, 3)
@@ -2414,8 +2419,8 @@ test('a sender over the token bucket is dropped and notices once', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true, accessLevel: 'full' })
     assert.deepEqual(await ctx.bridge.handleMessage(dm('m3')), {
       allowed: false,
       reason: 'rate_limited'
@@ -2450,7 +2455,7 @@ test('a new-chat handoff fails closed when the pre-send chat list cannot be read
   }
   const ctx = setup({ bots: [], chats: [] }, { gateway })
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     assert.equal(handoffs, 0, 'no handoff without a pre-send baseline')
@@ -2479,7 +2484,7 @@ test('a malformed chat-list response is treated as a failed read', async () => {
   }
   const ctx = setup({ bots: [], chats: [] }, { gateway })
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(handoffs, 0)
     assert.equal(await ctx.mappings.get('oc_dm_1'), null)
@@ -2499,7 +2504,7 @@ test('a chat-list response without chats fails closed and keeps the old mapping'
     { mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const after = ctx.stateFile.read<{ sent?: unknown[] }>()
     assert.equal(after.sent, undefined, 'no handoff was sent')
@@ -2538,7 +2543,7 @@ test('queued chat-list failures send one notice per window and still retry', asy
   )
   try {
     for (const id of ['m1', 'm2', 'm3']) {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm(id)), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(id)), { allowed: true, accessLevel: 'full' })
     }
     await settle(ctx.bridge)
     assert.equal(listCalls, 3, 'every queued message retries the read')
@@ -2547,7 +2552,7 @@ test('queued chat-list failures send one notice per window and still retry', asy
     assert.match(notices[0], /无法读取 Orca Bot 会话/)
 
     clock += 60_000
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(listCalls, 4)
     const all = ctx.sent.map(textOf).filter((text): text is string => text !== null)
@@ -2624,7 +2629,7 @@ test('after a read failure the same Feishu chat reuses its mapping', async () =>
     assert.equal(sent, false)
     assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-1')
 
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(sent, true)
     assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-1')
@@ -2702,7 +2707,7 @@ test('a lone surrogate is removed so the written body matches the matched body',
 test('allowed messages never record a refusal', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'ok' })
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.refused.length, 0)
     assert.equal(ctx.sent.length, 1)
@@ -2715,7 +2720,7 @@ test('allowed messages never record a refusal', async () => {
 test('OnIt marks a processing turn and is removed after the reply', async () => {
   const ctx = setup({ bots: [], chats: [], autoReply: 'ok' }, { reactions: true })
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(ctx.reactionAdds, [{ messageId: 'm1', emoji: 'OnIt' }])
     // Removal uses the exact reaction id returned by addReaction, never an
@@ -2732,7 +2737,7 @@ test('the reaction falls back to EYES and THUMBSUP when the tenant rejects earli
     { reactions: true, failReactions: ['OnIt', 'EYES'] }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(ctx.reactionAdds, [{ messageId: 'm1', emoji: 'THUMBSUP' }])
     // The successful add was the third attempt, so its id is reaction-3.
@@ -2776,7 +2781,7 @@ test('owner-dm sends a group turn privately with an AppLink and nothing to the g
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     // No reaction and no reply in the group.
     assert.deepEqual(ctx.reactionAdds, [])
@@ -2811,7 +2816,7 @@ test('owner-dm falls back to the lark AppLink host', async () => {
 test('/status answers in place without sending a handoff', async () => {
   const ctx = setup({ bots: [], chats: [] })
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/status')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/status')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.sent.length, 1)
     const text = textOf(ctx.sent[0]) ?? ''
@@ -2844,7 +2849,7 @@ test('/new clears the chat mapping and confirms before the next message', async 
     { mappings: { oc_dm_1: { orcaChatId: 'chat-old', updatedAt: 1 } } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/new')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/new')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(await ctx.mappings.get('oc_dm_1'), null)
     assert.equal(ctx.sent.length, 1)
@@ -2862,9 +2867,7 @@ test('/BotName routes to that bot with its own mapping', async () => {
     { config: { routableBots: ['OtherBot'] } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/OtherBot summarize')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/OtherBot summarize')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     // The slash prefix is removed from the request the bot sees.
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -2889,9 +2892,7 @@ test('/new can reset a routed bot without touching the primary mapping', async (
   try {
     await ctx.mappings.set('oc_dm_1', 'chat-primary')
     await ctx.mappings.set('oc_dm_1\u0000OtherBot', 'chat-routed')
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/OtherBot /new')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', '/OtherBot /new')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(await ctx.mappings.get('oc_dm_1\u0000OtherBot'), null)
     assert.equal((await ctx.mappings.get('oc_dm_1'))?.orcaChatId, 'chat-primary')
@@ -2957,7 +2958,7 @@ test('a record-only turn tells the bot to summarize read-only and ask the owner'
       content: '',
       rawContentType: 'merge_forward'
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
     assert.match(after.sent[0].body, /只做只读摘要/)
@@ -3396,7 +3397,7 @@ test('outbound local file links are uploaded after the text', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-file')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-file')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(collected, ['see [report](/tmp/report.md)'])
     assert.equal(ctx.sent.length, 2)
@@ -3563,9 +3564,7 @@ test('an already-authorized DM /pair is answered without probing a code', async 
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-pair-ok', '/pair 333333')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-pair-ok', '/pair 333333')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(calls, 0)
     assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.pairAlreadyAllowed })
@@ -3587,9 +3586,7 @@ test('a group /pair only learns the command is DM-only', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m-pair-group', 'ou_stranger', '/pair 444444')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m-pair-group', 'ou_stranger', '/pair 444444')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(calls, 0)
     assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.privacyDmOnly })
@@ -3673,9 +3670,7 @@ test('a stop after the mapping read prevents the handoff', async () => {
     { gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-before-handoff')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-before-handoff')), { allowed: true, accessLevel: 'full' })
     await listed.promise
     // The turn now holds the old mapping and is parked inside listChats.
     ctx.bridge.stop()
@@ -3717,9 +3712,7 @@ test('a stop while waiting for the reply sends no timeout notice or card finish'
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-during-wait')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-during-wait')), { allowed: true, accessLevel: 'full' })
     await polling.promise
     const sentAtStop = ctx.sent.length
     const updatesAtStop = ctx.updates.length
@@ -3764,9 +3757,7 @@ test('a stop while the handoff is in flight prevents the progress card', async (
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-before-card')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-before-card')), { allowed: true, accessLevel: 'full' })
     await handoffStarted.promise
     assert.equal(handoffs, 1)
     ctx.bridge.stop()
@@ -3809,9 +3800,7 @@ test('a retired owner stops new handoffs without a stop() call', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-retired-turn')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-retired-turn')), { allowed: true, accessLevel: 'full' })
     await listed.promise
     // The delete commit retires the owner; no Bridge.stop() is involved.
     current = false
@@ -3863,9 +3852,7 @@ test('a stop between reaction fallbacks prevents the next addReaction', async ()
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-reaction-stop')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-reaction-stop')), { allowed: true, accessLevel: 'full' })
     await firstStarted.promise
     // The first fallback failed on the platform; the loop is about to try the
     // next emoji. The stop commits exactly between the two calls.
@@ -3918,9 +3905,7 @@ test('a stop after the async push send prevents the completed card update', asyn
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-async-stop')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-async-stop')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const updatesAfterTimeout = ctx.updates.length
     assert.match(
@@ -4018,9 +4003,7 @@ test('a queued progress update applies nothing after a stop', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-queued-update')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-queued-update')), { allowed: true, accessLevel: 'full' })
     await firstUpdateStarted.promise
     await parkedStarted.promise
     assert.equal(repaints.length, 1, 'the first update is in flight')
@@ -4192,7 +4175,7 @@ test('a history API failure degrades to a normal reply without context', async (
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(calls, ['oc_group'])
     assert.equal(scripted.handoffs.length, 1, 'the turn still reaches the bot')
@@ -4503,7 +4486,7 @@ test('a stop during reference expansion prevents any group history request or ha
   )
   try {
     const message = { ...group('g-stop-ref'), parentId: 'om_parent' }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await expandEntered.promise
     ctx.bridge.stop()
     releaseExpand.resolve(undefined)
@@ -4555,7 +4538,7 @@ test('a stop during media download prevents any group history request or handoff
       rawContentType: 'image',
       resources: [{ type: 'image', fileKey: 'img_v2_1' }]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await mediaEntered.promise
     ctx.bridge.stop()
     releaseMedia.resolve(undefined)
@@ -4600,7 +4583,7 @@ test('a stop while the group history read is pending prevents the handoff', asyn
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('g-stop-history')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('g-stop-history')), { allowed: true, accessLevel: 'full' })
     await historyEntered.promise
     ctx.bridge.stop()
     releaseHistory.resolve(undefined)
@@ -4652,7 +4635,7 @@ test('ordinary discovery parked before mapping write yields to a conditionalRebi
   )
   try {
     const message: IncomingMessage = { ...dm('m-discovery-conflict', 'hello'), chatId: 'oc_a' }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await discoveryEntered.promise
     assert.equal(listCalls, 2, 'the second listChats call is the parked discovery read')
 
@@ -4756,7 +4739,7 @@ test('a stop or retire during reference expansion halts media, handoff and late 
             { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
           ]
         }
-        assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+        assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
         await expandEntered.promise
         const logsAtStop = ctx.logs.length
         if (mode === 'stop') ctx.bridge.stop()
@@ -4829,7 +4812,7 @@ test('a stop or retire during image download halts file download, outbound sends
             { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
           ]
         }
-        assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+        assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
         await mediaEntered.promise
         const logsAtStop = ctx.logs.length
         if (mode === 'stop') ctx.bridge.stop()
@@ -4902,7 +4885,7 @@ test('a real Bridge.stop during a parked forwarded-record read never issues the 
         parentId: 'om_parent',
         rawContentType: 'merge_forward'
       }
-      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
       await entered.promise
       const logsAtStop = ctx.logs.length
       // The real stop, not a test flag.
@@ -4973,9 +4956,7 @@ test('a stop during the reply poll listChats read never starts a transcript read
     { gateway, mappings: { oc_dm_1: { orcaChatId: 'chat-1', updatedAt: 1 } } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-listchats', 'hello')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-stop-listchats', 'hello')), { allowed: true, accessLevel: 'full' })
     await listed.promise
     const repliesBefore = replyCalls
     const logsAtStop = ctx.logs.length
@@ -5075,7 +5056,7 @@ test('a disconnect during a parked image download suppresses the late log and la
           { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
         ]
       }
-      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
       await entered.promise
       const logsAtStop = mediaLogs.length
       const bridgeLogsAtStop = ctx.logs.length
@@ -5167,7 +5148,7 @@ test('a disconnect during a parked file download stops before rename or log', as
         rawContentType: 'text',
         resources: [{ type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }]
       }
-      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
       await entered.promise
       const logsAtStop = mediaLogs.length
       const bridgeLogsAtStop = ctx.logs.length
@@ -5230,7 +5211,7 @@ test('a normal turn keeps image and file attachments with the media activity tok
         { type: 'file', fileKey: 'file_ok', fileName: 'note.txt' }
       ]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
 
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -5303,7 +5284,7 @@ test('a stop during the pre-handoff transcript read discards a completed image p
       rawContentType: 'post',
       resources: [{ type: 'image', fileKey: 'img_ok' }]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await readEntered.promise
     const dir = join(root, 'readsnapshot-stop')
     // The prepare has already returned successfully and written its image.
@@ -5384,7 +5365,7 @@ test('a stop during the following file prepare discards the completed image and 
           { type: 'file', fileKey: 'file_ok', fileName: 'note.txt' }
         ]
       }
-      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
       await fileEntered.promise
       const dir = join(root, `inter-media-${outcome}`)
       const interNames = await readdir(dir)
@@ -5466,7 +5447,7 @@ test('a stop during the group history read discards media prepared earlier in th
       rawContentType: 'post',
       resources: [{ type: 'image', fileKey: 'img_ok' }]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await historyEntered.promise
     const dir = join(root, 'group-history-stop')
     const historyNames = await readdir(dir)
@@ -5546,7 +5527,7 @@ test('a stop after the handoff started keeps the attachment paths the body refer
       rawContentType: 'post',
       resources: [{ type: 'image', fileKey: 'img_ok' }]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await pollEntered.promise
     assert.equal(handoffBodies.length, 1)
     const dir = join(root, 'after-handoff-stop')
@@ -5611,7 +5592,7 @@ test('normal turns still expand references and download image and file attachmen
         { type: 'file', fileKey: 'file_v2_1', fileName: 'note.txt' }
       ]
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(calls, ['reference', 'image', 'file'])
     const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
@@ -5650,7 +5631,7 @@ test('doc reading injects linked document text with untrusted boundary and notic
       await ctx.bridge.handleMessage(
         dm('m-doc', '请看 https://acme.feishu.cn/docx/DocToken_9?from=share#x')
       ),
-      { allowed: true }
+      { allowed: true, accessLevel: 'full' }
     )
     await settle(ctx.bridge)
     assert.deepEqual(rawContentCalls, [{ path: { document_id: 'DocToken_9' } }])
@@ -5826,8 +5807,8 @@ test('recall removes a queued message before it is processed', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'first')), { allowed: true })
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'second')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'first')), { allowed: true, accessLevel: 'full' })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'second')), { allowed: true, accessLevel: 'full' })
     await firstStarted.promise
     await ctx.bridge.handleRecall('m2', 'oc_dm_1')
     releaseFirst.resolve()
@@ -5878,9 +5859,7 @@ test('recall cancels an in-flight turn, removes reaction, freezes progress and p
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello secret body')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello secret body')), { allowed: true, accessLevel: 'full' })
     await readStarted.promise
     const updatesBefore = ctx.updates.length
     await ctx.bridge.handleRecall('m1', 'oc_dm_1')
@@ -5911,7 +5890,7 @@ test('recall cancels an in-flight turn, removes reaction, freezes progress and p
 
     // The same conversation keeps working for later normal messages.
     allowReply = true
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'follow up')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'follow up')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const markdowns = ctx.sent
       .filter((record) => 'markdown' in record.input)
@@ -5985,7 +5964,7 @@ test('recall before message arrival drops that message and later messages still 
     assert.equal((ctx.stateFile.read<{ sent?: unknown[] }>().sent ?? []).length, 0)
     assert.equal(ctx.sent.length, 0)
 
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-later', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-later', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.stateFile.read<{ sent?: unknown[] }>().sent?.length, 1)
     assert.equal(ctx.sent.length, 1)
@@ -6074,7 +6053,7 @@ test('doc reading scans links inside a merged forward record', async () => {
       content: '',
       rawContentType: 'merge_forward'
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(mergeMessage), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(seen.length, 1)
     assert.equal(
@@ -6168,7 +6147,7 @@ test('recall cancels the async watch before a hung reaction removal resolves', a
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true, accessLevel: 'full' })
     await readStarted.promise
     ctx.bridge.asyncWatcher.register({
       key: 'oc_watch_busy',
@@ -6218,7 +6197,7 @@ test('recall before /new reset keeps the existing MappingStore binding', async (
       if (calls === 3) void ctx.bridge.handleRecall('m-new', 'oc_dm_1')
       return original()
     }
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-new', '/new')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-new', '/new')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.ok(calls >= 3)
     const mapping = await ctx.mappings.get('oc_dm_1')
@@ -6293,7 +6272,7 @@ test('a binding switch refusal marks the observed task cancelled, not done', asy
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await reactionEntered.promise
     const lease = gate.tryBegin('oc_dm_1')
     assert.ok(lease, 'the test must own the switch gate')
@@ -6322,7 +6301,7 @@ test('a chat-list failure marks the observed task as error', async () => {
   }
   const ctx = setup({ bots: [], chats: [] }, { gateway, observer: tasks.observer })
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'error' }])
   } finally {
@@ -6348,7 +6327,7 @@ test('a failed new-chat discovery marks the observed task as error', async () =>
     { gateway, observer: tasks.observer, options: { newChatTimeoutMs: 5, newChatPollMs: 1 } }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'error' }])
     const notices = ctx.sent.map(textOf).filter((text): text is string => text !== null)
@@ -6394,7 +6373,7 @@ test('a mapping conflict while creating a chat marks the observed task as error'
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.deepEqual(tasks.finishes, [{ id: 'm1', outcome: 'error' }])
     assert.equal(await ctx.mappings.get('oc_dm_1'), null)
@@ -6522,7 +6501,7 @@ test('a DM timeout uses the custom wait notice and falls back when blank', async
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       const texts = ctx.sent
         .map(textOf)
@@ -6555,7 +6534,7 @@ test('a group in-place timeout uses the group notice and never the DM one', asyn
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       const notice = ctx.sent.find((record) => 'text' in record.input)
       assert.ok(notice && 'text' in notice.input)
@@ -6585,7 +6564,7 @@ test('a group owner-dm timeout uses the DM notice and keeps the group link', asy
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const link = groupAppLink('oc_group', 'feishu')
     const notice = ctx.sent.find((record) => 'text' in record.input)
@@ -6617,7 +6596,7 @@ test('a timeout with async push off keeps the built-in notice despite custom tex
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
     assert.deepEqual(texts, [NOTIFY.timedOut])
@@ -6639,7 +6618,7 @@ test('a custom wait notice is cleaned and never sent after a recall or stop', as
     }
   )
   try {
-    assert.deepEqual(await cleaned.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await cleaned.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(cleaned.bridge)
     const texts = cleaned.sent.map(textOf).filter((text): text is string => text !== null)
     assert.deepEqual(texts, ['第一行\n第二行'])
@@ -6675,7 +6654,7 @@ test('a custom wait notice is cleaned and never sent after a recall or stop', as
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
       await readStarted.promise
       if (action === 'recall') await ctx.bridge.handleRecall('m1', 'oc_dm_1')
       else ctx.bridge.stop()
@@ -6708,7 +6687,7 @@ test('a failed timeout card update falls back to the custom notice while success
     }
   )
   try {
-    assert.deepEqual(await failed.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await failed.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(failed.bridge)
     const texts = failed.sent.map(textOf).filter((text): text is string => text !== null)
     assert.deepEqual(texts, ['后台仍在运行，稍后推送。'])
@@ -6729,7 +6708,7 @@ test('a failed timeout card update falls back to the custom notice while success
     }
   )
   try {
-    assert.deepEqual(await ok.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ok.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ok.bridge)
     assert.equal(ok.sent.some((record) => 'text' in record.input), false)
     assert.equal(ok.bridge.asyncWatcher.size, 1)
@@ -6754,7 +6733,7 @@ test('a custom async reply header expands {bot} and replaces the default title',
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('late body')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -6779,7 +6758,7 @@ test('a blank custom async reply header falls back to the default title', async 
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('late body')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -6803,7 +6782,7 @@ test('a hidden async title strips the header and leading blank lines but keeps f
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('\n\n   indented first\n\t第二行\n\n末尾')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -6832,7 +6811,7 @@ test('a hidden async title keeps replyTo, replyInThread and Card 2.0 rendering',
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('## 结论\n\n已完成')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -6865,7 +6844,7 @@ test('a hidden async title keeps the owner-dm group footer', async () => {
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('late owner answer')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -6911,7 +6890,7 @@ test('attachment-only async replies still carry the default or custom header fir
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       turn.answer('[图片](/tmp/a.png)')
       await ctx.bridge.asyncWatcher.pollOnce()
@@ -6957,7 +6936,7 @@ test('a hidden attachment-only async reply sends images, files, the link and com
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('[图片](/tmp/a.png) [report](/tmp/report.md)')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -7013,7 +6992,7 @@ test('a hidden attachment-only failure logs and skips completing the progress ca
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('[图片](/tmp/a.png)')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -7043,7 +7022,7 @@ test('hidden async pushes still obey recall, stop, async push off and policy gat
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       assert.equal(ctx.bridge.asyncWatcher.size, 1)
       if (action === 'recall') await ctx.bridge.handleRecall('m1', 'oc_dm_1')
@@ -7231,7 +7210,7 @@ test('Bridge streams incremental anchored deltas via CardKit 2.0 and upgrades in
   try {
     assert.deepEqual(
       await ctx.bridge.handleMessage(group('m_stream_1', 'ou_user')),
-      { allowed: true }
+      { allowed: true, accessLevel: 'full' }
     )
     await settle(ctx.bridge)
 
@@ -7313,7 +7292,7 @@ test('Bridge caches cardkitUnsupported on permission error, degrades cleanly wit
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_perm_1', 'first')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_perm_1', 'first')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(kit.calls.length, 1, 'first turn tries CardKit once')
     assert.equal(ctx.sent.length, 1, 'falls back to single Card 2.0 reply with no duplicate')
@@ -7321,7 +7300,7 @@ test('Bridge caches cardkitUnsupported on permission error, degrades cleanly wit
     assert.match(JSON.stringify(ctx.sent[0]!.input), /完整回复/)
 
     // Second turn on the same Bridge skips CardKit entirely thanks to cached cardkitUnsupported.
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_perm_2', 'second')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_perm_2', 'second')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(kit.calls.length, 1, 'second turn must not hit CardKit again')
     assert.equal(ctx.sent.length, 2)
@@ -7387,7 +7366,7 @@ test('Bridge recall stops streaming updates immediately and best-effort closes s
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_recall_stream')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_recall_stream')), { allowed: true, accessLevel: 'full' })
     await waitFirstDelta
     await ctx.bridge.handleRecall('m_recall_stream', 'oc_dm_1')
     releaseSecondPoll()
@@ -7453,7 +7432,7 @@ test('Bridge does not create an empty streaming card for a pure-image reply or w
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm(`m_${scenario}`)), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(`m_${scenario}`)), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       assert.equal(kit.calls.length, 0, `${scenario} must not create a streaming card`)
       assert.equal(ctx.sent.length, 1)
@@ -7529,7 +7508,7 @@ test('bound session auto-reset logs a clear info diagnostic when the mapped chat
       log: (message, level = 'info') => logEntries.push({ level, message }),
       options: FAST
     })
-    assert.deepEqual(await bridge.handleMessage(dm('m_heal', 'hello')), { allowed: true })
+    assert.deepEqual(await bridge.handleMessage(dm('m_heal', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(bridge)
     const expectedText = kind === 'closed' ? '原绑定会话已关闭' : '原绑定会话已不存在'
     assert.ok(
@@ -7552,7 +7531,7 @@ test('hidden async reply strips leading blank lines with CR, NBSP and full-width
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_nbsp')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_nbsp')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('\u00A0 \u3000\r\n\t\r  indented first line\nsecond line')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -7590,9 +7569,7 @@ test('hidden pure-attachment async reply checks owner-dm back-link send result a
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m_link_fail', 'ou_user')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m_link_fail', 'ou_user')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     turn.answer('![img](/tmp/a.png)')
     await ctx.bridge.asyncWatcher.pollOnce()
@@ -7679,9 +7656,9 @@ test('Bridge prefers rawClient CardKit over LarkChannel createCard/updateCardByI
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_1', 'first')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_1', 'first')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_2', 'second')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_2', 'second')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       assert.equal(channelCreateCalls, 0)
       assert.equal(rawCreateCalls, 1, '2xx 99991672 must cache cardkitUnsupported and skip turn 2')
@@ -7766,7 +7743,7 @@ test('Bridge prefers rawClient CardKit over LarkChannel createCard/updateCardByI
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_upd', 'go')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m_2xx_upd', 'go')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       assert.equal(channelUpdateCalls, 0)
       assert.deepEqual(outcomes, ['error'])
@@ -7806,7 +7783,7 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_async_meta_1')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m_async_meta_1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     // Foreground timed out after 120s; watch registered at clock = 1_120_000.
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
@@ -7850,7 +7827,7 @@ test('async replyCardMetaFooter uses total elapsed time from turnStartedAt while
     }
   )
   try {
-    assert.deepEqual(await ctx2.bridge.handleMessage(dm('m_async_ttl_1')), { allowed: true })
+    assert.deepEqual(await ctx2.bridge.handleMessage(dm('m_async_ttl_1')), { allowed: true, accessLevel: 'full' })
     await settle(ctx2.bridge)
     assert.equal(ctx2.bridge.asyncWatcher.size, 1)
     // At +29s since registration (59s since turn start), watch is still alive.
@@ -7910,7 +7887,7 @@ test('bound session auto-reset does not log self-heal info when mappings.remove 
     log: (message, level = 'info') => logEntries.push({ level, message }),
     options: FAST
   })
-  assert.deepEqual(await bridge.handleMessage(dm('m_rm_fail', 'hello')), { allowed: true })
+  assert.deepEqual(await bridge.handleMessage(dm('m_rm_fail', 'hello')), { allowed: true, accessLevel: 'full' })
   await settle(bridge)
   assert.equal(
     logEntries.some((entry) => entry.message.includes('已自动重置并新建')),
@@ -7987,7 +7964,7 @@ test('a sent handoff persists only minimal metadata across stop and a restart re
   try {
     assert.deepEqual(
       await ctx.bridge.handleMessage({ ...dm('m1', 'TOP-SECRET-PROMPT'), senderName: 'Alice' }),
-      { allowed: true }
+      { allowed: true, accessLevel: 'full' }
     )
     await readEntered.promise
     const stored = openRuns.entries()
@@ -8123,7 +8100,7 @@ test('foreground timeout persists an open run; recall, /new and TTL expiry clear
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'first')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'first')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
     assert.equal(openRuns.entries().length, 1)
@@ -8133,7 +8110,7 @@ test('foreground timeout persists an open run; recall, /new and TTL expiry clear
     assert.equal(ctx.bridge.asyncWatcher.size, 0)
 
     // A second timed-out turn is cleared when its watch expires by TTL.
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'second')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m2', 'second')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(openRuns.entries().length, 1)
     clock.now += 1_001
@@ -8142,10 +8119,10 @@ test('foreground timeout persists an open run; recall, /new and TTL expiry clear
     assert.equal(ctx.bridge.asyncWatcher.size, 0)
 
     // A third timed-out turn is cleared by `/new`.
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3', 'third')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m3', 'third')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(openRuns.entries().length, 1)
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4', '/new')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m4', '/new')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     await drainUntil(async () => openRuns.entries().length === 0)
     assert.equal(ctx.bridge.asyncWatcher.size, 0)
@@ -8323,7 +8300,7 @@ test('a foreground failed turn stops waiting early with a sanitized DM notice an
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
     assert.equal(texts.length, 1)
@@ -8363,9 +8340,7 @@ test('a foreground failure in a group sends only the generic notice without erro
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user', 'hello')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(group('m1', 'ou_user', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
     assert.equal(texts.length, 1)
@@ -8399,7 +8374,7 @@ test('a foreground chat_closed ends the wait early with the generic closed notic
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     const texts = ctx.sent.map(textOf).filter((text): text is string => text !== null)
     assert.equal(texts.length, 1)
@@ -8446,7 +8421,7 @@ test('a background watch that later fails sends one sanitized notice and removes
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
     assert.equal(openRuns.entries().length, 1)
@@ -8503,7 +8478,7 @@ test('recall during sendHandoff never persists a resurrected open run', async ()
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true, accessLevel: 'full' })
     await handoffEntered.promise
     await ctx.bridge.handleRecall('m1', 'oc_dm_1')
     releaseHandoff.resolve()
@@ -8573,7 +8548,7 @@ test('recall during the new-chat mapping write never persists an open run', asyn
   )
   try {
     const message: IncomingMessage = { ...dm('m-new', 'hello'), chatId: 'oc_new_chat' }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await mappingEntered.promise
     await ctx.bridge.handleRecall('m-new', 'oc_new_chat')
     releaseMapping.resolve()
@@ -8719,7 +8694,7 @@ test('a stop after async text succeeds records deliveredRefs and prevents text r
   )
   bridgeRef = ctx.bridge
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
     assert.equal(openRuns.entries().length, 1)
@@ -8817,7 +8792,7 @@ test('recall during new-chat discovery never writes a mapping or open run', asyn
   )
   try {
     const message: IncomingMessage = { ...dm('m-discovery-recall', 'hello'), chatId: 'oc_discovery' }
-    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(message), { allowed: true, accessLevel: 'full' })
     await discoveryEntered.promise
     await ctx.bridge.handleRecall('m-discovery-recall', 'oc_discovery')
     releaseDiscovery.resolve()
@@ -8904,7 +8879,7 @@ test('recovery during a parked foreground wait skips the active session and send
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg', 'hello')), { allowed: true, accessLevel: 'full' })
     await parked.waitEntered
     assert.equal(openRuns.entries().length, 1)
     assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
@@ -8954,7 +8929,7 @@ test('recovery during a parked foreground wait skips the active session and send
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fail-fg', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fail-fg', 'hello')), { allowed: true, accessLevel: 'full' })
     await parked.waitEntered
     assert.equal(openRuns.entries().length, 1)
     assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
@@ -9193,7 +9168,7 @@ test('a first openRuns read failure still loads delivered refs and blocks duplic
     assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
     assert.equal(openReadFailures, 1)
     assert.equal(deliveredReads, 1, 'delivered refs must still load when openRuns fails')
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-dup', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-dup', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(
       ctx.sent.some((record) => JSON.stringify(record.input).includes('duplicate foreground reply')),
@@ -9251,7 +9226,7 @@ test('a first openRuns read failure still loads delivered refs and blocks duplic
     assert.equal(await ctx.bridge.recoverOpenRuns(), 0)
     assert.equal(openReadFailures, 1)
     assert.equal(deliveredReads, 1, 'delivered refs must still load when openRuns fails')
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-bg-dup', 'hello')), { allowed: true })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-bg-dup', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
     turn.answer('duplicate background reply', 'm-bg-dup', 'user-1')
@@ -9386,7 +9361,7 @@ test('foreground reply and failure gates suppress duplicates already in delivere
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm(messageId, 'hello')), { allowed: true })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm(messageId, 'hello')), { allowed: true, accessLevel: 'full' })
       await settle(ctx.bridge)
       assert.equal(ctx.bridge.asyncWatcher.size, 0)
       assert.equal(openRuns.entries().length, 0)
@@ -9438,9 +9413,7 @@ test('a transient delivered-ref read failure in a foreground forward sends nothi
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-transient', 'hello')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-transient', 'hello')), { allowed: true, accessLevel: 'full' })
     await parked.waitEntered
     parked.release()
     await settle(ctx.bridge)
@@ -9514,9 +9487,7 @@ test('a foreground unknown delivered-ref read with async push disabled ends fail
       }
     )
     try {
-      assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-unknown-off', 'hello')), {
-        allowed: true
-      })
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m-fg-unknown-off', 'hello')), { allowed: true, accessLevel: 'full' })
       await parked.waitEntered
       parked.release()
       await settle(ctx.bridge)
@@ -9615,7 +9586,7 @@ test('a recall during the unknown delivered-ref progress finish registers no wat
     assert.equal(heldFinishUpdate, true)
     await ctx.bridge.handleRecall('m-fg-unknown-recall', 'oc_dm_1')
     releaseFinishUpdate.resolve()
-    assert.deepEqual(await handling, { allowed: true })
+    assert.deepEqual(await handling, { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.bridge.asyncWatcher.size, 0)
     assert.equal(
@@ -9668,9 +9639,7 @@ test('a transient delivered-ref read failure in an async reply keeps the watch a
     }
   )
   try {
-    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-bg-transient', 'hello')), {
-      allowed: true
-    })
+    assert.deepEqual(await ctx.bridge.handleMessage(dm('m-bg-transient', 'hello')), { allowed: true, accessLevel: 'full' })
     await settle(ctx.bridge)
     assert.equal(ctx.bridge.asyncWatcher.size, 1)
     assert.equal(openRuns.entries().length, 1)
@@ -9698,6 +9667,426 @@ test('a transient delivered-ref read failure in an async reply keeps the watch a
     assert.ok(deliveredWrites >= 1)
     assert.equal(openRuns.entries().length, 0)
     assert.equal(ctx.bridge.asyncWatcher.size, 0)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B1 read-only member runs an isolated pure-text turn without side effects', async () => {
+  let referenceCalls = 0
+  let mediaCalls = 0
+  let historyCalls = 0
+  let docCalls = 0
+  let imageCollectCalls = 0
+  let fileCollectCalls = 0
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [],
+      autoReply: 'answer ![pic](/tmp/pic.png) [report](/tmp/report.md)'
+    },
+    {
+      config: {
+        groupReadOnlyAllowlist: ['oc_group=ou_readonly'],
+        groupRecentContextMessages: 5,
+        showProgress: true
+      },
+      progress: true,
+      reactions: true,
+      media: {
+        async prepare() {
+          mediaCalls += 1
+          return { text: '[Feishu 附件图片]' }
+        },
+        async prepareFiles() {
+          mediaCalls += 1
+          return { text: '[Feishu 附件文件]' }
+        }
+      },
+      references: {
+        async expand() {
+          referenceCalls += 1
+          return {
+            text: '<<<REFERENCE_CONTEXT\n- User 1: quoted\nREFERENCE_CONTEXT>>>',
+            itemCount: 1,
+            truncated: false,
+            timedOut: false,
+            failed: false
+          }
+        }
+      },
+      groupHistory: {
+        async fetchRecent() {
+          historyCalls += 1
+          return []
+        }
+      },
+      docReader: {
+        async read() {
+          docCalls += 1
+          return { text: 'doc text', docCount: 1, truncated: false, timedOut: false, failed: false }
+        }
+      },
+      outboundImages: {
+        async collect(text) {
+          imageCollectCalls += 1
+          return { text, images: [{ source: Buffer.from('png') }] }
+        }
+      },
+      outboundFiles: {
+        async collect(text) {
+          fileCollectCalls += 1
+          return { text, files: [{ source: Buffer.from('file'), fileName: 'report.md' }] }
+        }
+      }
+    }
+  )
+  try {
+    const message = {
+      ...group('m-ro', 'ou_readonly', 'https://acme.feishu.cn/docx/DocReadOnlyToken please summarize'),
+      parentId: 'om_parent',
+      rawContentType: 'post',
+      resources: [
+        { type: 'image', fileKey: 'img_v2_1' },
+        { type: 'file', fileKey: 'file_v2_1' }
+      ]
+    }
+    const decision = await ctx.bridge.handleMessage(message)
+    assert.deepEqual(decision, { allowed: true, accessLevel: 'read-only' })
+    await settle(ctx.bridge)
+
+    // Isolated read-only namespace; the owner namespace stays untouched.
+    const ro = await ctx.mappings.get('oc_group\u0000ro')
+    assert.ok(ro)
+    assert.equal(await ctx.mappings.get('oc_group'), null)
+
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0]!.bot, 'TestBot')
+    assert.ok(
+      after.sent[0]!.body.startsWith(
+        `${HANDOFF_STATIC_PREFIX}${READ_ONLY_GROUP_MEMBER_DECLARATION}\n\n[Feishu group] security-group / group-user:`
+      )
+    )
+    assert.match(after.sent[0]!.body, /please summarize/)
+    assert.equal(after.sent[0]!.body.includes('REFERENCE_CONTEXT'), false)
+    assert.equal(after.sent[0]!.body.includes('Feishu 附件'), false)
+    assert.equal(referenceCalls, 0)
+    assert.equal(mediaCalls, 0)
+    assert.equal(historyCalls, 0)
+    assert.equal(docCalls, 0)
+    assert.equal(imageCollectCalls, 0)
+    assert.equal(fileCollectCalls, 0)
+
+    // No reaction, no progress/detail card, and no outbound local resources;
+    // only the plain in-place text reply with markers stripped.
+    assert.equal(ctx.reactionAdds.length, 0)
+    assert.equal(ctx.sent.filter((record) => 'card' in record.input).length, 0)
+    assert.equal(ctx.sent.length, 1)
+    assert.deepEqual(ctx.sent[0]!.input, { markdown: 'answer' })
+    assert.deepEqual(ctx.sent[0]!.options, { replyTo: 'm-ro' })
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B1 read-only members cannot run control commands or switch bots', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'routed answer' },
+    {
+      config: {
+        groupReadOnlyAllowlist: ['oc_group=ou_readonly'],
+        routableBots: ['OtherBot']
+      }
+    }
+  )
+  try {
+    const forbidden = await ctx.bridge.handleMessage(
+      group('m-ro-status', 'ou_readonly', '/status')
+    )
+    assert.deepEqual(forbidden, { allowed: true, accessLevel: 'read-only' })
+    await settle(ctx.bridge)
+    const notice = ctx.sent.at(-1)
+    assert.ok(notice && 'text' in notice.input)
+    assert.match(notice.input.text, /该指令在只读群成员模式下不可用/)
+    assert.equal(ctx.sent.some((record) => 'card' in record.input), false)
+
+    // `/BotName` never switches bots for a read-only member: the known bot
+    // prefix is stripped and the request falls back to the primary bot.
+    const routed = await ctx.bridge.handleMessage(
+      group('m-ro-bot', 'ou_readonly', '/OtherBot explain this')
+    )
+    assert.deepEqual(routed, { allowed: true, accessLevel: 'read-only' })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0]!.bot, 'TestBot')
+    assert.match(after.sent[0]!.body, /\[Feishu group\] security-group \/ group-user: explain this/)
+    assert.equal(await ctx.mappings.get('oc_group\u0000OtherBot'), null)
+    assert.ok(await ctx.mappings.get('oc_group\u0000ro'))
+
+    // Unknown slash commands are refused uniformly, including nested ones.
+    const unknown = await ctx.bridge.handleMessage(
+      group('m-ro-unknown', 'ou_readonly', '/futurism')
+    )
+    assert.deepEqual(unknown, { allowed: true, accessLevel: 'read-only' })
+    await settle(ctx.bridge)
+    const last = ctx.sent.at(-1)
+    assert.ok(last && 'text' in last.input)
+    assert.match(last.input.text, /该指令在只读群成员模式下不可用/)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B1 read-only is refused under owner-dm and a full sender keeps full access', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      config: {
+        groupReadOnlyAllowlist: ['oc_group=ou_readonly', 'oc_group=ou_user'],
+        groupReplyMode: 'owner-dm'
+      }
+    }
+  )
+  try {
+    const readOnly = await ctx.bridge.handleMessage(
+      group('m-ro-dm', 'ou_readonly', 'hello')
+    )
+    assert.equal(readOnly.allowed, false)
+
+    const full = await ctx.bridge.handleMessage(
+      group('m-full-dm', 'ou_user', 'hello')
+    )
+    assert.deepEqual(full, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0]!.body.includes('FEISHU_READ_ONLY_GROUP_MEMBER'), false)
+    assert.ok(await ctx.mappings.get('oc_group'))
+    assert.equal(await ctx.mappings.get('oc_group\u0000ro'), null)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B2 sticky topics continue an established topic without a mention', async () => {
+  const scripted = scriptedGateway()
+  const bots: string[] = []
+  const gateway: BridgeGateway = {
+    ...scripted.gateway,
+    async sendHandoff(input) {
+      bots.push(input.bot)
+      await scripted.gateway.sendHandoff(input)
+    }
+  }
+  const ctx = setup(
+    { bots: [], chats: [] },
+    {
+      gateway,
+      config: {
+        groupThreadMode: true,
+        groupThreadSticky: true,
+        routableBots: ['OtherBot']
+      }
+    }
+  )
+  try {
+    // First turn binds the topic to OtherBot through an explicit route.
+    const first = await ctx.bridge.handleMessage(
+      groupMsg('m1', 'omt_a', 'm1', '/OtherBot kickoff')
+    )
+    assert.deepEqual(first, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    const bound = await ctx.mappings.get('oc_group\u0000OtherBot\u0000thread:m1')
+    assert.ok(bound)
+
+    // Follow-up without @mention in the same topic routes to the bound bot and
+    // reuses the same mapping and Orca chat.
+    const follow = await ctx.bridge.handleMessage({
+      ...groupMsg('m2', 'omt_a', 'm1', 'continue please'),
+      mentionedBot: false
+    })
+    assert.deepEqual(follow, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    assert.equal(scripted.handoffs.length, 2)
+    assert.deepEqual(bots, ['OtherBot', 'OtherBot'])
+    assert.match(scripted.handoffs[1]!, /\[Feishu group\] group-1 \/ user-1: continue please/)
+    const afterBound = await ctx.mappings.get('oc_group\u0000OtherBot\u0000thread:m1')
+    assert.equal(afterBound?.orcaChatId, bound?.orcaChatId)
+    assert.equal(ctx.sent.filter((record) => 'text' in record.input).length, 0)
+    assert.equal(ctx.sent.filter((record) => 'markdown' in record.input).length, 2)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B2 sticky topics drop unbound topics, main timeline and read-only non-mentions silently', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    {
+      config: {
+        groupThreadMode: true,
+        groupThreadSticky: true,
+        groupReadOnlyAllowlist: ['oc_group=ou_readonly']
+      }
+    }
+  )
+  try {
+    const unbound = await ctx.bridge.handleMessage({
+      ...groupMsg('m-unbound', 'omt_new', 'm-unbound-root', 'hello'),
+      mentionedBot: false
+    })
+    assert.deepEqual(unbound, { allowed: false, reason: 'no_mention' })
+
+    const timeline = await ctx.bridge.handleMessage({
+      ...groupMsg('m-timeline', undefined, undefined, 'hello'),
+      mentionedBot: false
+    })
+    assert.deepEqual(timeline, { allowed: false, reason: 'no_mention' })
+
+    // Even with a binding for an owner-created topic, a read-only member must
+    // mention the bot again and never inherit the owner namespace.
+    const owner = await ctx.bridge.handleMessage(groupMsg('m-owner', 'omt_x', 'm-root', 'start'))
+    assert.deepEqual(owner, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    const ownerSends = ctx.sent.length
+    const readOnly = await ctx.bridge.handleMessage({
+      ...groupMsg('m-ro-noat', 'omt_x', 'm-root', 'peek'),
+      senderId: 'ou_readonly',
+      mentionedBot: false
+    })
+    assert.deepEqual(readOnly, { allowed: false, reason: 'no_mention' })
+
+    await settle(ctx.bridge)
+    assert.equal(ctx.sent.length, ownerSends)
+    assert.equal(ctx.logs.some((line) => line.includes('m-unbound')), false)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B2 sticky topics require the switches and use an existing topic mapping after restart', async () => {
+  let referenceCalls = 0
+  // No in-memory table entry: the existing mapping alone proves the binding.
+  const ctx = setup(
+    {
+      bots: [],
+      chats: [
+        {
+          id: 'chat-existing',
+          title: 'plugin:feishu-bridge: Feishu: user-1',
+          lastActivityAt: 0,
+          lastSaid: null,
+          closed: false
+        }
+      ],
+      autoReply: 'ok'
+    },
+    {
+      mappings: {
+        'oc_group\u0000OtherBot\u0000thread:m-root': {
+          orcaChatId: 'chat-existing',
+          updatedAt: 10
+        },
+        'oc_group\u0000ro\u0000thread:m-root': {
+          orcaChatId: 'chat-readonly',
+          updatedAt: 20
+        }
+      },
+      config: {
+        groupThreadMode: true,
+        groupThreadSticky: true,
+        routableBots: ['OtherBot']
+      },
+      references: {
+        async expand() {
+          referenceCalls += 1
+          return {
+            text: 'ref',
+            itemCount: 0,
+            truncated: false,
+            timedOut: false,
+            failed: false
+          }
+        }
+      }
+    }
+  )
+  try {
+    const follow = await ctx.bridge.handleMessage({
+      ...groupMsg('m-restart', 'omt_a', 'm-root', 'keep going'),
+      mentionedBot: false
+    })
+    assert.deepEqual(follow, { allowed: true, accessLevel: 'full' })
+    await settle(ctx.bridge)
+    const after = ctx.stateFile.read<{ sent: Array<Record<string, string>> }>()
+    assert.equal(after.sent.length, 1)
+    assert.equal(after.sent[0]!.bot, 'OtherBot')
+    assert.equal(after.sent[0]!.chat, 'chat-existing')
+    assert.equal(await ctx.mappings.get('oc_group\u0000ro\u0000thread:m-root') !== null, true)
+
+    // Turning the switch off restores the strict mention requirement.
+    ctx.config.groupThreadSticky = false
+    const refused = await ctx.bridge.handleMessage({
+      ...groupMsg('m-sticky-off', 'omt_a', 'm-root', 'no mention'),
+      mentionedBot: false
+    })
+    assert.deepEqual(refused, { allowed: false, reason: 'no_mention' })
+    await settle(ctx.bridge)
+    assert.equal(ctx.stateFile.read<{ sent?: unknown[] }>().sent?.length, 1)
+  } finally {
+    ctx.stateFile.cleanup()
+  }
+})
+
+test('v1 B5 refused @-mentioned disabled or unlisted groups are recorded without a response', async () => {
+  const ctx = setup(
+    { bots: [], chats: [], autoReply: 'ok' },
+    { config: { groupsEnabled: false, groupAllowlist: [] } }
+  )
+  try {
+    const disabled = await ctx.bridge.handleMessage(
+      group('m-disabled', 'ou_stranger', 'hello body text')
+    )
+    assert.deepEqual(disabled, { allowed: false, reason: 'group_disabled' })
+    assert.deepEqual(ctx.discovered, [
+      { chatId: 'oc_group', chatName: 'security-group' }
+    ])
+    assert.equal(ctx.sent.length, 0)
+    assert.equal(ctx.logs.some((line) => line.includes('hello body text')), false)
+
+    // Missing @mention, or a sender refused in an allowed group, is not a
+    // discovered group signal.
+    ctx.config.groupsEnabled = true
+    ctx.config.groupAllowlist = ['oc_other']
+    const unlistedNoMention = await ctx.bridge.handleMessage({
+      ...group('m-unlisted-noat', 'ou_stranger', 'x'),
+      mentionedBot: false
+    })
+    assert.deepEqual(unlistedNoMention, { allowed: false, reason: 'group_not_allowed' })
+    assert.equal(ctx.discovered.length, 1)
+
+    ctx.config.groupAllowlist = ['oc_group']
+    const senderRefused = await ctx.bridge.handleMessage(
+      group('m-sender', 'ou_nobody', 'x')
+    )
+    assert.deepEqual(senderRefused, { allowed: false, reason: 'group_sender_not_allowed' })
+    assert.equal(ctx.discovered.length, 1)
+
+    // An unlisted but mentioned group is recorded.
+    ctx.config.groupAllowlist = ['oc_other']
+    const unlisted = await ctx.bridge.handleMessage(
+      group('m-unlisted', 'ou_stranger', 'secret body')
+    )
+    assert.deepEqual(unlisted, { allowed: false, reason: 'group_not_allowed' })
+    assert.equal(ctx.discovered.length, 2)
+    assert.deepEqual(ctx.discovered[1], {
+      chatId: 'oc_group',
+      chatName: 'security-group'
+    })
+    assert.equal(ctx.logs.some((line) => line.includes('secret body')), false)
+    assert.equal(ctx.sent.length, 0)
   } finally {
     ctx.stateFile.cleanup()
   }
