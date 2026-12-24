@@ -15,7 +15,7 @@
 - Missing `im:message.urgent` scope or endpoint failure degrades per connection with one log entry and never blocks card delivery or answers. `TENANT_SCOPES` stays at 9 entries and never pre-requests `im:message.urgent`.
 
 ### A3 — Multi-select decision cards
-- A Card 2.0 decision card renders a multi-select form (`fb_ask_submit` + `fb_opt_0..N`) when the question is marked multiSelect and has at least one option, showing up to 6 options; options beyond 6 are truncated with a "N more options not shown on the card" notice, retaining Card 2.0 → Card 1.0 fallback.
+- A Card 2.0 decision card renders a multi-select form (`fb_ask_submit` + `fb_opt_0..N`) when the question is marked multiSelect and has at least one option, showing up to 6 options; options beyond 6 are truncated with the fixed Chinese card notice "还有 N 个选项，未在卡片中显示。" (English rendering: "N more options not shown on the card"), retaining Card 2.0 → Card 1.0 fallback.
 - Submission checks operator DM allowlist, app and Bot ownership, item and card registry, then re-runs `orca bot item show` server-side to resolve real options and write back selected labels; empty selection rejected; valid submit turns the clicked card green in place in ~2.2 s (timed-out callbacks still update the clicked card in the background).
 - Callback classes run in fixed order: self-check → stop → multi form → single answer; conflicting payloads cannot bypass authorization.
 
@@ -68,8 +68,8 @@
 
 ## Verification summary (local)
 
-- **Build/type**: `npm run build` passed (`dist/main.mjs` 7,318,101 bytes, `dist/panel.js` 448,510, `dist/panel.css` 53,652, `dist/panel.html` 451); `orca plugin types .`, `npx tsc --noEmit`, `npm run lint`, `orca plugin validate .`, `orca plugin check .` passed; `git diff --exit-code -- dist/` passes after final committed build; `npm audit --omit=dev --audit-level=high` has no high/critical alerts (one pre-existing moderate transitive `axios` advisory; no new dependencies).
-- **Tests**: `npm test` 1243 tests — 1240 pass, 3 skipped, 0 fail (49 files); `npm run test:ci` 1046 tests — 1043 pass, 3 skipped, 0 fail.
+- **Build/type**: `npm run build` passed (`dist/main.mjs` 7,318,180 bytes, `dist/panel.js` 449,870, `dist/panel.css` 53,652, `dist/panel.html` 451); `orca plugin types .`, `npx tsc --noEmit`, `npm run lint`, `orca plugin validate .`, `orca plugin check .` passed; `git diff --exit-code -- dist/` passes after final committed build; `npm audit --omit=dev --audit-level=high` has no high/critical alerts (one pre-existing moderate transitive `axios` advisory; no new dependencies).
+- **Tests**: `npm test` 1246 tests — 1243 pass, 3 skipped, 0 fail (49 files); `npm run test:ci` 1049 tests — 1046 pass, 3 skipped, 0 fail.
 - **Static checks**: zero network literals in `dist/panel.{html,css,js}`; manifest capabilities exactly 2; `TENANT_SCOPES` exactly 9; no dependency diff in `package-lock.json`; icon/cover unchanged.
 - **CDP self-test** (out-of-repo harness serving real `dist/panel.*` with synthetic `window.orca` data, headless Chrome): matrix 12/12, tab checks 60/60, interaction assertions 22/22, browserErrors=0, resourceFailures=0, externalRequests=0, 13 evidence screenshots; covers no horizontal overflow, real mouse-wheel scroll to bottom, narrow sticky single-row top bar, A1/A2 and B2 control saves/disabled states, B3 generate/copy/open safe URL, B4 pending→passed, B5 add/dismiss, read-only draft save and second disabled-app empty states.
 - **Store screenshots**: six 1440×960 RGB PNGs, largest 253,372 bytes, total 998,118 bytes (≤8 MB); overview/routing/logs × light/dark rendered from the real built panel with synthetic data. Routing renders at 2000×1333 CSS + DPR 0.72 to fit all A1/A2 and B2 group controls in 1440×960.

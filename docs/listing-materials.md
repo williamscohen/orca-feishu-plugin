@@ -179,7 +179,7 @@ characters. `orca plugin validate .` and `orca plugin check .` pass.
   22/22 pass, browserErrors=0, resourceFailures=0, externalRequests=0. The
   harness was not committed and touched no real plugin storage, credentials,
   tenant or external network. Evidence lives outside the repo under
-  `C:/Users/<user>/AppData/Local/Temp/feishu-v10-cdp-evidence/`.
+  `<system temp dir>/feishu-v10-cdp-evidence/`.
 - `orca-plugin.json` version is `1.0.0`; capabilities remain exactly
   `secrets:own` + `storage:own`; dependency versions unchanged.
 - No mockup HTML is committed; `git ls-files | grep -i mockup` is empty.

@@ -68,8 +68,8 @@
 
 ## 验证摘要（本地）
 
-- **构建与类型**：`npm run build` 通过（`dist/main.mjs` 7,318,101 字节、`dist/panel.js` 448,510 字节、`dist/panel.css` 53,652 字节、`dist/panel.html` 451 字节）；`orca plugin types .`、`npx tsc --noEmit`、`npm run lint`、`orca plugin validate .`、`orca plugin check .` 全部通过；`git diff --exit-code -- dist/` 在提交最终构建后通过；`npm audit --omit=dev --audit-level=high` 无 high/critical 告警（存在 1 项传递依赖 `axios` 的 moderate 告警，未引入新依赖）。
-- **测试**：`npm test` 1243 个测试，1240 通过、3 跳过、0 失败（49 个文件）；`npm run test:ci` 1046 个测试，1043 通过、3 跳过、0 失败。
+- **构建与类型**：`npm run build` 通过（`dist/main.mjs` 7,318,180 字节、`dist/panel.js` 449,870 字节、`dist/panel.css` 53,652 字节、`dist/panel.html` 451 字节）；`orca plugin types .`、`npx tsc --noEmit`、`npm run lint`、`orca plugin validate .`、`orca plugin check .` 全部通过；`git diff --exit-code -- dist/` 在提交最终构建后通过；`npm audit --omit=dev --audit-level=high` 无 high/critical 告警（存在 1 项传递依赖 `axios` 的 moderate 告警，未引入新依赖）。
+- **测试**：`npm test` 1246 个测试，1243 通过、3 跳过、0 失败（49 个文件）；`npm run test:ci` 1049 个测试，1046 通过、3 跳过、0 失败。
 - **静态扫描**：`dist/panel.{html,css,js}` 零网络字面量匹配；`orca-plugin.json` capabilities 恰为 2 项；`TENANT_SCOPES` 恰为 9 项；`package-lock.json` 无依赖变更；icon/cover 未修改。
 - **CDP 自测**（仓库外 harness 服务真实 `dist/panel.*` + 合成 `window.orca` 数据，headless Chrome）：矩阵 12/12 通过（浅/深 × 中/英 × 1440×960、390×844、520×800），页签检查 60/60 通过，交互断言 22/22 通过，browserErrors=0、resourceFailures=0、externalRequests=0，生成 13 张证据截图；覆盖宽窄屏无横向溢出、真实滚轮滚动到底、窄屏单行顶栏粘性、A1/A2 与 B2 控件保存/禁用态、B3 生成/复制/打开安全 URL、B4 pending→passed、B5 加入/忽略、只读草稿保存及第二个停用应用空态。
 - **商店截图**：6 张 1440×960 RGB PNG，单张最大 253,372 字节，合计 998,118 字节（≤8 MB）；概览/路由/日志 × 浅/深主题，均由真实构建面板渲染、合成数据；路由场景采用 2000×1333 CSS + DPR 0.72 输出，以在 1440×960 内完整展示 A1/A2 与 B2 群设置。

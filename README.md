@@ -532,8 +532,8 @@ orca plugin check .   # HTML 面板不渲染，但会校验 manifest 与入口
 ```
 
 - `dist/main.mjs` 与 HTML 面板产物都已提交，克隆后可直接作为开发文件夹加载，不需要 `npm install` 也能运行。
-- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树包含 6 张 v1.0.0 商店截图（`assets/screenshots/`，998,118 字节，约 0.95 MiB，每张 ≤253,372 字节）；入口 `dist/main.mjs` 7,318,101 字节（约 6.98 MiB），面板脚本 `dist/panel.js` 448,510 字节（约 438 KB），样式 `dist/panel.css` 53,652 字节（约 52 KB），入口 HTML `dist/panel.html` 451 字节。
-- v1.0.0 本地测试结果：`npm test` 共 1243 个测试，1240 通过、3 跳过、0 失败（49 个测试文件）；`npm run test:ci` 共 1046 个测试，1043 通过、3 跳过、0 失败。测试只使用临时目录、内存 channel 与假 `orca` CLI，不连接真实 Feishu/plugin storage/凭据。
+- `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树包含 6 张 v1.0.0 商店截图（`assets/screenshots/`，998,118 字节，约 0.95 MiB，每张 ≤253,372 字节）；入口 `dist/main.mjs` 7,318,180 字节（约 6.98 MiB），面板脚本 `dist/panel.js` 449,870 字节（约 439 KB），样式 `dist/panel.css` 53,652 字节（约 52 KB），入口 HTML `dist/panel.html` 451 字节。
+- v1.0.0 本地测试结果：`npm test` 共 1246 个测试，1243 通过、3 跳过、0 失败（49 个测试文件）；`npm run test:ci` 共 1049 个测试，1046 通过、3 跳过、0 失败。测试只使用临时目录、内存 channel 与假 `orca` CLI，不连接真实 Feishu/plugin storage/凭据。
 - v1.0.0 CDP 自测（仓库外 harness，服务真实 `dist/panel.*` + 合成 `window.orca` 数据）：12/12 矩阵通过（浅/深 × 中/英 × 1440×960、390×844、520×800），60/60 页签检查通过，22/22 交互断言通过，browserErrors=0、resourceFailures=0、externalRequests=0，生成 13 张证据截图；6 张商店截图为 1440×960 RGB PNG。
 - 注意：如果在包含 `node_modules` 的工作目录里直接运行 `orca plugin inspect .`，它会把依赖计入 50 MiB 限制并报错；请对提交树（不含 `node_modules`）运行，或只在开发文件夹模式下加载（Orca 会跳过 `node_modules`）。
 - 打包不压缩/不混淆，源码在 `src/` 中；HTML 面板由 esbuild 打成一个自包含的 IIFE，不加载 CDN 或外部资源。
