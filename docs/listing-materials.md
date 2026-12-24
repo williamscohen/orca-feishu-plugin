@@ -23,9 +23,10 @@ or Lark.
 - **Zero-config onboarding**: scan to create an app in your tenant, select an
   Orca bot, and start chatting. Supports multiple apps in parallel, group
   picker, topic-thread isolation, and session-binding management.
-- **Needs-you presence hold (A1)**: while the desktop is active, decision
-  cards are held in a bounded memory table and released after idle or max hold
-  (`needsYouHoldWhenActive`, `needsYouIdleMinutes` 1–60 default 5,
+- **Needs-you presence hold (A1, off by default / opt-in)**:
+  `needsYouHoldWhenActive` defaults to `false` (off / opt-in); once enabled,
+  while the desktop is active, decision cards are held in a bounded memory table
+  and released after idle or max hold (`needsYouIdleMinutes` 1–60 default 5,
   `needsYouHoldMaxMinutes` 1–240 default 10). macOS uses read-only `ioreg`,
   Windows a fixed read-only PowerShell/CIM command, cached 15 s; unknown or
   unavailable sends immediately; max hold force-sends.

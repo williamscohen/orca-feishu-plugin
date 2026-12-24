@@ -12,8 +12,8 @@ Based on `main @ cd510ab35685c9ce3137498a762396f947b3a4a2`, integrating Phase 1 
 
 ### 新增 / Added
 
-- **A1 Needs you 在场暂缓**：桌面活跃时暂缓决策卡，空闲达到阈值后补发（macOS 只读 `ioreg`、Windows 固定只读 PowerShell/CIM、15 秒缓存、未知即发、最长暂缓到点强制发送）。`needsYouHoldWhenActive`（默认开启）、`needsYouIdleMinutes`（1–60，默认 5）、`needsYouHoldMaxMinutes`（1–240，默认 10）。
-  - **A1 needs-you presence hold**: holds decision cards while the desktop is active and releases them after an idle threshold (macOS read-only `ioreg`, fixed Windows PowerShell/CIM, 15 s cache, unknown sends immediately, max hold force-sends). Config fields as above.
+- **A1 Needs you 在场暂缓**：开启后，桌面活跃时暂缓决策卡，空闲达到阈值后补发（macOS 只读 `ioreg`、Windows 固定只读 PowerShell/CIM、15 秒缓存、未知即发、最长暂缓到点强制发送）。`needsYouHoldWhenActive`（默认关闭，需手动开启）、`needsYouIdleMinutes`（1–60，默认 5）、`needsYouHoldMaxMinutes`（1–240，默认 10）。
+  - **A1 needs-you presence hold**: `needsYouHoldWhenActive` is off by default (opt-in); when enabled, holds decision cards while the desktop is active and releases them after an idle threshold (macOS read-only `ioreg`, fixed Windows PowerShell/CIM, 15 s cache, unknown sends immediately, max hold force-sends). Config fields as above.
 - **A2 应用内加急**：`needsYouUrgentMode`（`off` 默认 / `on-timeout` / `always`）与 `needsYouUrgentAfterMinutes`（1–120，默认 10）；每轮次最多一次、不重试、缺 `im:message.urgent` 时优雅降级，绝不预申请该 scope。
   - **A2 in-app urgent**: modes `off` (default) / `on-timeout` / `always` with delay 1–120 (default 10); at most once per round, never retried, graceful degradation when `im:message.urgent` is missing, never pre-requested.
 - **A3 多选决策卡**：Card 2.0 多选表单（2–6 项），约 2.2 秒原地变绿，服务端重新 `orca bot item show` 复核，空选择拒绝，固定回调类顺序（self-check → stop → 多选 → 单选）。

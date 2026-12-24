@@ -5,8 +5,8 @@
 ## Highlights
 
 ### A1 — Needs-you presence hold
-- New optional config: `needsYouHoldWhenActive` (default on), `needsYouIdleMinutes` (1–60, default 5), `needsYouHoldMaxMinutes` (1–240, default 10).
-- While the desktop is active, pending `Needs you` decision cards enter a bounded in-memory hold table and are released once idle reaches the threshold. macOS uses read-only `ioreg`; Windows uses fixed read-only PowerShell/CIM; results are cached 15 s and no user input is executed.
+- New optional config: `needsYouHoldWhenActive` (default off, opt-in), `needsYouIdleMinutes` (1–60, default 5), `needsYouHoldMaxMinutes` (1–240, default 10).
+- Once enabled (default off), while the desktop is active pending `Needs you` decision cards enter a bounded in-memory hold table and are released once idle reaches the threshold; when disabled, cards are sent directly. macOS uses read-only `ioreg`; Windows uses fixed read-only PowerShell/CIM; results are cached 15 s and no user input is executed.
 - Probe unavailable, failed or unknown sends **immediately**; reaching max hold force-sends even if continuously active; concurrent scan/flush and release never double-send; disabling, disconnecting or deleting clears holds and skips invalid/answered/non-owned cards. Manual `/items` queries are unaffected.
 
 ### A2 — In-app urgent
@@ -61,7 +61,7 @@
 
 ## Upgrade notes
 
-- Upgrade directly; older configs normalize missing v1.0 fields to defaults (hold on, idle 5, max 10, urgent `off`, urgent delay 10, empty read-only list, sticky off). Existing config, secrets, bindings and backups remain compatible.
+- Upgrade directly; older configs normalize missing v1.0 fields to defaults (hold off (default), idle 5, max 10, urgent `off`, urgent delay 10, empty read-only list, sticky off). Existing config, secrets, bindings and backups remain compatible.
 - Use the B3 upgrade link on Access & security to manually confirm group history or in-app urgent scopes; default QR never pre-requests them.
 - Legacy apps without `card.action.trigger` still answer via quoted decision-card text or DM `/answer`; use B4 self-check to verify callback reachability.
 - Read-only group members must directly @ the bot each turn and do not apply in `owner-dm` mode; the same account in the group sender allowlist is full-access.
