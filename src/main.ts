@@ -36,8 +36,9 @@ import {
   type IncomingMessage
 } from './bridge'
 import { createOrcaCli, sanitizeCliText, type BotInfo, type OrcaCli } from './cli'
+import { itemLink, openItemLink, OPEN_ITEM_TIMEOUT_MS } from './item-routing'
 import {
-  buildDecisionCard,
+  prepareDecisionCard,
   DecisionCardRegistry,
   type TrackedDecisionCard
 } from './decision-card'
@@ -47,6 +48,7 @@ import {
   configuredBots,
   explicitDmTargets,
   isExplicitDmTarget,
+  matchesConfiguredBot,
   isNeedsYou,
   itemPushKey,
   itemSnapshotKey,
@@ -241,6 +243,7 @@ export function resetQrRuntimeOverrides(): void {
  * one item scan without a network or a real `orca` binary.
  */
 interface RuntimeOverrides {
+  openItemLink?: typeof openItemLink
   channelFactory?: (options: Parameters<typeof createLarkChannel>[0]) => LarkChannel
   cli?: () => OrcaCli
   /** Test-only Bridge options (for deterministic reply timeouts/async polls). */
@@ -1529,7 +1532,7 @@ class FeishuBridgeRuntime {
         }
         const sentAt = this.nowMs()
         const botName = detail.item.owner?.name || bot
-        const card = buildDecisionCard({
+        const render = prepareDecisionCard({
           profileId: config.id,
           itemNumber: detail.item.number,
           botName,
@@ -1542,8 +1545,11 @@ class FeishuBridgeRuntime {
           multiSelect: ask.multiSelect,
           askEventId: ask.askEventId
         })
+        const card = render()
         const record: Omit<TrackedDecisionCard, 'createdAt'> = {
+          render,
           itemNumber: detail.item.number,
+          botId: detail.item.owner?.botId,
           botName,
           chatId: detail.item.chat?.id || '',
           askEventId: ask.askEventId,
@@ -1748,7 +1754,7 @@ class FeishuBridgeRuntime {
       if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue
       const snapshot = itemSnapshotKey(detail.item)
       const botName = detail.item.owner?.name || bots[0]
-      const card = buildDecisionCard({
+      const render = prepareDecisionCard({
         profileId: config.id,
         itemNumber: detail.item.number,
         botName,
@@ -1761,8 +1767,11 @@ class FeishuBridgeRuntime {
         multiSelect: ask.multiSelect,
         askEventId: ask.askEventId
       })
+      const card = render()
       const record: Omit<TrackedDecisionCard, 'createdAt'> = {
+        render,
         itemNumber: detail.item.number,
+        botId: detail.item.owner?.botId,
         botName,
         chatId: detail.item.chat?.id || '',
         askEventId: ask.askEventId,
@@ -1999,6 +2008,31 @@ class FeishuBridgeRuntime {
       : CARD_ACTION_IMMEDIATE_BUDGET_MS
   }
 
+  /**
+   * Launches the desktop opener within the remaining callback budget. A slow
+   * or stuck child is a failed open, never a blocked card-event queue.
+   */
+  private async openItemWithinBudget(link: string, budgetMs: number): Promise<boolean> {
+    if (budgetMs <= 0) return false
+    const opener = runtimeOverrides.openItemLink ?? openItemLink
+    const attempt = Promise.resolve()
+      .then(() => opener(link, budgetMs))
+      .then(
+        () => true,
+        () => false
+      )
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), budgetMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    try {
+      return await Promise.race([attempt, timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   private async onCardAction(
     instance: AppInstance,
     event: CardActionEvent
@@ -2006,6 +2040,7 @@ class FeishuBridgeRuntime {
     // A delete commit retires the object synchronously. Card events already
     // queued by the SDK must not be answered with the old profile.
     if (!this.isCurrentInstance(instance)) return
+    const startedAt = Date.now()
     const config = instance.profile
     const rawActionValue = event?.action?.value
     if (
@@ -2067,6 +2102,47 @@ class FeishuBridgeRuntime {
     }
 
     const messageId = event?.messageId
+    // Navigation is not an answer. Only a card sent by this instance can
+    // request it, and its local record supplies the entire destination.
+    if (stopValue?.kind === 'orca_item_open') {
+      if (!config.itemCardsEnabled || !isExplicitDmTarget(config.dmAllowlist, operatorOpenId)) {
+        return { toast: { type: 'error', content: '无权打开此事项。' } }
+      }
+      const card = messageId && instance.decisionCards.get(messageId)
+      if (!card || stopValue.profileId !== config.id ||
+          card.itemNumber !== stopValue.itemNumber || card.askEventId !== stopValue.askEventId ||
+          !matchesConfiguredBot(configuredBots(config), card.botName)) {
+        return { toast: { type: 'error', content: '卡片已失效或与应用不匹配。' } }
+      }
+      // The SDK drops repeated clicks on identical actions for 12 hours.
+      // Rotate the open action's nonce on every non-answer outcome (success,
+      // failure or timeout), but never replace a receipt if an answer raced it.
+      const refresh = () => {
+        const current = this.isCurrentInstance(instance) &&
+          instance.decisionCards.get(messageId) === card &&
+          !instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)
+        return current && card.render ? { card: { type: 'raw' as const, data: card.render() } } : {}
+      }
+      const link = itemLink(card.botId, card.itemNumber)
+      if (link) {
+        const remainingMs = Math.min(
+          OPEN_ITEM_TIMEOUT_MS,
+          Math.max(0, this.cardActionBudgetMs() - (Date.now() - startedAt))
+        )
+        const opened = await this.openItemWithinBudget(link, remainingMs)
+        if (opened) {
+          return {
+            toast: { type: 'success', content: '正在桥接电脑上打开 Orca。' },
+            ...refresh()
+          }
+        }
+        this.logEvent('warn', 'items', `无法打开 Orca 事项 #${card.itemNumber}`, config.id)
+      }
+      return {
+        toast: { type: 'error', content: `请在 Orca → Bots → Items 搜索 #${card.itemNumber}。` },
+        ...refresh()
+      }
+    }
     let answerByMessageId: string | null = null
     let runAnswer: ((defer: () => boolean) => Promise<ItemAnswerResult>) | null = null
 
@@ -2175,7 +2251,7 @@ class FeishuBridgeRuntime {
       this.logEvent('warn', 'items', `决策卡答复失败：${result.message}`, instance.profile.id)
       return { toast: { type: 'error', content: result.message } }
     }
-    // Returning the green card raw turns the clicked card in place immediately;
+    // Returning the raw receipt updates the clicked card in place immediately;
     // the same answer's updates to other owner DMs are ordinary API updates.
     return {
       toast: { type: 'success', content: result.message },

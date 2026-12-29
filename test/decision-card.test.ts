@@ -29,7 +29,9 @@ function cardHeader(card: object): { template: string; title: { content: string 
 }
 
 function buttons(card: object): Element[] {
-  return bodyElements(card).filter((element) => element.tag === 'button')
+  return bodyElements(card).filter((element) =>
+    element.tag === 'button' && element.behaviors?.[0]?.value.kind !== 'orca_item_open'
+  )
 }
 
 function allText(card: object): string {
@@ -104,6 +106,21 @@ test('long or multi-line context folds into a collapsed panel', () => {
     bodyElements(lines).some((element) => element.tag === 'collapsible_panel'),
     true
   )
+})
+
+test('all pending cards offer a separate local open action with no URL or answer', () => {
+  for (const patch of [{}, { options: [] }, { multiSelect: true }]) {
+    const card = buildDecisionCard(input(patch))
+    const opens = bodyElements(card).filter((el) => el.text?.content === '在 Orca 中打开')
+    assert.equal(opens.length, 1)
+    const nonce = opens[0]!.behaviors?.[0]?.value.nonce
+    assert.ok(typeof nonce === 'string' && nonce.length > 0)
+    assert.deepEqual(opens[0]!.behaviors, [{
+      type: 'callback',
+      value: { kind: 'orca_item_open', nonce, itemNumber: 7, askEventId: 'e9', profileId: 'default' }
+    }])
+    assert.doesNotMatch(JSON.stringify(opens), /orca:\/\/|optionIndex|Ship it/)
+  }
 })
 
 test('options render as direct buttons with the recommended one primary', () => {
@@ -307,6 +324,58 @@ test('tracked cards persist only bounded metadata and reload after a restart', a
   const defaultReload = new DecisionCardRegistry(storage)
   await defaultReload.load()
   assert.equal(defaultReload.get('om_other'), null)
+})
+
+test('botId is validated on write and survives a persistence round trip without render', async () => {
+  const storage = memoryStorage()
+  const key = decisionCardsKeyForProfile('default')
+  const registry = new DecisionCardRegistry(storage)
+  await registry.load()
+  const render = () => ({ schema: '2.0', marker: 'in-memory-only-render' })
+  await registry.remember('om_valid', {
+    itemNumber: 7,
+    botId: 'owner-1',
+    botName: 'TestBot',
+    chatId: 'oc_1',
+    askEventId: 'evt-1',
+    title: 'Deploy?',
+    createdAt: 1,
+    render
+  })
+  for (const [messageId, botId] of [
+    ['om_bad_chars', 'bad --to other'],
+    ['om_bad_path', 'bot/other'],
+    ['om_bad_long', 'b'.repeat(129)],
+    ['om_bad_empty', '']
+  ] as const) {
+    await registry.remember(messageId, {
+      itemNumber: 8,
+      botId,
+      botName: 'TestBot',
+      chatId: 'oc_1',
+      askEventId: `evt-${messageId}`,
+      title: 'Invalid?',
+      createdAt: 2,
+      render
+    })
+    assert.equal(registry.get(messageId)?.botId, undefined)
+  }
+  assert.equal(registry.get('om_valid')?.botId, 'owner-1')
+  assert.equal(typeof registry.get('om_valid')?.render, 'function')
+  const persisted = storage.data.get(key) as Record<string, Record<string, unknown>>
+  assert.equal(persisted.om_valid!.botId, 'owner-1')
+  assert.equal('botId' in persisted.om_bad_chars!, false)
+  assert.equal('botId' in persisted.om_bad_path!, false)
+  assert.equal('botId' in persisted.om_bad_long!, false)
+  assert.equal('botId' in persisted.om_bad_empty!, false)
+  assert.equal('render' in persisted.om_valid!, false)
+  assert.equal(JSON.stringify(persisted).includes('in-memory-only-render'), false)
+
+  const restarted = new DecisionCardRegistry(storage)
+  await restarted.load()
+  assert.equal(restarted.get('om_valid')?.botId, 'owner-1')
+  assert.equal(restarted.get('om_bad_chars')?.botId, undefined)
+  assert.equal(restarted.get('om_valid')?.render, undefined)
 })
 
 test('persisted decision cards are bounded, defended against malformed rows, and retire cleanly', async () => {

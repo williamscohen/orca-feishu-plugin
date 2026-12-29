@@ -63,6 +63,39 @@ function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
   })
 }
 
+interface OpenActionResponse {
+  toast?: { type: string; content: string }
+  card?: { type: string; data: object }
+}
+
+function openActionValue(card: unknown): Record<string, unknown> {
+  const { body } = card as { body: { elements: { behaviors?: { value: Record<string, unknown> }[] }[] } }
+  const value = body.elements
+    .flatMap((element) => element.behaviors ?? [])
+    .find((behavior) => behavior.value.kind === 'orca_item_open')
+  assert.ok(value)
+  return value.value
+}
+
+function rawOpenCard(response: OpenActionResponse | undefined): object {
+  assert.equal(response?.card?.type, 'raw')
+  return response!.card!.data
+}
+
+/** Rejects instead of hanging when a callback ignores its response budget. */
+function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('card callback did not return within the test budget')),
+      timeoutMs
+    )
+  })
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
+
 const EMPTY_PROFILE = {
   id: 'default',
   name: 'Feishu App',
@@ -1758,6 +1791,191 @@ test('chats.list needs a connection and returns a sorted, deduped id/name list',
     assert.deepEqual(failed.chats, [])
     assert.match(failed.error ?? '', /^读取群列表失败/)
     assert.equal((failed.error ?? '').includes('worker-secret-value'), false)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('opening a decision only uses the tracked local owner and does not consume its reply', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1', number: 42, owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question', status: 'needs_you', chat: { id: 'bot-group-member-abc' },
+    question: null, version: 4, lastEventId: 'evt-1', updatedAt: 1
+  })
+  const opened: string[] = []
+  const { worker } = await connectedWorker({
+    channel, cli, overrides: { openItemLink: async (url: string) => { opened.push(url) } }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const value = { kind: 'orca_item_open', itemNumber: 42, askEventId: 'evt-1', profileId: 'default' }
+    const click = (patch: Record<string, unknown>, openId = 'ou_user', messageId = sent.messageId) =>
+      main.dispatchCardActionForTest('default', {
+        messageId, operator: { openId }, action: { value: { ...value, ...patch } }
+      })
+    await click({}, 'ou_stranger')
+    await click({}, 'ou_user', 'om_wrong')
+    await click({ profileId: 'other' })
+    await click({ itemNumber: 43 })
+    await click({ askEventId: 'evt-2' })
+    assert.deepEqual(opened, [])
+    const refreshed = await click({ url: 'https://example.invalid/', botId: 'someone-else' })
+    const openValue = (card: unknown) => {
+      const { body } = card as { body: { elements: { behaviors?: { value: Record<string, unknown> }[] }[] } }
+      const value = body.elements.flatMap(el => el.behaviors ?? []).find(b => b.value.kind === 'orca_item_open')
+      assert.ok(value)
+      return value.value
+    }
+    const updatedCard = (response: unknown) => {
+      const { card } = response as { card: { type: string; data: object } }
+      assert.equal(card.type, 'raw')
+      return card.data
+    }
+    const initial = openValue(sent.input.card)
+    const next = openValue(updatedCard(refreshed))
+    // The channel deduplicates button values by their first 128 characters.
+    assert.notEqual(JSON.stringify(initial).slice(0, 128), JSON.stringify(next).slice(0, 128))
+    const again = await click(next)
+    assert.notEqual(openValue(updatedCard(again)).nonce, next.nonce)
+    assert.deepEqual(opened, Array(2).fill('orca://bot/owner-1?botItem=42'))
+    assert.equal(cli.calls.handoffs.length, 0)
+    await click({ kind: 'orca_item_answer', botName: 'TestBot', optionIndex: 0 })
+    assert.equal(cli.calls.handoffs.length, 1)
+    assert.match(cli.calls.handoffs[0]!.body, /--to bot:owner-1 --item 42 --type handoff/)
+    assert.match(cli.calls.handoffs[0]!.body, /"answer":"Yes"/)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a failed open returns a fresh nonce so the same card can be opened again', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1', number: 42, owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question', status: 'needs_you', chat: { id: 'chat-1' },
+    question: null, version: 4, lastEventId: 'evt-1', updatedAt: 1
+  })
+  let attempts = 0
+  const { worker } = await connectedWorker({
+    channel, cli,
+    overrides: {
+      openItemLink: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('launcher unavailable')
+      }
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const initial = openActionValue(sent.input.card)
+    const value = { kind: 'orca_item_open', itemNumber: 42, askEventId: 'evt-1', profileId: 'default' }
+    const click = (next: Record<string, unknown>) =>
+      main.dispatchCardActionForTest('default', {
+        messageId: sent.messageId,
+        operator: { openId: 'ou_user' },
+        action: { value: next }
+      }) as Promise<OpenActionResponse | undefined>
+    const failed = await click({ ...value, nonce: initial.nonce })
+    assert.equal(failed?.toast?.type, 'error')
+    const next = openActionValue(rawOpenCard(failed))
+    assert.notEqual(next.nonce, initial.nonce)
+    assert.notEqual(JSON.stringify(initial).slice(0, 128), JSON.stringify(next).slice(0, 128))
+    assert.equal(attempts, 1)
+    const retried = await click(next)
+    assert.equal(retried?.toast?.type, 'success')
+    assert.notEqual(openActionValue(rawOpenCard(retried)).nonce, next.nonce)
+    assert.equal(attempts, 2)
+    assert.equal(cli.calls.handoffs.length, 0)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a hanging open returns within the callback budget and can be clicked again', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1', number: 42, owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question', status: 'needs_you', chat: { id: 'chat-1' },
+    question: null, version: 4, lastEventId: 'evt-1', updatedAt: 1
+  })
+  let attempts = 0
+  const { worker } = await connectedWorker({
+    channel, cli,
+    overrides: {
+      cardActionBudgetMs: 20,
+      openItemLink: () => {
+        attempts += 1
+        if (attempts === 1) return new Promise<void>(() => {})
+        return Promise.resolve()
+      }
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const initial = openActionValue(sent.input.card)
+    const value = { kind: 'orca_item_open', itemNumber: 42, askEventId: 'evt-1', profileId: 'default' }
+    const click = (next: Record<string, unknown>) =>
+      main.dispatchCardActionForTest('default', {
+        messageId: sent.messageId,
+        operator: { openId: 'ou_user' },
+        action: { value: next }
+      }) as Promise<OpenActionResponse | undefined>
+    const started = Date.now()
+    const first = await settleWithin(click({ ...value, nonce: initial.nonce }), 1000)
+    assert.ok(Date.now() - started < 1000)
+    assert.equal(first?.toast?.type, 'error')
+    const next = openActionValue(rawOpenCard(first))
+    assert.notEqual(next.nonce, initial.nonce)
+    assert.equal(attempts, 1)
+    const second = await settleWithin(click(next), 1000)
+    assert.equal(second?.toast?.type, 'success')
+    assert.equal(attempts, 2)
+    assert.notEqual(openActionValue(rawOpenCard(second)).nonce, next.nonce)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a slow open that finishes after the callback budget is treated as a failure', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1', number: 42, owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question', status: 'needs_you', chat: { id: 'chat-1' },
+    question: null, version: 4, lastEventId: 'evt-1', updatedAt: 1
+  })
+  const { worker } = await connectedWorker({
+    channel, cli,
+    overrides: {
+      cardActionBudgetMs: 20,
+      openItemLink: () => new Promise<void>((resolve) => { setTimeout(resolve, 500) })
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const initial = openActionValue(sent.input.card)
+    const value = { kind: 'orca_item_open', itemNumber: 42, askEventId: 'evt-1', profileId: 'default' }
+    const started = Date.now()
+    const response = (await settleWithin(
+      main.dispatchCardActionForTest('default', {
+        messageId: sent.messageId,
+        operator: { openId: 'ou_user' },
+        action: { value: { ...value, nonce: initial.nonce } }
+      }) as Promise<OpenActionResponse | undefined>,
+      1500
+    ))
+    assert.ok(Date.now() - started < 400)
+    assert.equal(response?.toast?.type, 'error')
+    const next = openActionValue(rawOpenCard(response))
+    assert.notEqual(next.nonce, initial.nonce)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()

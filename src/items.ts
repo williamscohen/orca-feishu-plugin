@@ -17,6 +17,7 @@ import { isNeedsYou, type OrcaItem, type OrcaItemAsk, type OrcaItemDetail } from
 import { collapseInlineUnrenderable } from './text'
 import { truncateUtf16 } from './chunk'
 import { redactSecrets } from './progress'
+import { groupRelay, isGroupSeat } from './item-routing'
 import type { LogLevel } from './protocol'
 
 export type {
@@ -613,6 +614,14 @@ export class ItemAnswerService {
     if (expected && ask.askEventId !== expected) {
       return { ok: false, message: '这个问题已更新，请重新打开最新卡片。' }
     }
+    // A group seat may change while the original question is still open.
+    const tracked = input.cardMessageId && this.deps.registry.get(input.cardMessageId)
+    if (tracked && (isGroupSeat(tracked.chatId) || isGroupSeat(item.chat?.id))) {
+      if (tracked.itemNumber !== item.number || tracked.askEventId !== ask.askEventId ||
+          tracked.chatId !== item.chat?.id || (tracked.botId && tracked.botId !== item.owner?.botId)) {
+        return { ok: false, message: '事项归属或问题已变更，请在 Orca 中核对。' }
+      }
+    }
     const bot = owningConfiguredBot(item, this.deps.allowedBots())
     if (!bot) {
       // Never answer an item owned by a bot this app is not configured for.
@@ -686,7 +695,7 @@ export class ItemAnswerService {
 
   private async updateTrackedCard(
     messageId: string,
-    input: { itemNumber: number; botName: string; title: string; answer: string }
+    input: { itemNumber: number; botName: string; title: string; answer: string; forwarded?: boolean }
   ): Promise<object | undefined> {
     const card2 = buildAnsweredDecisionCard(input)
     try {
@@ -695,7 +704,7 @@ export class ItemAnswerService {
     } catch (error) {
       // A card created before the v0.5.0 Card 2.0 upgrade may reject a
       // version change in place; retry once with the legacy Card 1.0 shape
-      // so the older card still turns green. Never block the answer itself.
+      // so the older card still shows a receipt. Never block the answer itself.
       this.deps.log(
         `更新决策卡失败（Card 2.0），尝试旧版卡片：${error instanceof Error ? error.message : String(error)}`,
         'warn'
@@ -736,6 +745,7 @@ export class ItemAnswerService {
     deferClickedCardUpdate?: () => boolean
   ): Promise<ItemAnswerResult> {
     const title = clean(item.title, 120)
+    const forwarded = isGroupSeat(item.chat?.id)
     const body = [
       `事项 #${item.number}${title ? `「${title}」` : ''}`,
       ask.prompt ? `问题：${clean(ask.prompt, 200)}` : '',
@@ -745,20 +755,19 @@ export class ItemAnswerService {
     ]
       .filter(Boolean)
       .join('\n')
+    const handoff = forwarded
+      ? groupRelay(item, ask.askEventId, clean(label, 500))
+      : { bot, chat: item.chat?.id || 'new', subject: `Owner answered item #${item.number}`, body }
+    if (!handoff) return { ok: false, message: '无法核实群组事项的归属，请在 Orca 中打开处理。' }
     try {
-      await this.deps.sendHandoff({
-        bot,
-        chat: item.chat?.id || 'new',
-        subject: `Owner answered item #${item.number}`,
-        body
-      })
+      await this.deps.sendHandoff(handoff)
     } catch (error) {
       this.deps.log(`发送答复失败：${error instanceof Error ? error.message : String(error)}`, 'error')
-      return { ok: false, message: '发送答复失败，请稍后重试。' }
+      return { ok: false, message: `发送答复失败，请在 Orca 中打开事项 #${item.number} 核对送达状态。` }
     }
     this.rememberAnswered(itemPushKey(item.number, ask.askEventId))
 
-    // Every card still showing this question turns green, not just the one the
+    // Every card still showing this question gets a receipt, not just the one the
     // callback happened to name: two allowlisted owner DMs both got a card. A
     // callback message id that is no longer tracked (e.g. the worker restarted
     // since the card was sent) is still updated in place.
@@ -768,7 +777,9 @@ export class ItemAnswerService {
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
     }
-    const message = `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
+    const message = forwarded
+      ? `事项 #${item.number} 的答复已转交给所属 Bot，等待群组处理。`
+      : `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
     const clicked = cardMessageId === undefined ? null : updates.get(cardMessageId) ?? null
     // Only a tracked Card 2.0 card may use the deferred raw fast path. An
     // untracked click (e.g. a card sent before the worker restarted) has no
@@ -780,11 +791,12 @@ export class ItemAnswerService {
       deferClickedCardUpdate?.() === true
     ) {
       // Still inside the callback budget: skip the serial updateCard for the
-      // clicked card and hand its green raw card straight back to the callback
+      // clicked card and hand its raw receipt straight back to the callback
       // for an immediate in-place update. Other same-round cards and every
       // registry forget run in the background; failures are logged and
       // swallowed so they can never surface as an unhandled rejection.
       const answeredCard = buildAnsweredDecisionCard({
+        forwarded,
         itemNumber: item.number,
         botName: bot,
         title: clicked?.title || title,
@@ -799,6 +811,7 @@ export class ItemAnswerService {
         const clickedForgotten = this.forgetTrackedCard(cardMessageId)
         for (const [messageId, record] of remaining) {
           await this.updateTrackedCard(messageId, {
+            forwarded,
             itemNumber: item.number,
             botName: bot,
             title: record?.title || title,
@@ -817,6 +830,7 @@ export class ItemAnswerService {
     let answeredCard: object | undefined
     for (const [messageId, record] of updates) {
       const applied = await this.updateTrackedCard(messageId, {
+        forwarded,
         itemNumber: item.number,
         botName: bot,
         title: record?.title || title,

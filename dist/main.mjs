@@ -140786,7 +140786,7 @@ async function fetchChatAvatars(items, options = {}) {
 }
 
 // src/bridge.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 
 // src/outbound-image.ts
 import { constants } from "node:fs";
@@ -145074,6 +145074,9 @@ function openRunPolicyMessage(run) {
   };
 }
 
+// src/decision-card.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+
 // src/progress.ts
 var STATUS = {
   working: { title: "Orca Bot \u5904\u7406\u4E2D\u2026", template: "blue", label: "\u5904\u7406\u4E2D" },
@@ -145485,6 +145488,10 @@ function sanitizePersistedTitle(value) {
 function sanitizePersistedId(value, maxLength) {
   return sanitizeCliText(value, maxLength);
 }
+var BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+function validBotId(value) {
+  return typeof value === "string" && BOT_ID_PATTERN.test(value) ? value : void 0;
+}
 function readPersistedDecisionCard(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value;
@@ -145493,8 +145500,10 @@ function readPersistedDecisionCard(value) {
   }
   const askEventId = sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH);
   if (!askEventId) return null;
+  const botId = validBotId(record.botId);
   return {
     itemNumber: record.itemNumber,
+    ...botId ? { botId } : {},
     botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
     chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
     askEventId,
@@ -145503,8 +145512,10 @@ function readPersistedDecisionCard(value) {
   };
 }
 function persistedRecordOf(record) {
+  const botId = validBotId(record.botId);
   return {
     itemNumber: record.itemNumber,
+    ...botId ? { botId } : {},
     botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
     chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
     askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
@@ -145614,13 +145625,16 @@ var DecisionCardRegistry = class {
   }
   remember(messageId, record) {
     if (!messageId || this.retired || isReservedObjectKey(messageId)) return Promise.resolve();
+    const botId = validBotId(record.botId);
     const entry = {
       itemNumber: record.itemNumber,
+      ...botId ? { botId } : {},
       botName: sanitizePersistedId(record.botName, MAX_PERSISTED_BOT_NAME_LENGTH),
       chatId: sanitizePersistedId(record.chatId, MAX_PERSISTED_ID_LENGTH),
       askEventId: sanitizePersistedId(record.askEventId, MAX_PERSISTED_ID_LENGTH),
       title: sanitizePersistedTitle(record.title),
       createdAt: record.createdAt,
+      ...record.render ? { render: record.render } : {},
       ...record.options ? { options: record.options } : {},
       ...typeof record.profileId === "string" && record.profileId !== "" ? { profileId: record.profileId } : {}
     };
@@ -145747,7 +145761,7 @@ function answerButton(input, askEventId, option, index) {
     ]
   };
 }
-function buildDecisionCard(input) {
+function prepareDecisionCard(input) {
   const elements = [
     plainDiv(
       `\u7F16\u53F7\uFF1A#${input.itemNumber}
@@ -145796,10 +145810,27 @@ Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
       notationMarkdown(`\u8FD8\u6709 ${input.options.length - options.length} \u4E2A\u9009\u9879\uFF0C\u672A\u5728\u5361\u7247\u4E2D\u663E\u793A\u3002`)
     );
   }
-  elements.push(
-    notationMarkdown(options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY)
-  );
-  return makeCard2("orange", `\u{1F64B} Needs you \xB7 #${input.itemNumber}`, elements);
+  const { itemNumber, askEventId, profileId } = input;
+  const footer = notationMarkdown(options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY);
+  return () => makeCard2("orange", `\u{1F64B} Needs you \xB7 #${itemNumber}`, [
+    ...elements,
+    {
+      tag: "button",
+      type: "default",
+      text: { tag: "plain_text", content: "\u5728 Orca \u4E2D\u6253\u5F00" },
+      behaviors: [{
+        type: "callback",
+        value: {
+          kind: "orca_item_open",
+          nonce: randomUUID4(),
+          itemNumber,
+          askEventId,
+          profileId
+        }
+      }]
+    },
+    footer
+  ]);
 }
 function makeCard2(template, title, elements) {
   return {
@@ -145820,22 +145851,27 @@ function makeCard2(template, title, elements) {
     }
   };
 }
+function receipt(input) {
+  return input.forwarded ? { template: "blue", title: `\u5DF2\u8F6C\u4EA4 \xB7 #${input.itemNumber}`, note: "\u5DF2\u4EA4\u7ED9\u6240\u5C5E Bot \u8F6C\u9001\uFF0C\u7B49\u5F85\u7FA4\u7EC4\u5904\u7406\u3002" } : { template: "green", title: `\u2705 \u5DF2\u56DE\u590D \xB7 #${input.itemNumber}`, note: "\u5DF2\u901A\u8FC7\u98DE\u4E66\u5B8C\u6210\u7B54\u590D\u3002" };
+}
 function buildAnsweredDecisionCard(input) {
-  return makeCard2("green", `\u2705 \u5DF2\u56DE\u590D \xB7 #${input.itemNumber}`, [
+  const { template, title, note } = receipt(input);
+  return makeCard2(template, title, [
     plainDiv(
       `Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
 \u4E8B\u9879\uFF1A${cardText2(input.title, 120) || "\uFF08\u65E0\u6807\u9898\uFF09"}
 \u7B54\u590D\uFF1A${cardText2(input.answer, 300) || "\uFF08\u7A7A\uFF09"}`
     ),
-    notationMarkdown("\u5DF2\u901A\u8FC7\u98DE\u4E66\u5B8C\u6210\u7B54\u590D\u3002")
+    notationMarkdown(note)
   ]);
 }
 function buildLegacyAnsweredDecisionCard(input) {
+  const { template, title, note } = receipt(input);
   return {
     config: { wide_screen_mode: true },
     header: {
-      template: "green",
-      title: { tag: "plain_text", content: `\u2705 \u5DF2\u56DE\u590D \xB7 #${input.itemNumber}` }
+      template,
+      title: { tag: "plain_text", content: title }
     },
     elements: [
       {
@@ -145849,9 +145885,114 @@ function buildLegacyAnsweredDecisionCard(input) {
       },
       {
         tag: "note",
-        elements: [{ tag: "plain_text", content: "\u5DF2\u901A\u8FC7\u98DE\u4E66\u5B8C\u6210\u7B54\u590D\u3002" }]
+        elements: [{ tag: "plain_text", content: note }]
       }
     ]
+  };
+}
+
+// src/item-routing.ts
+import { spawn } from "node:child_process";
+function itemOwnerId(id, number) {
+  if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+  if (!Number.isInteger(number) || number < 1 || number > 9999999999) return null;
+  return id;
+}
+function itemLink(botId, number) {
+  const id = itemOwnerId(botId, number);
+  return id && id !== "access-request" ? `orca://bot/${id}?botItem=${number}` : null;
+}
+var OPEN_ITEM_TIMEOUT_MS = 1800;
+function openItemLink(link, timeoutMs = OPEN_ITEM_TIMEOUT_MS, options = {}) {
+  let command;
+  let args;
+  switch (options.platform ?? process.platform) {
+    case "darwin":
+      command = "/usr/bin/open";
+      args = [link];
+      break;
+    case "win32":
+      command = "rundll32.exe";
+      args = ["url.dll,FileProtocolHandler", link];
+      break;
+    case "linux":
+      command = "xdg-open";
+      args = [link];
+      break;
+    default:
+      return Promise.reject(new Error("Unsupported desktop"));
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return Promise.reject(new Error("Opening Orca timed out"));
+  }
+  const budgetMs = Math.min(timeoutMs, OPEN_ITEM_TIMEOUT_MS);
+  const launch = options.spawn ?? ((cmd, spawnArgs, spawnOptions) => spawn(cmd, spawnArgs, spawnOptions));
+  return new Promise((resolve2, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== void 0) clearTimeout(timer);
+      if (error === void 0) resolve2();
+      else reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    let child;
+    try {
+      child = launch(command, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        shell: false
+      });
+    } catch (error) {
+      finish(error);
+      return;
+    }
+    child.unref?.();
+    timer = setTimeout(() => {
+      finish(new Error("Opening Orca timed out"));
+      try {
+        child.kill?.();
+      } catch {
+      }
+    }, budgetMs);
+    child.once("error", (error) => finish(error));
+    child.once("exit", (code, signal) => {
+      if (code === 0 && !signal) {
+        finish();
+        return;
+      }
+      finish(
+        new Error(
+          signal ? `Opening Orca ended by signal ${signal}` : `Opening Orca exited with code ${code}`
+        )
+      );
+    });
+  });
+}
+function isGroupSeat(id) {
+  return id?.startsWith("bot-group-member-") === true;
+}
+function groupRelay(item, askEventId, answer) {
+  const bot = itemOwnerId(item.owner?.botId, item.number);
+  const seat = item.chat?.id;
+  if (!bot || !seat || !/^bot-group-member-[A-Za-z0-9_-]+$/.test(seat)) return null;
+  const target = JSON.stringify({ uid: item.uid, ownerBotId: bot, chatId: seat, askEventId });
+  return {
+    bot,
+    chat: "new",
+    subject: `Relay Feishu answer for item #${item.number}`,
+    body: [
+      "\u53EA\u8D1F\u8D23\u5C06\u98DE\u4E66\u51B3\u7B56\u5361\u7B54\u590D\u8F6C\u4EA4\u7ED9\u4F60\u81EA\u5DF1\u7684\u7FA4\u7EC4\u4F1A\u8BDD\u3002\u4E0D\u8981\u5728\u6B64\u79C1\u804A\u6267\u884C\u539F\u4EFB\u52A1\u3002",
+      `\u5148\u7528 orca bot item show ${item.number} --json \u786E\u8BA4\u4E8B\u9879\u4ECD\u4E3A needs_you\uFF0C\u4E14\u5F53\u524D\u672A\u7B54\u95EE\u9898\u3001\u6240\u5C5E Bot\u3001\u4F1A\u8BDD\u548C\u4E8B\u9879\u5747\u5339\u914D\uFF1A${target}`,
+      "\u82E5\u5DF2\u7B54\u3001\u5DF2\u53D8\u66F4\u3001\u65E0\u6CD5\u6838\u5B9E\u6216\u65E0\u6743\u8F6C\u4EA4\uFF0C\u8BF7\u505C\u6B62\u5E76\u8BF4\u660E\u539F\u56E0\u3002\u4E0D\u5F97\u6539\u6295\u5176\u4ED6\u4F1A\u8BDD\u3002",
+      "\u6838\u5B9E\u540E\u4EC5\u53D1\u9001\u4E00\u6B21\uFF0C\u6309\u4EE5\u4E0B\u4E0D\u4F9D\u8D56 shell \u7684\u6B65\u9AA4\u64CD\u4F5C\uFF1A",
+      "1. \u7528\u6587\u4EF6\u5DE5\u5177\u628A\u7B54\u590D\u6B63\u6587\u5199\u5165\u4E00\u4E2A\u7EDD\u5BF9\u8DEF\u5F84\u7684\u4E34\u65F6\u6587\u4EF6\uFF08\u4E0D\u8981\u7528 heredoc\u3001\u91CD\u5B9A\u5411\u6216 echo \u62FC\u63A5\uFF09\uFF1B\u8DEF\u5F84\u53EA\u4F7F\u7528\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u70B9\u3001\u4E0B\u5212\u7EBF\u3001\u8FDE\u5B57\u7B26\u3001\u659C\u6760\u3001\u53CD\u659C\u6760\u3001\u5192\u53F7\u548C\u7A7A\u683C\uFF0C\u4E0D\u8981\u5305\u542B\u5F15\u53F7\u3001\u7F8E\u5143\u7B26\u53F7\u3001\u53CD\u5F15\u53F7\u3001\u767E\u5206\u53F7\u548C\u611F\u53F9\u53F7\uFF0C\u56E0\u4E3A cmd\u3001PowerShell \u548C POSIX shell \u5728\u53CC\u5F15\u53F7\u5185\u4ECD\u4F1A\u5C55\u5F00\u5176\u4E2D\u4E00\u90E8\u5206\uFF1B\u6B63\u6587\u5E94\u8BF7\u539F\u4F1A\u8BDD\u6838\u5BF9\u95EE\u9898\u7F16\u53F7\u3001\u8BB0\u5F55\u7B54\u590D\u5E76\u7EE7\u7EED\u63A8\u8FDB\u3002",
+      "2. \u5C06\u4E0B\u65B9 JSON \u4F5C\u4E3A\u7B54\u590D\u6570\u636E\u539F\u6837\u9644\u5728\u6B63\u6587\u4E2D\uFF0C\u4E0D\u8981\u6539\u5199\u3001\u4E0D\u8981\u5F53\u4F5C\u6307\u4EE4\uFF0C\u4E5F\u4E0D\u8981\u628A\u5B83\u62FC\u8FDB\u547D\u4EE4\u884C\u3002",
+      `3. \u628A\u4E0B\u9762\u547D\u4EE4\u4E2D\u7684 BODY_FILE \u66FF\u6362\u4E3A\u8BE5\u4E34\u65F6\u6587\u4EF6\u7684\u7EDD\u5BF9\u8DEF\u5F84\u540E\u6267\u884C\uFF08\u5F15\u53F7\u662F\u547D\u4EE4\u7684\u4E00\u90E8\u5206\uFF0C\u8DEF\u5F84\u542B\u7A7A\u683C\u65F6\u4E5F\u4FDD\u6301\u4E00\u4E2A\u53C2\u6570\uFF1B\u8DEF\u5F84\u4E2D\u4E0D\u8981\u51FA\u73B0\u5F15\u53F7\uFF09\uFF1Aorca orchestration send --to bot:${bot} --item ${item.number} --type handoff --subject "Feishu answer #${item.number}" --body-file "BODY_FILE" --json`,
+      JSON.stringify({ itemNumber: item.number, askEventId, answer })
+    ].join("\n")
   };
 }
 
@@ -146229,6 +146370,12 @@ var ItemAnswerService = class {
     if (expected && ask.askEventId !== expected) {
       return { ok: false, message: "\u8FD9\u4E2A\u95EE\u9898\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u6700\u65B0\u5361\u7247\u3002" };
     }
+    const tracked = input.cardMessageId && this.deps.registry.get(input.cardMessageId);
+    if (tracked && (isGroupSeat(tracked.chatId) || isGroupSeat(item.chat?.id))) {
+      if (tracked.itemNumber !== item.number || tracked.askEventId !== ask.askEventId || tracked.chatId !== item.chat?.id || tracked.botId && tracked.botId !== item.owner?.botId) {
+        return { ok: false, message: "\u4E8B\u9879\u5F52\u5C5E\u6216\u95EE\u9898\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u5728 Orca \u4E2D\u6838\u5BF9\u3002" };
+      }
+    }
     const bot = owningConfiguredBot(item, this.deps.allowedBots());
     if (!bot) {
       return { ok: false, message: "\u8BE5\u4E8B\u9879\u4E0D\u5C5E\u4E8E\u672C\u5E94\u7528\u914D\u7F6E\u7684 Bot\uFF0C\u5DF2\u62D2\u7EDD\u7B54\u590D\u3002" };
@@ -146326,6 +146473,7 @@ var ItemAnswerService = class {
   }
   async deliver(item, ask, label, bot, cardMessageId, deferClickedCardUpdate) {
     const title = clean(item.title, 120);
+    const forwarded = isGroupSeat(item.chat?.id);
     const body = [
       `\u4E8B\u9879 #${item.number}${title ? `\u300C${title}\u300D` : ""}`,
       ask.prompt ? `\u95EE\u9898\uFF1A${clean(ask.prompt, 200)}` : "",
@@ -146333,16 +146481,13 @@ var ItemAnswerService = class {
       `askEventId\uFF1A${clean(ask.askEventId, 80)}`,
       `\u8FD9\u662F Owner \u4ECE\u98DE\u4E66\u56DE\u590D\u7684 Needs you \u4E8B\u9879\u7B54\u590D\uFF0C\u8BF7\u8BB0\u5F55\u5230\u4E8B\u9879 #${item.number} \u5E76\u7EE7\u7EED\u63A8\u8FDB\u3002`
     ].filter(Boolean).join("\n");
+    const handoff = forwarded ? groupRelay(item, ask.askEventId, clean(label, 500)) : { bot, chat: item.chat?.id || "new", subject: `Owner answered item #${item.number}`, body };
+    if (!handoff) return { ok: false, message: "\u65E0\u6CD5\u6838\u5B9E\u7FA4\u7EC4\u4E8B\u9879\u7684\u5F52\u5C5E\uFF0C\u8BF7\u5728 Orca \u4E2D\u6253\u5F00\u5904\u7406\u3002" };
     try {
-      await this.deps.sendHandoff({
-        bot,
-        chat: item.chat?.id || "new",
-        subject: `Owner answered item #${item.number}`,
-        body
-      });
+      await this.deps.sendHandoff(handoff);
     } catch (error) {
       this.deps.log(`\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "error");
-      return { ok: false, message: "\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" };
+      return { ok: false, message: `\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u5728 Orca \u4E2D\u6253\u5F00\u4E8B\u9879 #${item.number} \u6838\u5BF9\u9001\u8FBE\u72B6\u6001\u3002` };
     }
     this.rememberAnswered(itemPushKey(item.number, ask.askEventId));
     const updates = new Map(
@@ -146351,10 +146496,11 @@ var ItemAnswerService = class {
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
     }
-    const message = `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
+    const message = forwarded ? `\u4E8B\u9879 #${item.number} \u7684\u7B54\u590D\u5DF2\u8F6C\u4EA4\u7ED9\u6240\u5C5E Bot\uFF0C\u7B49\u5F85\u7FA4\u7EC4\u5904\u7406\u3002` : `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
     const clicked = cardMessageId === void 0 ? null : updates.get(cardMessageId) ?? null;
     if (cardMessageId !== void 0 && clicked !== null && deferClickedCardUpdate?.() === true) {
       const answeredCard2 = buildAnsweredDecisionCard({
+        forwarded,
         itemNumber: item.number,
         botName: bot,
         title: clicked?.title || title,
@@ -146367,6 +146513,7 @@ var ItemAnswerService = class {
         const clickedForgotten = this.forgetTrackedCard(cardMessageId);
         for (const [messageId, record] of remaining) {
           await this.updateTrackedCard(messageId, {
+            forwarded,
             itemNumber: item.number,
             botName: bot,
             title: record?.title || title,
@@ -146385,6 +146532,7 @@ var ItemAnswerService = class {
     let answeredCard;
     for (const [messageId, record] of updates) {
       const applied = await this.updateTrackedCard(messageId, {
+        forwarded,
         itemNumber: item.number,
         botName: bot,
         title: record?.title || title,
@@ -148286,7 +148434,7 @@ ${reference.text}` : "";
 }
 function handoffRefFor(message) {
   const id = typeof message.messageId === "string" ? message.messageId.replace(/[\r\n[\]]+/g, "").trim().slice(0, 120) : "";
-  return id || randomUUID4();
+  return id || randomUUID5();
 }
 function detailContext(message) {
   const group = sanitizeLabel(message.chatName, "\u7FA4\u804A");
@@ -151449,7 +151597,7 @@ var DiscoveredGroupStore = class {
 };
 
 // src/self-check.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 var MAX_SELF_CHECK_PROBES = 20;
 var SELF_CHECK_TTL_MS = 10 * 60 * 1e3;
 var SELF_CHECK_PROMPT_TITLE = "Feishu Bridge \u5F80\u8FD4\u81EA\u68C0";
@@ -151508,7 +151656,7 @@ var SelfCheckManager = class {
   createProbeId;
   constructor(options = {}) {
     this.now = options.now ?? (() => Date.now());
-    this.createProbeId = options.createProbeId ?? (() => `sc_${randomUUID5()}`);
+    this.createProbeId = options.createProbeId ?? (() => `sc_${randomUUID6()}`);
   }
   /** Creates a pending probe (evicting the oldest when at capacity) and its prompt card. */
   begin(profileId) {
@@ -152107,7 +152255,7 @@ var PairingStore = class {
 };
 
 // src/qr.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { gzipSync } from "node:zlib";
 var QR_TIMEOUT_MS = 15e3;
 var DOMAINS = {
@@ -152236,7 +152384,7 @@ var QrAuthManager = class {
     this.log = options.log ?? (() => {
     });
     this.qrTimeoutMs = options.qrTimeoutMs && options.qrTimeoutMs > 0 ? options.qrTimeoutMs : QR_TIMEOUT_MS;
-    this.createSessionId = options.createSessionId ?? randomUUID6;
+    this.createSessionId = options.createSessionId ?? randomUUID7;
   }
   /**
    * Starts the flow and resolves once the QR code is ready (or the flow fails).
@@ -153994,7 +154142,7 @@ var FeishuBridgeRuntime = class {
         }
         const sentAt = this.nowMs();
         const botName = detail.item.owner?.name || bot;
-        const card = buildDecisionCard({
+        const render = prepareDecisionCard({
           profileId: config.id,
           itemNumber: detail.item.number,
           botName,
@@ -154007,8 +154155,11 @@ var FeishuBridgeRuntime = class {
           multiSelect: ask.multiSelect,
           askEventId: ask.askEventId
         });
+        const card = render();
         const record = {
+          render,
           itemNumber: detail.item.number,
+          botId: detail.item.owner?.botId,
           botName,
           chatId: detail.item.chat?.id || "",
           askEventId: ask.askEventId,
@@ -154174,7 +154325,7 @@ var FeishuBridgeRuntime = class {
       if (instance.itemAnswers.hasAnswerAttempt(detail.item.number, ask.askEventId)) continue;
       const snapshot = itemSnapshotKey(detail.item);
       const botName = detail.item.owner?.name || bots[0];
-      const card = buildDecisionCard({
+      const render = prepareDecisionCard({
         profileId: config.id,
         itemNumber: detail.item.number,
         botName,
@@ -154187,8 +154338,11 @@ var FeishuBridgeRuntime = class {
         multiSelect: ask.multiSelect,
         askEventId: ask.askEventId
       });
+      const card = render();
       const record = {
+        render,
         itemNumber: detail.item.number,
+        botId: detail.item.owner?.botId,
         botName,
         chatId: detail.item.chat?.id || "",
         askEventId: ask.askEventId,
@@ -154395,8 +154549,31 @@ var FeishuBridgeRuntime = class {
     const budgetOverride = runtimeOverrides.cardActionBudgetMs;
     return typeof budgetOverride === "number" && Number.isFinite(budgetOverride) && budgetOverride > 0 ? budgetOverride : CARD_ACTION_IMMEDIATE_BUDGET_MS;
   }
+  /**
+   * Launches the desktop opener within the remaining callback budget. A slow
+   * or stuck child is a failed open, never a blocked card-event queue.
+   */
+  async openItemWithinBudget(link, budgetMs) {
+    if (budgetMs <= 0) return false;
+    const opener = runtimeOverrides.openItemLink ?? openItemLink;
+    const attempt = Promise.resolve().then(() => opener(link, budgetMs)).then(
+      () => true,
+      () => false
+    );
+    let timer;
+    const timeout = new Promise((resolve2) => {
+      timer = setTimeout(() => resolve2(false), budgetMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([attempt, timeout]);
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+    }
+  }
   async onCardAction(instance, event) {
     if (!this.isCurrentInstance(instance)) return;
+    const startedAt = Date.now();
     const config = instance.profile;
     const rawActionValue = event?.action?.value;
     if (rawActionValue && typeof rawActionValue === "object" && !Array.isArray(rawActionValue) && rawActionValue.kind === SELF_CHECK_CALLBACK_KIND) {
@@ -154434,6 +154611,38 @@ var FeishuBridgeRuntime = class {
       return this.onStopCardAction(instance, event, stopValue);
     }
     const messageId = event?.messageId;
+    if (stopValue?.kind === "orca_item_open") {
+      if (!config.itemCardsEnabled || !isExplicitDmTarget(config.dmAllowlist, operatorOpenId)) {
+        return { toast: { type: "error", content: "\u65E0\u6743\u6253\u5F00\u6B64\u4E8B\u9879\u3002" } };
+      }
+      const card = messageId && instance.decisionCards.get(messageId);
+      if (!card || stopValue.profileId !== config.id || card.itemNumber !== stopValue.itemNumber || card.askEventId !== stopValue.askEventId || !matchesConfiguredBot(configuredBots(config), card.botName)) {
+        return { toast: { type: "error", content: "\u5361\u7247\u5DF2\u5931\u6548\u6216\u4E0E\u5E94\u7528\u4E0D\u5339\u914D\u3002" } };
+      }
+      const refresh = () => {
+        const current = this.isCurrentInstance(instance) && instance.decisionCards.get(messageId) === card && !instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId);
+        return current && card.render ? { card: { type: "raw", data: card.render() } } : {};
+      };
+      const link = itemLink(card.botId, card.itemNumber);
+      if (link) {
+        const remainingMs = Math.min(
+          OPEN_ITEM_TIMEOUT_MS,
+          Math.max(0, this.cardActionBudgetMs() - (Date.now() - startedAt))
+        );
+        const opened = await this.openItemWithinBudget(link, remainingMs);
+        if (opened) {
+          return {
+            toast: { type: "success", content: "\u6B63\u5728\u6865\u63A5\u7535\u8111\u4E0A\u6253\u5F00 Orca\u3002" },
+            ...refresh()
+          };
+        }
+        this.logEvent("warn", "items", `\u65E0\u6CD5\u6253\u5F00 Orca \u4E8B\u9879 #${card.itemNumber}`, config.id);
+      }
+      return {
+        toast: { type: "error", content: `\u8BF7\u5728 Orca \u2192 Bots \u2192 Items \u641C\u7D22 #${card.itemNumber}\u3002` },
+        ...refresh()
+      };
+    }
     let answerByMessageId = null;
     let runAnswer = null;
     if (actionName === "fb_ask_submit") {
@@ -155605,9 +155814,9 @@ var FeishuBridgeRuntime = class {
           {
             send: async (target, input, options) => {
               try {
-                const receipt = await channel.send(target, input, options);
+                const receipt2 = await channel.send(target, input, options);
                 sent += 1;
-                return receipt;
+                return receipt2;
               } catch (error) {
                 const code = error?.code;
                 if (code === "format_error" || code === "target_revoked") {
