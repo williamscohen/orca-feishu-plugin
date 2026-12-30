@@ -13,6 +13,8 @@ export interface OrcaItemChat {
   id: string
   kind?: string
   title?: string
+  /** True only when Orca confirmed the chat record is gone (not merely unreadable). */
+  gone?: boolean
 }
 
 /** One row from `orca bot item list --json`. */
@@ -77,7 +79,8 @@ function toItem(raw: unknown): OrcaItem | null {
     ? {
         id: text(raw.chat.id),
         kind: text(raw.chat.kind) || undefined,
-        title: text(raw.chat.title) || undefined
+        title: text(raw.chat.title) || undefined,
+        ...(raw.chat.gone === true ? { gone: true } : {})
       }
     : null
   return {

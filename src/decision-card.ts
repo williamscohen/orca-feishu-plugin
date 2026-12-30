@@ -45,6 +45,8 @@ export interface TrackedDecisionCard extends PersistedDecisionCard {
   options?: OrcaItemAskOption[]
   /** In-memory only; never written to storage. */
   profileId?: string
+  /** In-memory only: this record renders a blue relay receipt, not a pending card. */
+  receipt?: 'relayed'
 }
 
 const MAX_PERSISTED_TITLE_LENGTH = 120
@@ -247,7 +249,8 @@ export class DecisionCardRegistry {
       ...(record.options ? { options: record.options } : {}),
       ...(typeof record.profileId === 'string' && record.profileId !== ''
         ? { profileId: record.profileId }
-        : {})
+        : {}),
+      ...(record.receipt === 'relayed' ? { receipt: 'relayed' as const } : {})
     }
     this.rememberInMemory(messageId, entry)
     return this.enqueuePersist()
@@ -314,6 +317,9 @@ export interface DecisionCardInput {
 const FOOTER_WITH_OPTIONS =
   '点击按钮答复，或引用此卡片回复文字，或私聊发送 /answer <编号> <内容>'
 const FOOTER_TEXT_ONLY = '引用此卡片回复文字，或私聊发送 /answer <编号> <内容>'
+/** Feishu does not return form drafts on a non-submit button callback. */
+const OPEN_REFRESH_NOTE =
+  '点击「在 Orca 中打开」会刷新卡片，并重置未提交的多选勾选与上下文折叠状态。'
 /** Context longer than this many characters (or lines) folds into a panel. */
 const CONTEXT_FOLD_CHARS = 160
 const CONTEXT_FOLD_LINES = 3
@@ -411,6 +417,25 @@ function answerButton(
   }
 }
 
+/** The local open action; its nonce rotates every time the card is re-rendered. */
+function openButton(itemNumber: number, askEventId: string, profileId: string): object {
+  return {
+    tag: 'button',
+    type: 'default',
+    text: { tag: 'plain_text', content: '在 Orca 中打开' },
+    behaviors: [{
+      type: 'callback',
+      value: {
+        kind: 'orca_item_open',
+        nonce: randomUUID(),
+        itemNumber,
+        askEventId,
+        profileId
+      }
+    }]
+  }
+}
+
 /**
  * Builds the "Needs you" Card 2.0 message. Metadata, the prompt and every
  * option button stay outside the fold so a phone shows them on one screen; only
@@ -431,12 +456,14 @@ export function prepareDecisionCard(input: DecisionCardInput & { askEventId: str
     )
   ]
   const context = cardText(input.context, 600)
+  let folded = false
   if (context) {
     // Count lines from the raw context: `cardText` collapses whitespace to one
     // line, so the sanitized copy cannot reveal a multi-line context.
     const lineCount = String(input.context ?? '').split(/\r\n?|\n/).length
     if (context.length > CONTEXT_FOLD_CHARS || lineCount > CONTEXT_FOLD_LINES) {
       elements.push(contextPanel(context, context.length))
+      folded = true
     } else {
       elements.push(plainDiv(`上下文：${context}`))
     }
@@ -468,8 +495,10 @@ export function prepareDecisionCard(input: DecisionCardInput & { askEventId: str
   // one checker per option plus a submit button. The callback carries only
   // opaque option indexes; labels are re-read from Orca on submit.
   const options = input.options.slice(0, MAX_DECISION_OPTIONS)
+  let hasForm = false
   if (input.multiSelect === true && options.length >= 1 && options.length <= MAX_DECISION_OPTIONS) {
     elements.push(multiSelectForm(input, options))
+    hasForm = true
   } else {
     // A Card 2.0 button is a direct body element; the v1 `action` container is
     // gone. Duplicate option labels are kept as-is: each button still carries its
@@ -488,21 +517,8 @@ export function prepareDecisionCard(input: DecisionCardInput & { askEventId: str
   const footer = notationMarkdown(options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY)
   return () => makeCard2('orange', `🙋 Needs you · #${itemNumber}`, [
     ...elements,
-    {
-      tag: 'button',
-      type: 'default',
-      text: { tag: 'plain_text', content: '在 Orca 中打开' },
-      behaviors: [{
-        type: 'callback',
-        value: {
-          kind: 'orca_item_open',
-          nonce: randomUUID(),
-          itemNumber,
-          askEventId,
-          profileId
-        }
-      }]
-    },
+    openButton(itemNumber, askEventId, profileId),
+    ...(folded || hasForm ? [notationMarkdown(OPEN_REFRESH_NOTE)] : []),
     footer
   ])
 }
@@ -513,6 +529,12 @@ export interface AnsweredDecisionCardInput {
   title: string
   answer: string
   forwarded?: boolean
+  /** The item's chat record is confirmed gone; `--item` lands in Home Chat. */
+  chatGone?: boolean
+  /** Local metadata used to render the receipt's open button (never persisted here). */
+  botId?: string
+  askEventId?: string
+  profileId?: string
 }
 
 function makeCard2(template: 'orange' | 'green' | 'blue', title: string, elements: object[]): object {
@@ -536,9 +558,21 @@ function makeCard2(template: 'orange' | 'green' | 'blue', title: string, element
 }
 
 function receipt(input: AnsweredDecisionCardInput) {
-  return input.forwarded
-    ? { template: 'blue' as const, title: `已转交 · #${input.itemNumber}`, note: '已交给所属 Bot 转送，等待群组处理。' }
-    : { template: 'green' as const, title: `✅ 已回复 · #${input.itemNumber}`, note: '已通过飞书完成答复。' }
+  if (!input.forwarded) {
+    return {
+      template: 'green' as const,
+      title: `✅ 已回复 · #${input.itemNumber}`,
+      note: '已通过飞书完成答复。'
+    }
+  }
+  const destination = input.chatGone
+    ? '原群组会话已不可达，消息将由所属 Bot 的首页会话（Home Chat）接收'
+    : '原群组会话可达时由群组处理，若已关闭或不可达则由所属 Bot 的首页会话（Home Chat）接收'
+  return {
+    template: 'blue' as const,
+    title: `已转交 · #${input.itemNumber}`,
+    note: `已交给所属 Bot 转送；${destination}。如仍未处理，可稍后再次发送 /answer 或引用本卡片重试。`
+  }
 }
 
 /** A group relay is only queued, not proof the originating chat processed it. */
@@ -550,6 +584,9 @@ export function buildAnsweredDecisionCard(input: AnsweredDecisionCardInput): obj
         cardText(input.title, 120) || '（无标题）'
       }\n答复：${cardText(input.answer, 300) || '（空）'}`
     ),
+    ...(input.forwarded && input.askEventId && input.profileId
+      ? [openButton(input.itemNumber, input.askEventId, input.profileId)]
+      : []),
     notationMarkdown(note)
   ])
 }
