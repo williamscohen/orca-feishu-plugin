@@ -37,7 +37,7 @@ Feishu 长连接（@larksuite/channel）
        ├─ 发送前读取 agent read，记录 transcript 快照作为基线
        ├─ orca orchestration send --to bot:<name> --chat <id|new> --type handoff
        │    --from plugin:feishu-bridge --body-file <临时文件>
-       ├─ 每 2 秒轮询 bot chats（确认未关闭）+ agent read，等 transcript 变化
+       ├─ 每 2 秒轮询 bot chats（确认未关闭）+ agent read，等本轮已结束且本次 handoff 之后出现助手回复
        ├─ orca agent read orca_session_id:<chatId> --limit 100 --json
        │    在带邮件信封的 user 条目（──── From: … ────）里
        │    找到包含我们 handoff 正文的一条，
@@ -49,8 +49,8 @@ Feishu 长连接（@larksuite/channel）
 
 - `--from plugin:feishu-bridge` 是必需的。插件 worker 没有 `ORCA_TERMINAL_HANDLE` / `ORCA_AGENT_SESSION_ID`，不带 `--from` 会被 CLI 拒绝。
 - 使用 `--type handoff`，**不用** `question`：插件没有持久邮箱，回复通过读 Bot 聊天记录获得。
-- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript。
-- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间），并在正文末尾附加一条唯一 `[ref: <Feishu message_id>]`；条目必须同时包含正文前缀和该 ref，然后转发该条目之后最新的 assistant 文本（**不**以下一条 user 条目为界：steer、合流的 mail、usage-limit/restart 续跑都会写成同一回合里的 user 条目，按 user 条目截断会丢掉最终答案）。这样同文本重复、上一条超时后仍在运行的 turn 即使稍后完成，也不会被当成这一条的回复。剩余限制：等待期间 owner 在同一条 Orca 会话里发消息、且新回合在桥的下一次轮询（约 2 秒）前就跑完时，可能把新回合的答案当成本条转发；彻底区分需要 Orca 提供 turn id。
+- `orca bot chats` 里的 `lastSaid` 只是预览，**绝不**直接转发；回复检测也不再依赖它（Bot 聊天的 `lastSaid` 可能为 `null`），而是比较发送前后 `orca agent read` 的 transcript，并要求本轮已结束且本次 handoff 之后存在助手回复（Orca 当前结束态为 `done`，`idle`、`completed` 仅用于兼容旧版宿主）。
+- 回复按**我们发送的 handoff 正文**归属：用正文前 120 字符匹配 transcript 里**包含**它的 user 条目（真实条目是 `──── From: PLUGIN:FEISHU-BRIDGE …` / `Subject:` / 正文 / `[Payload: …]` 的邮件信封，正文在中间），并在正文末尾附加一条唯一 `[ref: <Feishu message_id>]`；条目必须同时包含正文前缀和该 ref，然后转发该条目之后最新的 assistant 文本（**不**以下一条 user 条目为界：steer、合流的 mail、usage-limit/restart 续跑都会写成同一回合里的 user 条目，按 user 条目截断会丢掉最终答案）。这样同文本重复、上一条超时后仍在处理的 turn 即使稍后完成，也不会被当成这一条的回复。剩余限制：等待期间 owner 在同一条 Orca 会话里发消息、且新回合在桥的下一次轮询（约 2 秒）前就跑完时，可能把新回合的答案当成本条转发；彻底区分需要 Orca 提供 turn id。
 - 新建 chat 时 `--chat new` 不回传 chat id，因此发送前后 diff `bot chats`：先精确匹配标题，再接受唯一包含 subject 的标题，最多重试 10 秒。多个新会话无法区分、或标题对不上时放弃并提示失败，不保存假映射（**不会**退回到“唯一新会话”）。发送 handoff **之前**必须先成功读到一次 `bot chats` 作为 `beforeIds` 基线；读失败或返回格式异常时本次 handoff 直接失败并提示，不继续 discovery、不保存映射。读取失败也**不会**删除已有映射——只有成功读到列表且其中不含该 chat 时才判定会话已消失。
 - 标题预算：Orca 标题上限 80 个 UTF-16 单元，插件发送者前缀 `plugin:feishu-bridge: ` 占 22，subject 预算 58；`buildSubject` 把名称截到 48（subject ≤56，留 2 单元余量），按 UTF-16 安全截断，并按 Orca 的 `UNRENDERABLE_RUN` 把空白、Cc（含 C0/DEL/C1）、Zl/Zp 和非连接符 Cf 折叠成一个空格（保留 ZWNJ/ZWJ），与 Orca 写标题的口径一致。`--subject` 在 Windows `.cmd` 路径上同样截到 ≤58，避免 Orca 再次截断导致 discovery 匹配失败。`.cmd` 命令行上的**所有**动态插值（Bot 名、chat id、subject、临时文件路径与 launcher 路径）都由同一个纯函数 `quoteCmdArgument` 处理：始终去掉 NUL/CR/LF；**不需要引用**的 token（不含空白与 `"&|<>^`）把 `%` 转义为 `^%`，cmd 吃掉 `^` 后值原样到达且不展开（如 `bot:100%` → `bot:100%`）；**需要引用**的 token 在双引号内无法既保留 `%` 又不展开（cmd 在引号内仍展开 `%VAR%`，且 `^` 不是转义），因此只能删除 `%`；`"` 按 cmd 规则双写为 `""`，结尾的 N 个反斜线双写成 2N 个再闭合引号，避免吞掉下一个参数。非 `.cmd` 路径不变。剩余限制：引号内的 `%` 无法保留；反斜线紧邻内嵌 `"` 的组合（如 `a\"b`）在 `""` 规则下不能完美往返，但 Bot 名/chat id/subject/临时路径到不了这种值；没有改用 `\"` 反斜线转义（实测它会重新打开 cmd 的引号/元字符解析）。
 - 关闭（`closed: true`）的 Bot 聊天会被忽略。
@@ -313,7 +313,7 @@ orca plugin dev reload . --approve <fingerprint>
 
 - 先发一条安抚提示（任务仍在后台运行，完成后自动推回），并在内存里登记**有界后台监听**；不写磁盘，worker 重启后不会重放旧答案。等待提示可自定义（私聊 / 群聊各一份）：**按实际回复位置选用**（群聊 `in-place` 用群聊提示，私聊与群聊 `owner-dm` 用私聊提示），留空回退内置 `NOTIFY.asyncQueued`；超长或含控制字符的文案保存时自动清洗（最多 300 字符）。
 - 每个应用最多同时监听 **20** 个（会话, Bot）；超过时淘汰最旧的一条。同一条（会话, Bot）再次登记会**覆盖**，不会产生两次推送。TTL **30 分钟**，每 **10 秒**读取一次 `orca agent read`。
-- 只有本次 handoff 后出现助手回复且 Orca 报告本轮已结束（`done`、`idle`、`completed`），才回推最终结果；`working`、`running`、`blocked`、`waiting` 等未结束状态或状态未知时，即使连续轮询得到相同文本，也会继续等待。失败轮次（状态为 `error`/`failed`，或状态未知但 handoff 之后出现 `kind: 'error'` 条目）会提前结束监听并发送脱敏的失败提示，但有两个例外：handoff 之后已经有助手回复时，即使状态为 `error`/`failed` 也按回复推送、不发失败提示；状态已是 `done`、`idle` 或 `completed` 但 handoff 之后没有助手回复、却有 `kind: 'error'` 条目时，按失败处理并发送失败提示。监听期间 Orca 会话被关闭或不可达时，会提前结束监听并发送关闭提示，不会等到 30 分钟。状态未知且没有错误条目时会一直等到监听 30 分钟到期，到期后不推送任何内容（包括已有进度文本）。
+- 只有本次 handoff 后出现助手回复且 Orca 报告本轮已结束（当前状态为 `done`；`idle`、`completed` 仅用于兼容旧版宿主），才回推最终结果；Orca 当前未结束状态为 `working`、`blocked`、`waiting`（`running` 仅用于兼容旧版宿主），这些状态或状态未知时，即使连续轮询得到相同文本或 transcript 出现中间回复，也会继续等待。失败轮次（状态为 `error`/`failed`，或状态未知但 handoff 之后出现 `kind: 'error'` 条目）会提前结束监听并发送脱敏的失败提示，但有两个例外：handoff 之后已经有助手回复时，即使状态为 `error`/`failed` 也按回复推送、不发失败提示；状态已是 `done`、`idle` 或 `completed` 但 handoff 之后没有助手回复、却有 `kind: 'error'` 条目时，按失败处理并发送失败提示。监听期间 Orca 会话被关闭或不可达时，会提前结束监听并发送关闭提示，不会等到 30 分钟。状态未知且没有错误条目时会一直等到监听 30 分钟到期，到期后不推送任何内容（包括已有进度文本）。
 - **推送前用当前配置重新执行访问策略**：发送者/群被移出白名单、群聊被关闭时**静默丢弃**，绝不扩大访问范围；通过后按原 `replyTarget` 推送（`owner-dm` 仍私聊触发者并附回群 AppLink）。
 - **最终回推标题**三选一：`default` 使用 `📬 异步回推（<Bot>，任务已完成）`；`custom` 使用自定义单行标题（可选 `{bot}` 占位符展开为 Bot 名，留空回退默认标题，最多 120 字符）；`hidden` 隐藏标题，直接从结果正文开始、无开头空行。隐藏标题下纯图片/纯附件不发送空文本消息，`owner-dm` 仍补发 `回到原群：<AppLink>`；发送失败只记日志且不完成超时进度卡片；图片/附件、Card 2.0 卡片格式、原消息引用与自动发送行为保持不变。
 - 新的前台回合或 `/new` 会取消对应监听；`Bridge.stop()` / 断开连接会清空所有计时器。面板可关闭该功能。
@@ -510,7 +510,7 @@ v0.7.0 新增 `im.message.recalled_v1` 事件处理（`TENANT_EVENTS = ['im.mess
 - 回复以 `replyTo` 引用原消息；不会创建 Feishu 话题串。`owner-dm` 模式下回复只私聊触发者并附 AppLink；缺少 `ou_` open_id 时不发任何回复（失败关闭）。
 - 长回复按 4000 字符分段，前缀 `(1/2)`；Markdown 发送失败会自动改用纯文本重试。
 - 新会话发现按标题严格匹配（精确 → 唯一包含 subject），且只接受不在发送前基线里的会话，兼容 Orca 的 `plugin:feishu-bridge: ` 前缀；**不会**接受“唯一的新会话”兜底。多个新会话无法区分或标题对不上时会在 Feishu 提示失败，不会保存错误映射；发送前读取 `bot chats` 失败同样按失败处理，不猜测基线。
-- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），**不再使用** `lastSaid`；并用 handoff 正文前缀 + 唯一 `[ref: …]` 把回复归属到本次发送的 user 条目。连续两轮回复相同文本也能转发；上一条迟到的回复不会串到这一条；匹配到的 handoff 之后没有新的 assistant 文本时不会转发旧回复，最终按超时处理（宁可不转也不转错）。
+- 回复检测依赖发送前后 `orca agent read` 的 transcript 变化（条目数、最新 assistant 文本、最后一条条目签名），并要求本轮已结束且本次 handoff 之后存在助手回复（Orca 当前结束态为 `done`，`idle`、`completed` 仅用于兼容旧版宿主；未结束状态为 `working`、`blocked`、`waiting`，`running` 仅用于兼容旧版宿主），**不再使用** `lastSaid`；并用 handoff 正文前缀 + 唯一 `[ref: …]` 把回复归属到本次发送的 user 条目。连续两轮回复相同文本也能转发；上一条迟到的回复不会串到这一条；匹配到的 handoff 之后没有新的 assistant 文本时不会转发旧回复，最终按超时处理（宁可不转也不转错）。
 - 超时可配（1–60 分钟，默认 2）；更大的值只会让该飞书会话的排队消息等更久，不改变回复内容或工具数量的处理方式。
 - **云文档直读的边界**：仅识别 `feishu.cn` / `larksuite.com` 的 `docx` / `wiki` / `docs` 链接（`/docs/` 为旧版，按 docx 尝试，失败提示仅支持新版 docx；`/wiki/` 节点必须为 docx，其他类型只返回不支持提示）；**纯文本只读，不下载内嵌图片或附件**；每条消息最多 3 条链接、单次调用 8 秒、总预算 12 秒、单文档 12000 字符、总计 20000 字符，超限标记截断；无权限/失败/超时/空文档时在参考块中加入安全提示并照常处理原消息（不阻塞）。文档是否可读取决于应用/机器人权限；关闭 `docReadingEnabled` 后不扫描、不发起文档读取；文档文本作为被引用上下文会随 handoff 进入对应 Orca 会话记录，不单独缓存或写入插件 storage。
 - **消息撤回取消的边界**：只取消当前 worker 进程内存中已知、尚未完成的处理（排队/在途/异步回推）；撤回登记 `RecallRegistry` 有界 256 条 / 10 分钟 TTL，纯内存不落盘，重启后清空；乱序先到的撤回会在消息到达时丢弃该消息；`/new` 在重置前被撤回会跳过重置，重置已提交后的撤回不回滚已提交变更；普通消息撤回不触碰既有绑定、不会取消其他会话或其他任务；已发出的飞书消息、卡片和表情不会被回收。**需要事件订阅**：新扫码/重新授权自动订阅 `im.message.recalled_v1`；v0.7.0 前创建的应用必须手动订阅并发布新版本或重新扫码授权，否则撤回取消静默降级（正常收发不受影响）。
@@ -536,7 +536,7 @@ orca plugin check .   # HTML 面板不渲染，但会校验 manifest 与入口
 
 - `dist/main.mjs` 与 HTML 面板产物都已提交，克隆后可直接作为开发文件夹加载，不需要 `npm install` 也能运行。
 - `node_modules/` 和 `.orca/` 已在 `.gitignore` 中；不要提交。提交树包含 6 张 v1.0.0 商店截图（`assets/screenshots/`，998,118 字节，约 0.95 MiB，每张 ≤253,372 字节）；入口 `dist/main.mjs` 7,356,343 字节（约 7.02 MiB），面板脚本 `dist/panel.js` 454,862 字节（约 444 KB），样式 `dist/panel.css` 53,652 字节（约 52 KB），入口 HTML `dist/panel.html` 451 字节。
-- 本地测试结果（当前 main）：`npm test` 共 1313 个测试，1310 通过、3 跳过、0 失败（50 个测试文件）；`npm run test:ci` 共 1092 个测试，1089 通过、3 跳过、0 失败。测试只使用临时目录、内存 channel 与假 `orca` CLI，不连接真实 Feishu/plugin storage/凭据。
+- 本地测试结果（当前 main）：`npm test` 共 1320 个测试，1317 通过、3 跳过、0 失败（50 个测试文件）；`npm run test:ci` 共 1099 个测试，1096 通过、3 跳过、0 失败。测试只使用临时目录、内存 channel 与假 `orca` CLI，不连接真实 Feishu/plugin storage/凭据。
 - v1.0.0 CDP 自测（仓库外 harness，服务真实 `dist/panel.*` + 合成 `window.orca` 数据）：12/12 矩阵通过（浅/深 × 中/英 × 1440×960、390×844、520×800），60/60 页签检查通过，22/22 交互断言通过，browserErrors=0、resourceFailures=0、externalRequests=0，生成 13 张证据截图；6 张商店截图为 1440×960 RGB PNG。
 - 注意：如果在包含 `node_modules` 的工作目录里直接运行 `orca plugin inspect .`，它会把依赖计入 50 MiB 限制并报错；请对提交树（不含 `node_modules`）运行，或只在开发文件夹模式下加载（Orca 会跳过 `node_modules`）。
 - 打包不压缩/不混淆，源码在 `src/` 中；HTML 面板由 esbuild 打成一个自包含的 IIFE，不加载 CDN 或外部资源。
