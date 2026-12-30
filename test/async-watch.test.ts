@@ -1334,6 +1334,159 @@ test('repeated polls stay pending for unfinished or unknown states until the tur
   }
 })
 
+test('blocked and waiting async watches ignore changing progress until the turn settles', async () => {
+  for (const state of ['blocked', 'waiting'] as const) {
+    const delivered: string[] = []
+    const terminals: string[] = []
+    let reads = 0
+    let currentState: string | null = state
+    const registry = new AsyncWatchRegistry({
+      readReply: async () => {
+        reads += 1
+        const entries: TranscriptEntry[] = [
+          ...OLD,
+          handoffEntry(),
+          { kind: 'message', role: 'assistant', text: `progress ${reads}` }
+        ]
+        if (currentState === 'done') {
+          entries.push({ kind: 'message', role: 'assistant', text: 'final async answer' })
+        }
+        return { state: currentState, entries }
+      },
+      getConfig: () => DEFAULT_CONFIG,
+      now: () => 1_000,
+      log: () => {},
+      onReply: async (_watch, text) => {
+        delivered.push(text)
+      },
+      onTerminal: async (_watch, outcome) => {
+        terminals.push(outcome)
+      },
+      autoStart: false
+    })
+    registry.register(watchRegistration(`k-${state}`))
+    for (let poll = 0; poll < 3; poll++) {
+      await registry.pollOnce()
+      assert.deepEqual(delivered, [], `${state} poll ${poll}`)
+      assert.deepEqual(terminals, [], `${state} poll ${poll}`)
+      assert.equal(registry.size, 1, `${state} poll ${poll}`)
+    }
+    assert.equal(reads, 3, state)
+
+    currentState = 'done'
+    await registry.pollOnce()
+    assert.deepEqual(delivered, ['final async answer'], state)
+    assert.deepEqual(terminals, [], state)
+    assert.equal(registry.size, 0, state)
+  }
+})
+
+test('blocked and waiting async watches expire at the TTL without pushing changing progress', async () => {
+  for (const state of ['blocked', 'waiting'] as const) {
+    const key = `k-ttl-${state}`
+    let now = 1_000_000
+    let reads = 0
+    const delivered: string[] = []
+    const terminals: string[] = []
+    const expired: string[] = []
+    const logs: Array<{ message: string; level?: LogLevel }> = []
+    let changes = 0
+    const registry = new AsyncWatchRegistry({
+      readReply: async () => {
+        reads += 1
+        return {
+          state,
+          entries: [
+            ...OLD,
+            handoffEntry(),
+            { kind: 'message', role: 'assistant', text: `progress ${reads}` }
+          ]
+        }
+      },
+      getConfig: () => DEFAULT_CONFIG,
+      now: () => now,
+      log: (message, level) => logs.push({ message, level }),
+      onChange: () => {
+        changes += 1
+      },
+      onReply: async (_watch, text) => {
+        delivered.push(text)
+      },
+      onTerminal: async (_watch, outcome) => {
+        terminals.push(outcome)
+      },
+      onExpired: (watch) => {
+        expired.push(watch.key)
+      },
+      ttlMs: 60_000,
+      autoStart: false
+    })
+    registry.register(watchRegistration(key))
+    assert.equal(changes, 1, state)
+
+    now = 1_030_000
+    await registry.pollOnce()
+    await registry.pollOnce()
+    assert.equal(reads, 2, state)
+    assert.deepEqual(delivered, [], state)
+    assert.deepEqual(terminals, [], state)
+    assert.deepEqual(expired, [], state)
+    assert.equal(registry.size, 1, state)
+    assert.equal(changes, 1, state)
+
+    now = 1_060_000
+    await registry.pollOnce()
+    assert.equal(reads, 2, `${state} expiry must not read the transcript`)
+    assert.deepEqual(delivered, [], state)
+    assert.deepEqual(terminals, [], state)
+    assert.deepEqual(expired, [key], state)
+    assert.equal(registry.size, 0, state)
+    assert.equal(changes, 2, state)
+    const stop = logs.find((entry) => entry.message.includes('异步回推已停止'))
+    assert.ok(stop, state)
+    assert.equal(stop!.level, 'warn', state)
+    assert.match(stop!.message, /超过 1 分钟未见回复/, state)
+
+    // The expired watch is gone: further polls neither read nor notify again.
+    await registry.pollOnce()
+    assert.equal(reads, 2, state)
+    assert.deepEqual(expired, [key], state)
+    assert.equal(changes, 2, state)
+  }
+})
+
+test('legacy idle and completed async watches deliver the anchored reply', async () => {
+  for (const state of ['idle', 'completed'] as const) {
+    const delivered: string[] = []
+    const terminals: string[] = []
+    const registry = new AsyncWatchRegistry({
+      readReply: async () => ({
+        state,
+        entries: [
+          ...OLD,
+          handoffEntry(),
+          { kind: 'message', role: 'assistant', text: `answer for ${state}` }
+        ]
+      }),
+      getConfig: () => DEFAULT_CONFIG,
+      now: () => 1_000,
+      log: () => {},
+      onReply: async (_watch, text) => {
+        delivered.push(text)
+      },
+      onTerminal: async (_watch, outcome) => {
+        terminals.push(outcome)
+      },
+      autoStart: false
+    })
+    registry.register(watchRegistration(`k-${state}`))
+    await registry.pollOnce()
+    assert.deepEqual(delivered, [`answer for ${state}`], state)
+    assert.deepEqual(terminals, [], state)
+    assert.equal(registry.size, 0, state)
+  }
+})
+
 test('an unknown state without an error entry waits for the TTL and only reports onExpired', async () => {
   let now = 1_000
   const delivered: string[] = []

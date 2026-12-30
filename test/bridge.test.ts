@@ -26,7 +26,7 @@ import {
   type OutboundImagePort,
   type ReferencePort
 } from '../src/bridge'
-import { OrcaCli } from '../src/cli'
+import { OrcaCli, type ReadReplyResult } from '../src/cli'
 import { DEFAULT_CONFIG, type BridgeConfig } from '../src/config'
 import { READ_ONLY_GROUP_MEMBER_DECLARATION } from '../src/policy'
 import { JournalProgressReader } from '../src/journal'
@@ -8250,6 +8250,103 @@ test('foreground timeout persists an open run; recall, /new and TTL expiry clear
   }
 })
 
+test('a blocked or waiting async watch expires without pushing progress and clears recovery', async () => {
+  for (const state of ['blocked', 'waiting'] as const) {
+    const clock = { now: 11_000_000 }
+    const storage = memoryStorage({ mappings: DM_MAPPING })
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    let handoffBody = ''
+    let reads = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff(options) {
+        handoffBody = options.body
+      },
+      async readReply() {
+        if (!handoffBody) return transcriptReply('done', [])
+        reads += 1
+        const dynamic = handoffBody
+          .replace(HANDOFF_STATIC_PREFIX, '')
+          .replace(/\n\[ref: m1\]$/, '')
+        return transcriptReply(state, [
+          handoffEntry(dynamic, 'user-1', 'm1'),
+          { kind: 'message', role: 'assistant', text: `progress ${reads}` }
+        ])
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: {
+          pollIntervalMs: 500,
+          replyTimeoutMs: 30,
+          asyncTtlMs: 5_000,
+          asyncAutoStart: false
+        },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), {
+        allowed: true,
+        accessLevel: 'full'
+      })
+      await settle(ctx.bridge)
+      assert.equal(ctx.bridge.asyncWatcher.size, 1, state)
+      assert.equal(openRuns.entries().length, 1, state)
+      assert.deepEqual(
+        ctx.sent.map((record) => record.input),
+        [{ text: NOTIFY.asyncQueued }],
+        state
+      )
+
+      // The turn stays blocked/waiting while its progress text changes:
+      // neither the watch nor the recovery row may be consumed early.
+      clock.now += 4_000
+      await ctx.bridge.asyncWatcher.pollOnce()
+      await ctx.bridge.asyncWatcher.pollOnce()
+      assert.equal(ctx.bridge.asyncWatcher.size, 1, state)
+      assert.equal(openRuns.entries().length, 1, state)
+      assert.deepEqual(
+        ctx.sent.map((record) => record.input),
+        [{ text: NOTIFY.asyncQueued }],
+        state
+      )
+
+      // The TTL is measured from turn start (the timeout registered after the
+      // 500 ms poll sleep), so this poll crosses the 5 s expiry boundary.
+      clock.now += 1_500
+      await ctx.bridge.asyncWatcher.pollOnce()
+      assert.equal(ctx.bridge.asyncWatcher.size, 0, state)
+      await drainUntil(async () => openRuns.entries().length === 0)
+      assert.equal(openRuns.entries().length, 0, state)
+      assert.equal(
+        ctx.sent.some((record) => JSON.stringify(record.input).includes('progress ')),
+        false,
+        state
+      )
+      assert.ok(
+        ctx.logs.some((message) => message.includes('异步回推已停止')),
+        state
+      )
+    } finally {
+      ctx.bridge.stop()
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
 test('startup recovery applies TTL, async switch, policy and delivered gates in order', async () => {
   const clock = { now: 1_000_000 }
   const storage = memoryStorage({
@@ -8401,6 +8498,17 @@ function failingForegroundGateway(options: {
   }
 }
 
+function transcriptReply(
+  state: string | null | undefined,
+  entries: TranscriptEntry[]
+): ReadReplyResult {
+  if (state === undefined) {
+    // Orca 1.4.326 can omit the `state` field entirely on some turns.
+    return { text: null, entries, limited: false } as unknown as ReadReplyResult
+  }
+  return { text: null, state, entries, limited: false }
+}
+
 const BAD_TOKEN = 'fake-api-key'
 test('a foreground failed turn stops waiting early with a sanitized DM notice and clears recovery', async () => {
   const clock = { now: 3_000_000 }
@@ -8547,6 +8655,216 @@ test('a foreground turn with identical entries finalizes when only the state bec
     assert.equal(clock.now, 7_000_000 + 500)
   } finally {
     ctx.stateFile.cleanup()
+  }
+})
+
+test('a foreground blocked, waiting or missing-state turn ignores changing progress until it settles', async () => {
+  for (const state of ['blocked', 'waiting', undefined] as const) {
+    const label = String(state)
+    const clock = { now: 8_000_000 }
+    const storage = memoryStorage({ mappings: DM_MAPPING })
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    let handoffBody = ''
+    let handoffSent = false
+    let reads = 0
+    let currentState: string | null | undefined = state
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff(options) {
+        handoffSent = true
+        handoffBody = options.body
+      },
+      async readReply() {
+        if (!handoffSent) return transcriptReply('done', [])
+        reads += 1
+        const dynamic = handoffBody
+          .replace(HANDOFF_STATIC_PREFIX, '')
+          .replace(/\n\[ref: m1\]$/, '')
+        const entries: TranscriptEntry[] = [
+          { kind: 'message', role: 'user', text: 'earlier' },
+          { kind: 'message', role: 'assistant', text: 'previous reply' },
+          handoffEntry(dynamic, 'user-1', 'm1'),
+          { kind: 'message', role: 'assistant', text: `intermediate progress ${reads}` }
+        ]
+        if (currentState === 'done') {
+          entries.push({ kind: 'message', role: 'assistant', text: 'final answer' })
+        }
+        return transcriptReply(currentState, entries)
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+          // Keep the turn unfinished through three changing progress polls.
+          if (reads >= 3) currentState = 'done'
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000, asyncAutoStart: false },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), {
+        allowed: true,
+        accessLevel: 'full'
+      })
+      await settle(ctx.bridge)
+      assert.equal(ctx.sent.length, 1, label)
+      assert.deepEqual(ctx.sent[0]!.input, { markdown: 'final answer' }, label)
+      assert.equal(ctx.sent[0]!.options?.replyTo, 'm1', label)
+      assert.equal(ctx.bridge.asyncWatcher.size, 0, label)
+      assert.equal(openRuns.entries().length, 0, label)
+      assert.equal(reads, 4, label)
+      assert.equal(clock.now, 8_000_000 + 3 * 500, label)
+    } finally {
+      ctx.bridge.stop()
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a foreground blocked, waiting or missing-state turn times out into an async handoff without forwarding progress', async () => {
+  for (const state of ['blocked', 'waiting', undefined] as const) {
+    const label = String(state)
+    const clock = { now: 9_000_000 }
+    const storage = memoryStorage({ mappings: DM_MAPPING })
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    let handoffBody = ''
+    let handoffSent = false
+    let reads = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff(options) {
+        handoffSent = true
+        handoffBody = options.body
+      },
+      async readReply() {
+        if (!handoffSent) return transcriptReply('done', [])
+        reads += 1
+        const dynamic = handoffBody
+          .replace(HANDOFF_STATIC_PREFIX, '')
+          .replace(/\n\[ref: m1\]$/, '')
+        return transcriptReply(state, [
+          handoffEntry(dynamic, 'user-1', 'm1'),
+          { kind: 'message', role: 'assistant', text: `still working ${reads}` }
+        ])
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: {
+          pollIntervalMs: 500,
+          replyTimeoutMs: 1_500,
+          asyncAutoStart: false
+        },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), {
+        allowed: true,
+        accessLevel: 'full'
+      })
+      await settle(ctx.bridge)
+      assert.equal(ctx.sent.length, 1, label)
+      assert.deepEqual(ctx.sent[0]!.input, { text: NOTIFY.asyncQueued }, label)
+      assert.equal(ctx.sent[0]!.options?.replyTo, 'm1', label)
+      assert.equal(ctx.bridge.asyncWatcher.size, 1, label)
+      assert.equal(openRuns.entries().length, 1, label)
+      assert.equal(reads, 3, label)
+      assert.equal(clock.now, 9_000_000 + 1_500, label)
+    } finally {
+      ctx.bridge.stop()
+      ctx.stateFile.cleanup()
+    }
+  }
+})
+
+test('a foreground reply settles for legacy idle and completed host states', async () => {
+  for (const state of ['idle', 'completed'] as const) {
+    const label = state
+    const clock = { now: 10_000_000 }
+    const storage = memoryStorage({ mappings: DM_MAPPING })
+    const openRuns = new OpenRunStore(storage, 'default', { now: () => clock.now })
+    const deliveredRefs = new DeliveredRefStore(storage, 'default')
+    let handoffBody = ''
+    let handoffSent = false
+    let reads = 0
+    const gateway: BridgeGateway = {
+      async listChats() {
+        return [openChat('chat-1')]
+      },
+      async sendHandoff(options) {
+        handoffSent = true
+        handoffBody = options.body
+      },
+      async readReply() {
+        if (!handoffSent) return transcriptReply('done', [])
+        reads += 1
+        const dynamic = handoffBody
+          .replace(HANDOFF_STATIC_PREFIX, '')
+          .replace(/\n\[ref: m1\]$/, '')
+        return transcriptReply(state, [
+          { kind: 'message', role: 'user', text: 'earlier' },
+          { kind: 'message', role: 'assistant', text: 'previous reply' },
+          handoffEntry(dynamic, 'user-1', 'm1'),
+          { kind: 'message', role: 'assistant', text: `answer for ${state}` }
+        ])
+      }
+    }
+    const ctx = setup(
+      { bots: [], chats: [] },
+      {
+        gateway,
+        storage,
+        openRuns,
+        deliveredRefs,
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms
+        },
+        options: { pollIntervalMs: 500, replyTimeoutMs: 60_000, asyncAutoStart: false },
+        config: { asyncPushEnabled: true }
+      }
+    )
+    try {
+      assert.deepEqual(await ctx.bridge.handleMessage(dm('m1', 'hello')), {
+        allowed: true,
+        accessLevel: 'full'
+      })
+      await settle(ctx.bridge)
+      assert.equal(ctx.sent.length, 1, label)
+      assert.deepEqual(ctx.sent[0]!.input, { markdown: `answer for ${state}` }, label)
+      assert.equal(ctx.sent[0]!.options?.replyTo, 'm1', label)
+      assert.equal(ctx.bridge.asyncWatcher.size, 0, label)
+      assert.equal(openRuns.entries().length, 0, label)
+      assert.equal(reads, 1, label)
+      assert.equal(clock.now, 10_000_000, label)
+    } finally {
+      ctx.bridge.stop()
+      ctx.stateFile.cleanup()
+    }
   }
 })
 

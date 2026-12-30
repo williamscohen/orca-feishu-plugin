@@ -37,7 +37,7 @@ Feishu long connection (@larksuite/channel)
        ├─ baseline via agent read
        ├─ orca orchestration send --to bot:<name> --chat <id|new> --type handoff
        │    --from plugin:feishu-bridge --body-file <temp file> [ref: <message_id>]
-       ├─ poll bot chats + agent read until transcript changes
+       ├─ poll bot chats + agent read until the turn is settled and an assistant reply appears after this handoff
        └─ forward the latest assistant text after the matched handoff (4000-char chunks)
 ```
 
@@ -166,7 +166,7 @@ On a pending card, **在 Orca 中打开** asks the computer running the bridge t
 
 ## Long tasks, recall, cloud docs
 
-- Final delivery requires an assistant reply after the current handoff and a settled Orca turn (`done`, `idle` or `completed`); while the turn is in an unfinished state such as `working`, `running`, `blocked` or `waiting`, or its state is unknown, the bridge keeps watching even if the same text appears in consecutive polls. A failed turn (state `error`/`failed`, or an unknown state with a `kind: 'error'` entry after the handoff) ends the watch early and sends a sanitized failure notice, with two exceptions: when an assistant reply already exists after the handoff, it is pushed as a reply even if the state is `error`/`failed` and no failure notice is sent; when the state is `done`, `idle` or `completed` but there is no assistant reply after the handoff and a `kind: 'error'` entry exists, it is treated as failed and sends a failure notice. If the Orca chat is closed or unreachable during the watch, it ends early and sends a closed notice instead of waiting 30 minutes. When the state is unknown and there is no error entry, the watch waits until its 30-minute TTL expires, then pushes nothing (including any pending progress text).
+- Final delivery requires an assistant reply after the current handoff and a settled Orca turn (current state `done`; `idle` and `completed` are legacy-host compatibility names). While the turn is in a current unfinished state (`working`, `blocked` or `waiting`) or a legacy `running` state, or its state is unknown, the bridge keeps watching even if the same text appears in consecutive polls or the transcript shows intermediate replies. A failed turn (state `error`/`failed`, or an unknown state with a `kind: 'error'` entry after the handoff) ends the watch early and sends a sanitized failure notice, with two exceptions: when an assistant reply already exists after the handoff, it is pushed as a reply even if the state is `error`/`failed` and no failure notice is sent; when the state is `done`, `idle` or `completed` but there is no assistant reply after the handoff and a `kind: 'error'` entry exists, it is treated as failed and sends a failure notice. If the Orca chat is closed or unreachable during the watch, it ends early and sends a closed notice instead of waiting 30 minutes. When the state is unknown and there is no error entry, the watch waits until its 30-minute TTL expires, then pushes nothing (including any pending progress text).
 
 - Async watch: default on, 20 entries per app, 30-minute TTL, 10 s polling; re-checks current access policy before push, honours location-specific wait copy and reply titles; persisted open-run metadata (no message body/previews) recovers unexpired watches after restart behind four gates (TTL, async push, policy, delivered/recalled idempotency) with four terminal classes.
 - Recall: `im.message.recalled_v1` cancels queued/in-flight/async work in the current process for that exact message id; `RecallRegistry` is memory-only (256 ids, 10 min); queued/recalled before `/new` skips reset; already-sent messages/cards are not retracted; the round's progress card ends with gentler `💬 reply` / `cancelled` wording (decision cards do not use this path; E1).
@@ -191,7 +191,7 @@ On a pending card, **在 Orca 中打开** asks the computer running the bridge t
 - Sticky topics work only for full-trust senders in already-bound topics; cache is memory-only and re-established after reset/reconnect.
 - Upgrade links only open official launcher pages; final grants are confirmed by the owner in Feishu. Self-check requires explicit `ou_` DM owner and callback subscription. Discovered groups only provide metadata.
 - Mapping/switch/busy serialization is per worker process, not cross-process transactions.
-- Reply timeout default 2 min (1–60 configurable); same conversation has at most one in-flight handoff; reply read-only detection depends on transcript attribution; new-chat discovery never guesses a sole new chat.
+- Reply timeout default 2 min (1–60 configurable); same conversation has at most one in-flight handoff; reply detection requires a settled Orca turn (current state `done`; legacy `idle`/`completed`) and an assistant reply after this handoff, while `working`, `blocked`, `waiting` (legacy `running`) or unknown states keep waiting; new-chat discovery never guesses a sole new chat.
 - Builds are not minified (esbuild `minify: false`); source remains readable under `src/`.
 
 ## Build and test
@@ -210,7 +210,7 @@ npm audit --omit=dev --audit-level=high
 
 - Committed outputs: `dist/main.mjs` 7,349,796 bytes (~7.01 MiB), `dist/panel.js` 454,862 bytes (~444 KB), `dist/panel.css` 53,652 bytes (~52 KB), `dist/panel.html` 451 bytes. Rebuild and `git diff --exit-code -- dist/` must pass.
 - Six screenshots: 998,118 bytes total (~0.95 MiB), each 1440×960 RGB PNG and ≤253,372 bytes.
-- Local results on current main: `npm test` 1290 tests (1287 pass, 3 skipped, 0 fail, 50 files); `npm run test:ci` 1077 tests (1074 pass, 3 skipped, 0 fail).
+- Local results on current main: `npm test` 1297 tests (1294 pass, 3 skipped, 0 fail, 50 files); `npm run test:ci` 1084 tests (1081 pass, 3 skipped, 0 fail, 49 files).
 - CDP self-test (out-of-repo harness against real `dist/panel.*`, synthetic data): 12/12 matrix (light/dark × zh/en × 1440×960, 390×844, 520×800), 60/60 tab checks, 22/22 interaction assertions, browserErrors=0, resourceFailures=0, externalRequests=0, 13 evidence screenshots.
 - No harness, mockup, temp evidence or real credentials are committed; icon/cover binaries are unchanged from the prior baseline.
 
