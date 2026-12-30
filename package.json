@@ -1,6 +1,6 @@
 {
   "name": "orca-feishu-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Orca plugin: bridge Feishu text messages to an Orca Bot chat.",

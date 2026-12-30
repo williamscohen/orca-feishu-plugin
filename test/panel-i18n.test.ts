@@ -167,9 +167,9 @@ test('text draft save copy covers every text draft, not just allowlists', () => 
   assert.ok(I18N.en.routingFootnote.toLowerCase().includes('async'))
 })
 
-test('v1.0.0 console copy covers version label, recovered runs and group context mode', () => {
-  assert.equal(I18N.zh.brandSub, 'v1.0.0 控制台')
-  assert.equal(I18N.en.brandSub, 'v1.0.0 Console')
+test('console copy covers version label, recovered runs and group context mode', () => {
+  assert.equal(I18N.zh.brandSub, 'v1.0.1 控制台')
+  assert.equal(I18N.en.brandSub, 'v1.0.1 Console')
   for (const lang of LANGS) {
     assert.ok(I18N[lang].permDesc.includes('cardkit:card:write'), `${lang}.permDesc cardkit`)
     for (const key of [

@@ -4,6 +4,33 @@
 
 All notable changes to Feishu Bridge. Each Chinese entry is followed by its English summary; full release notes live in `docs/release-notes-*.md`.
 
+## [1.0.1] - 2026-12-30
+
+基于 `v1.0.0..main`，汇总外部贡献者的三项修复/增强，以及随后的异步等待、群组事项转交、会话直发可靠性与安全加固。本版本无新增宿主权限（仍仅 `secrets:own` + `storage:own`）、无新增 npm 依赖、无新增预申请 OAuth scope、零遥测，完全向后兼容。
+
+Based on `v1.0.0..main`, this release includes three fixes/enhancements from an external contributor plus follow-up hardening for async waiting, group-item relay, direct-send reliability and dependency security. There are no new host capabilities (`secrets:own` + `storage:own` only), no newly added npm dependencies, no new pre-requested OAuth scopes, zero telemetry, and full backward compatibility.
+
+### 致谢 / Contributor thanks
+
+- 感谢外部贡献者 YuZeZhang：PR #49 支持在飞书私聊中答复 Orca 群组事项，并可从决策卡「在 Orca 中打开」原事项；PR #50 修复异步回推结束判定，等待 Orca 任务真正结束后再回推最终结果；PR #51 让会话绑定直发复用机器人的回复卡片与折叠模式，并遵循 4000 字符上限。
+  - Thanks to external contributor YuZeZhang: PR #49 supports answering Orca group items from Feishu DMs and opening the original item from the decision card; PR #50 fixes async push completion detection so the final result is pushed only after the Orca turn has truly settled; PR #51 makes session-bound direct sends reuse the bot's reply cards and collapse mode while respecting the 4000-character limit.
+
+### 修复与加固 / Fixes and hardening
+
+- PR #59 补齐异步与前台等待状态路径测试并同步文档：中间进度不会提前回推，只有本轮结束且 handoff 后存在助手回复才交付最终结果；兼容当前与旧版宿主终态，并覆盖超时转异步、TTL 到期与过期清理。
+  - PR #59 adds state-path tests for foreground and async waiting and aligns the documentation: intermediate progress is not pushed early, and the final reply is delivered only after the turn settles with an assistant reply after the handoff; current and legacy host terminal states are covered, including timeout-to-async, TTL expiry and expiry cleanup.
+- PR #60 将群组事项转交记录为独立状态，增加 60 秒冷却与冷却后重试入口；按 Orca 的真实路由说明原群组会话不可达时由所属 Bot 的 Home Chat 接收；打开事项后的卡片刷新会明确提示并重置未提交的多选/折叠状态。
+  - PR #60 records group-item relay as a distinct state, adds a 60-second cool-down and a retry path afterward; documents Orca's real routing where an unreachable original group chat falls back to the owning Bot's Home Chat; and makes card refreshes after opening an item clearly warn about and reset unsubmitted multi-select/collapsed state.
+- PR #61 关闭飞书 SDK 的隐式自动重试，仅对 HTTP 429 / `rate_limited` 保留最多 3 次指数退避；为结果不确定的会话直发增加同一请求 ID 与同 profile/目标/归一化正文的双层 60 秒去重保护；按 `profileId` 跨页签保活草稿与状态并隔离多草稿；收窄 `format_error` 降级，仅确认属于内容/卡片格式问题时才执行卡片 → Markdown → 纯文本回退。
+  - PR #61 disables implicit Feishu SDK auto-retries and retains only rate-limit retries (up to 3 exponential-backoff attempts for HTTP 429 / `rate_limited`); adds two-layer 60-second protection for uncertain direct sends by request ID and by profile/target/normalized-body signature; keeps drafts and state alive across tabs per `profileId` with multi-draft isolation; and narrows `format_error` fallback to confirmed content/card-format failures before degrading card → Markdown → plain text.
+- PR #48 将运行时依赖 `axios` 从 1.21.1 更新到 1.23.0，修复安全公告 `GHSA-26pv-57r2-4g6r`。
+  - PR #48 updates the runtime dependency `axios` from 1.21.1 to 1.23.0, addressing advisory `GHSA-26pv-57r2-4g6r`.
+
+### 发布边界 / Release scope
+
+- 宿主能力仍严格维持 `secrets:own` + `storage:own`；无新增依赖、无新增预申请 OAuth scope、零遥测，配置与持久化格式保持向后兼容。
+  - Host capabilities remain strictly `secrets:own` + `storage:own`; no dependencies or pre-requested OAuth scopes are added, telemetry remains disabled, and configuration/persistence formats remain backward compatible.
+
 ## 1.0.0（待发布 / Pending）
 
 基于 `main @ cd510ab35685c9ce3137498a762396f947b3a4a2`，整合 v1.0.0 阶段一 PR #45（A1/A2/A3/A4）与 PR #46（B1–B5）以及阶段二 PR C（双语控制台整合、CDP 自测、6 张商店截图与发版文档）。零新增宿主权限（仍仅 `secrets:own` + `storage:own`）、零新增 npm 依赖、零新增预申请 OAuth scope、零遥测，向后兼容。

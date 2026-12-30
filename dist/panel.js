@@ -592,7 +592,7 @@
   }
 
   // src/panel/state.ts
-  var INSTALLED_PLUGIN_VERSION = "1.0.0";
+  var INSTALLED_PLUGIN_VERSION = "1.0.1";
   function decideView(config) {
     return config.appId.trim() !== "" && config.hasSecret ? "settings" : "setup";
   }
@@ -1959,7 +1959,7 @@ ${value}` : value;
   var I18N = {
     zh: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v1.0.0 \u63A7\u5236\u53F0",
+      brandSub: "v1.0.1 \u63A7\u5236\u53F0",
       railApps: "\u98DE\u4E66\u5E94\u7528\uFF08{count}\uFF09",
       railAppsEmpty: "\u6682\u65E0\u5E94\u7528",
       addApp: "\u63A5\u5165\u98DE\u4E66\u5E94\u7528",
@@ -2612,7 +2612,7 @@ ${value}` : value;
     },
     en: {
       brandTitle: "Feishu Bridge",
-      brandSub: "v1.0.0 Console",
+      brandSub: "v1.0.1 Console",
       railApps: "Feishu Apps ({count})",
       railAppsEmpty: "No apps yet",
       addApp: "Add Feishu app",
