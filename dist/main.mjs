@@ -24361,7 +24361,7 @@ var require_websocket = __commonJS({
     var net3 = __require("net");
     var querystring = __require("querystring");
     var tls3 = __require("tls");
-    var { randomBytes, createHash: createHash3 } = __require("crypto");
+    var { randomBytes, createHash: createHash4 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL3 } = __require("url");
     var PerMessageDeflate = require_permessage_deflate();
@@ -25058,7 +25058,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash3("sha1").update(key + GUID).digest("base64");
+        const digest = createHash4("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -25443,7 +25443,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter = __require("events");
     var http3 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash3 } = __require("crypto");
+    var { createHash: createHash4 } = __require("crypto");
     var extension = require_extension();
     var PerMessageDeflate = require_permessage_deflate();
     var subprotocol = require_subprotocol();
@@ -25753,7 +25753,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash3("sha1").update(key + GUID).digest("base64");
+        const digest = createHash4("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -125353,13 +125353,13 @@ ${block}
               throw err;
             }
             const delay = base * Math.pow(3, attempt - 1);
-            yield sleep2(delay);
+            yield sleep3(delay);
           }
         }
         throw lastErr;
       });
     }
-    function sleep2(ms) {
+    function sleep3(ms) {
       return new Promise((r) => setTimeout(r, ms));
     }
     var DEFAULT_CHUNK_LIMIT2 = 3500;
@@ -132120,6 +132120,9 @@ var require_lib3 = __commonJS({
     module.exports = require_server();
   }
 });
+
+// src/main.ts
+import { createHash as createHash3 } from "node:crypto";
 
 // node_modules/@larksuite/channel/dist/index.mjs
 var import_node_sdk = __toESM(require_lib2(), 1);
@@ -142378,7 +142381,7 @@ function normalizeTitle(value) {
   return (value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 async function discoverNewChat(options) {
-  const { listChats, beforeIds, subject, timeoutMs, intervalMs, now, sleep: sleep2 } = options;
+  const { listChats, beforeIds, subject, timeoutMs, intervalMs, now, sleep: sleep3 } = options;
   const wanted = normalizeTitle(subject);
   const deadline = now() + timeoutMs;
   for (; ; ) {
@@ -142396,7 +142399,7 @@ async function discoverNewChat(options) {
       if (containing.length === 1) return containing[0];
     }
     if (now() >= deadline) return null;
-    await sleep2(intervalMs);
+    await sleep3(intervalMs);
   }
 }
 
@@ -144028,11 +144031,61 @@ function progressView(entries, maxSteps = 8, detail = true) {
 
 // src/delivery.ts
 var DEFAULT_MAX_DEDUPE_KEYS = 500;
+var DEFAULT_RATE_LIMIT_MAX_ATTEMPTS = 3;
+var DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 500;
+var CONTENT_FORMAT_CODES = /* @__PURE__ */ new Set([230001, 230002]);
+var NON_CONTENT_FORMAT_CODES = /* @__PURE__ */ new Set([
+  230011,
+  230017,
+  230019,
+  230020,
+  230071,
+  230072,
+  99991400,
+  99991401,
+  99991663,
+  99991668,
+  99991672,
+  20017
+]);
+var NON_CONTENT_FORMAT_MESSAGE = /withdrawn|permission|forbidden|unauthori[sz]ed|not\s+authori[sz]ed|access\s+denied|missing\s+(?:scope|permission)|scope|tenant[_\s-]?access[_\s-]?token|app[_\s-]?secret|bot\s+(?:is\s+)?not\s+(?:in|a\s+member)|not\s+in\s+(?:the\s+)?(?:group|chat)|group\s+member|chat\s+member|member\s+not\s+in|话题不存在|topic\s+does\s+not\s+exist|reply[\s_-]?in[\s_-]?thread|replyInThread|话题回复|回复线程|不支持话题|不支持回复线程/i;
+var CONTENT_FORMAT_MESSAGE = /content|card|markdown|post|json|payload|msg[_\s-]?type|message\s+(?:body|format|content)|serialize|deserialize|格式|内容|卡片|消息体|消息类型/i;
+var FORMAT_REJECTION_MESSAGE = /invalid|malformed|bad\s+format|unsupported|not\s+support|incompatible|reject|parse|decode|encode|too\s+long|exceed|无效|不支持|格式错误|失败/i;
 function errorCodeOf(error) {
   if (!error || typeof error !== "object") return void 0;
   const record = error;
   for (const value of [record.code, record.status, record.statusCode]) {
     if (typeof value === "string" || typeof value === "number") return value;
+  }
+  return void 0;
+}
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function errorHttpStatus(error) {
+  const record = asRecord(error);
+  if (!record) return void 0;
+  const direct = [record.status, record.statusCode];
+  const response = asRecord(record.response);
+  const cause = asRecord(record.cause);
+  const causeResponse = asRecord(cause?.response);
+  for (const value of [...direct, response?.status, response?.statusCode, cause?.status, cause?.statusCode, causeResponse?.status, causeResponse?.statusCode]) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return void 0;
+}
+function nestedFeishuCode(error) {
+  const record = asRecord(error);
+  if (!record) return void 0;
+  const response = asRecord(record.response);
+  const responseData = asRecord(response?.data);
+  const data = asRecord(record.data);
+  const cause = asRecord(record.cause);
+  const causeResponse = asRecord(cause?.response);
+  const causeResponseData = asRecord(causeResponse?.data);
+  const causeData = asRecord(cause?.data);
+  for (const value of [responseData?.code, data?.code, causeResponseData?.code, causeData?.code]) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
   }
   return void 0;
 }
@@ -144060,6 +144113,23 @@ function errorDetailText(error) {
   };
   visit2(error, 0);
   return parts.join(" ");
+}
+function isRateLimitFailure(error) {
+  const code = errorCodeOf(error);
+  return code === "rate_limited" || code === 429 || String(code) === "429" || errorHttpStatus(error) === 429;
+}
+function isContentFormatError(error) {
+  const code = errorCodeOf(error);
+  const status = errorHttpStatus(error);
+  const feishuCode = nestedFeishuCode(error);
+  const detail = errorDetailText(error);
+  if (code !== "format_error" && status !== 400 && !(feishuCode !== void 0 && CONTENT_FORMAT_CODES.has(feishuCode))) {
+    return false;
+  }
+  if (feishuCode !== void 0 && NON_CONTENT_FORMAT_CODES.has(feishuCode)) return false;
+  if (NON_CONTENT_FORMAT_MESSAGE.test(detail)) return false;
+  if (feishuCode !== void 0 && CONTENT_FORMAT_CODES.has(feishuCode)) return true;
+  return CONTENT_FORMAT_MESSAGE.test(detail) && FORMAT_REJECTION_MESSAGE.test(detail);
 }
 var NO_THREAD_RETRY_CODES = /* @__PURE__ */ new Set([
   "send_timeout",
@@ -144109,6 +144179,12 @@ function optionsFor(options) {
   if (replyInThread) out.replyInThread = true;
   return out;
 }
+function retryDelayMs(attempt, baseDelayMs) {
+  return Math.max(0, Math.trunc(baseDelayMs * 3 ** (attempt - 1)));
+}
+function sleep2(ms) {
+  return new Promise((resolve2) => setTimeout(resolve2, ms));
+}
 var Delivery = class {
   channel;
   isStopped;
@@ -144116,6 +144192,8 @@ var Delivery = class {
   log;
   maxDedupeKeys;
   retryThreadFormatError;
+  rateLimitMaxAttempts;
+  rateLimitBaseDelayMs;
   /** Insertion-ordered so the oldest key is evicted first. */
   delivered = /* @__PURE__ */ new Set();
   constructor(channel, options = {}) {
@@ -144125,6 +144203,10 @@ var Delivery = class {
     this.log = options.log ?? (() => void 0);
     this.maxDedupeKeys = typeof options.maxDedupeKeys === "number" && options.maxDedupeKeys > 0 ? options.maxDedupeKeys : DEFAULT_MAX_DEDUPE_KEYS;
     this.retryThreadFormatError = options.retryThreadFormatError === true;
+    const maxAttempts = options.rateLimitRetry?.maxAttempts;
+    this.rateLimitMaxAttempts = typeof maxAttempts === "number" && Number.isFinite(maxAttempts) && maxAttempts >= 1 ? Math.trunc(maxAttempts) : DEFAULT_RATE_LIMIT_MAX_ATTEMPTS;
+    const baseDelayMs = options.rateLimitRetry?.baseDelayMs;
+    this.rateLimitBaseDelayMs = typeof baseDelayMs === "number" && Number.isFinite(baseDelayMs) && baseDelayMs >= 0 ? baseDelayMs : DEFAULT_RATE_LIMIT_BASE_DELAY_MS;
   }
   /** True when this exact logical message already went out. */
   wasDelivered(dedupeKey) {
@@ -144151,7 +144233,13 @@ var Delivery = class {
     } catch (error) {
       const reason = errorReason(error);
       this.log(`\u5916\u53D1\u6D88\u606F\u5931\u8D25\uFF08\u539F\u56E0\uFF1A${reason}\uFF09\u3002`, "error");
-      return { delivered: false, permissionDenied: isPermissionFailure2(error), reason };
+      const contentFormatError = isContentFormatError(error);
+      return {
+        delivered: false,
+        permissionDenied: isPermissionFailure2(error),
+        ...contentFormatError ? { contentFormatError: true } : {},
+        reason
+      };
     }
   }
   /**
@@ -144170,6 +144258,10 @@ var Delivery = class {
       this.remember(dedupeKey);
       return true;
     } catch (error) {
+      if (!isContentFormatError(error)) {
+        this.log(`markdown \u53D1\u9001\u5931\u8D25\uFF08\u539F\u56E0\uFF1A${errorReason(error)}\uFF09\u3002`, "error");
+        return false;
+      }
       this.log(`markdown \u53D1\u9001\u5931\u8D25\uFF0C\u6539\u7528\u7EAF\u6587\u672C\uFF08\u539F\u56E0\uFF1A${errorReason(error)}\uFF09\u3002`, "warn");
     }
     if (this.isStopped()) return false;
@@ -144223,6 +144315,13 @@ var Delivery = class {
       );
       if (!result.delivered) {
         if (sent === 0) {
+          if (result.contentFormatError !== true) {
+            this.log(
+              `\u56DE\u590D\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF08\u539F\u56E0\uFF1A${result.reason ?? "unknown"}\uFF09\u3002`,
+              "error"
+            );
+            return false;
+          }
           this.log(
             `\u56DE\u590D\u5361\u7247\u53D1\u9001\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u539F\u6D88\u606F\u683C\u5F0F\uFF08\u539F\u56E0\uFF1A${result.reason ?? "unknown"}\uFF09\u3002`,
             "warn"
@@ -144281,18 +144380,34 @@ ${footer}` : chunk2;
    */
   async sendWithThreadFallback(target, input, options) {
     try {
-      return await this.channel.send(target, input, options);
+      return await this.sendWithRateLimitRetry(target, input, options);
     } catch (error) {
       const retryable = shouldRetryWithoutThread(error) || this.retryThreadFormatError && shouldRetryWithoutThreadOnFormatError(error);
       if (options?.replyInThread !== true || this.isStopped() || !retryable) {
         throw error;
       }
       this.log(`\u8BDD\u9898\u56DE\u590D\u5931\u8D25\uFF0C\u964D\u7EA7\u4E3A\u666E\u901A\u56DE\u590D\uFF08\u539F\u56E0\uFF1A${errorReason(error)}\uFF09\u3002`, "warn");
-      return await this.channel.send(
+      return await this.sendWithRateLimitRetry(
         target,
         input,
         options.replyTo ? { replyTo: options.replyTo } : void 0
       );
+    }
+  }
+  async sendWithRateLimitRetry(target, input, options) {
+    let attempt = 1;
+    for (; ; ) {
+      try {
+        return await this.channel.send(target, input, options);
+      } catch (error) {
+        if (!isRateLimitFailure(error) || attempt >= this.rateLimitMaxAttempts || this.isStopped()) {
+          throw error;
+        }
+        const delay = retryDelayMs(attempt, this.rateLimitBaseDelayMs);
+        if (delay > 0) await sleep2(delay);
+        if (this.isStopped()) throw error;
+        attempt += 1;
+      }
     }
   }
   /** Forgets every dedupe key; used when a profile is removed. */
@@ -146870,7 +146985,7 @@ var DETAIL_KEYS = [
   "description",
   "prompt"
 ];
-function asRecord(value) {
+function asRecord2(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function asString4(value) {
@@ -146886,7 +147001,7 @@ function summarizeInput(input, maxLength = DEFAULTS3.detailLength) {
     const text2 = sanitizeCliText(input, maxLength);
     return text2 || void 0;
   }
-  const record = asRecord(input);
+  const record = asRecord2(input);
   if (!record) return void 0;
   for (const key of DETAIL_KEYS) {
     const value = record[key];
@@ -146912,16 +147027,16 @@ function parseBody(payload) {
       return null;
     }
   }
-  const record = asRecord(parsed);
+  const record = asRecord2(parsed);
   if (!record) return null;
-  const body = asRecord(record.body);
+  const body = asRecord2(record.body);
   return body ?? record;
 }
 function blockText(blocks) {
   if (!Array.isArray(blocks)) return "";
   const parts = [];
   for (const block of blocks) {
-    const record = asRecord(block);
+    const record = asRecord2(block);
     if (!record || record.type !== "text") continue;
     const text2 = asString4(record.text);
     if (text2.trim()) parts.push(text2);
@@ -146930,7 +147045,7 @@ function blockText(blocks) {
 }
 function outputHead(output) {
   if (typeof output === "string") return output;
-  const record = asRecord(output);
+  const record = asRecord2(output);
   return record ? asString4(record.head) : "";
 }
 var JournalProgressReader = class {
@@ -146998,7 +147113,7 @@ var JournalProgressReader = class {
     try {
       const db = new sqlite.DatabaseSync(path2, { readOnly: true });
       const columns = new Set(
-        db.prepare("PRAGMA table_info(journal_items)").all().map((row) => asString4(asRecord(row)?.name))
+        db.prepare("PRAGMA table_info(journal_items)").all().map((row) => asString4(asRecord2(row)?.name))
       );
       const missing = REQUIRED_COLUMNS.filter((column) => !columns.has(column));
       if (missing.length > 0) {
@@ -147026,7 +147141,7 @@ var JournalProgressReader = class {
   mapRows(rows) {
     const bodies = [];
     for (const row of rows) {
-      const record = asRecord(row);
+      const record = asRecord2(row);
       const body = record ? parseBody(record.payload_json) : null;
       bodies.push(body ?? {});
     }
@@ -153157,6 +153272,7 @@ var CHAT_DESCRIPTION_MAX_LENGTH = 80;
 var SESSION_PREVIEW_MAX_LENGTH = 160;
 var PANEL_SEND_DEDUP_TTL_MS = 6e4;
 var PANEL_SEND_DEDUP_MAX_ENTRIES = 200;
+var PANEL_SEND_CONTENT_DEDUP_MAX_ENTRIES = 200;
 var PANEL_SEND_CLIENT_ID_MAX_LENGTH = 128;
 var STATUS_BAR_ID = "feishu";
 var STATUS_BAR_ICON = "bot";
@@ -153199,6 +153315,63 @@ async function dispatchCardActionForTest(profileId, event) {
 }
 function isBlankWorkerProfile(app) {
   return isBlankAppProfile(app) && (app.needsYouHoldWhenActive ?? false) === false && normalizeNeedsYouIdleMinutes(app.needsYouIdleMinutes) === 5 && normalizeNeedsYouHoldMaxMinutes(app.needsYouHoldMaxMinutes) === 10 && normalizeNeedsYouUrgentMode(app.needsYouUrgentMode) === "off" && normalizeNeedsYouUrgentAfterMinutes(app.needsYouUrgentAfterMinutes) === 10 && (app.groupReadOnlyAllowlist?.length ?? 0) === 0 && (app.groupThreadSticky ?? false) === false;
+}
+var DEFINITE_PANEL_SEND_FAILURES = /* @__PURE__ */ new Set([
+  "auth_failed",
+  "format_error",
+  "not_supported",
+  "permission_denied",
+  "rate_limited",
+  "ssrf_blocked",
+  "target_revoked",
+  "upload_failed"
+]);
+function panelSendErrorCode(error) {
+  if (!error || typeof error !== "object") return void 0;
+  const code = error.code;
+  return typeof code === "string" || typeof code === "number" ? code : void 0;
+}
+function panelSendHttpStatus(error) {
+  if (!error || typeof error !== "object") return void 0;
+  const record = error;
+  const response = record.response;
+  const cause = record.cause;
+  const causeRecord = cause && typeof cause === "object" ? cause : void 0;
+  const causeResponse = causeRecord?.response;
+  const causeResponseRecord = causeResponse && typeof causeResponse === "object" ? causeResponse : void 0;
+  const responseRecord = response && typeof response === "object" ? response : void 0;
+  for (const value of [
+    record.status,
+    record.statusCode,
+    responseRecord?.status,
+    responseRecord?.statusCode,
+    causeRecord?.status,
+    causeRecord?.statusCode,
+    causeResponseRecord?.status,
+    causeResponseRecord?.statusCode
+  ]) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return void 0;
+}
+function isUncertainPanelSendFailure(error) {
+  const code = panelSendErrorCode(error);
+  if (typeof code === "string" && DEFINITE_PANEL_SEND_FAILURES.has(code)) return false;
+  const numericCode2 = typeof code === "number" ? code : typeof code === "string" && /^\d+$/.test(code) ? Number(code) : void 0;
+  if (numericCode2 !== void 0 && Number.isFinite(numericCode2)) {
+    if (numericCode2 >= 1e3) return false;
+    if (numericCode2 >= 400 && numericCode2 < 600) return numericCode2 === 408 || numericCode2 >= 500;
+  }
+  const status = panelSendHttpStatus(error);
+  if (status !== void 0) {
+    if (status >= 400 && status < 500) return status === 408;
+    if (status >= 500) return true;
+  }
+  return true;
+}
+function panelSendContentKey(profileId, key, chatId, threadKey, normalizedText) {
+  const hash = createHash3("sha256").update(normalizedText, "utf8").digest("hex");
+  return JSON.stringify([profileId, key, chatId, threadKey, hash]);
 }
 function aggregateState(states) {
   if (states.length === 0) return "disconnected";
@@ -153471,6 +153644,7 @@ var FeishuBridgeRuntime = class {
       instance.ownMessages.clear();
       instance.chatAvatars.clear();
       instance.panelSendDedup.clear();
+      instance.panelSendContentDedup.clear();
       await this.closeChannel(instance);
       await instance.media.cleanup();
       instance.pairing.clear();
@@ -153603,6 +153777,7 @@ var FeishuBridgeRuntime = class {
       chatNames: /* @__PURE__ */ new Map(),
       chatAvatars: new ChatAvatarCache(),
       panelSendDedup: /* @__PURE__ */ new Map(),
+      panelSendContentDedup: /* @__PURE__ */ new Map(),
       mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       sessionGate: new SessionSwitchGate(),
       refusedRecorder: new RefusedRecorder({
@@ -155111,6 +155286,7 @@ var FeishuBridgeRuntime = class {
         this.selfCheck.clear(target.id);
         instance.chatAvatars.clear();
         instance.panelSendDedup.clear();
+        instance.panelSendContentDedup.clear();
         try {
           instance.bridge?.stop();
         } catch (error) {
@@ -155736,6 +155912,27 @@ var FeishuBridgeRuntime = class {
       result
     });
   }
+  prunePanelSendContentDedup(instance, now) {
+    for (const [key, entry] of instance.panelSendContentDedup) {
+      if (entry.expiresAt <= now) instance.panelSendContentDedup.delete(key);
+    }
+  }
+  evictPanelSendContentDedupForInsert(instance, now) {
+    this.prunePanelSendContentDedup(instance, now);
+    while (instance.panelSendContentDedup.size >= PANEL_SEND_CONTENT_DEDUP_MAX_ENTRIES) {
+      const oldest = instance.panelSendContentDedup.keys().next();
+      if (oldest.done) break;
+      instance.panelSendContentDedup.delete(oldest.value);
+    }
+  }
+  rememberPanelSendContentDedup(instance, contentKey2, now, result) {
+    instance.panelSendContentDedup.delete(contentKey2);
+    this.evictPanelSendContentDedupForInsert(instance, now);
+    instance.panelSendContentDedup.set(contentKey2, {
+      expiresAt: now + PANEL_SEND_DEDUP_TTL_MS,
+      result
+    });
+  }
   describePanelSendError(error, rejectionCode) {
     const rawCode = error?.code;
     const code = typeof rawCode === "string" || typeof rawCode === "number" ? rawCode : rejectionCode;
@@ -155746,15 +155943,15 @@ var FeishuBridgeRuntime = class {
       return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
     }
     if (code === "format_error") {
-      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u6D88\u606F\u672A\u53D1\u9001\uFF08\u539F\u56E0\uFF1Aformat_error\uFF09\uFF0C\u8BF7\u68C0\u67E5\u6D88\u606F\u683C\u5F0F\u540E\u91CD\u8BD5\u3002";
+      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u6D88\u606F\u672A\u53D1\u9001\uFF08\u539F\u56E0\uFF1Aformat_error\uFF09\uFF0C\u8BF7\u68C0\u67E5\u6D88\u606F\u683C\u5F0F\u3001\u76EE\u6807\u4F1A\u8BDD\u6216\u8BDD\u9898\u3001\u5E94\u7528\u6743\u9650\u4E0E\u7FA4\u6210\u5458\u72B6\u6001\u540E\u91CD\u8BD5\u3002";
     }
     if (code === "target_revoked") {
       return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u6D88\u606F\u672A\u53D1\u9001\uFF08\u539F\u56E0\uFF1Atarget_revoked\uFF09\uFF0C\u76EE\u6807\u6D88\u606F\u5DF2\u64A4\u56DE\u6216\u4E0D\u5B58\u5728\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5\u3002";
     }
     if (code === "not_connected" || code === "send_timeout") {
-      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u7F51\u7EDC\u6216\u957F\u8FDE\u63A5\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u6D88\u606F\u53EF\u80FD\u5DF2\u53D1\u9001\uFF0C\u8BF7\u5148\u6838\u5BF9\u76EE\u6807\u4F1A\u8BDD\u3002";
+      return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u7F51\u7EDC\u6216\u957F\u8FDE\u63A5\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u6D88\u606F\u53EF\u80FD\u5DF2\u53D1\u9001\uFF0C\u8BF7\u5148\u6838\u5BF9\u98DE\u4E66\u4F1A\u8BDD\uFF1B60 \u79D2\u5185\u4E0D\u4F1A\u91CD\u590D\u53D1\u9001\u76F8\u540C\u5185\u5BB9\u3002";
     }
-    return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u6D88\u606F\u53EF\u80FD\u5DF2\u53D1\u9001\uFF0C\u8BF7\u5148\u6838\u5BF9\u76EE\u6807\u4F1A\u8BDD\u3002";
+    return "\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u6D88\u606F\u53EF\u80FD\u5DF2\u53D1\u9001\uFF0C\u8BF7\u5148\u6838\u5BF9\u98DE\u4E66\u4F1A\u8BDD\uFF1B60 \u79D2\u5185\u4E0D\u4F1A\u91CD\u590D\u53D1\u9001\u76F8\u540C\u5185\u5BB9\u3002";
   }
   /**
    * Uses the bound app's reply mode. Deduplicate the entire request, including
@@ -155800,6 +155997,19 @@ var FeishuBridgeRuntime = class {
     }
     const chatId = resolved.parsed.chatId;
     const threadKey = (resolved.parsed.threadKey || resolved.mapping.scope?.threadKey || "").trim();
+    const contentKey2 = panelSendContentKey(
+      instance.profile.id,
+      key,
+      chatId,
+      threadKey,
+      cleaned
+    );
+    this.prunePanelSendContentDedup(instance, now);
+    const protectedContent = instance.panelSendContentDedup.get(contentKey2);
+    if (protectedContent) {
+      if (protectedContent.expiresAt > now) return protectedContent.result;
+      instance.panelSendContentDedup.delete(contentKey2);
+    }
     const scope = threadKey ? "topic" : resolved.mapping.scope?.chatType === "p2p" ? "dm" : resolved.mapping.scope?.chatType === "group" ? "group" : "unknown";
     let promiseRef = null;
     const sendPromise = Promise.resolve().then(async () => {
@@ -155819,18 +156029,16 @@ var FeishuBridgeRuntime = class {
                 return receipt2;
               } catch (error) {
                 const code = error?.code;
-                if (code === "format_error" || code === "target_revoked") {
+                if (code === "format_error" || code === "target_revoked" || code === "permission_denied") {
                   rejectionCode = code;
                 }
-                if (code !== "format_error" && !(options?.replyInThread && shouldRetryWithoutThread(error))) {
-                  failure = error ?? new Error("Send failed");
-                }
+                failure = error ?? new Error("Send failed");
                 throw error;
               }
             }
           },
           {
-            isStopped: () => disconnected() || failure !== void 0,
+            isStopped: () => disconnected(),
             retryThreadFormatError: true,
             log: (message, level) => this.logEvent(level ?? "warn", "mapping", message, instance.profile.id)
           }
@@ -155859,17 +156067,31 @@ var FeishuBridgeRuntime = class {
         result = {
           ok: false,
           partial: sent > 0,
+          ...sent === 0 && isUncertainPanelSendFailure(error) ? { uncertain: true } : {},
           error: sent > 0 ? "\u4EC5\u90E8\u5206\u6D88\u606F\u5DF2\u53D1\u9001\uFF0C\u8BF7\u5148\u68C0\u67E5\u76EE\u6807\u4F1A\u8BDD\uFF0C\u518D\u8865\u53D1\u7F3A\u5931\u5185\u5BB9\u3002" : this.describePanelSendError(error, rejectionCode)
         };
         return result;
       } finally {
-        if (dedupeId && promiseRef) {
-          const entry = instance.panelSendDedup.get(dedupeId);
-          if (entry?.state === "inflight" && entry.promise === promiseRef) {
-            if (sent > 0 && result && this.isCurrentInstance(instance)) {
-              this.rememberPanelSendDedup(instance, dedupeId, nowFn(), result);
-            } else {
-              instance.panelSendDedup.delete(dedupeId);
+        const completionNow = nowFn();
+        const current = this.isCurrentInstance(instance) && instance.state === "connected" && this.isCurrentChannel(instance, channel);
+        const inflight = dedupeId && promiseRef ? instance.panelSendDedup.get(dedupeId) : void 0;
+        const ownsInflight = inflight?.state === "inflight" && inflight.promise === promiseRef;
+        if (ownsInflight) instance.panelSendDedup.delete(dedupeId);
+        if (result?.ok) {
+          instance.panelSendContentDedup.delete(contentKey2);
+          if (dedupeId && current) {
+            this.rememberPanelSendDedup(instance, dedupeId, completionNow, result);
+          }
+        } else if (result && (result.partial === true || result.uncertain === true)) {
+          if (current) {
+            this.rememberPanelSendContentDedup(
+              instance,
+              contentKey2,
+              completionNow,
+              result
+            );
+            if (dedupeId) {
+              this.rememberPanelSendDedup(instance, dedupeId, completionNow, result);
             }
           }
         }
@@ -156089,7 +156311,10 @@ var FeishuBridgeRuntime = class {
               media: { delayMs: 0 }
             }
           },
-          outbound: { textChunkLimit: 5e3 },
+          // SDK retry treats unknown/5xx/network errors as retryable, which can
+          // duplicate a message whose response was lost. Delivery owns the
+          // bounded rate-limit-only retry instead.
+          outbound: { textChunkLimit: 5e3, retry: { maxAttempts: 1 } },
           // The SDK logs the raw AxiosError on a failed tenant_access_token
           // request, including the request body with app_secret. Redact it
           // structurally, and ask for LoggerLevel.fatal (0) as well; the SDK's
@@ -156348,6 +156573,7 @@ var FeishuBridgeRuntime = class {
       instance.ownMessages.clear();
       instance.chatAvatars.clear();
       instance.panelSendDedup.clear();
+      instance.panelSendContentDedup.clear();
       this.selfCheck.clear(instance.profile.id);
       instance.pendingItemsCount = void 0;
       instance.recoveredRuns = void 0;

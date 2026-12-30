@@ -447,6 +447,8 @@ export interface ActionResult {
   error?: string
   /** Some messages were delivered before the request failed; never blind-retry. */
   partial?: boolean
+  /** No message is known to have been delivered, but the outcome may be unknown. */
+  uncertain?: boolean
   hasSecret?: boolean
 }
 

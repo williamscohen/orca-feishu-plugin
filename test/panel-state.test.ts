@@ -14,7 +14,10 @@ import {
   clearDirectSendFeedback,
   decideView,
   directSendBlockedByPartial,
+  directSendBlockedByRetryGuard,
+  directSendBlockedByUncertain,
   directSendSignature,
+  DirectSendDraftStore,
   resolveDirectSendRequest,
   dirtyTextKeys,
   DISCRETE_DRAFT_KEYS,
@@ -1913,4 +1916,57 @@ test('a partial delivery keeps blocking after rebind, whitespace edits and edit-
     false
   )
   assert.equal(directSendBlockedByPartial(undefined, signature), false)
+})
+
+test('uncertain direct-send guards and per-profile drafts survive tab and profile remounts', () => {
+  const binding = {
+    key: 'oc_chat',
+    chatId: 'oc_chat',
+    threadKey: '',
+    orcaChatId: 'chat-1',
+    botName: 'TestBot'
+  }
+  const signatureA = directSendSignature(binding, 'draft A')
+  const signatureB = directSendSignature(binding, 'draft B')
+  const store = new DirectSendDraftStore()
+  store.setDraft('app_a', binding.key, 'draft A')
+  store.setState('app_a', binding.key, signatureA, {
+    sending: false,
+    uncertain: true,
+    requestId: 'req-a',
+    requestSignature: signatureA
+  })
+  store.setDraft('app_b', binding.key, 'draft B')
+  store.setState('app_b', binding.key, signatureB, {
+    sending: false,
+    partial: true,
+    requestId: 'req-b',
+    requestSignature: signatureB
+  })
+
+  // A remount (tab switch) reads the same per-profile draft and guard.
+  const restoredA = store.states('app_a')[binding.key]?.[signatureA]
+  assert.equal(restoredA?.uncertain, true)
+  assert.equal(directSendBlockedByUncertain(restoredA, signatureA), true)
+  assert.equal(directSendBlockedByRetryGuard(restoredA, signatureA), true)
+  assert.equal(store.drafts('app_a')[binding.key], 'draft A')
+
+  // Draft B in the same profile gets its own guard and does not overwrite A.
+  store.setState('app_a', binding.key, signatureB, {
+    sending: false,
+    partial: true,
+    requestId: 'req-b-a',
+    requestSignature: signatureB
+  })
+  const afterB = store.states('app_a')[binding.key]
+  assert.equal(afterB?.[signatureA]?.uncertain, true)
+  assert.equal(afterB?.[signatureB]?.partial, true)
+  assert.equal(directSendBlockedByRetryGuard(afterB?.[signatureA], signatureA), true)
+
+  // Profiles are isolated; retaining the live profile drops a deleted one.
+  assert.equal(store.drafts('app_b')[binding.key], 'draft B')
+  assert.equal(store.states('app_b')[binding.key]?.[signatureA], undefined)
+  store.retain(['app_a'])
+  assert.deepEqual(store.drafts('app_b'), {})
+  assert.deepEqual(store.states('app_b'), {})
 })

@@ -1394,6 +1394,7 @@ export interface DirectSendStateFields {
   sent?: boolean
   error?: string
   partial?: boolean
+  uncertain?: boolean
   requestId?: string
   requestSignature?: string
 }
@@ -1414,3 +1415,87 @@ export function directSendBlockedByPartial(
 ): boolean {
   return state?.partial === true && state.requestSignature === signature
 }
+
+/** An uncertain outcome also blocks resending the same normalized draft. */
+export function directSendBlockedByUncertain(
+  state: { uncertain?: boolean; requestSignature?: string } | undefined,
+  signature: string
+): boolean {
+  return state?.uncertain === true && state.requestSignature === signature
+}
+
+export function directSendBlockedByRetryGuard(
+  state: { partial?: boolean; uncertain?: boolean; requestSignature?: string } | undefined,
+  signature: string
+): boolean {
+  return (
+    (state?.partial === true || state?.uncertain === true) &&
+    state.requestSignature === signature
+  )
+}
+
+export interface DirectSendProfileMemory {
+  drafts: Record<string, string>
+  /** Per binding, then per normalized direct-send signature. */
+  states: Record<string, Record<string, DirectSendStateFields>>
+}
+
+/**
+ * Keeps drafts and per-draft send guards across tab unmounts and app switches.
+ * The profile id is the isolation boundary; no draft is shared between apps.
+ */
+export class DirectSendDraftStore {
+  private readonly profiles = new Map<string, DirectSendProfileMemory>()
+
+  private profile(profileId: string): DirectSendProfileMemory {
+    let profile = this.profiles.get(profileId)
+    if (!profile) {
+      profile = { drafts: {}, states: {} }
+      this.profiles.set(profileId, profile)
+    }
+    return profile
+  }
+
+  drafts(profileId: string): Record<string, string> {
+    const drafts = this.profiles.get(profileId)?.drafts
+    return drafts ? { ...drafts } : {}
+  }
+
+  states(profileId: string): Record<string, Record<string, DirectSendStateFields>> {
+    const source = this.profiles.get(profileId)?.states ?? {}
+    return Object.fromEntries(
+      Object.entries(source).map(([key, bySignature]) => [
+        key,
+        Object.fromEntries(
+          Object.entries(bySignature).map(([signature, state]) => [signature, { ...state }])
+        )
+      ])
+    )
+  }
+
+  setDraft(profileId: string, key: string, value: string): void {
+    const profile = this.profile(profileId)
+    if (value === '') delete profile.drafts[key]
+    else profile.drafts[key] = value
+  }
+
+  setState(
+    profileId: string,
+    key: string,
+    signature: string,
+    state: DirectSendStateFields
+  ): void {
+    const profile = this.profile(profileId)
+    profile.states[key] ??= {}
+    profile.states[key][signature] = { ...state }
+  }
+
+  retain(profileIds: Iterable<string>): void {
+    const keep = new Set(profileIds)
+    for (const profileId of this.profiles.keys()) {
+      if (!keep.has(profileId)) this.profiles.delete(profileId)
+    }
+  }
+}
+
+export const directSendDraftStore = new DirectSendDraftStore()
