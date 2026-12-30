@@ -5,6 +5,7 @@ import { readdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { LarkChannelError } from '@larksuite/channel'
 import {
   Bridge,
   HANDOFF_STATIC_PREFIX,
@@ -154,6 +155,12 @@ interface SetupOverrides {
   usage?: () => import('../src/commands').UsageCounters
 }
 
+function formatRejected(msg: string): LarkChannelError {
+  return new LarkChannelError('format_error', msg, {
+    cause: { response: { status: 400, data: { code: 230001, msg } } }
+  })
+}
+
 interface ReactionRecord {
   messageId: string
   emoji?: string
@@ -180,13 +187,13 @@ function setup(state: Record<string, unknown>, overrides: SetupOverrides = {}) {
   const channel: ChannelPort = {
     async send(chatId, input, options) {
       if (overrides.failMarkdown && 'markdown' in input) {
-        throw new Error('markdown rejected')
+        throw formatRejected('invalid markdown content')
       }
       if (overrides.failCardSend && 'card' in input) {
-        throw new Error('card rejected')
+        throw formatRejected('invalid card content')
       }
       if (overrides.failCardChat === chatId && 'card' in input) {
-        throw new Error('dm card rejected')
+        throw formatRejected('invalid dm card content')
       }
       if (overrides.failImage && 'image' in input) {
         throw Object.assign(new Error('image rejected'), {

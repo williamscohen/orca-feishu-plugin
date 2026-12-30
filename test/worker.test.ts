@@ -5556,6 +5556,10 @@ test('H1 connect disables the SDK text/media batch debounce', async () => {
     ).safety
     assert.equal(safety?.batch?.text?.delayMs, 0)
     assert.equal(safety?.batch?.media?.delayMs, 0)
+    assert.deepEqual(
+      (captured as { outbound?: { retry?: unknown } }).outbound?.retry,
+      { maxAttempts: 1 }
+    )
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()
@@ -10592,12 +10596,17 @@ test('async watch delivery and TTL expiry push status.changed with activeCount z
     cli,
     channel,
     config: { asyncPushEnabled: true, replyCardMode: 'classic' },
-    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 50 }
+    bridgeOptions: { replyTimeoutMs: 0, asyncPollIntervalMs: 600000, asyncTtlMs: 200 }
   })
   try {
     channel.emit('message', dmEvent('m-async-watch-1', 'oc_dm_1'))
     await noticePromise
-    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
+    await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.metrics?.activeCount === 1 &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'timeout'
+    )
     const beforeDelivery = worker.posts.length
     entries = [
       { kind: 'message', role: 'user', text: handoffBody },
@@ -10621,8 +10630,13 @@ test('async watch delivery and TTL expiry push status.changed with activeCount z
     })
     channel.emit('message', dmEvent('m-async-watch-2', 'oc_dm_1'))
     await noticePromise
-    await waitForStatus(worker, (view) => view.profiles[0]?.metrics?.activeCount === 1)
-    await new Promise((resolve) => setTimeout(resolve, 80))
+    await waitForStatus(
+      worker,
+      (view) =>
+        view.profiles[0]?.metrics?.activeCount === 1 &&
+        view.profiles[0]?.recentTasks?.[0]?.status === 'timeout'
+    )
+    await new Promise((resolve) => setTimeout(resolve, 250))
     const beforeTtl = worker.posts.length
     await main.pollAsyncOnceForTest()
     await waitFor(() =>
@@ -11935,7 +11949,13 @@ test('mapping.send honors classic mode and falls back only on explicit format re
       Object.assign(channel.channel, {
         async send(_chat: string, input: object) {
           attempts.push(...Object.keys(input))
-          if (!('text' in input)) throw Object.assign(new Error('unsupported'), { code: 'format_error' })
+          if (!('text' in input)) {
+            const msg = 'invalid card content'
+            throw Object.assign(new Error(msg), {
+              code: 'format_error',
+              cause: { response: { status: 400, data: { code: 230001, msg } } }
+            })
+          }
           return { messageId: 'om_plain' }
         }
       })
@@ -12121,8 +12141,12 @@ test('mapping.send validates ownership/connection/text, deduplicates clientReque
     assert.equal(sentCalls[4]!.chatId, 'oc_grp_send')
     assert.deepEqual(sentCalls[4]!.options, { replyTo: 'om_root_7' })
 
-    // 8. Failed send is not cached (can retry with same clientRequestId) and error never leaks body.
-    failNextSend = new Error(`sdk echo: FAILED_BODY_TOKEN_444 worker-secret-value`)
+    // 8. An explicit not-sent rejection is not cached (can retry with the same id)
+    // and the error never leaks the body.
+    failNextSend = Object.assign(
+      new Error(`sdk echo: FAILED_BODY_TOKEN_444 worker-secret-value`),
+      { code: 'permission_denied' }
+    )
     const failed = (await worker.request('mapping.send', {
       key: 'oc_dm_send',
       text: 'FAILED_BODY_TOKEN_444',
@@ -12346,6 +12370,8 @@ test('mapping.send dedup is scoped per session key within one profile', async ()
     )
     const contentA = deliveredContent(sentCalls[0]!.input)
     const contentB = deliveredContent(sentCalls[1]!.input)
+    assert.equal('card' in (sentCalls[0]!.input as object), true)
+    assert.equal('card' in (sentCalls[1]!.input as object), true)
     assert.match(contentA, /session A/)
     assert.match(contentB, /session B/)
     assert.notEqual(contentA, contentB)
@@ -14948,12 +14974,9 @@ test('mapping.send does not retry a 230019 missing-topic format_error without re
     })) as ActionResult
     assert.equal(result.ok, false)
     assert.match(result.error ?? '', /消息未发送/)
-    assert.ok(attempts.length >= 1)
-    assert.equal(
-      attempts.some((attempt) => attempt.options?.replyInThread !== true),
-      false,
-      '230019 must not retry without replyInThread'
-    )
+    assert.equal(attempts.length, 1, '230019 must not downgrade or retry without replyInThread')
+    assert.deepEqual(attempts[0]!.options, { replyTo: 'om_root', replyInThread: true })
+    assert.match(result.error ?? '', /format_error/)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()
@@ -15064,6 +15087,15 @@ test('mapping.send caches a partial failure by clientRequestId and sends fresh w
     })) as ActionResult
     assert.deepEqual(retried, first)
     assert.equal(sends.length, 2)
+    const freshIdSameBody = (await worker.request('mapping.send', {
+      key,
+      text: longText,
+      clientRequestId: 'partial-id-new'
+    })) as ActionResult
+    assert.equal(freshIdSameBody.ok, false)
+    assert.equal(freshIdSameBody.partial, true)
+    assert.match(freshIdSameBody.error ?? '', /部分/)
+    assert.equal(sends.length, 2)
     failSecond = false
     const fresh = (await worker.request('mapping.send', {
       key,
@@ -15111,13 +15143,498 @@ test('mapping.send tells the user to verify the chat after uncertain timeout or 
         text: 'hello'
       })) as ActionResult
       assert.equal(result.ok, false)
-      assert.match(result.error ?? '', /可能已发送，请先核对目标会话/)
+      assert.equal(result.uncertain, true)
+      assert.match(result.error ?? '', /可能已发送，请先核对飞书会话/)
       assert.equal((result.error ?? '').includes('请稍后重试'), false)
       assert.equal(calls, 1)
     } finally {
       main.resetRuntimeOverrides()
       await worker.deactivate()
     }
+  }
+})
+
+test('mapping.send blocks uncertain retries across request ids until the exact 60-second boundary', async () => {
+  const errorCases: Array<[string, () => Error]> = [
+    ['send_timeout', () => Object.assign(new Error('socket timeout'), { code: 'send_timeout' })],
+    ['unknown', () => Object.assign(new Error('response lost'), { code: 'unknown' })],
+    ['network reset', () => Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })]
+  ]
+  for (const boundary of [60_000, 60_001]) {
+    for (const [label, makeError] of errorCases) {
+      const key = 'oc_uncertain_boundary\u0000thread:om_root'
+      const channel = fakeChannel([])
+      const calls: Array<{
+        chatId: string
+        input: unknown
+        options?: { replyTo?: string; replyInThread?: boolean }
+      }> = []
+      let fail = true
+      Object.assign(channel.channel, {
+        async send(
+          chatId: string,
+          input: unknown,
+          options?: { replyTo?: string; replyInThread?: boolean }
+        ) {
+          calls.push({ chatId, input, options })
+          if (fail) {
+            fail = false
+            throw makeError()
+          }
+          return { messageId: 'om_after_boundary' }
+        }
+      })
+      const cli = mappingCli([]).cli
+      const { worker } = await connectedMappingWorker({
+        storage: {
+          mappings: {
+            [key]: {
+              orcaChatId: 'chat-topic',
+              updatedAt: 100,
+              scope: {
+                chatType: 'group',
+                botName: 'TestBot',
+                threadKey: 'om_root'
+              }
+            }
+          }
+        },
+        channel,
+        cli,
+        config: { groupsEnabled: true, replyCardMode: 'classic' }
+      })
+      let clock = 10_000_000
+      main.setRuntimeOverrides({
+        channelFactory: () => channel.channel,
+        cli: () => cli,
+        now: () => clock
+      })
+      try {
+        const first = (await worker.request('mapping.send', {
+          key,
+          text: '  hello  ',
+          clientRequestId: 'uncertain-1'
+        })) as ActionResult
+        assert.equal(first.ok, false, `${label} ${boundary}`)
+        assert.equal(first.uncertain, true, `${label} ${boundary}`)
+        assert.equal(first.partial, false, `${label} ${boundary}`)
+        assert.match(first.error ?? '', /可能已发送，请先核对飞书会话/, `${label} ${boundary}`)
+        assert.equal(calls.length, 1, `${label} ${boundary}`)
+
+        const sameRequest = (await worker.request('mapping.send', {
+          key,
+          text: 'hello',
+          clientRequestId: 'uncertain-1'
+        })) as ActionResult
+        assert.deepEqual(sameRequest, first, `${label} ${boundary}`)
+        assert.equal(calls.length, 1, `${label} ${boundary}`)
+
+        const freshRequest = (await worker.request('mapping.send', {
+          key,
+          text: '\r\nhello\n',
+          clientRequestId: 'uncertain-2'
+        })) as ActionResult
+        assert.equal(freshRequest.ok, false, `${label} ${boundary}`)
+        assert.equal(freshRequest.uncertain, true, `${label} ${boundary}`)
+        assert.equal(calls.length, 1, `${label} ${boundary}`)
+
+        clock += 59_999
+        const beforeBoundary = (await worker.request('mapping.send', {
+          key,
+          text: 'hello',
+          clientRequestId: 'uncertain-3'
+        })) as ActionResult
+        assert.equal(beforeBoundary.ok, false, `${label} ${boundary}`)
+        assert.equal(calls.length, 1, `${label} ${boundary}`)
+
+        clock += boundary - 59_999
+        const afterBoundary = (await worker.request('mapping.send', {
+          key,
+          text: ' hello ',
+          clientRequestId: 'uncertain-4'
+        })) as ActionResult
+        assert.equal(afterBoundary.ok, true, `${label} ${boundary}`)
+        assert.equal(calls.length, 2, `${label} ${boundary}`)
+        assert.deepEqual(calls[1], {
+          chatId: 'oc_uncertain_boundary',
+          input: { markdown: 'hello' },
+          options: { replyTo: 'om_root', replyInThread: true }
+        })
+      } finally {
+        main.resetRuntimeOverrides()
+        await worker.deactivate()
+      }
+    }
+  }
+})
+
+test('mapping.send keeps partial and uncertain guards per draft and releases them on success', async () => {
+  const key = 'oc_drafts'
+  const otherKey = 'oc_other_target'
+  const channel = fakeChannel([])
+  const calls: Array<{ chatId: string; input: unknown; options: unknown }> = []
+  const failOnce = new Set(['draft A', 'draft B'])
+  Object.assign(channel.channel, {
+    async send(chatId: string, input: unknown, options: unknown) {
+      calls.push({ chatId, input, options })
+      const body = 'markdown' in (input as object) ? (input as { markdown: string }).markdown : ''
+      if (failOnce.delete(body)) {
+        throw Object.assign(new Error('network response lost'), { code: 'unknown' })
+      }
+      return { messageId: `om_${calls.length}` }
+    }
+  })
+  const cli = mappingCli([]).cli
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        [key]: {
+          orcaChatId: 'chat-a',
+          updatedAt: 100,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        },
+        [otherKey]: {
+          orcaChatId: 'chat-b',
+          updatedAt: 100,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    channel,
+    cli,
+    config: { replyCardMode: 'classic' }
+  })
+  let clock = 20_000_000
+  main.setRuntimeOverrides({
+    channelFactory: () => channel.channel,
+    cli: () => cli,
+    now: () => clock
+  })
+  try {
+    const send = (target: string, text: string, clientRequestId: string) =>
+      worker.request('mapping.send', { key: target, text, clientRequestId }) as Promise<ActionResult>
+
+    const firstA = await send(key, 'draft A', 'a-1')
+    assert.equal(firstA.ok, false)
+    assert.equal(firstA.uncertain, true)
+    const firstB = await send(key, 'draft B', 'b-1')
+    assert.equal(firstB.ok, false)
+    assert.equal(firstB.uncertain, true)
+    assert.equal(calls.length, 2)
+
+    const retryA = await send(key, '  draft A\r\n', 'a-2')
+    assert.equal(retryA.ok, false)
+    assert.equal(retryA.uncertain, true)
+    const retryB = await send(key, 'draft B', 'b-2')
+    assert.equal(retryB.ok, false)
+    assert.equal(retryB.uncertain, true)
+    assert.equal(calls.length, 2, 'draft B must not overwrite draft A protection')
+
+    const otherTarget = await send(otherKey, 'draft A', 'other-1')
+    assert.equal(otherTarget.ok, true)
+    assert.equal(calls.length, 3)
+    assert.deepEqual(calls[2], {
+      chatId: 'oc_other_target',
+      input: { markdown: 'draft A' },
+      options: undefined
+    })
+    const retryAStill = await send(key, 'draft A', 'a-3')
+    assert.equal(retryAStill.ok, false)
+    assert.equal(calls.length, 3)
+
+    clock += 60_000
+    const resentA = await send(key, 'draft A', 'a-4')
+    assert.equal(resentA.ok, true)
+    assert.equal(calls.length, 4)
+    assert.deepEqual(calls[3], {
+      chatId: 'oc_drafts',
+      input: { markdown: 'draft A' },
+      options: undefined
+    })
+    const afterSuccess = await send(key, 'draft A', 'a-5')
+    assert.equal(afterSuccess.ok, true)
+    assert.equal(calls.length, 5, 'a successful send must release the content guard')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.send uncertain guards are isolated per profile', async () => {
+  const defaultChannel = fakeChannel([])
+  const secondChannel = fakeChannel([])
+  let defaultCalls = 0
+  let secondCalls = 0
+  Object.assign(defaultChannel.channel, {
+    async send() {
+      defaultCalls += 1
+      throw Object.assign(new Error('socket timeout'), { code: 'send_timeout' })
+    }
+  })
+  Object.assign(secondChannel.channel, {
+    async send() {
+      secondCalls += 1
+      return { messageId: 'om_second' }
+    }
+  })
+  const host = mockHost({
+    results: { 'secrets.protection': { status: 'os-keyring' } },
+    storage: {
+      mappings: {
+        oc_same: {
+          orcaChatId: 'chat-default',
+          updatedAt: 100,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const cli = mappingCli([]).cli
+  main.setRuntimeOverrides({
+    channelFactory: (options: unknown) =>
+      (options as { appId?: string }).appId === 'cli_second'
+        ? secondChannel.channel
+        : defaultChannel.channel,
+    cli: () => cli
+  })
+  try {
+    const base = {
+      botName: 'TestBot',
+      dmAllowlist: [],
+      groupsEnabled: false,
+      groupAllowlist: [],
+      groupSenderAllowlist: [],
+      showProgress: false,
+      replyTimeoutMinutes: 2,
+      skipReconnect: true
+    }
+    await worker.request('config.save', {
+      ...base,
+      profileId: 'default',
+      appId: 'cli_default'
+    })
+    await worker.request('secret.set', { profileId: 'default', value: 'default-secret' })
+    const created = (await worker.request('profile.create', { name: 'Second' })) as {
+      profile: { id: string }
+    }
+    const secondId = created.profile.id
+    const secondConfig = (await worker.request('config.save', {
+      ...base,
+      profileId: secondId,
+      appId: 'cli_second'
+    })) as { ok: boolean; error?: string }
+    assert.equal(secondConfig.ok, true, secondConfig.error)
+    const secondSecret = (await worker.request('secret.set', {
+      profileId: secondId,
+      value: 'second-secret'
+    })) as { ok: boolean; error?: string }
+    assert.equal(secondSecret.ok, true, secondSecret.error)
+    const firstConnect = (await worker.request('bridge.connect', {
+      profileId: 'default'
+    })) as { ok: boolean; error?: string }
+    assert.equal(firstConnect.ok, true, firstConnect.error)
+    const secondConnect = (await worker.request('bridge.connect', {
+      profileId: secondId
+    })) as { ok: boolean; error?: string }
+    assert.equal(secondConnect.ok, true, secondConnect.error)
+    host.respond('storage.get', async (call: { key?: string }) => ({
+      value:
+        call.key === `mappings.${secondId}`
+          ? {
+              oc_same: {
+                orcaChatId: 'chat-second',
+                updatedAt: 100,
+                scope: { chatType: 'p2p', botName: 'TestBot' }
+              }
+            }
+          : call.key
+            ? (host.data().storage[call.key] ?? null)
+            : null
+    }))
+
+    const first = (await worker.request('mapping.send', {
+      profileId: 'default',
+      key: 'oc_same',
+      text: 'same body',
+      clientRequestId: 'profile-1'
+    })) as ActionResult
+    assert.equal(first.ok, false)
+    assert.equal(first.uncertain, true)
+    assert.equal(defaultCalls, 1)
+
+    const second = (await worker.request('mapping.send', {
+      profileId: secondId,
+      key: 'oc_same',
+      text: 'same body',
+      clientRequestId: 'profile-1'
+    })) as ActionResult
+    assert.deepEqual(second, { ok: true })
+    assert.equal(secondCalls, 1)
+
+    const retryDefault = (await worker.request('mapping.send', {
+      profileId: 'default',
+      key: 'oc_same',
+      text: 'same body',
+      clientRequestId: 'profile-2'
+    })) as ActionResult
+    assert.equal(retryDefault.ok, false)
+    assert.equal(defaultCalls, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.send narrows format_error to content errors and preserves non-content HTTP 400 classifications', async () => {
+  const nonContentCases = [
+    { code: 230019, msg: 'topic does not exist' },
+    { code: 99991672, msg: 'permission denied' },
+    { code: 230002, msg: 'Bot is not in the group' }
+  ]
+  for (const { code, msg } of nonContentCases) {
+    const channel = fakeChannel([])
+    const attempts: string[] = []
+    Object.assign(channel.channel, {
+      async send(_chat: string, input: object) {
+        attempts.push('markdown' in input ? 'markdown' : 'text' in input ? 'text' : 'other')
+        throw Object.assign(new Error(msg), {
+          code: 'format_error',
+          cause: { response: { status: 400, data: { code, msg } } }
+        })
+      }
+    })
+    const { worker } = await connectedMappingWorker({
+      storage: {
+        mappings: {
+          oc_http400: {
+            orcaChatId: 'chat-dm',
+            updatedAt: 100,
+            scope: { chatType: 'p2p', botName: 'TestBot' }
+          }
+        }
+      },
+      channel,
+      cli: mappingCli([]).cli,
+      config: { replyCardMode: 'classic' }
+    })
+    try {
+      const first = (await worker.request('mapping.send', {
+        key: 'oc_http400',
+        text: 'hello',
+        clientRequestId: `http400-${code}-1`
+      })) as ActionResult
+      assert.equal(first.ok, false, msg)
+      assert.equal(first.partial, false, msg)
+      assert.equal(first.uncertain, undefined, msg)
+      assert.match(first.error ?? '', /format_error/, msg)
+      assert.equal((first.error ?? '').includes('可能已发送'), false, msg)
+      assert.deepEqual(attempts, ['markdown'], msg)
+
+      const retry = (await worker.request('mapping.send', {
+        key: 'oc_http400',
+        text: 'hello',
+        clientRequestId: `http400-${code}-2`
+      })) as ActionResult
+      assert.equal(retry.ok, false, msg)
+      assert.deepEqual(attempts, ['markdown', 'markdown'], msg)
+    } finally {
+      main.resetRuntimeOverrides()
+      await worker.deactivate()
+    }
+  }
+
+  const channel = fakeChannel([])
+  const attempts: string[] = []
+  const contentTargetKey = 'http400-content-target'
+  Object.assign(channel.channel, {
+    async send(_chat: string, input: object) {
+      attempts.push('card' in input ? 'card' : 'markdown' in input ? 'markdown' : 'other')
+      if ('card' in input) {
+        const msg = 'invalid card content'
+        throw Object.assign(new Error(msg), {
+          code: 'format_error',
+          cause: { response: { status: 400, data: { code: 230001, msg } } }
+        })
+      }
+      return { messageId: 'om_markdown' }
+    }
+  })
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        [contentTargetKey]: {
+          orcaChatId: 'chat-dm',
+          updatedAt: 100,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    channel,
+    cli: mappingCli([]).cli
+  })
+  try {
+    const result = (await worker.request('mapping.send', {
+      key: contentTargetKey,
+      text: '**hello**',
+      clientRequestId: 'http400-content'
+    })) as ActionResult
+    assert.equal(result.ok, true)
+    assert.deepEqual(attempts, ['card', 'markdown'])
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('mapping.send does not guard a final rate-limit rejection that was not sent', async () => {
+  const channel = fakeChannel([])
+  let calls = 0
+  Object.assign(channel.channel, {
+    async send() {
+      calls += 1
+      if (calls <= 3) {
+        throw Object.assign(new Error('too many requests'), { code: 'rate_limited' })
+      }
+      return { messageId: 'om_after_rate_limit' }
+    }
+  })
+  const { worker } = await connectedMappingWorker({
+    storage: {
+      mappings: {
+        oc_rate_limit: {
+          orcaChatId: 'chat-dm',
+          updatedAt: 100,
+          scope: { chatType: 'p2p', botName: 'TestBot' }
+        }
+      }
+    },
+    channel,
+    cli: mappingCli([]).cli,
+    config: { replyCardMode: 'classic' }
+  })
+  try {
+    const first = (await worker.request('mapping.send', {
+      key: 'oc_rate_limit',
+      text: 'rate limited body',
+      clientRequestId: 'rate-limit-1'
+    })) as ActionResult
+    assert.equal(first.ok, false)
+    assert.equal(first.uncertain, undefined)
+    assert.equal(first.partial, false)
+    assert.match(first.error ?? '', /请求过于频繁/)
+    assert.equal(calls, 3)
+
+    const retry = (await worker.request('mapping.send', {
+      key: 'oc_rate_limit',
+      text: 'rate limited body',
+      clientRequestId: 'rate-limit-2'
+    })) as ActionResult
+    assert.equal(retry.ok, true)
+    assert.equal(calls, 4)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
   }
 })
 
@@ -15208,7 +15725,11 @@ test('mapping.send reports a target_revoked rejection as not sent', async () => 
   Object.assign(channel.channel, {
     async send() {
       calls += 1
-      throw Object.assign(new Error('The message was withdrawn.'), { code: 'target_revoked' })
+      const msg = 'The message was withdrawn.'
+      throw Object.assign(new Error(msg), {
+        code: 'target_revoked',
+        cause: { response: { status: 400, data: { code: 230011, msg } } }
+      })
     }
   })
   const { worker } = await connectedMappingWorker({
@@ -15242,10 +15763,10 @@ test('mapping.send reports a target_revoked rejection as not sent', async () => 
 
 test('mapping.send accepts exactly 4000 characters in the default smart mode', async () => {
   const channel = fakeChannel([])
-  const sends: Array<{ input: unknown; options: unknown }> = []
+  const sends: Array<{ chatId: string; input: unknown; options: unknown }> = []
   Object.assign(channel.channel, {
-    async send(_chat: string, input: unknown, options: unknown) {
-      sends.push({ input, options })
+    async send(chatId: string, input: unknown, options: unknown) {
+      sends.push({ chatId, input, options })
       return { messageId: `om_${sends.length}` }
     }
   })
@@ -15270,10 +15791,30 @@ test('mapping.send accepts exactly 4000 characters in the default smart mode', a
       clientRequestId: 'limit-smart-4000'
     })) as ActionResult
     assert.equal(result.ok, true)
-    assert.ok(sends.length >= 1)
-    for (const call of sends) {
-      assert.equal((call.input as { card?: { schema?: string } }).card?.schema, '2.0')
+    assert.equal(sends.length, 1, '4000 characters must fit one Card 2.0 message')
+    assert.equal(sends[0]!.chatId, 'oc_limit_smart')
+    assert.equal(sends[0]!.options, undefined)
+    const card = (
+      sends[0]!.input as {
+        card?: { schema?: string; body?: { elements?: unknown[] } }
+      }
+    ).card
+    assert.equal(card?.schema, '2.0')
+    const markdown: string[] = []
+    const visit = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item)
+        return
+      }
+      if (!value || typeof value !== 'object') return
+      const record = value as { tag?: unknown; content?: unknown; elements?: unknown }
+      if (record.tag === 'markdown' && typeof record.content === 'string') {
+        markdown.push(record.content)
+      }
+      if (Array.isArray(record.elements)) visit(record.elements)
     }
+    visit(card?.body?.elements)
+    assert.equal(markdown.join(''), text)
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()

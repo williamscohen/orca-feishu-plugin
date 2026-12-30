@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { LarkChannelError } from '@larksuite/channel'
 import {
   Delivery,
+  isContentFormatError,
+  isRateLimitFailure,
   shouldRetryWithoutThread,
   type DeliveryChannel,
   type DeliveryInput
@@ -27,8 +29,12 @@ function channel(options: { failMarkdown?: boolean; failText?: boolean } = {}) {
   let seq = 0
   const port: DeliveryChannel = {
     async send(chatId, input, opts) {
-      if (options.failMarkdown && 'markdown' in input) throw new Error('markdown rejected')
-      if (options.failText && 'text' in input) throw new Error('text rejected')
+      if (options.failMarkdown && 'markdown' in input) {
+        throw new LarkChannelError('format_error', 'markdown rejected')
+      }
+      if (options.failText && 'text' in input) {
+        throw new LarkChannelError('format_error', 'text rejected')
+      }
       sent.push({ chatId, input, options: opts })
       seq += 1
       return { messageId: `m-${seq}` }
@@ -156,7 +162,6 @@ test('the topic fallback respects isStopped and still surfaces the error', async
 test('transient, permission and network errors never trigger a thread fallback', async () => {
   for (const code of [
     'send_timeout',
-    'rate_limited',
     'permission_denied',
     'not_connected',
     'auth_failed',
@@ -178,8 +183,8 @@ test('transient, permission and network errors never trigger a thread fallback',
   }
 })
 
-test('HTTP auth and throttling status codes are not retried', async () => {
-  for (const status of [401, 403, 429]) {
+test('HTTP auth status codes are not retried', async () => {
+  for (const status of [401, 403]) {
     let calls = 0
     const port: DeliveryChannel = {
       async send() {
@@ -190,6 +195,174 @@ test('HTTP auth and throttling status codes are not retried', async () => {
     const delivery = new Delivery(port)
     await delivery.send('oc_1', { text: 'hi' }, { replyInThread: true })
     assert.equal(calls, 1, `HTTP ${status}`)
+  }
+})
+
+test('rate_limited retries the same payload and options with a bounded attempt count', async () => {
+  const attempts: Sent[] = []
+  let calls = 0
+  const port: DeliveryChannel = {
+    async send(chatId, input, options) {
+      calls += 1
+      attempts.push({ chatId, input, options })
+      if (calls < 3) throw new LarkChannelError('rate_limited', 'too many requests')
+      return { messageId: 'm-rate-limited' }
+    }
+  }
+  const delivery = new Delivery(port, { rateLimitRetry: { maxAttempts: 3, baseDelayMs: 0 } })
+  const input: DeliveryInput = { card: { schema: '2.0', body: { elements: [] } } }
+  const result = await delivery.send(
+    'oc_rate',
+    input,
+    { replyTo: 'om_root', replyInThread: true, dedupeKey: 'rate-limit-ok' }
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(attempts.length, 3)
+  for (const attempt of attempts) {
+    assert.equal(attempt.chatId, 'oc_rate')
+    assert.deepEqual(attempt.input, input)
+    assert.deepEqual(attempt.options, { replyTo: 'om_root', replyInThread: true })
+  }
+  assert.equal(delivery.wasDelivered('rate-limit-ok'), true)
+})
+
+test('rate_limited stops at the configured bound without a thread fallback', async () => {
+  const attempts: Sent[] = []
+  const port: DeliveryChannel = {
+    async send(chatId, input, options) {
+      attempts.push({ chatId, input, options })
+      throw new LarkChannelError('rate_limited', 'still throttled')
+    }
+  }
+  const delivery = new Delivery(port, { rateLimitRetry: { maxAttempts: 2, baseDelayMs: 0 } })
+  const result = await delivery.send(
+    'oc_rate',
+    { text: 'hello' },
+    { replyTo: 'om_root', replyInThread: true }
+  )
+  assert.equal(result.delivered, false)
+  assert.equal(result.reason, 'rate_limited')
+  assert.equal(result.contentFormatError, undefined)
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[0]!.options, { replyTo: 'om_root', replyInThread: true })
+  assert.deepEqual(attempts[1]!.options, { replyTo: 'om_root', replyInThread: true })
+})
+
+test('unknown, timeout, network and 5xx failures are not automatically retried', async () => {
+  const errors: unknown[] = [
+    new LarkChannelError('unknown', 'response was lost'),
+    new LarkChannelError('send_timeout', 'socket timeout'),
+    Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }),
+    Object.assign(new Error('bad gateway'), { status: 502 }),
+    Object.assign(new Error('server error'), { response: { status: 500 } })
+  ]
+  for (const error of errors) {
+    let calls = 0
+    const port: DeliveryChannel = {
+      async send() {
+        calls += 1
+        throw error
+      }
+    }
+    const delivery = new Delivery(port, { rateLimitRetry: { maxAttempts: 3, baseDelayMs: 0 } })
+    const result = await delivery.send('oc_1', { text: 'hello' }, { replyInThread: true })
+    assert.equal(result.delivered, false)
+    assert.equal(calls, 1)
+    assert.equal(result.contentFormatError, undefined)
+  }
+})
+
+test('rate-limit classification accepts SDK codes and HTTP 429 only', () => {
+  assert.equal(isRateLimitFailure(new LarkChannelError('rate_limited', 'throttled')), true)
+  assert.equal(isRateLimitFailure({ status: 429 }), true)
+  assert.equal(isRateLimitFailure({ cause: { response: { status: 429 } } }), true)
+  assert.equal(isRateLimitFailure(new LarkChannelError('unknown', 'network')), false)
+  assert.equal(isRateLimitFailure({ status: 500 }), false)
+})
+
+test('format_error only downgrades confirmed content or card format failures', async () => {
+  const trueCases: unknown[] = [
+    feishuFormatError(230001, 'invalid card content'),
+    feishuFormatError(230001, 'invalid parameter'),
+    feishuFormatError(230002, 'content format invalid'),
+    new LarkChannelError('format_error', 'card 2.0 unsupported')
+  ]
+  for (const error of trueCases) {
+    assert.equal(isContentFormatError(error), true, String(error))
+    const attempts: string[] = []
+    const port: DeliveryChannel = {
+      async send(_chatId, input) {
+        attempts.push('card' in input ? 'card' : 'markdown' in input ? 'markdown' : 'other')
+        if ('card' in input) throw error
+        return { messageId: 'm-fallback' }
+      }
+    }
+    const delivery = new Delivery(port)
+    assert.equal(await delivery.sendReply('oc_1', '**hello**', { mode: 'smart' }), true)
+    assert.deepEqual(attempts, ['card', 'markdown'])
+  }
+
+  const falseCases: unknown[] = [
+    feishuFormatError(230019, 'topic does not exist'),
+    feishuFormatError(99991672, 'permission denied'),
+    feishuFormatError(230002, 'Bot is not in the group'),
+    {
+      code: 'format_error',
+      message: 'group member not allowed',
+      cause: { response: { status: 400, data: { code: 230006, msg: 'group member not allowed' } } }
+    }
+  ]
+  for (const error of falseCases) {
+    assert.equal(isContentFormatError(error), false, String(error))
+    let attempts = 0
+    const port: DeliveryChannel = {
+      async send() {
+        attempts += 1
+        throw error
+      }
+    }
+    const delivery = new Delivery(port)
+    assert.equal(await delivery.sendReply('oc_1', '**hello**', { mode: 'smart' }), false)
+    assert.equal(attempts, 1)
+    const result = await delivery.send('oc_1', { card: {} })
+    assert.equal(result.delivered, false)
+    assert.equal(result.reason, 'format_error')
+    assert.equal(result.contentFormatError, undefined)
+    assert.equal(attempts, 2)
+  }
+})
+
+test('classic markdown downgrades to text only for a confirmed content format error', async () => {
+  const truePort: DeliveryChannel = {
+    async send(_chatId, input) {
+      if ('markdown' in input) throw feishuFormatError(230001, 'invalid content format')
+      return { messageId: 'm-text' }
+    }
+  }
+  let trueCalls = 0
+  const countedTrue: DeliveryChannel = {
+    async send(chatId, input, options) {
+      trueCalls += 1
+      return truePort.send(chatId, input, options)
+    }
+  }
+  assert.equal(await new Delivery(countedTrue).sendWithFallback('oc_1', 'hello'), true)
+  assert.equal(trueCalls, 2)
+
+  for (const error of [
+    feishuFormatError(230019, 'topic does not exist'),
+    feishuFormatError(99991672, 'permission denied'),
+    feishuFormatError(230002, 'Bot is not in the group')
+  ]) {
+    let calls = 0
+    const port: DeliveryChannel = {
+      async send() {
+        calls += 1
+        throw error
+      }
+    }
+    assert.equal(await new Delivery(port).sendWithFallback('oc_1', 'hello'), false)
+    assert.equal(calls, 1)
   }
 })
 
@@ -207,7 +380,9 @@ test('markdown-with-thread failures still fall back to text', async () => {
   const sent: Sent[] = []
   const port: DeliveryChannel = {
     async send(chatId, input, opts) {
-      if ('markdown' in input) throw new Error('markdown rejected')
+      if ('markdown' in input) {
+        throw new LarkChannelError('format_error', 'markdown rejected')
+      }
       sent.push({ chatId, input, options: opts })
       return { messageId: 'm-1' }
     }
@@ -268,7 +443,9 @@ test('a rejected Card 2.0 falls back to markdown without duplicating content', a
   const sent: Sent[] = []
   const port: DeliveryChannel = {
     async send(chatId, input, opts) {
-      if ('card' in input) throw new Error('card 2.0 unsupported')
+      if ('card' in input) {
+        throw new LarkChannelError('format_error', 'card 2.0 unsupported')
+      }
       sent.push({ chatId, input, options: opts })
       return { messageId: 'm-1' }
     }
@@ -294,7 +471,9 @@ test('a Card 2.0 fallback keeps the owner-dm footer and chunks long text', async
   const sent: Sent[] = []
   const port: DeliveryChannel = {
     async send(chatId, input, opts) {
-      if ('card' in input) throw new Error('card 2.0 unsupported')
+      if ('card' in input) {
+        throw new LarkChannelError('format_error', 'card 2.0 unsupported')
+      }
       sent.push({ chatId, input, options: opts })
       return { messageId: `m-${sent.length}` }
     }

@@ -1,6 +1,7 @@
 // Orca plugin worker. One Feishu long connection per enabled app profile, one
 // bridge per connection. All Orca Bot work goes through the local `orca` CLI
 // (src/cli.ts); see src/bridge.ts for the per-Feishu-chat loop.
+import { createHash } from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLarkChannel,
@@ -105,7 +106,7 @@ import {
 import { truncateUtf16 } from './chunk'
 import { describeChatListError } from './chat-error'
 import { Deduper } from './dedup'
-import { Delivery, shouldRetryWithoutThread } from './delivery'
+import { Delivery } from './delivery'
 import { MAX_DIRECT_SEND_LENGTH } from './protocol'
 import { isValidDiscoveredChatId, DiscoveredGroupStore } from './discovered-groups'
 import {
@@ -194,6 +195,7 @@ const CHAT_DESCRIPTION_MAX_LENGTH = 80
 const SESSION_PREVIEW_MAX_LENGTH = 160
 const PANEL_SEND_DEDUP_TTL_MS = 60_000
 const PANEL_SEND_DEDUP_MAX_ENTRIES = 200
+const PANEL_SEND_CONTENT_DEDUP_MAX_ENTRIES = 200
 const PANEL_SEND_CLIENT_ID_MAX_LENGTH = 128
 
 const STATUS_BAR_ID = 'feishu'
@@ -322,6 +324,89 @@ type PanelSendDedupEntry =
   | { state: 'inflight'; promise: Promise<ActionResult> }
   | { state: 'done'; expiresAt: number; result: ActionResult }
 
+interface PanelSendContentDedupEntry {
+  expiresAt: number
+  result: ActionResult
+}
+
+const DEFINITE_PANEL_SEND_FAILURES = new Set([
+  'auth_failed',
+  'format_error',
+  'not_supported',
+  'permission_denied',
+  'rate_limited',
+  'ssrf_blocked',
+  'target_revoked',
+  'upload_failed'
+])
+
+function panelSendErrorCode(error: unknown): string | number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' || typeof code === 'number' ? code : undefined
+}
+
+function panelSendHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const record = error as Record<string, unknown>
+  const response = record.response
+  const cause = record.cause
+  const causeRecord =
+    cause && typeof cause === 'object' ? (cause as Record<string, unknown>) : undefined
+  const causeResponse = causeRecord?.response
+  const causeResponseRecord =
+    causeResponse && typeof causeResponse === 'object'
+      ? (causeResponse as Record<string, unknown>)
+      : undefined
+  const responseRecord =
+    response && typeof response === 'object' ? (response as Record<string, unknown>) : undefined
+  for (const value of [
+    record.status,
+    record.statusCode,
+    responseRecord?.status,
+    responseRecord?.statusCode,
+    causeRecord?.status,
+    causeRecord?.statusCode,
+    causeResponseRecord?.status,
+    causeResponseRecord?.statusCode
+  ]) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return undefined
+}
+
+function isUncertainPanelSendFailure(error: unknown): boolean {
+  const code = panelSendErrorCode(error)
+  if (typeof code === 'string' && DEFINITE_PANEL_SEND_FAILURES.has(code)) return false
+  const numericCode =
+    typeof code === 'number'
+      ? code
+      : typeof code === 'string' && /^\d+$/.test(code)
+        ? Number(code)
+        : undefined
+  if (numericCode !== undefined && Number.isFinite(numericCode)) {
+    if (numericCode >= 1000) return false
+    if (numericCode >= 400 && numericCode < 600) return numericCode === 408 || numericCode >= 500
+  }
+  const status = panelSendHttpStatus(error)
+  if (status !== undefined) {
+    if (status >= 400 && status < 500) return status === 408
+    if (status >= 500) return true
+  }
+  return true
+}
+
+function panelSendContentKey(
+  profileId: string,
+  key: string,
+  chatId: string,
+  threadKey: string,
+  normalizedText: string
+): string {
+  const hash = createHash('sha256').update(normalizedText, 'utf8').digest('hex')
+  return JSON.stringify([profileId, key, chatId, threadKey, hash])
+}
+
 /** All per-profile connection state; nothing is shared between two apps. */
 interface UrgentDecisionCard {
   messageId: string
@@ -366,6 +451,8 @@ interface AppInstance {
   chatAvatars: ChatAvatarCache
   /** Per-app bounded idempotency cache for `mapping.send` (60 s / 200 entries). */
   panelSendDedup: Map<string, PanelSendDedupEntry>
+  /** Per-app bounded partial/uncertain guard keyed by target + normalized body hash. */
+  panelSendContentDedup: Map<string, PanelSendContentDedupEntry>
   mappings: MappingStore
   /** Per-session switch gate shared by panel mutations and Bridge admission. */
   sessionGate: SessionSwitchGate
@@ -718,6 +805,7 @@ class FeishuBridgeRuntime {
       instance.ownMessages.clear()
       instance.chatAvatars.clear()
       instance.panelSendDedup.clear()
+      instance.panelSendContentDedup.clear()
       await this.closeChannel(instance)
       await instance.media.cleanup()
       instance.pairing.clear()
@@ -887,6 +975,7 @@ class FeishuBridgeRuntime {
       chatNames: new Map<string, string | undefined>(),
       chatAvatars: new ChatAvatarCache(),
       panelSendDedup: new Map<string, PanelSendDedupEntry>(),
+      panelSendContentDedup: new Map<string, PanelSendContentDedupEntry>(),
       mappings: new MappingStore(this.profileStorage, mappingKeyForProfile(profile.id)),
       sessionGate: new SessionSwitchGate(),
       refusedRecorder: new RefusedRecorder({
@@ -2768,6 +2857,7 @@ class FeishuBridgeRuntime {
         this.selfCheck.clear(target.id)
         instance.chatAvatars.clear()
         instance.panelSendDedup.clear()
+        instance.panelSendContentDedup.clear()
         try {
           instance.bridge?.stop()
         } catch (error) {
@@ -3587,6 +3677,35 @@ class FeishuBridgeRuntime {
     })
   }
 
+  private prunePanelSendContentDedup(instance: AppInstance, now: number): void {
+    for (const [key, entry] of instance.panelSendContentDedup) {
+      if (entry.expiresAt <= now) instance.panelSendContentDedup.delete(key)
+    }
+  }
+
+  private evictPanelSendContentDedupForInsert(instance: AppInstance, now: number): void {
+    this.prunePanelSendContentDedup(instance, now)
+    while (instance.panelSendContentDedup.size >= PANEL_SEND_CONTENT_DEDUP_MAX_ENTRIES) {
+      const oldest = instance.panelSendContentDedup.keys().next()
+      if (oldest.done) break
+      instance.panelSendContentDedup.delete(oldest.value)
+    }
+  }
+
+  private rememberPanelSendContentDedup(
+    instance: AppInstance,
+    contentKey: string,
+    now: number,
+    result: ActionResult
+  ): void {
+    instance.panelSendContentDedup.delete(contentKey)
+    this.evictPanelSendContentDedupForInsert(instance, now)
+    instance.panelSendContentDedup.set(contentKey, {
+      expiresAt: now + PANEL_SEND_DEDUP_TTL_MS,
+      result
+    })
+  }
+
   private describePanelSendError(error: unknown, rejectionCode?: string): string {
     const rawCode = (error as { code?: unknown } | null | undefined)?.code
     const code =
@@ -3598,15 +3717,15 @@ class FeishuBridgeRuntime {
       return '发送消息失败：请求过于频繁，请稍后重试。'
     }
     if (code === 'format_error') {
-      return '发送消息失败：消息未发送（原因：format_error），请检查消息格式后重试。'
+      return '发送消息失败：消息未发送（原因：format_error），请检查消息格式、目标会话或话题、应用权限与群成员状态后重试。'
     }
     if (code === 'target_revoked') {
       return '发送消息失败：消息未发送（原因：target_revoked），目标消息已撤回或不存在，请刷新后重试。'
     }
     if (code === 'not_connected' || code === 'send_timeout') {
-      return '发送消息失败：网络或长连接暂时不可用，消息可能已发送，请先核对目标会话。'
+      return '发送消息失败：网络或长连接暂时不可用，消息可能已发送，请先核对飞书会话；60 秒内不会重复发送相同内容。'
     }
-    return '发送消息失败：消息可能已发送，请先核对目标会话。'
+    return '发送消息失败：发送结果不确定，消息可能已发送，请先核对飞书会话；60 秒内不会重复发送相同内容。'
   }
 
   /**
@@ -3667,6 +3786,19 @@ class FeishuBridgeRuntime {
 
     const chatId = resolved.parsed.chatId
     const threadKey = (resolved.parsed.threadKey || resolved.mapping.scope?.threadKey || '').trim()
+    const contentKey = panelSendContentKey(
+      instance.profile.id,
+      key as string,
+      chatId,
+      threadKey,
+      cleaned
+    )
+    this.prunePanelSendContentDedup(instance, now)
+    const protectedContent = instance.panelSendContentDedup.get(contentKey)
+    if (protectedContent) {
+      if (protectedContent.expiresAt > now) return protectedContent.result
+      instance.panelSendContentDedup.delete(contentKey)
+    }
     const scope = threadKey
       ? 'topic'
       : resolved.mapping.scope?.chatType === 'p2p'
@@ -3699,18 +3831,20 @@ class FeishuBridgeRuntime {
                 // A timeout may already have posted the card. Only an explicit
                 // rejection of the format or thread permits a second attempt.
                 const code = (error as { code?: unknown } | null)?.code
-                if (code === 'format_error' || code === 'target_revoked') {
+                if (
+                  code === 'format_error' ||
+                  code === 'target_revoked' ||
+                  code === 'permission_denied'
+                ) {
                   rejectionCode = code
                 }
-                if (code !== 'format_error' && !(options?.replyInThread && shouldRetryWithoutThread(error))) {
-                  failure = error ?? new Error('Send failed')
-                }
+                failure = error ?? new Error('Send failed')
                 throw error
               }
             }
           },
           {
-            isStopped: () => disconnected() || failure !== undefined,
+            isStopped: () => disconnected(),
             retryThreadFormatError: true,
             log: (message, level) =>
               this.logEvent(level ?? 'warn', 'mapping', message, instance.profile.id)
@@ -3740,19 +3874,41 @@ class FeishuBridgeRuntime {
         result = {
           ok: false,
           partial: sent > 0,
+          ...(sent === 0 && isUncertainPanelSendFailure(error) ? { uncertain: true } : {}),
           error: sent > 0
             ? '仅部分消息已发送，请先检查目标会话，再补发缺失内容。'
             : this.describePanelSendError(error, rejectionCode)
         }
         return result
       } finally {
-        if (dedupeId && promiseRef) {
-          const entry = instance.panelSendDedup.get(dedupeId)
-          if (entry?.state === 'inflight' && entry.promise === promiseRef) {
-            if (sent > 0 && result && this.isCurrentInstance(instance)) {
-              this.rememberPanelSendDedup(instance, dedupeId, nowFn(), result)
-            } else {
-              instance.panelSendDedup.delete(dedupeId)
+        const completionNow = nowFn()
+        const current =
+          this.isCurrentInstance(instance) &&
+          instance.state === 'connected' &&
+          this.isCurrentChannel(instance, channel)
+        const inflight =
+          dedupeId && promiseRef
+            ? instance.panelSendDedup.get(dedupeId)
+            : undefined
+        const ownsInflight =
+          inflight?.state === 'inflight' && inflight.promise === promiseRef
+        if (ownsInflight) instance.panelSendDedup.delete(dedupeId)
+
+        if (result?.ok) {
+          instance.panelSendContentDedup.delete(contentKey)
+          if (dedupeId && current) {
+            this.rememberPanelSendDedup(instance, dedupeId, completionNow, result)
+          }
+        } else if (result && (result.partial === true || result.uncertain === true)) {
+          if (current) {
+            this.rememberPanelSendContentDedup(
+              instance,
+              contentKey,
+              completionNow,
+              result
+            )
+            if (dedupeId) {
+              this.rememberPanelSendDedup(instance, dedupeId, completionNow, result)
             }
           }
         }
@@ -4029,7 +4185,10 @@ class FeishuBridgeRuntime {
               media: { delayMs: 0 }
             }
           },
-          outbound: { textChunkLimit: 5000 },
+          // SDK retry treats unknown/5xx/network errors as retryable, which can
+          // duplicate a message whose response was lost. Delivery owns the
+          // bounded rate-limit-only retry instead.
+          outbound: { textChunkLimit: 5000, retry: { maxAttempts: 1 } },
           // The SDK logs the raw AxiosError on a failed tenant_access_token
           // request, including the request body with app_secret. Redact it
           // structurally, and ask for LoggerLevel.fatal (0) as well; the SDK's
@@ -4348,6 +4507,7 @@ class FeishuBridgeRuntime {
       instance.ownMessages.clear()
       instance.chatAvatars.clear()
       instance.panelSendDedup.clear()
+      instance.panelSendContentDedup.clear()
       this.selfCheck.clear(instance.profile.id)
       // A Needs-you count belongs to the live connection; never leave a stale
       // number in the Trust Strip after disconnecting.

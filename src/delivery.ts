@@ -77,8 +77,17 @@ export interface DeliveryResult {
   deduped?: boolean
   /** True when the failure was a missing permission/scope, for a user hint. */
   permissionDenied?: boolean
+  /** True only for a content/card format rejection that may safely downgrade. */
+  contentFormatError?: boolean
   /** Stable platform/SDK reason code; never includes the error body or draft. */
   reason?: string
+}
+
+export interface RateLimitRetryOptions {
+  /** Total attempts including the first one. */
+  maxAttempts?: number
+  /** Base delay for exponential backoff; the first retry waits this long. */
+  baseDelayMs?: number
 }
 
 export interface DeliveryOptions {
@@ -95,15 +104,82 @@ export interface DeliveryOptions {
    * reply path keeps its existing format-error fallback semantics.
    */
   retryThreadFormatError?: boolean
+  /**
+   * The SDK's retry switch cannot select error types. Keep it at one attempt
+   * and retry only confirmed rate-limit rejections here, with bounded backoff.
+   */
+  rateLimitRetry?: RateLimitRetryOptions
 }
 
 const DEFAULT_MAX_DEDUPE_KEYS = 500
+const DEFAULT_RATE_LIMIT_MAX_ATTEMPTS = 3
+const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 500
+
+const CONTENT_FORMAT_CODES = new Set([230001, 230002])
+const NON_CONTENT_FORMAT_CODES = new Set([
+  230011,
+  230017,
+  230019,
+  230020,
+  230071,
+  230072,
+  99991400,
+  99991401,
+  99991663,
+  99991668,
+  99991672,
+  20017
+])
+
+const NON_CONTENT_FORMAT_MESSAGE =
+  /withdrawn|permission|forbidden|unauthori[sz]ed|not\s+authori[sz]ed|access\s+denied|missing\s+(?:scope|permission)|scope|tenant[_\s-]?access[_\s-]?token|app[_\s-]?secret|bot\s+(?:is\s+)?not\s+(?:in|a\s+member)|not\s+in\s+(?:the\s+)?(?:group|chat)|group\s+member|chat\s+member|member\s+not\s+in|话题不存在|topic\s+does\s+not\s+exist|reply[\s_-]?in[\s_-]?thread|replyInThread|话题回复|回复线程|不支持话题|不支持回复线程/i
+
+const CONTENT_FORMAT_MESSAGE =
+  /content|card|markdown|post|json|payload|msg[_\s-]?type|message\s+(?:body|format|content)|serialize|deserialize|格式|内容|卡片|消息体|消息类型/i
+
+const FORMAT_REJECTION_MESSAGE =
+  /invalid|malformed|bad\s+format|unsupported|not\s+support|incompatible|reject|parse|decode|encode|too\s+long|exceed|无效|不支持|格式错误|失败/i
 
 function errorCodeOf(error: unknown): string | number | undefined {
   if (!error || typeof error !== 'object') return undefined
   const record = error as { code?: unknown; status?: unknown; statusCode?: unknown }
   for (const value of [record.code, record.status, record.statusCode]) {
     if (typeof value === 'string' || typeof value === 'number') return value
+  }
+  return undefined
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function errorHttpStatus(error: unknown): number | undefined {
+  const record = asRecord(error)
+  if (!record) return undefined
+  const direct = [record.status, record.statusCode]
+  const response = asRecord(record.response)
+  const cause = asRecord(record.cause)
+  const causeResponse = asRecord(cause?.response)
+  for (const value of [...direct, response?.status, response?.statusCode, cause?.status, cause?.statusCode, causeResponse?.status, causeResponse?.statusCode]) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return undefined
+}
+
+function nestedFeishuCode(error: unknown): number | undefined {
+  const record = asRecord(error)
+  if (!record) return undefined
+  const response = asRecord(record.response)
+  const responseData = asRecord(response?.data)
+  const data = asRecord(record.data)
+  const cause = asRecord(record.cause)
+  const causeResponse = asRecord(cause?.response)
+  const causeResponseData = asRecord(causeResponse?.data)
+  const causeData = asRecord(cause?.data)
+  for (const value of [responseData?.code, data?.code, causeResponseData?.code, causeData?.code]) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
   }
   return undefined
 }
@@ -137,6 +213,41 @@ function errorDetailText(error: unknown): string {
   }
   visit(error, 0)
   return parts.join(' ')
+}
+
+/** True for a confirmed HTTP 429 / SDK rate-limit rejection. */
+export function isRateLimitFailure(error: unknown): boolean {
+  const code = errorCodeOf(error)
+  return (
+    code === 'rate_limited' ||
+    code === 429 ||
+    String(code) === '429' ||
+    errorHttpStatus(error) === 429
+  )
+}
+
+/**
+ * `@larksuite/channel` 0.7.1 labels every non-withdrawn HTTP 400 as
+ * `format_error`. That includes missing topics, permission failures and group
+ * membership errors. Only downgrade when the underlying status/code/message
+ * confirms a content or card format problem.
+ */
+export function isContentFormatError(error: unknown): boolean {
+  const code = errorCodeOf(error)
+  const status = errorHttpStatus(error)
+  const feishuCode = nestedFeishuCode(error)
+  const detail = errorDetailText(error)
+  if (
+    code !== 'format_error' &&
+    status !== 400 &&
+    !(feishuCode !== undefined && CONTENT_FORMAT_CODES.has(feishuCode))
+  ) {
+    return false
+  }
+  if (feishuCode !== undefined && NON_CONTENT_FORMAT_CODES.has(feishuCode)) return false
+  if (NON_CONTENT_FORMAT_MESSAGE.test(detail)) return false
+  if (feishuCode !== undefined && CONTENT_FORMAT_CODES.has(feishuCode)) return true
+  return CONTENT_FORMAT_MESSAGE.test(detail) && FORMAT_REJECTION_MESSAGE.test(detail)
 }
 
 const NO_THREAD_RETRY_CODES = new Set([
@@ -207,6 +318,14 @@ function optionsFor(options: DeliverySendOptions | undefined): { replyTo?: strin
   return out
 }
 
+function retryDelayMs(attempt: number, baseDelayMs: number): number {
+  return Math.max(0, Math.trunc(baseDelayMs * 3 ** (attempt - 1)))
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 export class Delivery {
   private readonly channel: DeliveryChannel
   private readonly isStopped: () => boolean
@@ -214,6 +333,8 @@ export class Delivery {
   private readonly log: (message: string, level?: LogLevel) => void
   private readonly maxDedupeKeys: number
   private readonly retryThreadFormatError: boolean
+  private readonly rateLimitMaxAttempts: number
+  private readonly rateLimitBaseDelayMs: number
   /** Insertion-ordered so the oldest key is evicted first. */
   private readonly delivered = new Set<string>()
 
@@ -227,6 +348,16 @@ export class Delivery {
         ? options.maxDedupeKeys
         : DEFAULT_MAX_DEDUPE_KEYS
     this.retryThreadFormatError = options.retryThreadFormatError === true
+    const maxAttempts = options.rateLimitRetry?.maxAttempts
+    this.rateLimitMaxAttempts =
+      typeof maxAttempts === 'number' && Number.isFinite(maxAttempts) && maxAttempts >= 1
+        ? Math.trunc(maxAttempts)
+        : DEFAULT_RATE_LIMIT_MAX_ATTEMPTS
+    const baseDelayMs = options.rateLimitRetry?.baseDelayMs
+    this.rateLimitBaseDelayMs =
+      typeof baseDelayMs === 'number' && Number.isFinite(baseDelayMs) && baseDelayMs >= 0
+        ? baseDelayMs
+        : DEFAULT_RATE_LIMIT_BASE_DELAY_MS
   }
 
   /** True when this exact logical message already went out. */
@@ -262,7 +393,13 @@ export class Delivery {
     } catch (error) {
       const reason = errorReason(error)
       this.log(`外发消息失败（原因：${reason}）。`, 'error')
-      return { delivered: false, permissionDenied: isPermissionFailure(error), reason }
+      const contentFormatError = isContentFormatError(error)
+      return {
+        delivered: false,
+        permissionDenied: isPermissionFailure(error),
+        ...(contentFormatError ? { contentFormatError: true } : {}),
+        reason
+      }
     }
   }
 
@@ -286,6 +423,10 @@ export class Delivery {
       this.remember(dedupeKey)
       return true
     } catch (error) {
+      if (!isContentFormatError(error)) {
+        this.log(`markdown 发送失败（原因：${errorReason(error)}）。`, 'error')
+        return false
+      }
       this.log(`markdown 发送失败，改用纯文本（原因：${errorReason(error)}）。`, 'warn')
     }
     if (this.isStopped()) return false
@@ -345,6 +486,13 @@ export class Delivery {
       )
       if (!result.delivered) {
         if (sent === 0) {
+          if (result.contentFormatError !== true) {
+            this.log(
+              `回复卡片发送失败（原因：${result.reason ?? 'unknown'}）。`,
+              'error'
+            )
+            return false
+          }
           this.log(
             `回复卡片发送失败，降级为原消息格式（原因：${result.reason ?? 'unknown'}）。`,
             'warn'
@@ -419,7 +567,7 @@ export class Delivery {
     options: { replyTo?: string; replyInThread?: boolean } | undefined
   ): Promise<{ messageId?: string } | unknown> {
     try {
-      return await this.channel.send(target, input, options)
+      return await this.sendWithRateLimitRetry(target, input, options)
     } catch (error) {
       const retryable =
         shouldRetryWithoutThread(error) ||
@@ -428,11 +576,36 @@ export class Delivery {
         throw error
       }
       this.log(`话题回复失败，降级为普通回复（原因：${errorReason(error)}）。`, 'warn')
-      return await this.channel.send(
+      return await this.sendWithRateLimitRetry(
         target,
         input,
         options.replyTo ? { replyTo: options.replyTo } : undefined
       )
+    }
+  }
+
+  private async sendWithRateLimitRetry(
+    target: string,
+    input: DeliveryInput,
+    options: { replyTo?: string; replyInThread?: boolean } | undefined
+  ): Promise<{ messageId?: string } | unknown> {
+    let attempt = 1
+    for (;;) {
+      try {
+        return await this.channel.send(target, input, options)
+      } catch (error) {
+        if (
+          !isRateLimitFailure(error) ||
+          attempt >= this.rateLimitMaxAttempts ||
+          this.isStopped()
+        ) {
+          throw error
+        }
+        const delay = retryDelayMs(attempt, this.rateLimitBaseDelayMs)
+        if (delay > 0) await sleep(delay)
+        if (this.isStopped()) throw error
+        attempt += 1
+      }
     }
   }
 

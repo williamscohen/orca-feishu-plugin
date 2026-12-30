@@ -1434,9 +1434,52 @@ ${value}` : value;
   function clearDirectSendFeedback(state) {
     return { ...state, sending: false, sent: void 0, error: void 0 };
   }
-  function directSendBlockedByPartial(state, signature) {
-    return state?.partial === true && state.requestSignature === signature;
+  function directSendBlockedByRetryGuard(state, signature) {
+    return (state?.partial === true || state?.uncertain === true) && state.requestSignature === signature;
   }
+  var DirectSendDraftStore = class {
+    profiles = /* @__PURE__ */ new Map();
+    profile(profileId) {
+      let profile = this.profiles.get(profileId);
+      if (!profile) {
+        profile = { drafts: {}, states: {} };
+        this.profiles.set(profileId, profile);
+      }
+      return profile;
+    }
+    drafts(profileId) {
+      const drafts = this.profiles.get(profileId)?.drafts;
+      return drafts ? { ...drafts } : {};
+    }
+    states(profileId) {
+      const source = this.profiles.get(profileId)?.states ?? {};
+      return Object.fromEntries(
+        Object.entries(source).map(([key, bySignature]) => [
+          key,
+          Object.fromEntries(
+            Object.entries(bySignature).map(([signature, state]) => [signature, { ...state }])
+          )
+        ])
+      );
+    }
+    setDraft(profileId, key, value) {
+      const profile = this.profile(profileId);
+      if (value === "") delete profile.drafts[key];
+      else profile.drafts[key] = value;
+    }
+    setState(profileId, key, signature, state) {
+      const profile = this.profile(profileId);
+      profile.states[key] ??= {};
+      profile.states[key][signature] = { ...state };
+    }
+    retain(profileIds) {
+      const keep = new Set(profileIds);
+      for (const profileId of this.profiles.keys()) {
+        if (!keep.has(profileId)) this.profiles.delete(profileId);
+      }
+    }
+  };
+  var directSendDraftStore = new DirectSendDraftStore();
 
   // src/panel/api.ts
   var NO_FRAME_MESSAGE = "\u8FD9\u4E2A\u9762\u677F\u9700\u8981\u5728 Orca \u684C\u9762\u5E94\u7528\u4E2D\u6253\u5F00\uFF1A\u5F53\u524D\u73AF\u5883\u6CA1\u6709 window.orca\uFF0C\u65E0\u6CD5\u8FDE\u63A5\u63D2\u4EF6 worker\u3002";
@@ -2293,6 +2336,7 @@ ${value}` : value;
       bindingSendTooLong: "\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u8D85\u8FC7 {max} \u4E2A\u5B57\u7B26\u3002",
       bindingSendEmpty: "\u6D88\u606F\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002",
       bindingSendPartialHint: "\u4EC5\u90E8\u5206\u6D88\u606F\u5DF2\u53D1\u9001\u3002\u8BF7\u5148\u6838\u5BF9\u76EE\u6807\u4F1A\u8BDD\uFF0C\u4FEE\u6539\u5185\u5BB9\u540E\u518D\u53D1\u9001\u3002",
+      bindingSendUncertainHint: "\u4E0A\u6B21\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u6D88\u606F\u53EF\u80FD\u5DF2\u53D1\u9001\u3002\u8BF7\u5148\u6838\u5BF9\u98DE\u4E66\u4F1A\u8BDD\uFF0C\u4FEE\u6539\u5185\u5BB9\u540E\u518D\u53D1\u9001\u3002",
       bindingSendShortcut: "Ctrl/Cmd+Enter \u53D1\u9001",
       rebindTitle: "\u6539\u7ED1\u5230\u5DF2\u6709 Orca \u4F1A\u8BDD",
       rebindHint: "\u9009\u62E9\u540C\u4E00 Bot \u4E0B\u6253\u5F00\u4E14\u672A\u88AB\u5176\u5B83\u7ED1\u5B9A\u5360\u7528\u7684 Orca \u4F1A\u8BDD\uFF1A",
@@ -2945,6 +2989,7 @@ ${value}` : value;
       bindingSendTooLong: "Message cannot exceed {max} characters.",
       bindingSendEmpty: "Message cannot be empty.",
       bindingSendPartialHint: "Only part of the message was sent. Check the target chat first, then edit the message before sending again.",
+      bindingSendUncertainHint: "The last send outcome is uncertain and the message may have been sent. Check the Feishu chat first, then edit the message before sending again.",
       bindingSendShortcut: "Ctrl/Cmd+Enter to send",
       rebindTitle: "Rebind to an Existing Orca Chat",
       rebindHint: "Pick an open Orca chat under the same Bot that is not occupied by another binding:",
@@ -5960,6 +6005,10 @@ ${value}` : value;
     if (filter === "group") return tr("filterGroupCount", { count });
     return tr("filterTopicCount", { count });
   }
+  function putSendState(current, key, signature, state) {
+    const existing = current[key] ?? {};
+    return { ...current, [key]: { ...existing, [signature]: state } };
+  }
   function newClientRequestId() {
     try {
       if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -5988,8 +6037,12 @@ ${value}` : value;
     const [scopeFilter, setScopeFilter] = d2("all");
     const [expandedPreviews, setExpandedPreviews] = d2(/* @__PURE__ */ new Set());
     const [openComposers, setOpenComposers] = d2(/* @__PURE__ */ new Set());
-    const [sendDrafts, setSendDrafts] = d2({});
-    const [sendStates, setSendStates] = d2({});
+    const [sendDrafts, setSendDrafts] = d2(
+      () => directSendDraftStore.drafts(config.id)
+    );
+    const [sendStates, setSendStates] = d2(
+      () => directSendDraftStore.states(config.id)
+    );
     const [now, setNow] = d2(() => Date.now());
     const gate = A2(new RequestGeneration()).current;
     const candidateGate = A2(new RequestGeneration()).current;
@@ -6047,6 +6100,11 @@ ${value}` : value;
       };
     }, [gate, candidateGate, actionGate, invalidateSendGates]);
     h2(() => {
+      if (props.profiles.length > 0) {
+        directSendDraftStore.retain(props.profiles.map((profile) => profile.id));
+      }
+    }, [props.profiles]);
+    h2(() => {
       profileIdRef.current = config.id;
       gate.invalidate();
       candidateGate.invalidate();
@@ -6069,8 +6127,8 @@ ${value}` : value;
       setScopeFilter("all");
       setExpandedPreviews(/* @__PURE__ */ new Set());
       setOpenComposers(/* @__PURE__ */ new Set());
-      setSendDrafts({});
-      setSendStates({});
+      setSendDrafts(directSendDraftStore.drafts(config.id));
+      setSendStates(directSendDraftStore.states(config.id));
       void load();
     }, [config.id, gate, candidateGate, actionGate, invalidateSendGates, load]);
     h2(() => {
@@ -6199,37 +6257,42 @@ ${value}` : value;
         return next;
       });
     };
+    const updateDraft = (profileId, key, value) => {
+      directSendDraftStore.setDraft(profileId, key, value);
+      if (profileIdRef.current !== profileId) return;
+      setSendDrafts((current) => ({ ...current, [key]: value }));
+    };
+    const persistSendState = (profileId, key, signature, state) => {
+      directSendDraftStore.setState(profileId, key, signature, state);
+    };
+    const updateSendState = (profileId, key, signature, state) => {
+      persistSendState(profileId, key, signature, state);
+      if (profileIdRef.current !== profileId) return;
+      setSendStates((current) => putSendState(current, key, signature, state));
+    };
     const sendDirectMessage = async (session) => {
       if (!isConnected || props.busyAny) return;
+      const profileId = config.id;
       const key = session.key;
       const raw = sendDrafts[key] ?? "";
       const text = normalizeDirectSendText(raw);
       const signature = directSendSignature(session, raw);
-      const previousState = sendStates[key];
+      const previousState = sendStates[key]?.[signature];
       if (!text) {
-        setSendStates((current) => {
-          const existing = current[key];
-          return {
-            ...current,
-            [key]: {
-              ...existing ?? { sending: false },
-              sending: false,
-              sent: void 0,
-              error: tr("bindingSendEmpty")
-            }
-          };
+        updateSendState(profileId, key, signature, {
+          ...previousState ?? { sending: false },
+          sending: false,
+          sent: void 0,
+          error: tr("bindingSendEmpty")
         });
         return;
       }
-      if (directSendBlockedByPartial(previousState, signature)) return;
+      if (directSendBlockedByRetryGuard(previousState, signature)) return;
       if (text.length > MAX_DIRECT_SEND_LENGTH) {
-        setSendStates((current) => ({
-          ...current,
-          [key]: {
-            sending: false,
-            error: tr("bindingSendTooLong", { max: MAX_DIRECT_SEND_LENGTH })
-          }
-        }));
+        updateSendState(profileId, key, signature, {
+          sending: false,
+          error: tr("bindingSendTooLong", { max: MAX_DIRECT_SEND_LENGTH })
+        });
         return;
       }
       if (previousState?.sending) return;
@@ -6243,49 +6306,50 @@ ${value}` : value;
       const stamp = { mounted: mountedRef.current, profileId: config.id };
       const seq = startSessionRequest(keyGate, stamp, currentView());
       if (seq === null) return;
-      setSendStates((current) => ({
-        ...current,
-        [key]: {
-          sending: true,
-          requestId: requestState.requestId,
-          requestSignature: requestState.signature
-        }
-      }));
+      updateSendState(profileId, key, signature, {
+        sending: true,
+        requestId: requestState.requestId,
+        requestSignature: requestState.signature
+      });
       try {
         const result = await request("mapping.send", {
-          ...config.id ? { profileId: config.id } : {},
+          ...profileId ? { profileId } : {},
           key,
           text,
           clientRequestId: requestState.requestId
         });
-        if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
         if (!result.ok) {
-          setSendStates((current) => ({
-            ...current,
-            [key]: {
-              sending: false,
-              error: result.error ?? tr("bindingSendFailed"),
-              partial: result.partial === true,
-              requestId: requestState.requestId,
-              requestSignature: requestState.signature
-            }
-          }));
-          return;
-        }
-        setSendDrafts((current) => ({ ...current, [key]: "" }));
-        setSendStates((current) => ({ ...current, [key]: { sending: false, sent: true } }));
-        props.notify(tr("bindingSendSuccess"), "success");
-      } catch (failure) {
-        if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
-        setSendStates((current) => ({
-          ...current,
-          [key]: {
+          const failedState = {
             sending: false,
-            error: describeError(failure, tr("bindingSendFailed")),
+            error: result.error ?? tr("bindingSendFailed"),
+            partial: result.partial === true,
+            uncertain: result.uncertain === true,
             requestId: requestState.requestId,
             requestSignature: requestState.signature
-          }
-        }));
+          };
+          persistSendState(profileId, key, signature, failedState);
+          if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
+          setSendStates((current) => putSendState(current, key, signature, failedState));
+          return;
+        }
+        const successState = { sending: false, sent: true };
+        directSendDraftStore.setDraft(profileId, key, "");
+        persistSendState(profileId, key, signature, successState);
+        if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
+        setSendDrafts((current) => ({ ...current, [key]: "" }));
+        setSendStates((current) => putSendState(current, key, signature, successState));
+        props.notify(tr("bindingSendSuccess"), "success");
+      } catch (failure) {
+        const uncertainState = {
+          sending: false,
+          error: describeError(failure, tr("bindingSendFailed")),
+          uncertain: true,
+          requestId: requestState.requestId,
+          requestSignature: requestState.signature
+        };
+        persistSendState(profileId, key, signature, uncertainState);
+        if (!sessionResponseIsCurrent(keyGate, seq, stamp, currentView())) return;
+        setSendStates((current) => putSendState(current, key, signature, uncertainState));
       }
     };
     return /* @__PURE__ */ u3(S, { children: [
@@ -6339,12 +6403,10 @@ ${value}` : value;
           const composerOpen = openComposers.has(session.key);
           const draftText = sendDrafts[session.key] ?? "";
           const normalizedDraft = normalizeDirectSendText(draftText);
-          const sendState = sendStates[session.key];
+          const signature = directSendSignature(session, draftText);
+          const sendState = sendStates[session.key]?.[signature];
           const sending = sendState?.sending === true;
-          const sendBlocked = directSendBlockedByPartial(
-            sendState,
-            directSendSignature(session, draftText)
-          );
+          const sendBlocked = directSendBlockedByRetryGuard(sendState, signature);
           return /* @__PURE__ */ u3("article", { class: "binding-card", children: [
             /* @__PURE__ */ u3("div", { class: "binding-head", children: [
               /* @__PURE__ */ u3("div", { class: "binding-source", children: [
@@ -6446,16 +6508,14 @@ ${value}` : value;
                   disabled: !isConnected || sending || props.busyAny,
                   onInput: (event) => {
                     const value = event.currentTarget.value;
-                    setSendDrafts((current) => ({ ...current, [session.key]: value }));
+                    updateDraft(config.id, session.key, value);
                     if (value !== draftText && (sendState?.sent || sendState?.error)) {
-                      setSendStates((current) => {
-                        const existing = current[session.key];
-                        if (!existing) return current;
-                        return {
-                          ...current,
-                          [session.key]: clearDirectSendFeedback(existing)
-                        };
-                      });
+                      updateSendState(
+                        config.id,
+                        session.key,
+                        signature,
+                        clearDirectSendFeedback(sendState)
+                      );
                     }
                   },
                   onKeyDown: (event) => {
@@ -6498,7 +6558,7 @@ ${value}` : value;
                 ] })
               ] }),
               sendState?.error ? /* @__PURE__ */ u3(Alert, { tone: "danger", children: sendState.error }) : null,
-              sendBlocked ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: tr("bindingSendPartialHint") }) : null,
+              sendBlocked ? /* @__PURE__ */ u3(Alert, { tone: "warning", children: sendState?.partial ? tr("bindingSendPartialHint") : tr("bindingSendUncertainHint") }) : null,
               sendState?.sent ? /* @__PURE__ */ u3("div", { class: "binding-send-ok", role: "status", children: tr("bindingSendSuccess") }) : null
             ] }) : null,
             session.busy ? /* @__PURE__ */ u3("p", { class: "field-hint", children: tr("bindingBusyHint") }) : null
