@@ -10,6 +10,7 @@ import {
   buildAnsweredDecisionCard,
   buildLegacyAnsweredDecisionCard,
   MAX_DECISION_OPTIONS,
+  type AnsweredDecisionCardInput,
   type DecisionCardRegistry,
   type TrackedDecisionCard
 } from './decision-card'
@@ -48,6 +49,8 @@ export const ITEM_POLL_INTERVAL_MS = 20_000
  * is far more than a burst can produce, while staying trivially bounded.
  */
 export const MAX_ANSWERED_ROUNDS = 200
+/** A relayed round can be retried after this cool-down while it is still `needs_you`. */
+export const RELAY_RETRY_COOLDOWN_MS = 60_000
 
 /**
  * The owner DMs a decision card may go to. Only *explicit* `ou_` entries count:
@@ -450,6 +453,16 @@ export interface ItemAnswerDeps {
   allowedBots(): string[]
   /** Failure/degradation logs; `level` defaults to `'info'` when omitted. */
   log(message: string, level?: LogLevel): void
+  /** Test seam for the relay cool-down clock; defaults to `Date.now`. */
+  now?: () => number
+}
+
+type ReceiptCardInput = AnsweredDecisionCardInput & {
+  itemNumber: number
+  askEventId: string
+  profileId: string
+  chatId: string
+  forwarded: boolean
 }
 
 function clean(value: unknown, maxLength: number): string {
@@ -487,8 +500,10 @@ export function owningConfiguredBot(
 export class ItemAnswerService {
   /** Question rounds with a handoff request currently being sent. */
   private readonly inFlight = new Set<string>()
-  /** Question rounds answered by this app, oldest first. */
+  /** Question rounds answered by this app (not merely relayed), oldest first. */
   private readonly answered = new Set<string>()
+  /** Question rounds relayed to the owning bot; key -> last relay time (ms). */
+  private readonly relayed = new Map<string, number>()
 
   constructor(private readonly deps: ItemAnswerDeps) {}
 
@@ -496,16 +511,36 @@ export class ItemAnswerService {
   dispose(): void {
     this.inFlight.clear()
     this.answered.clear()
+    this.relayed.clear()
   }
 
   /**
    * True once this question round has an answer being sent or answered by this
-   * app. Used to suppress timeout reminders for a round the owner already
-   * answered through any card/text channel.
+   * app. A group relay is tracked separately: the owning bot may not have
+   * acted yet, so it must not permanently suppress timeout reminders.
    */
   hasAnswerAttempt(itemNumber: number, askEventId: string): boolean {
     const key = itemPushKey(itemNumber, askEventId)
     return this.inFlight.has(key) || this.answered.has(key)
+  }
+
+  /** True once this round's answer was relayed to the owning bot. */
+  hasRelayed(itemNumber: number, askEventId: string): boolean {
+    return this.relayed.has(itemPushKey(itemNumber, askEventId))
+  }
+
+  /** When this round was last relayed, or null. */
+  relayedAt(itemNumber: number, askEventId: string): number | null {
+    return this.relayed.get(itemPushKey(itemNumber, askEventId)) ?? null
+  }
+
+  private now(): number {
+    try {
+      const value = this.deps.now ? this.deps.now() : Date.now()
+      return Number.isFinite(value) ? value : Date.now()
+    } catch {
+      return Date.now()
+    }
   }
 
   /** `/answer <n> <text>` and the quoted-card fallback. `1..N` maps to options. */
@@ -665,6 +700,20 @@ export class ItemAnswerService {
     if (this.inFlight.has(key)) {
       return { ok: false, message: `事项 #${item.number} 正在答复中，请稍候。` }
     }
+    const forwarded = isGroupSeat(item.chat?.id)
+    if (forwarded) {
+      const last = this.relayed.get(key)
+      if (last !== undefined) {
+        const elapsed = Math.max(0, this.now() - last)
+        if (elapsed < RELAY_RETRY_COOLDOWN_MS) {
+          const seconds = Math.max(1, Math.ceil((RELAY_RETRY_COOLDOWN_MS - elapsed) / 1000))
+          return {
+            ok: false,
+            message: `事项 #${item.number} 的答复刚已转交，请 ${seconds} 秒后再试；若所属 Bot 仍未处理，可再次转交。`
+          }
+        }
+      }
+    }
     this.inFlight.add(key)
     try {
       return await this.deliver(
@@ -672,6 +721,7 @@ export class ItemAnswerService {
         ask,
         label,
         bot,
+        forwarded,
         'cardMessageId' in input ? input.cardMessageId : undefined,
         input.kind === 'option' || input.kind === 'options'
           ? input.deferClickedCardUpdate
@@ -693,13 +743,73 @@ export class ItemAnswerService {
     }
   }
 
+  /** Remembers one relayed round with its last relay time, bounded like answered. */
+  private rememberRelayed(key: string, at: number): void {
+    this.relayed.delete(key)
+    this.relayed.set(key, at)
+    while (this.relayed.size > MAX_ANSWERED_ROUNDS) {
+      const oldest = this.relayed.keys().next()
+      if (oldest.done) break
+      this.relayed.delete(oldest.value)
+    }
+  }
+
+  /**
+   * Keeps a tracked blue receipt openable: its record survives so the
+   * "在 Orca 中打开" button passes the same ownership checks as a pending card,
+   * and `render` produces a fresh nonce without the pending form state.
+   */
+  private rememberRelayedReceipt(
+    messageId: string,
+    record: TrackedDecisionCard | null,
+    input: ReceiptCardInput
+  ): void {
+    const base: TrackedDecisionCard = record ?? {
+      itemNumber: input.itemNumber,
+      ...(input.botId ? { botId: input.botId } : {}),
+      botName: input.botName,
+      chatId: input.chatId,
+      askEventId: input.askEventId,
+      title: input.title,
+      createdAt: this.now()
+    }
+    const entry: TrackedDecisionCard = {
+      itemNumber: base.itemNumber,
+      ...(base.botId ? { botId: base.botId } : {}),
+      botName: base.botName,
+      chatId: base.chatId,
+      askEventId: base.askEventId,
+      title: base.title,
+      createdAt: base.createdAt,
+      receipt: 'relayed',
+      render: () => buildAnsweredDecisionCard(input)
+    }
+    try {
+      const pending = this.deps.registry.remember(messageId, entry)
+      void pending.catch((error) => {
+        this.deps.log(
+          `保存决策卡记录失败：${error instanceof Error ? error.message : String(error)}`,
+          'warn'
+        )
+      })
+    } catch (error) {
+      this.deps.log(
+        `保存决策卡记录失败：${error instanceof Error ? error.message : String(error)}`,
+        'warn'
+      )
+    }
+  }
+
   private async updateTrackedCard(
     messageId: string,
-    input: { itemNumber: number; botName: string; title: string; answer: string; forwarded?: boolean }
+    input: ReceiptCardInput,
+    record: TrackedDecisionCard | null
   ): Promise<object | undefined> {
     const card2 = buildAnsweredDecisionCard(input)
     try {
       await this.deps.updateCard(messageId, card2)
+      if (input.forwarded) this.rememberRelayedReceipt(messageId, record, input)
+      else await this.forgetTrackedCard(messageId)
       return card2
     } catch (error) {
       // A card created before the v0.5.0 Card 2.0 upgrade may reject a
@@ -712,16 +822,16 @@ export class ItemAnswerService {
       try {
         const legacy = buildLegacyAnsweredDecisionCard(input)
         await this.deps.updateCard(messageId, legacy)
+        await this.forgetTrackedCard(messageId)
         return legacy
       } catch (retryError) {
         this.deps.log(
           `更新决策卡失败：${retryError instanceof Error ? retryError.message : String(retryError)}`,
           'error'
         )
+        await this.forgetTrackedCard(messageId)
         return undefined
       }
-    } finally {
-      await this.forgetTrackedCard(messageId)
     }
   }
 
@@ -741,11 +851,11 @@ export class ItemAnswerService {
     ask: OrcaItemAsk,
     label: string,
     bot: string,
+    forwarded: boolean,
     cardMessageId: string | undefined,
     deferClickedCardUpdate?: () => boolean
   ): Promise<ItemAnswerResult> {
     const title = clean(item.title, 120)
-    const forwarded = isGroupSeat(item.chat?.id)
     const body = [
       `事项 #${item.number}${title ? `「${title}」` : ''}`,
       ask.prompt ? `问题：${clean(ask.prompt, 200)}` : '',
@@ -765,7 +875,9 @@ export class ItemAnswerService {
       this.deps.log(`发送答复失败：${error instanceof Error ? error.message : String(error)}`, 'error')
       return { ok: false, message: `发送答复失败，请在 Orca 中打开事项 #${item.number} 核对送达状态。` }
     }
-    this.rememberAnswered(itemPushKey(item.number, ask.askEventId))
+    const key = itemPushKey(item.number, ask.askEventId)
+    if (forwarded) this.rememberRelayed(key, this.now())
+    else this.rememberAnswered(key)
 
     // Every card still showing this question gets a receipt, not just the one the
     // callback happened to name: two allowlisted owner DMs both got a card. A
@@ -778,8 +890,20 @@ export class ItemAnswerService {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId))
     }
     const message = forwarded
-      ? `事项 #${item.number} 的答复已转交给所属 Bot，等待群组处理。`
+      ? `事项 #${item.number} 的答复已转交给所属 Bot；原群组会话不可达时将由所属 Bot 的首页会话（Home Chat）接收。如仍未处理，可稍后重试。`
       : `已回复事项 #${item.number}：${clean(redactSecrets(label), 200)}`
+    const receiptFor = (record: TrackedDecisionCard | null): ReceiptCardInput => ({
+      forwarded,
+      itemNumber: item.number,
+      botName: bot,
+      title: record?.title || title,
+      answer: label,
+      chatGone: item.chat?.gone === true,
+      botId: record ? record.botId : item.owner?.botId,
+      askEventId: ask.askEventId,
+      profileId: this.deps.profileId,
+      chatId: record?.chatId || item.chat?.id || ''
+    })
     const clicked = cardMessageId === undefined ? null : updates.get(cardMessageId) ?? null
     // Only a tracked Card 2.0 card may use the deferred raw fast path. An
     // untracked click (e.g. a card sent before the worker restarted) has no
@@ -795,28 +919,20 @@ export class ItemAnswerService {
       // for an immediate in-place update. Other same-round cards and every
       // registry forget run in the background; failures are logged and
       // swallowed so they can never surface as an unhandled rejection.
-      const answeredCard = buildAnsweredDecisionCard({
-        forwarded,
-        itemNumber: item.number,
-        botName: bot,
-        title: clicked?.title || title,
-        answer: label
-      })
+      const clickedInput = receiptFor(clicked)
+      const answeredCard = buildAnsweredDecisionCard(clickedInput)
+      // A relayed receipt keeps its tracked record so its open button stays
+      // valid; the in-memory swap happens now, the persist runs in the background.
+      const clickedForgotten = forwarded
+        ? Promise.resolve()
+        : this.forgetTrackedCard(cardMessageId)
+      if (forwarded) this.rememberRelayedReceipt(cardMessageId, clicked, clickedInput)
       const remaining = [...updates.entries()].filter(
         ([messageId]) => messageId !== cardMessageId
       )
       void (async () => {
-        // Start the clicked card's forget immediately; a slow update to a
-        // different DM card must not keep the stale clicked record around.
-        const clickedForgotten = this.forgetTrackedCard(cardMessageId)
         for (const [messageId, record] of remaining) {
-          await this.updateTrackedCard(messageId, {
-            forwarded,
-            itemNumber: item.number,
-            botName: bot,
-            title: record?.title || title,
-            answer: label
-          })
+          await this.updateTrackedCard(messageId, receiptFor(record), record)
         }
         await clickedForgotten
       })().catch((error) => {
@@ -829,13 +945,7 @@ export class ItemAnswerService {
     }
     let answeredCard: object | undefined
     for (const [messageId, record] of updates) {
-      const applied = await this.updateTrackedCard(messageId, {
-        forwarded,
-        itemNumber: item.number,
-        botName: bot,
-        title: record?.title || title,
-        answer: label
-      })
+      const applied = await this.updateTrackedCard(messageId, receiptFor(record), record)
       if (messageId === cardMessageId) answeredCard = applied
     }
     return {

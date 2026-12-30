@@ -143406,7 +143406,8 @@ function toItem(raw) {
   const chat = isRecord3(raw.chat) ? {
     id: text(raw.chat.id),
     kind: text(raw.chat.kind) || void 0,
-    title: text(raw.chat.title) || void 0
+    title: text(raw.chat.title) || void 0,
+    ...raw.chat.gone === true ? { gone: true } : {}
   } : null;
   return {
     uid: text(raw.uid),
@@ -145636,7 +145637,8 @@ var DecisionCardRegistry = class {
       createdAt: record.createdAt,
       ...record.render ? { render: record.render } : {},
       ...record.options ? { options: record.options } : {},
-      ...typeof record.profileId === "string" && record.profileId !== "" ? { profileId: record.profileId } : {}
+      ...typeof record.profileId === "string" && record.profileId !== "" ? { profileId: record.profileId } : {},
+      ...record.receipt === "relayed" ? { receipt: "relayed" } : {}
     };
     this.rememberInMemory(messageId, entry);
     return this.enqueuePersist();
@@ -145679,6 +145681,7 @@ function cardText2(value, maxLength) {
 }
 var FOOTER_WITH_OPTIONS = "\u70B9\u51FB\u6309\u94AE\u7B54\u590D\uFF0C\u6216\u5F15\u7528\u6B64\u5361\u7247\u56DE\u590D\u6587\u5B57\uFF0C\u6216\u79C1\u804A\u53D1\u9001 /answer <\u7F16\u53F7> <\u5185\u5BB9>";
 var FOOTER_TEXT_ONLY = "\u5F15\u7528\u6B64\u5361\u7247\u56DE\u590D\u6587\u5B57\uFF0C\u6216\u79C1\u804A\u53D1\u9001 /answer <\u7F16\u53F7> <\u5185\u5BB9>";
+var OPEN_REFRESH_NOTE = "\u70B9\u51FB\u300C\u5728 Orca \u4E2D\u6253\u5F00\u300D\u4F1A\u5237\u65B0\u5361\u7247\uFF0C\u5E76\u91CD\u7F6E\u672A\u63D0\u4EA4\u7684\u591A\u9009\u52FE\u9009\u4E0E\u4E0A\u4E0B\u6587\u6298\u53E0\u72B6\u6001\u3002";
 var CONTEXT_FOLD_CHARS = 160;
 var CONTEXT_FOLD_LINES = 3;
 function plainDiv(content) {
@@ -145761,6 +145764,23 @@ function answerButton(input, askEventId, option, index) {
     ]
   };
 }
+function openButton(itemNumber, askEventId, profileId) {
+  return {
+    tag: "button",
+    type: "default",
+    text: { tag: "plain_text", content: "\u5728 Orca \u4E2D\u6253\u5F00" },
+    behaviors: [{
+      type: "callback",
+      value: {
+        kind: "orca_item_open",
+        nonce: randomUUID4(),
+        itemNumber,
+        askEventId,
+        profileId
+      }
+    }]
+  };
+}
 function prepareDecisionCard(input) {
   const elements = [
     plainDiv(
@@ -145770,10 +145790,12 @@ Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
     )
   ];
   const context = cardText2(input.context, 600);
+  let folded = false;
   if (context) {
     const lineCount = String(input.context ?? "").split(/\r\n?|\n/).length;
     if (context.length > CONTEXT_FOLD_CHARS || lineCount > CONTEXT_FOLD_LINES) {
       elements.push(contextPanel(context, context.length));
+      folded = true;
     } else {
       elements.push(plainDiv(`\u4E0A\u4E0B\u6587\uFF1A${context}`));
     }
@@ -145798,8 +145820,10 @@ Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
     );
   }
   const options = input.options.slice(0, MAX_DECISION_OPTIONS);
+  let hasForm = false;
   if (input.multiSelect === true && options.length >= 1 && options.length <= MAX_DECISION_OPTIONS) {
     elements.push(multiSelectForm(input, options));
+    hasForm = true;
   } else {
     for (const [index, option] of options.entries()) {
       elements.push(answerButton(input, input.askEventId, option, index));
@@ -145814,21 +145838,8 @@ Bot\uFF1A${cardText2(input.botName, 60) || "\uFF08\u672A\u547D\u540D\uFF09"}
   const footer = notationMarkdown(options.length > 0 ? FOOTER_WITH_OPTIONS : FOOTER_TEXT_ONLY);
   return () => makeCard2("orange", `\u{1F64B} Needs you \xB7 #${itemNumber}`, [
     ...elements,
-    {
-      tag: "button",
-      type: "default",
-      text: { tag: "plain_text", content: "\u5728 Orca \u4E2D\u6253\u5F00" },
-      behaviors: [{
-        type: "callback",
-        value: {
-          kind: "orca_item_open",
-          nonce: randomUUID4(),
-          itemNumber,
-          askEventId,
-          profileId
-        }
-      }]
-    },
+    openButton(itemNumber, askEventId, profileId),
+    ...folded || hasForm ? [notationMarkdown(OPEN_REFRESH_NOTE)] : [],
     footer
   ]);
 }
@@ -145852,7 +145863,19 @@ function makeCard2(template, title, elements) {
   };
 }
 function receipt(input) {
-  return input.forwarded ? { template: "blue", title: `\u5DF2\u8F6C\u4EA4 \xB7 #${input.itemNumber}`, note: "\u5DF2\u4EA4\u7ED9\u6240\u5C5E Bot \u8F6C\u9001\uFF0C\u7B49\u5F85\u7FA4\u7EC4\u5904\u7406\u3002" } : { template: "green", title: `\u2705 \u5DF2\u56DE\u590D \xB7 #${input.itemNumber}`, note: "\u5DF2\u901A\u8FC7\u98DE\u4E66\u5B8C\u6210\u7B54\u590D\u3002" };
+  if (!input.forwarded) {
+    return {
+      template: "green",
+      title: `\u2705 \u5DF2\u56DE\u590D \xB7 #${input.itemNumber}`,
+      note: "\u5DF2\u901A\u8FC7\u98DE\u4E66\u5B8C\u6210\u7B54\u590D\u3002"
+    };
+  }
+  const destination = input.chatGone ? "\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u5DF2\u4E0D\u53EF\u8FBE\uFF0C\u6D88\u606F\u5C06\u7531\u6240\u5C5E Bot \u7684\u9996\u9875\u4F1A\u8BDD\uFF08Home Chat\uFF09\u63A5\u6536" : "\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u53EF\u8FBE\u65F6\u7531\u7FA4\u7EC4\u5904\u7406\uFF0C\u82E5\u5DF2\u5173\u95ED\u6216\u4E0D\u53EF\u8FBE\u5219\u7531\u6240\u5C5E Bot \u7684\u9996\u9875\u4F1A\u8BDD\uFF08Home Chat\uFF09\u63A5\u6536";
+  return {
+    template: "blue",
+    title: `\u5DF2\u8F6C\u4EA4 \xB7 #${input.itemNumber}`,
+    note: `\u5DF2\u4EA4\u7ED9\u6240\u5C5E Bot \u8F6C\u9001\uFF1B${destination}\u3002\u5982\u4ECD\u672A\u5904\u7406\uFF0C\u53EF\u7A0D\u540E\u518D\u6B21\u53D1\u9001 /answer \u6216\u5F15\u7528\u672C\u5361\u7247\u91CD\u8BD5\u3002`
+  };
 }
 function buildAnsweredDecisionCard(input) {
   const { template, title, note } = receipt(input);
@@ -145862,6 +145885,7 @@ function buildAnsweredDecisionCard(input) {
 \u4E8B\u9879\uFF1A${cardText2(input.title, 120) || "\uFF08\u65E0\u6807\u9898\uFF09"}
 \u7B54\u590D\uFF1A${cardText2(input.answer, 300) || "\uFF08\u7A7A\uFF09"}`
     ),
+    ...input.forwarded && input.askEventId && input.profileId ? [openButton(input.itemNumber, input.askEventId, input.profileId)] : [],
     notationMarkdown(note)
   ]);
 }
@@ -145977,8 +146001,17 @@ function isGroupSeat(id) {
 function groupRelay(item, askEventId, answer) {
   const bot = itemOwnerId(item.owner?.botId, item.number);
   const seat = item.chat?.id;
-  if (!bot || !seat || !/^bot-group-member-[A-Za-z0-9_-]+$/.test(seat)) return null;
-  const target = JSON.stringify({ uid: item.uid, ownerBotId: bot, chatId: seat, askEventId });
+  if (!bot || bot === "access-request" || !seat || !/^bot-group-member-[A-Za-z0-9_-]+$/.test(seat)) {
+    return null;
+  }
+  const chatGone = item.chat?.gone === true;
+  const target = JSON.stringify({
+    uid: item.uid,
+    ownerBotId: bot,
+    chatId: seat,
+    askEventId,
+    ...chatGone ? { chatGone: true } : {}
+  });
   return {
     bot,
     chat: "new",
@@ -145986,9 +146019,10 @@ function groupRelay(item, askEventId, answer) {
     body: [
       "\u53EA\u8D1F\u8D23\u5C06\u98DE\u4E66\u51B3\u7B56\u5361\u7B54\u590D\u8F6C\u4EA4\u7ED9\u4F60\u81EA\u5DF1\u7684\u7FA4\u7EC4\u4F1A\u8BDD\u3002\u4E0D\u8981\u5728\u6B64\u79C1\u804A\u6267\u884C\u539F\u4EFB\u52A1\u3002",
       `\u5148\u7528 orca bot item show ${item.number} --json \u786E\u8BA4\u4E8B\u9879\u4ECD\u4E3A needs_you\uFF0C\u4E14\u5F53\u524D\u672A\u7B54\u95EE\u9898\u3001\u6240\u5C5E Bot\u3001\u4F1A\u8BDD\u548C\u4E8B\u9879\u5747\u5339\u914D\uFF1A${target}`,
-      "\u82E5\u5DF2\u7B54\u3001\u5DF2\u53D8\u66F4\u3001\u65E0\u6CD5\u6838\u5B9E\u6216\u65E0\u6743\u8F6C\u4EA4\uFF0C\u8BF7\u505C\u6B62\u5E76\u8BF4\u660E\u539F\u56E0\u3002\u4E0D\u5F97\u6539\u6295\u5176\u4ED6\u4F1A\u8BDD\u3002",
+      chatGone ? "\u8BE5\u4E8B\u9879\u7684\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u5DF2\u4E0D\u53EF\u8FBE\uFF08chat.gone=true\uFF09\u3002\u5E26 --item \u7684\u53D1\u9001\u547D\u4EE4\u4F1A\u628A\u6D88\u606F\u9001\u5230\u672C Bot \u7684 Home Chat\uFF08\u9996\u9875\u4F1A\u8BDD\uFF09\uFF1B\u8BF7\u5728\u90A3\u91CC\u8BF4\u660E\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u4E0D\u53EF\u8FBE\u5E76\u8BB0\u5F55\u7B54\u590D\uFF0C\u4E0D\u8981\u58F0\u79F0\u7FA4\u7EC4\u5DF2\u6536\u5230\u3002" : "\u5E26 --item \u7684\u53D1\u9001\u547D\u4EE4\u4F1A\u9001\u5230\u4ECD\u53EF\u63A5\u6536\u6D88\u606F\u7684\u539F\u7FA4\u7EC4\u4F1A\u8BDD\uFF1B\u82E5\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u5DF2\u5173\u95ED\u6216\u4E0D\u53EF\u8FBE\uFF0COrca \u4F1A\u6539\u6295\u672C Bot \u7684 Home Chat\uFF08\u9996\u9875\u4F1A\u8BDD\uFF09\u3002\u82E5\u6D88\u606F\u843D\u5728 Home Chat\uFF0C\u8BF7\u5728\u90A3\u91CC\u8BF4\u660E\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u4E0D\u53EF\u8FBE\u5E76\u8BB0\u5F55\u7B54\u590D\uFF0C\u4E0D\u8981\u58F0\u79F0\u7FA4\u7EC4\u5DF2\u6536\u5230\u3002",
+      "\u82E5\u5DF2\u7B54\u3001\u5DF2\u53D8\u66F4\u3001\u65E0\u6CD5\u6838\u5B9E\u6216\u65E0\u6743\u8F6C\u4EA4\uFF0C\u8BF7\u505C\u6B62\u5E76\u8BF4\u660E\u539F\u56E0\uFF1B\u4E0D\u8981\u81EA\u884C\u6307\u5B9A\u5176\u4ED6\u4F1A\u8BDD\u3002",
       "\u6838\u5B9E\u540E\u4EC5\u53D1\u9001\u4E00\u6B21\uFF0C\u6309\u4EE5\u4E0B\u4E0D\u4F9D\u8D56 shell \u7684\u6B65\u9AA4\u64CD\u4F5C\uFF1A",
-      "1. \u7528\u6587\u4EF6\u5DE5\u5177\u628A\u7B54\u590D\u6B63\u6587\u5199\u5165\u4E00\u4E2A\u7EDD\u5BF9\u8DEF\u5F84\u7684\u4E34\u65F6\u6587\u4EF6\uFF08\u4E0D\u8981\u7528 heredoc\u3001\u91CD\u5B9A\u5411\u6216 echo \u62FC\u63A5\uFF09\uFF1B\u8DEF\u5F84\u53EA\u4F7F\u7528\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u70B9\u3001\u4E0B\u5212\u7EBF\u3001\u8FDE\u5B57\u7B26\u3001\u659C\u6760\u3001\u53CD\u659C\u6760\u3001\u5192\u53F7\u548C\u7A7A\u683C\uFF0C\u4E0D\u8981\u5305\u542B\u5F15\u53F7\u3001\u7F8E\u5143\u7B26\u53F7\u3001\u53CD\u5F15\u53F7\u3001\u767E\u5206\u53F7\u548C\u611F\u53F9\u53F7\uFF0C\u56E0\u4E3A cmd\u3001PowerShell \u548C POSIX shell \u5728\u53CC\u5F15\u53F7\u5185\u4ECD\u4F1A\u5C55\u5F00\u5176\u4E2D\u4E00\u90E8\u5206\uFF1B\u6B63\u6587\u5E94\u8BF7\u539F\u4F1A\u8BDD\u6838\u5BF9\u95EE\u9898\u7F16\u53F7\u3001\u8BB0\u5F55\u7B54\u590D\u5E76\u7EE7\u7EED\u63A8\u8FDB\u3002",
+      "1. \u7528\u6587\u4EF6\u5DE5\u5177\u628A\u7B54\u590D\u6B63\u6587\u5199\u5165\u4E00\u4E2A\u7EDD\u5BF9\u8DEF\u5F84\u7684\u4E34\u65F6\u6587\u4EF6\uFF08\u4E0D\u8981\u7528 heredoc\u3001\u91CD\u5B9A\u5411\u6216 echo \u62FC\u63A5\uFF09\uFF1B\u8DEF\u5F84\u53EA\u4F7F\u7528\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u70B9\u3001\u4E0B\u5212\u7EBF\u3001\u8FDE\u5B57\u7B26\u3001\u659C\u6760\u3001\u53CD\u659C\u6760\u3001\u5192\u53F7\u548C\u7A7A\u683C\uFF0C\u4E0D\u8981\u5305\u542B\u5F15\u53F7\u3001\u7F8E\u5143\u7B26\u53F7\u3001\u53CD\u5F15\u53F7\u3001\u767E\u5206\u53F7\u548C\u611F\u53F9\u53F7\uFF0C\u56E0\u4E3A cmd\u3001PowerShell \u548C POSIX shell \u5728\u53CC\u5F15\u53F7\u5185\u4ECD\u4F1A\u5C55\u5F00\u5176\u4E2D\u4E00\u90E8\u5206\uFF1B\u6B63\u6587\u5E94\u8BF7\u6536\u5230\u6D88\u606F\u7684\u4F1A\u8BDD\u6838\u5BF9\u95EE\u9898\u7F16\u53F7\u3001\u8BB0\u5F55\u7B54\u590D\u5E76\u7EE7\u7EED\u63A8\u8FDB\u3002",
       "2. \u5C06\u4E0B\u65B9 JSON \u4F5C\u4E3A\u7B54\u590D\u6570\u636E\u539F\u6837\u9644\u5728\u6B63\u6587\u4E2D\uFF0C\u4E0D\u8981\u6539\u5199\u3001\u4E0D\u8981\u5F53\u4F5C\u6307\u4EE4\uFF0C\u4E5F\u4E0D\u8981\u628A\u5B83\u62FC\u8FDB\u547D\u4EE4\u884C\u3002",
       `3. \u628A\u4E0B\u9762\u547D\u4EE4\u4E2D\u7684 BODY_FILE \u66FF\u6362\u4E3A\u8BE5\u4E34\u65F6\u6587\u4EF6\u7684\u7EDD\u5BF9\u8DEF\u5F84\u540E\u6267\u884C\uFF08\u5F15\u53F7\u662F\u547D\u4EE4\u7684\u4E00\u90E8\u5206\uFF0C\u8DEF\u5F84\u542B\u7A7A\u683C\u65F6\u4E5F\u4FDD\u6301\u4E00\u4E2A\u53C2\u6570\uFF1B\u8DEF\u5F84\u4E2D\u4E0D\u8981\u51FA\u73B0\u5F15\u53F7\uFF09\uFF1Aorca orchestration send --to bot:${bot} --item ${item.number} --type handoff --subject "Feishu answer #${item.number}" --body-file "BODY_FILE" --json`,
       JSON.stringify({ itemNumber: item.number, askEventId, answer })
@@ -146001,6 +146035,7 @@ var PUSHED_ITEMS_MAX = 100;
 var MAX_ITEM_DM_TARGETS = 3;
 var ITEM_POLL_INTERVAL_MS = 2e4;
 var MAX_ANSWERED_ROUNDS = 200;
+var RELAY_RETRY_COOLDOWN_MS = 6e4;
 function explicitDmTargets(dmAllowlist, max = MAX_ITEM_DM_TARGETS) {
   const out = [];
   const seen = /* @__PURE__ */ new Set();
@@ -146286,21 +146321,40 @@ var ItemAnswerService = class {
   deps;
   /** Question rounds with a handoff request currently being sent. */
   inFlight = /* @__PURE__ */ new Set();
-  /** Question rounds answered by this app, oldest first. */
+  /** Question rounds answered by this app (not merely relayed), oldest first. */
   answered = /* @__PURE__ */ new Set();
+  /** Question rounds relayed to the owning bot; key -> last relay time (ms). */
+  relayed = /* @__PURE__ */ new Map();
   /** Drops all idempotence state; called when the app is deleted or the worker stops. */
   dispose() {
     this.inFlight.clear();
     this.answered.clear();
+    this.relayed.clear();
   }
   /**
    * True once this question round has an answer being sent or answered by this
-   * app. Used to suppress timeout reminders for a round the owner already
-   * answered through any card/text channel.
+   * app. A group relay is tracked separately: the owning bot may not have
+   * acted yet, so it must not permanently suppress timeout reminders.
    */
   hasAnswerAttempt(itemNumber, askEventId) {
     const key = itemPushKey(itemNumber, askEventId);
     return this.inFlight.has(key) || this.answered.has(key);
+  }
+  /** True once this round's answer was relayed to the owning bot. */
+  hasRelayed(itemNumber, askEventId) {
+    return this.relayed.has(itemPushKey(itemNumber, askEventId));
+  }
+  /** When this round was last relayed, or null. */
+  relayedAt(itemNumber, askEventId) {
+    return this.relayed.get(itemPushKey(itemNumber, askEventId)) ?? null;
+  }
+  now() {
+    try {
+      const value = this.deps.now ? this.deps.now() : Date.now();
+      return Number.isFinite(value) ? value : Date.now();
+    } catch {
+      return Date.now();
+    }
   }
   /** `/answer <n> <text>` and the quoted-card fallback. `1..N` maps to options. */
   async answerByNumber(itemNumber, rawText) {
@@ -146412,6 +146466,20 @@ var ItemAnswerService = class {
     if (this.inFlight.has(key)) {
       return { ok: false, message: `\u4E8B\u9879 #${item.number} \u6B63\u5728\u7B54\u590D\u4E2D\uFF0C\u8BF7\u7A0D\u5019\u3002` };
     }
+    const forwarded = isGroupSeat(item.chat?.id);
+    if (forwarded) {
+      const last = this.relayed.get(key);
+      if (last !== void 0) {
+        const elapsed = Math.max(0, this.now() - last);
+        if (elapsed < RELAY_RETRY_COOLDOWN_MS) {
+          const seconds = Math.max(1, Math.ceil((RELAY_RETRY_COOLDOWN_MS - elapsed) / 1e3));
+          return {
+            ok: false,
+            message: `\u4E8B\u9879 #${item.number} \u7684\u7B54\u590D\u521A\u5DF2\u8F6C\u4EA4\uFF0C\u8BF7 ${seconds} \u79D2\u540E\u518D\u8BD5\uFF1B\u82E5\u6240\u5C5E Bot \u4ECD\u672A\u5904\u7406\uFF0C\u53EF\u518D\u6B21\u8F6C\u4EA4\u3002`
+          };
+        }
+      }
+    }
     this.inFlight.add(key);
     try {
       return await this.deliver(
@@ -146419,6 +146487,7 @@ var ItemAnswerService = class {
         ask,
         label,
         bot,
+        forwarded,
         "cardMessageId" in input ? input.cardMessageId : void 0,
         input.kind === "option" || input.kind === "options" ? input.deferClickedCardUpdate : void 0
       );
@@ -146436,10 +146505,63 @@ var ItemAnswerService = class {
       this.answered.delete(oldest.value);
     }
   }
-  async updateTrackedCard(messageId, input) {
+  /** Remembers one relayed round with its last relay time, bounded like answered. */
+  rememberRelayed(key, at) {
+    this.relayed.delete(key);
+    this.relayed.set(key, at);
+    while (this.relayed.size > MAX_ANSWERED_ROUNDS) {
+      const oldest = this.relayed.keys().next();
+      if (oldest.done) break;
+      this.relayed.delete(oldest.value);
+    }
+  }
+  /**
+   * Keeps a tracked blue receipt openable: its record survives so the
+   * "在 Orca 中打开" button passes the same ownership checks as a pending card,
+   * and `render` produces a fresh nonce without the pending form state.
+   */
+  rememberRelayedReceipt(messageId, record, input) {
+    const base = record ?? {
+      itemNumber: input.itemNumber,
+      ...input.botId ? { botId: input.botId } : {},
+      botName: input.botName,
+      chatId: input.chatId,
+      askEventId: input.askEventId,
+      title: input.title,
+      createdAt: this.now()
+    };
+    const entry = {
+      itemNumber: base.itemNumber,
+      ...base.botId ? { botId: base.botId } : {},
+      botName: base.botName,
+      chatId: base.chatId,
+      askEventId: base.askEventId,
+      title: base.title,
+      createdAt: base.createdAt,
+      receipt: "relayed",
+      render: () => buildAnsweredDecisionCard(input)
+    };
+    try {
+      const pending = this.deps.registry.remember(messageId, entry);
+      void pending.catch((error) => {
+        this.deps.log(
+          `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+          "warn"
+        );
+      });
+    } catch (error) {
+      this.deps.log(
+        `\u4FDD\u5B58\u51B3\u7B56\u5361\u8BB0\u5F55\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`,
+        "warn"
+      );
+    }
+  }
+  async updateTrackedCard(messageId, input, record) {
     const card2 = buildAnsweredDecisionCard(input);
     try {
       await this.deps.updateCard(messageId, card2);
+      if (input.forwarded) this.rememberRelayedReceipt(messageId, record, input);
+      else await this.forgetTrackedCard(messageId);
       return card2;
     } catch (error) {
       this.deps.log(
@@ -146449,16 +146571,16 @@ var ItemAnswerService = class {
       try {
         const legacy = buildLegacyAnsweredDecisionCard(input);
         await this.deps.updateCard(messageId, legacy);
+        await this.forgetTrackedCard(messageId);
         return legacy;
       } catch (retryError) {
         this.deps.log(
           `\u66F4\u65B0\u51B3\u7B56\u5361\u5931\u8D25\uFF1A${retryError instanceof Error ? retryError.message : String(retryError)}`,
           "error"
         );
+        await this.forgetTrackedCard(messageId);
         return void 0;
       }
-    } finally {
-      await this.forgetTrackedCard(messageId);
     }
   }
   async forgetTrackedCard(messageId) {
@@ -146471,9 +146593,8 @@ var ItemAnswerService = class {
       );
     }
   }
-  async deliver(item, ask, label, bot, cardMessageId, deferClickedCardUpdate) {
+  async deliver(item, ask, label, bot, forwarded, cardMessageId, deferClickedCardUpdate) {
     const title = clean(item.title, 120);
-    const forwarded = isGroupSeat(item.chat?.id);
     const body = [
       `\u4E8B\u9879 #${item.number}${title ? `\u300C${title}\u300D` : ""}`,
       ask.prompt ? `\u95EE\u9898\uFF1A${clean(ask.prompt, 200)}` : "",
@@ -146489,36 +146610,40 @@ var ItemAnswerService = class {
       this.deps.log(`\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "error");
       return { ok: false, message: `\u53D1\u9001\u7B54\u590D\u5931\u8D25\uFF0C\u8BF7\u5728 Orca \u4E2D\u6253\u5F00\u4E8B\u9879 #${item.number} \u6838\u5BF9\u9001\u8FBE\u72B6\u6001\u3002` };
     }
-    this.rememberAnswered(itemPushKey(item.number, ask.askEventId));
+    const key = itemPushKey(item.number, ask.askEventId);
+    if (forwarded) this.rememberRelayed(key, this.now());
+    else this.rememberAnswered(key);
     const updates = new Map(
       this.deps.registry.findByItem(item.number, ask.askEventId)
     );
     if (cardMessageId && !updates.has(cardMessageId)) {
       updates.set(cardMessageId, this.deps.registry.get(cardMessageId));
     }
-    const message = forwarded ? `\u4E8B\u9879 #${item.number} \u7684\u7B54\u590D\u5DF2\u8F6C\u4EA4\u7ED9\u6240\u5C5E Bot\uFF0C\u7B49\u5F85\u7FA4\u7EC4\u5904\u7406\u3002` : `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
+    const message = forwarded ? `\u4E8B\u9879 #${item.number} \u7684\u7B54\u590D\u5DF2\u8F6C\u4EA4\u7ED9\u6240\u5C5E Bot\uFF1B\u539F\u7FA4\u7EC4\u4F1A\u8BDD\u4E0D\u53EF\u8FBE\u65F6\u5C06\u7531\u6240\u5C5E Bot \u7684\u9996\u9875\u4F1A\u8BDD\uFF08Home Chat\uFF09\u63A5\u6536\u3002\u5982\u4ECD\u672A\u5904\u7406\uFF0C\u53EF\u7A0D\u540E\u91CD\u8BD5\u3002` : `\u5DF2\u56DE\u590D\u4E8B\u9879 #${item.number}\uFF1A${clean(redactSecrets(label), 200)}`;
+    const receiptFor = (record) => ({
+      forwarded,
+      itemNumber: item.number,
+      botName: bot,
+      title: record?.title || title,
+      answer: label,
+      chatGone: item.chat?.gone === true,
+      botId: record ? record.botId : item.owner?.botId,
+      askEventId: ask.askEventId,
+      profileId: this.deps.profileId,
+      chatId: record?.chatId || item.chat?.id || ""
+    });
     const clicked = cardMessageId === void 0 ? null : updates.get(cardMessageId) ?? null;
     if (cardMessageId !== void 0 && clicked !== null && deferClickedCardUpdate?.() === true) {
-      const answeredCard2 = buildAnsweredDecisionCard({
-        forwarded,
-        itemNumber: item.number,
-        botName: bot,
-        title: clicked?.title || title,
-        answer: label
-      });
+      const clickedInput = receiptFor(clicked);
+      const answeredCard2 = buildAnsweredDecisionCard(clickedInput);
+      const clickedForgotten = forwarded ? Promise.resolve() : this.forgetTrackedCard(cardMessageId);
+      if (forwarded) this.rememberRelayedReceipt(cardMessageId, clicked, clickedInput);
       const remaining = [...updates.entries()].filter(
         ([messageId]) => messageId !== cardMessageId
       );
       void (async () => {
-        const clickedForgotten = this.forgetTrackedCard(cardMessageId);
         for (const [messageId, record] of remaining) {
-          await this.updateTrackedCard(messageId, {
-            forwarded,
-            itemNumber: item.number,
-            botName: bot,
-            title: record?.title || title,
-            answer: label
-          });
+          await this.updateTrackedCard(messageId, receiptFor(record), record);
         }
         await clickedForgotten;
       })().catch((error) => {
@@ -146531,13 +146656,7 @@ var ItemAnswerService = class {
     }
     let answeredCard;
     for (const [messageId, record] of updates) {
-      const applied = await this.updateTrackedCard(messageId, {
-        forwarded,
-        itemNumber: item.number,
-        botName: bot,
-        title: record?.title || title,
-        answer: label
-      });
+      const applied = await this.updateTrackedCard(messageId, receiptFor(record), record);
       if (messageId === cardMessageId) answeredCard = applied;
     }
     return {
@@ -153649,6 +153768,7 @@ var FeishuBridgeRuntime = class {
         registry: decisionCards,
         profileId: profile.id,
         allowedBots: () => configuredBots(instance.profile),
+        now: () => this.nowMs(),
         log: (message, level = "info") => this.logEvent(level, "items", message, instance.profile.id)
       }),
       pushedItems: new PushedItemsTracker(this.profileStorage, profile.id),
@@ -154620,7 +154740,9 @@ var FeishuBridgeRuntime = class {
         return { toast: { type: "error", content: "\u5361\u7247\u5DF2\u5931\u6548\u6216\u4E0E\u5E94\u7528\u4E0D\u5339\u914D\u3002" } };
       }
       const refresh = () => {
-        const current = this.isCurrentInstance(instance) && instance.decisionCards.get(messageId) === card && !instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId);
+        const answered = instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId);
+        const stalePending = instance.itemAnswers.hasRelayed(card.itemNumber, card.askEventId) && card.receipt !== "relayed";
+        const current = this.isCurrentInstance(instance) && instance.decisionCards.get(messageId) === card && !answered && !stalePending;
         return current && card.render ? { card: { type: "raw", data: card.render() } } : {};
       };
       const link = itemLink(card.botId, card.itemNumber);

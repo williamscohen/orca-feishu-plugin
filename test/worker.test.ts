@@ -82,6 +82,31 @@ function rawOpenCard(response: OpenActionResponse | undefined): object {
   return response!.card!.data
 }
 
+function cardElements(card: unknown): Array<Record<string, unknown>> {
+  return (card as { body: { elements: Array<Record<string, unknown>> } }).body.elements
+}
+
+function cardFormCheckers(card: unknown): Array<Record<string, unknown>> {
+  const form = cardElements(card).find((element) => element.tag === 'form')
+  assert.ok(form, 'expected a multi-select form')
+  return ((form.elements as Array<Record<string, unknown>>) ?? []).filter(
+    (element) => element.tag === 'checker'
+  )
+}
+
+function cardFoldPanel(card: unknown): Record<string, unknown> {
+  const panel = cardElements(card).find((element) => element.tag === 'collapsible_panel')
+  assert.ok(panel, 'expected a folded context panel')
+  return panel
+}
+
+function answerActionValues(card: unknown): unknown[] {
+  return cardElements(card)
+    .flatMap((element) => (element.behaviors as Array<{ value: Record<string, unknown> }>) ?? [])
+    .filter((behavior) => behavior.value.kind === 'orca_item_answer')
+    .map((behavior) => behavior.value)
+}
+
 /** Rejects instead of hanging when a callback ignores its response budget. */
 function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -1979,6 +2004,485 @@ test('a slow open that finishes after the callback budget is treated as a failur
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()
+  }
+})
+
+test('a blue relay receipt keeps a working open button with the same guards', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question',
+    status: 'needs_you',
+    chat: { id: 'bot-group-member-seat' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  })
+  const opened: string[] = []
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    overrides: { openItemLink: async (url: string) => { opened.push(url) } }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const answer = (await main.dispatchCardActionForTest('default', {
+      messageId: sent.messageId,
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })) as OpenActionResponse | undefined
+    assert.equal(answer?.toast?.type, 'success')
+    const receipt = rawOpenCard(answer)
+    assert.equal((receipt as { header: { template: string } }).header.template, 'blue')
+    assert.match(JSON.stringify(receipt), /首页会话（Home Chat）/)
+    assert.doesNotMatch(JSON.stringify(receipt), /等待群组处理/)
+    const firstOpen = openActionValue(receipt)
+
+    const clickOpen = (
+      patch: Record<string, unknown> = {},
+      openId = 'ou_user',
+      messageId = sent.messageId
+    ) =>
+      main.dispatchCardActionForTest('default', {
+        messageId,
+        operator: { openId },
+        action: { value: { ...firstOpen, ...patch } }
+      }) as Promise<OpenActionResponse | undefined>
+
+    const stranger = await clickOpen({}, 'ou_stranger')
+    assert.equal(stranger?.toast?.type, 'error')
+    assert.equal(stranger?.toast?.content, '无权打开此事项。')
+    assert.equal(stranger?.card, undefined)
+    assert.equal((await clickOpen({ profileId: 'other' }))?.toast?.content, '卡片已失效或与应用不匹配。')
+    assert.equal((await clickOpen({ itemNumber: 43 }))?.toast?.content, '卡片已失效或与应用不匹配。')
+    assert.equal((await clickOpen({ askEventId: 'evt-2' }))?.toast?.content, '卡片已失效或与应用不匹配。')
+    assert.deepEqual(opened, [])
+
+    const refreshed = await clickOpen()
+    assert.equal(refreshed?.toast?.type, 'success')
+    assert.deepEqual(opened, ['orca://bot/owner-1?botItem=42'])
+    const refreshedCard = rawOpenCard(refreshed)
+    assert.equal((refreshedCard as { header: { template: string } }).header.template, 'blue')
+    const next = openActionValue(refreshedCard)
+    assert.notEqual(next.nonce, firstOpen.nonce)
+
+    // The rotated nonce keeps working on the same receipt.
+    const again = await clickOpen(next)
+    assert.equal(again?.toast?.type, 'success')
+    assert.notEqual(openActionValue(rawOpenCard(again)).nonce, next.nonce)
+    assert.equal(opened.length, 2)
+    assert.equal(cli.calls.handoffs.length, 1)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a blue relay receipt without a valid botId falls back to the search hint and refreshes', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question',
+    status: 'needs_you',
+    chat: { id: 'bot-group-member-seat' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  })
+  const opened: string[] = []
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    storage: {
+      decisionCards: {
+        om_old: {
+          itemNumber: 42,
+          botName: 'TestBot',
+          chatId: 'bot-group-member-seat',
+          askEventId: 'evt-1',
+          title: 'Old card',
+          createdAt: 1
+        }
+      }
+    },
+    overrides: { openItemLink: async (url: string) => { opened.push(url) } }
+  })
+  try {
+    // The old persisted card has no botId, but the item still relays with its
+    // current owner; the receipt inherits the old card's missing botId.
+    const answer = (await main.dispatchCardActionForTest('default', {
+      messageId: 'om_old',
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })) as OpenActionResponse | undefined
+    assert.equal(answer?.toast?.type, 'success')
+    const open = openActionValue(rawOpenCard(answer))
+    const failed = (await main.dispatchCardActionForTest('default', {
+      messageId: 'om_old',
+      operator: { openId: 'ou_user' },
+      action: { value: open }
+    })) as OpenActionResponse | undefined
+    assert.equal(failed?.toast?.type, 'error')
+    assert.match(failed?.toast?.content ?? '', /搜索 #42/)
+    assert.deepEqual(opened, [])
+    const refreshed = rawOpenCard(failed)
+    assert.equal((refreshed as { header: { template: string } }).header.template, 'blue')
+    assert.notEqual(openActionValue(refreshed).nonce, open.nonce)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('an open that finishes after a concurrent answer never overwrites the receipt', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli({
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question',
+    status: 'needs_you',
+    chat: { id: 'bot-group-member-seat' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  })
+  let releaseOpen!: () => void
+  const openGate = new Promise<void>((resolve) => {
+    releaseOpen = resolve
+  })
+  const opened: string[] = []
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    overrides: {
+      openItemLink: async (url: string) => {
+        opened.push(url)
+        await openGate
+      }
+    }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const pendingOpen = main.dispatchCardActionForTest('default', {
+      messageId: sent.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value: openActionValue(sent.input.card) }
+    }) as Promise<OpenActionResponse | undefined>
+    const answer = (await main.dispatchCardActionForTest('default', {
+      messageId: sent.messageId,
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })) as OpenActionResponse | undefined
+    assert.equal(answer?.toast?.type, 'success')
+    assert.equal((rawOpenCard(answer) as { header: { template: string } }).header.template, 'blue')
+    releaseOpen()
+    const openResponse = await pendingOpen
+    assert.equal(openResponse?.toast?.type, 'success')
+    assert.equal(opened.length, 1)
+    // No refreshed card in the open response, so the blue receipt stays put.
+    assert.equal(openResponse?.card, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('an open refresh is suppressed while the same round is answering', async () => {
+  const channel = fakeChannel([])
+  const row = {
+    uid: 'u1',
+    number: 42,
+    owner: { name: 'TestBot', botId: 'owner-1' },
+    title: 'Question',
+    status: 'needs_you',
+    chat: { id: 'bot-group-member-seat' },
+    question: null,
+    version: 4,
+    lastEventId: 'evt-1',
+    updatedAt: 1
+  }
+  const base = fakeCli(row)
+  let releaseHandoff!: () => void
+  const handoffGate = new Promise<void>((resolve) => {
+    releaseHandoff = resolve
+  })
+  const handoffEntered = deferred()
+  const cli = {
+    calls: base.calls,
+    cli: {
+      ...base.cli,
+      async sendHandoff(input: { bot: string; subject: string; body: string }) {
+        base.calls.handoffs.push(input)
+        handoffEntered.resolve()
+        await handoffGate
+      }
+    }
+  }
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    overrides: { openItemLink: async () => {} }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const sent = channel.sent.find((record) => record.input.card)!
+    const answering = main.dispatchCardActionForTest('default', {
+      messageId: sent.messageId,
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    }) as Promise<OpenActionResponse | undefined>
+    await handoffEntered.promise
+    const openResponse = (await main.dispatchCardActionForTest('default', {
+      messageId: sent.messageId,
+      operator: { openId: 'ou_user' },
+      action: { value: openActionValue(sent.input.card) }
+    })) as OpenActionResponse | undefined
+    assert.equal(openResponse?.toast?.type, 'success')
+    assert.equal(openResponse?.card, undefined, 'an in-flight answer blocks the refresh')
+    releaseHandoff()
+    const answered = await answering
+    assert.equal(answered?.toast?.type, 'success')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('a persisted card without render still opens after a restart', async () => {
+  const channel = fakeChannel([])
+  const cli = fakeCli(needsYouRow({ owner: { name: 'TestBot', botId: 'owner-1' } }))
+  const opened: string[] = []
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    storage: {
+      decisionCards: {
+        om_persisted: {
+          itemNumber: 42,
+          botId: 'owner-1',
+          botName: 'TestBot',
+          chatId: 'chat-1',
+          askEventId: 'evt-1',
+          title: 'Persisted',
+          createdAt: 1
+        }
+      }
+    },
+    overrides: { openItemLink: async (url: string) => { opened.push(url) } }
+  })
+  try {
+    const response = (await main.dispatchCardActionForTest('default', {
+      messageId: 'om_persisted',
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_open',
+          nonce: 'n1',
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default'
+        }
+      }
+    })) as OpenActionResponse | undefined
+    assert.equal(response?.toast?.type, 'success')
+    assert.deepEqual(opened, ['orca://bot/owner-1?botItem=42'])
+    // The restart dropped `render`, so there is no card to refresh.
+    assert.equal(response?.card, undefined)
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('opening a multi-select card resets its checkers and fold on every outcome', async () => {
+  const longContext = '上下文'.repeat(100)
+  const cases: Array<{
+    name: string
+    botId?: string
+    open: () => Promise<void>
+    budgetMs?: number
+    toast: 'success' | 'error'
+  }> = [
+    { name: 'success', botId: 'owner-1', open: async () => {}, toast: 'success' },
+    {
+      name: 'failure',
+      botId: 'owner-1',
+      open: async () => {
+        throw new Error('no launcher')
+      },
+      toast: 'error'
+    },
+    {
+      name: 'timeout',
+      botId: 'owner-1',
+      open: () => new Promise<void>(() => {}),
+      budgetMs: 20,
+      toast: 'error'
+    },
+    { name: 'invalid botId', open: async () => {}, toast: 'error' }
+  ]
+  for (const testCase of cases) {
+    const channel = fakeChannel([])
+    const row = needsYouRow({
+      owner: { name: 'TestBot', ...(testCase.botId ? { botId: testCase.botId } : {}) },
+      chat: { id: 'chat-1' }
+    })
+    const base = fakeCli(row, { multiSelect: true })
+    const cli = {
+      calls: base.calls,
+      cli: {
+        ...base.cli,
+        async showItem() {
+          const detail = await base.cli.showItem()
+          return detail && detail.ask
+            ? { ...detail, ask: { ...detail.ask, context: longContext } }
+            : detail
+        }
+      }
+    }
+    let openCalls = 0
+    const { worker } = await connectedWorker({
+      channel,
+      cli,
+      overrides: {
+        ...(testCase.budgetMs ? { cardActionBudgetMs: testCase.budgetMs } : {}),
+        openItemLink: async () => {
+          openCalls += 1
+          await testCase.open()
+        }
+      }
+    })
+    try {
+      await main.pollItemsOnceForTest()
+      const sent = channel.sent.find((record) => record.input.card)!
+      const initial = sent.input.card
+      assert.equal(cardFormCheckers(initial).every((checker) => checker.checked === false), true)
+      assert.equal(cardFoldPanel(initial).expanded, false)
+      assert.match(JSON.stringify(initial), /重置未提交的多选勾选与上下文折叠状态/)
+      const initialOpen = openActionValue(initial)
+      const response = (await main.dispatchCardActionForTest('default', {
+        messageId: sent.messageId,
+        operator: { openId: 'ou_user' },
+        action: { value: initialOpen }
+      })) as OpenActionResponse | undefined
+      assert.equal(response?.toast?.type, testCase.toast, testCase.name)
+      if (testCase.name === 'invalid botId') {
+        assert.equal(openCalls, 0, testCase.name)
+        assert.match(response?.toast?.content ?? '', /搜索 #42/)
+      } else {
+        assert.equal(openCalls, 1, testCase.name)
+      }
+      const refreshed = rawOpenCard(response)
+      const nextOpen = openActionValue(refreshed)
+      assert.notEqual(nextOpen.nonce, initialOpen.nonce, testCase.name)
+      assert.equal(cardFormCheckers(refreshed).every((checker) => checker.checked === false), true)
+      assert.equal(cardFoldPanel(refreshed).expanded, false)
+      assert.match(JSON.stringify(refreshed), /重置未提交的多选勾选与上下文折叠状态/)
+    } finally {
+      main.resetRuntimeOverrides()
+      await worker.deactivate()
+    }
+  }
+})
+
+test('refreshing the card keeps every answer button callback value identical', async () => {
+  const cases: Array<{
+    name: string
+    open: () => Promise<void>
+    budgetMs?: number
+    toast: 'success' | 'error'
+  }> = [
+    { name: 'success', open: async () => {}, toast: 'success' },
+    {
+      name: 'failure',
+      open: async () => {
+        throw new Error('no launcher')
+      },
+      toast: 'error'
+    },
+    {
+      name: 'timeout',
+      open: () => new Promise<void>(() => {}),
+      budgetMs: 20,
+      toast: 'error'
+    }
+  ]
+  for (const testCase of cases) {
+    const channel = fakeChannel([])
+    const cli = fakeCli(needsYouRow({ owner: { name: 'TestBot', botId: 'owner-1' } }))
+    const { worker } = await connectedWorker({
+      channel,
+      cli,
+      overrides: {
+        ...(testCase.budgetMs ? { cardActionBudgetMs: testCase.budgetMs } : {}),
+        openItemLink: testCase.open
+      }
+    })
+    try {
+      await main.pollItemsOnceForTest()
+      const sent = channel.sent.find((record) => record.input.card)!
+      const before = answerActionValues(sent.input.card)
+      assert.equal(before.length, 2, testCase.name)
+      const initialOpen = openActionValue(sent.input.card)
+      const response = (await main.dispatchCardActionForTest('default', {
+        messageId: sent.messageId,
+        operator: { openId: 'ou_user' },
+        action: { value: initialOpen }
+      })) as OpenActionResponse | undefined
+      assert.equal(response?.toast?.type, testCase.toast, testCase.name)
+      const refreshed = rawOpenCard(response)
+      assert.deepEqual(answerActionValues(refreshed), before, testCase.name)
+      assert.notEqual(openActionValue(refreshed).nonce, initialOpen.nonce, testCase.name)
+    } finally {
+      main.resetRuntimeOverrides()
+      await worker.deactivate()
+    }
   }
 })
 
@@ -12955,6 +13459,61 @@ test('A2 on-timeout skips a card after an answer attempt in the same round', asy
     await main.pollItemsOnceForTest()
     assert.equal(urgent.calls.length, 0, 'an answer in the same round suppresses urgent')
     assert.equal(cli.calls.showItem, showItemBefore, 'no re-read once the round was answered')
+  } finally {
+    main.resetRuntimeOverrides()
+    await worker.deactivate()
+  }
+})
+
+test('A2 a relayed group round still gets its one on-timeout urgent reminder', async () => {
+  const row = needsYouRow({
+    owner: { name: 'TestBot', botId: 'owner-1' },
+    chat: { id: 'bot-group-member-seat' }
+  })
+  const channel = fakeChannel([])
+  const urgent = urgentRawClient(async () => ({ code: 0 }))
+  channel.channel.rawClient = urgent.rawClient
+  const cli = fakeCli(row)
+  let now = 5_000_000
+  const { worker } = await connectedWorker({
+    channel,
+    cli,
+    config: { needsYouUrgentMode: 'on-timeout', needsYouUrgentAfterMinutes: 1 },
+    overrides: { now: () => now }
+  })
+  try {
+    await main.pollItemsOnceForTest()
+    const cardSend = channel.sent.find((record) => record.input.card)
+    assert.ok(cardSend)
+    const response = (await main.dispatchCardActionForTest('default', {
+      messageId: cardSend.messageId,
+      operator: { openId: 'ou_user' },
+      action: {
+        value: {
+          kind: 'orca_item_answer',
+          optionIndex: 0,
+          itemNumber: 42,
+          askEventId: 'evt-1',
+          profileId: 'default',
+          botName: 'TestBot'
+        }
+      }
+    })) as { toast?: { type: string } } | undefined
+    assert.equal(response?.toast?.type, 'success')
+    assert.equal(urgent.calls.length, 0)
+
+    now += 60_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 1, 'a relay does not suppress the timeout reminder')
+    assert.deepEqual(urgent.calls[0], {
+      path: { message_id: cardSend.messageId },
+      params: { user_id_type: 'open_id' },
+      data: { user_id_list: ['ou_user'] }
+    })
+
+    now += 60_000
+    await main.pollItemsOnceForTest()
+    assert.equal(urgent.calls.length, 1, 'the reminder is never repeated')
   } finally {
     main.resetRuntimeOverrides()
     await worker.deactivate()
