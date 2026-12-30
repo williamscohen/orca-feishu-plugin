@@ -6,7 +6,8 @@ import {
   DecisionCardRegistry,
   buildAnsweredDecisionCard,
   buildDecisionCard,
-  buildLegacyAnsweredDecisionCard
+  buildLegacyAnsweredDecisionCard,
+  prepareDecisionCard
 } from '../src/decision-card'
 import { decisionCardsKeyForProfile } from '../src/config'
 import { memoryStorage } from './helpers'
@@ -36,6 +37,18 @@ function buttons(card: object): Element[] {
 
 function allText(card: object): string {
   return JSON.stringify(card)
+}
+
+function answerValues(card: object): unknown[] {
+  return buttons(card).map((button) => button.behaviors?.[0]?.value)
+}
+
+function openValue(card: object): Record<string, unknown> {
+  const value = bodyElements(card)
+    .flatMap((element) => element.behaviors ?? [])
+    .find((behavior) => behavior.value.kind === 'orca_item_open')
+  assert.ok(value)
+  return value.value
 }
 
 function input(overrides: Partial<Parameters<typeof buildDecisionCard>[0]> = {}) {
@@ -214,6 +227,97 @@ test('the legacy answered card keeps the v1 shape for pre-upgrade cards', () => 
   assert.match(allText(card), /答复：Ship it/)
   assert.equal(card.elements.some((element) => element.tag === 'note'), true)
   assert.equal(card.elements.some((element) => element.tag === 'action'), false)
+})
+
+test('the blue relay receipt keeps a local open action and states the real destination', () => {
+  const input = {
+    forwarded: true,
+    itemNumber: 12,
+    botName: 'TestBot',
+    title: 'A decision',
+    answer: 'Ship it',
+    askEventId: 'e12',
+    profileId: 'default'
+  }
+  const card = buildAnsweredDecisionCard(input)
+  assert.equal(cardHeader(card).template, 'blue')
+  assert.match(cardHeader(card).title.content, /已转交 · #12/)
+  assert.match(allText(card), /原群组会话可达时由群组处理/)
+  assert.match(allText(card), /若已关闭或不可达则由所属 Bot 的首页会话（Home Chat）接收/)
+  assert.match(allText(card), /再次发送 \/answer 或引用本卡片重试/)
+  assert.doesNotMatch(allText(card), /等待群组处理/)
+  // The open action is the only button; the answer buttons stay gone.
+  assert.equal(buttons(card).length, 0)
+  const open = openValue(card)
+  assert.deepEqual(Object.keys(open).sort(), ['askEventId', 'itemNumber', 'kind', 'nonce', 'profileId'])
+  assert.equal(open.kind, 'orca_item_open')
+  assert.equal(open.itemNumber, 12)
+  assert.equal(open.askEventId, 'e12')
+  assert.equal(open.profileId, 'default')
+  assert.ok(typeof open.nonce === 'string' && open.nonce.length > 0)
+  // Each rebuild rotates the nonce so the SDK does not drop a repeated open.
+  assert.notEqual(openValue(buildAnsweredDecisionCard(input)).nonce, open.nonce)
+
+  const gone = buildAnsweredDecisionCard({ ...input, chatGone: true })
+  assert.match(allText(gone), /原群组会话已不可达，消息将由所属 Bot 的首页会话（Home Chat）接收/)
+  assert.doesNotMatch(allText(gone), /等待群组处理/)
+})
+
+test('the legacy Card 1.0 blue relay receipt keeps the v1 shape and Home Chat note', () => {
+  const card = buildLegacyAnsweredDecisionCard({
+    forwarded: true,
+    itemNumber: 12,
+    botName: 'TestBot',
+    title: 'A decision',
+    answer: 'Ship it'
+  }) as {
+    config: { wide_screen_mode: boolean }
+    header: { template: string; title: { content: string } }
+    elements: Element[]
+  }
+  assert.equal(card.config.wide_screen_mode, true)
+  assert.equal(card.header.template, 'blue')
+  assert.match(card.header.title.content, /已转交 · #12/)
+  const text = JSON.stringify(card)
+  assert.match(text, /首页会话（Home Chat）/)
+  assert.doesNotMatch(text, /等待群组处理/)
+  assert.equal(card.elements.some((element) => element.tag === 'note'), true)
+  assert.equal(card.elements.some((element) => element.tag === 'action'), false)
+  assert.equal(text.includes('orca_item_open'), false)
+})
+
+test('cards with a form or folded context warn that open refresh resets drafts', () => {
+  const simple = buildDecisionCard(input({ context: '短上下文' }))
+  assert.equal(allText(simple).includes('重置未提交的多选勾选'), false)
+
+  const multi = buildDecisionCard(input({ multiSelect: true }))
+  assert.match(allText(multi), /点击「在 Orca 中打开」会刷新卡片，并重置未提交的多选勾选与上下文折叠状态/)
+
+  const folded = buildDecisionCard(input({ context: '长'.repeat(161) }))
+  assert.match(allText(folded), /点击「在 Orca 中打开」会刷新卡片，并重置未提交的多选勾选与上下文折叠状态/)
+})
+
+test('re-rendering resets checker and fold state while answer callbacks stay identical', () => {
+  const renderMulti = prepareDecisionCard(
+    input({ context: '长'.repeat(161), multiSelect: true })
+  )
+  const firstMulti = renderMulti()
+  const secondMulti = renderMulti()
+  for (const card of [firstMulti, secondMulti]) {
+    const form = bodyElements(card).find((element) => element.tag === 'form')!
+    const checkers = (form.elements ?? []).filter((element) => element.tag === 'checker')
+    assert.ok(checkers.length > 0)
+    assert.equal(checkers.every((checker) => checker.checked === false), true)
+    const panel = bodyElements(card).find((element) => element.tag === 'collapsible_panel')!
+    assert.equal(panel.expanded, false)
+  }
+  assert.notEqual(openValue(firstMulti).nonce, openValue(secondMulti).nonce)
+
+  const renderSingle = prepareDecisionCard(input())
+  const firstSingle = renderSingle()
+  const secondSingle = renderSingle()
+  assert.deepEqual(answerValues(firstSingle), answerValues(secondSingle))
+  assert.notEqual(openValue(firstSingle).nonce, openValue(secondSingle).nonce)
 })
 
 test('the tracked-card registry is bounded and can forget one card', () => {

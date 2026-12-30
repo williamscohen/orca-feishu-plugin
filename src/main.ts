@@ -1026,6 +1026,7 @@ class FeishuBridgeRuntime {
         registry: decisionCards,
         profileId: profile.id,
         allowedBots: () => configuredBots(instance.profile),
+        now: () => this.nowMs(),
         log: (message, level = 'info') =>
           this.logEvent(level, 'items', message, instance.profile.id)
       }),
@@ -2207,9 +2208,16 @@ class FeishuBridgeRuntime {
       // Rotate the open action's nonce on every non-answer outcome (success,
       // failure or timeout), but never replace a receipt if an answer raced it.
       const refresh = () => {
+        const answered = instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)
+        // A pending record must never replace a relay receipt produced by a
+        // concurrent answer; a receipt record renders a fresh receipt instead.
+        const stalePending =
+          instance.itemAnswers.hasRelayed(card.itemNumber, card.askEventId) &&
+          card.receipt !== 'relayed'
         const current = this.isCurrentInstance(instance) &&
           instance.decisionCards.get(messageId) === card &&
-          !instance.itemAnswers.hasAnswerAttempt(card.itemNumber, card.askEventId)
+          !answered &&
+          !stalePending
         return current && card.render ? { card: { type: 'raw' as const, data: card.render() } } : {}
       }
       const link = itemLink(card.botId, card.itemNumber)

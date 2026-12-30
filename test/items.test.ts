@@ -130,6 +130,16 @@ test('show parsing uses the newest unanswered ask and skips answered rounds', ()
   )
 })
 
+test('the item parsers keep the confirmed chat.gone flag', () => {
+  const goneItem = { ...item(), chat: { id: 'bot-group-member-seat', gone: true } }
+  const items = parseItemListResult({ botId: 'bot-1', botName: BOT, items: [goneItem] })
+  assert.equal(items[0]!.chat?.gone, true)
+  const detailView = parseItemDetailResult({ item: goneItem, events: [askEvent('e9')] })
+  assert.equal(detailView?.item.chat?.gone, true)
+  const reachable = parseItemDetailResult({ item: item(), events: [askEvent('e9')] })
+  assert.equal(reachable?.item.chat?.gone, undefined)
+})
+
 test('only explicit ou_ owner DMs are card targets', () => {
   assert.deepEqual(
     explicitDmTargets(['*', 'ou_a', 'ou_a', 'ou_b', 'oc_group', 'ou_c', 'ou_d']),
@@ -253,6 +263,8 @@ function service(
     failUpdateCardTimes?: number
     /** Fails every update, including the legacy retry. */
     failAllUpdateCards?: boolean
+    /** Test clock for the relay cool-down. */
+    now?: () => number
   } = {}
 ) {
   const handoffs: Array<{ bot: string; chat: string; subject: string; body: string }> = []
@@ -281,6 +293,7 @@ function service(
     registry,
     profileId: 'default',
     allowedBots: () => options.allowedBots ?? [BOT],
+    ...(options.now ? { now: options.now } : {}),
     log: (message, level) => {
       logs.push(message)
       logEntries.push({ message, level })
@@ -407,6 +420,226 @@ test('group relay instructions are shell-independent and keep the answer JSON ou
   const resolved = command.replace('"BODY_FILE"', `"${spacedPath}"`)
   assert.match(resolved, /--body-file "C:\\Temp\\orca answer\\body file\.txt" --json/)
   assert.equal(lines.at(-1), JSON.stringify({ itemNumber: 42, askEventId: 'e9', answer }))
+})
+
+test('a group relay is tracked as relayed, cools down, then allows a retry while still needs_you', async () => {
+  const chat = { id: 'bot-group-member-seat' }
+  let now = 1_000_000
+  let events: unknown[] = [askEvent('e9')]
+  const ctx = service(async () => detail({ chat }, events), { now: () => now })
+
+  const first = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    optionIndex: 0,
+    askEventId: 'e9',
+    cardMessageId: 'om_42'
+  })
+  assert.equal(first.ok, true)
+  assert.equal(ctx.handoffs.length, 1)
+  assert.equal(ctx.svc.hasRelayed(42, 'e9'), true)
+  assert.equal(ctx.svc.relayedAt(42, 'e9'), 1_000_000)
+  assert.equal(
+    ctx.svc.hasAnswerAttempt(42, 'e9'),
+    false,
+    'a relay is not an answer and must not suppress reminders'
+  )
+
+  // Within the cool-down a repeated /answer is refused with a clear hint.
+  now += 15_000
+  const cooling = await ctx.svc.answerByNumber(42, '2')
+  assert.equal(cooling.ok, false)
+  assert.match(cooling.message, /刚已转交/)
+  assert.match(cooling.message, /45 秒后再试/)
+  assert.match(cooling.message, /可再次转交/)
+  assert.equal(ctx.handoffs.length, 1)
+
+  // After the cool-down the same needs_you round may be relayed again.
+  now += 45_000
+  const retried = await ctx.svc.answerByNumber(42, '2')
+  assert.equal(retried.ok, true)
+  assert.equal(ctx.handoffs.length, 2)
+  assert.equal(ctx.svc.relayedAt(42, 'e9'), 1_060_000)
+  assert.match(ctx.handoffs[1]!.body, /"answer":"Wait"/)
+
+  // A new question round is never blocked by the previous round's cool-down.
+  now += 5_000
+  events = [askEvent('e10', 'Another?')]
+  const nextRound = await ctx.svc.answerByNumber(42, '1')
+  assert.equal(nextRound.ok, true)
+  assert.equal(ctx.handoffs.length, 3)
+  assert.match(ctx.handoffs[2]!.body, /"askEventId":"e10"/)
+})
+
+test('a failed group relay send does not start the cool-down', async () => {
+  const chat = { id: 'bot-group-member-seat' }
+  let attempts = 0
+  const ctx = service(async () => detail({ chat }), {
+    sendHandoff: async () => {
+      if (++attempts === 1) throw new Error('offline')
+    }
+  })
+  assert.equal((await ctx.svc.answerByNumber(42, 'yes')).ok, false)
+  assert.equal(ctx.svc.hasRelayed(42, 'e9'), false)
+  assert.equal((await ctx.svc.answerByNumber(42, 'yes')).ok, true)
+  assert.equal(attempts, 2)
+})
+
+test('a group relay receipt keeps its tracked record and open button, and updates on retry', async () => {
+  const registry = new DecisionCardRegistry()
+  const chat = { id: 'bot-group-member-seat' }
+  await registry.remember('om_group', {
+    itemNumber: 42,
+    botId: 'bot-1',
+    botName: BOT,
+    chatId: chat.id,
+    askEventId: 'e9',
+    title: 'T',
+    createdAt: 1
+  })
+  let now = 2_000_000
+  const ctx = service(async () => detail({ chat }), { registry, now: () => now })
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    optionIndex: 0,
+    askEventId: 'e9',
+    cardMessageId: 'om_group'
+  })
+  assert.equal(result.ok, true)
+  const receiptText = JSON.stringify(result.answeredCard)
+  assert.match(receiptText, /已转交/)
+  assert.match(receiptText, /orca_item_open/)
+  assert.match(receiptText, /首页会话（Home Chat）/)
+  assert.doesNotMatch(receiptText, /等待群组处理/)
+
+  // The receipt record survives with the original ownership metadata and a
+  // renderer that rotates only the open nonce.
+  const kept = registry.get('om_group')
+  assert.ok(kept)
+  assert.equal(kept!.receipt, 'relayed')
+  assert.equal(kept!.botId, 'bot-1')
+  assert.equal(kept!.chatId, chat.id)
+  assert.equal(kept!.askEventId, 'e9')
+  const openNonce = (card: object): string => {
+    const match = JSON.stringify(card).match(/"kind":"orca_item_open","nonce":"([^"]+)"/)
+    assert.ok(match)
+    return match![1]!
+  }
+  const firstRender = kept!.render!()
+  const secondRender = kept!.render!()
+  assert.notEqual(openNonce(firstRender), openNonce(secondRender))
+  assert.match(JSON.stringify(firstRender), /已转交/)
+  assert.doesNotMatch(JSON.stringify(firstRender), /fb_opt_|fb_ask_submit/)
+
+  // Quoting the receipt after the cool-down relays again and updates it.
+  now += 61_000
+  const retried = await ctx.svc.answerFromCard('om_group', '2')
+  assert.equal(retried.ok, true)
+  assert.equal(ctx.handoffs.length, 2)
+  assert.match(JSON.stringify(ctx.updates.at(-1)!.card), /已转交/)
+  assert.equal(registry.get('om_group')?.receipt, 'relayed')
+})
+
+test('a confirmed-gone group chat relays with Home Chat wording everywhere', async () => {
+  const chat = { id: 'bot-group-member-seat', gone: true }
+  const ctx = service(async () => detail({ chat }))
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    optionIndex: 0,
+    askEventId: 'e9',
+    cardMessageId: 'om_42'
+  })
+  assert.equal(result.ok, true)
+  assert.match(result.message, /首页会话（Home Chat）/)
+  assert.doesNotMatch(result.message, /等待群组处理/)
+  assert.match(ctx.handoffs[0]!.body, /已不可达/)
+  assert.match(ctx.handoffs[0]!.body, /"chatGone":true/)
+  const receipt = JSON.stringify(ctx.updates[0]!.card)
+  assert.match(receipt, /原群组会话已不可达/)
+  assert.match(receipt, /首页会话（Home Chat）/)
+  assert.doesNotMatch(receipt, /等待群组处理/)
+})
+
+test('a pre-upgrade group card falls back to a blue Card 1.0 receipt', async () => {
+  const registry = new DecisionCardRegistry()
+  const chat = { id: 'bot-group-member-seat' }
+  await registry.remember('om_old_group', {
+    itemNumber: 42,
+    botId: 'bot-1',
+    botName: BOT,
+    chatId: chat.id,
+    askEventId: 'e9',
+    title: 'T',
+    createdAt: 1
+  })
+  const ctx = service(async () => detail({ chat }), { registry, failUpdateCardTimes: 1 })
+  const result = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    optionIndex: 0,
+    askEventId: 'e9',
+    cardMessageId: 'om_old_group'
+  })
+  assert.equal(result.ok, true)
+  assert.equal(ctx.updates.length, 1)
+  const legacy = ctx.updates[0]!.card as {
+    config?: { wide_screen_mode?: boolean }
+    header: { template: string; title: { content: string } }
+  }
+  assert.equal(legacy.config?.wide_screen_mode, true)
+  assert.equal(legacy.header.template, 'blue')
+  assert.match(legacy.header.title.content, /已转交/)
+  assert.match(JSON.stringify(legacy), /首页会话（Home Chat）/)
+  // The Card 1.0 receipt has no open action, so no tracked record is kept.
+  assert.equal(registry.get('om_old_group'), null)
+})
+
+test('an old tracked group card without botId skips the Bot change check', async () => {
+  const chat = { id: 'bot-group-member-original' }
+  const oldRegistry = new DecisionCardRegistry()
+  await oldRegistry.remember('om_old_group', {
+    itemNumber: 42,
+    botName: BOT,
+    chatId: chat.id,
+    askEventId: 'e9',
+    title: 'T',
+    createdAt: 1
+  })
+  const ctx = service(
+    async () => detail({ chat, owner: { name: BOT, botId: 'bot-2' } }),
+    { registry: oldRegistry }
+  )
+  const allowed = await ctx.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_old_group'
+  })
+  assert.equal(allowed.ok, true)
+  assert.equal(ctx.handoffs.length, 1)
+
+  // A card that recorded botId still rejects the same ownership change.
+  const newRegistry = new DecisionCardRegistry()
+  await newRegistry.remember('om_new_group', {
+    itemNumber: 42,
+    botId: 'bot-1',
+    botName: BOT,
+    chatId: chat.id,
+    askEventId: 'e9',
+    title: 'T',
+    createdAt: 1
+  })
+  const changed = service(
+    async () => detail({ chat, owner: { name: BOT, botId: 'bot-2' } }),
+    { registry: newRegistry }
+  )
+  const refused = await changed.svc.answerByOption({
+    itemNumber: 42,
+    askEventId: 'e9',
+    optionIndex: 0,
+    cardMessageId: 'om_new_group'
+  })
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /事项归属或问题已变更/)
+  assert.equal(changed.handoffs.length, 0)
 })
 
 test('a numeric answer maps to the option label, other text is sent verbatim', async () => {
